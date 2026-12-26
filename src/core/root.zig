@@ -209,6 +209,7 @@ pub fn parseConfig(
 ) std.json.ParseError(std.json.Scanner)!std.json.Parsed(MetafsConfig) {
     return std.json.parseFromSlice(MetafsConfig, allocator, json_bytes, .{
         .ignore_unknown_fields = false,
+        .allocate = .alloc_always,
     });
 }
 
@@ -250,6 +251,52 @@ test "parse minimal and full MetafsConfig" {
     try std.testing.expect(defaults.value.adapters.enabled == null);
     try std.testing.expect(!defaults.value.adapters.rust.warm_target_cow);
     try std.testing.expectEqual(@as(u32, 0), defaults.value.build.max_jobs_per_ws);
+}
+
+test "parseConfig allocates all string slices independently of input buffer (no UAF)" {
+    const gpa = std.testing.allocator;
+
+    const raw_json =
+        \\{
+        \\  "version": 1,
+        \\  "adapters": {
+        \\    "enabled": ["rust", "zig", "cpp"],
+        \\    "rust": { "warm_target_cow": true }
+        \\  },
+        \\  "paths": {
+        \\    "seed_include": [".env.local", "config/secrets.toml"],
+        \\    "ephemeral_exclude": ["target/", "out/tmp-bench"]
+        \\  },
+        \\  "build": {
+        \\    "mem_per_job_mb": 1024,
+        \\    "max_jobs_per_ws": 4
+        \\  }
+        \\}
+    ;
+
+    const input_buf = try gpa.dupe(u8, raw_json);
+    var parsed = try parseConfig(gpa, input_buf);
+    defer parsed.deinit();
+
+    // Poison and free the input buffer before reading any parsed string slices.
+    @memset(input_buf, 0xAA);
+    gpa.free(input_buf);
+
+    try std.testing.expectEqual(@as(u32, 1), parsed.value.version);
+    const enabled = parsed.value.adapters.enabled.?;
+    try std.testing.expectEqual(@as(usize, 3), enabled.len);
+    try std.testing.expectEqualStrings("rust", enabled[0]);
+    try std.testing.expectEqualStrings("zig", enabled[1]);
+    try std.testing.expectEqualStrings("cpp", enabled[2]);
+    try std.testing.expect(parsed.value.adapters.rust.warm_target_cow);
+
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.paths.seed_include.len);
+    try std.testing.expectEqualStrings(".env.local", parsed.value.paths.seed_include[0]);
+    try std.testing.expectEqualStrings("config/secrets.toml", parsed.value.paths.seed_include[1]);
+
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.paths.ephemeral_exclude.len);
+    try std.testing.expectEqualStrings("target/", parsed.value.paths.ephemeral_exclude[0]);
+    try std.testing.expectEqualStrings("out/tmp-bench", parsed.value.paths.ephemeral_exclude[1]);
 }
 
 test "5-state NodeState transitions, split backend enums, and domain enums" {

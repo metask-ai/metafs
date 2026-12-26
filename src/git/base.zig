@@ -15,8 +15,13 @@ pub const MethodBEligibility = struct {
     has_unmerged: bool = false,
     has_split_index: bool = false,
     has_sparse_index: bool = false,
+    has_gitlink: bool = false,
     host_dirty_state: core.HostDirtyState = .clean,
     reason: []const u8 = "",
+};
+
+pub const FreezeBaseOptions = struct {
+    allow_method_b: bool = true,
 };
 
 pub const FreezeBaseResult = struct {
@@ -26,6 +31,7 @@ pub const FreezeBaseResult = struct {
     public_base_sha: [40]u8,
     host_dirty_state: core.HostDirtyState,
     used_method_b: bool,
+    has_gitlink: bool = false,
 };
 
 pub const RepoInfo = struct {
@@ -132,6 +138,7 @@ const IndexScan = struct {
     has_assume_unchanged: bool = false,
     has_skip_worktree: bool = false,
     has_unmerged: bool = false,
+    has_gitlink: bool = false,
 };
 
 fn readU16Be(bytes: []const u8, offset: usize) u16 {
@@ -162,6 +169,8 @@ pub fn parseIndexBytes(bytes: []const u8) IndexScan {
         const mode = readU32Be(bytes, entry_start + 24);
         if ((mode & 0o170000) == 0o040000) {
             scan.has_sparse_index = true;
+        } else if ((mode & 0o170000) == 0o160000) {
+            scan.has_gitlink = true;
         }
         const flags = readU16Be(bytes, entry_start + 60);
         if ((flags & 0x8000) != 0) scan.has_assume_unchanged = true;
@@ -229,10 +238,7 @@ pub fn parseIndexBytes(bytes: []const u8) IndexScan {
     return scan;
 }
 
-fn inspectHostIndex(allocator: std.mem.Allocator, io: Io, git_dir: []const u8) !IndexScan {
-    const index_path = try Dir.path.join(allocator, &.{ git_dir, "index" });
-    defer allocator.free(index_path);
-
+fn inspectIndexFile(allocator: std.mem.Allocator, io: Io, index_path: []const u8) IndexScan {
     const bytes = Dir.cwd().readFileAlloc(io, index_path, allocator, .limited(max_index_bytes)) catch |err| switch (err) {
         error.FileNotFound => return .{ .exists = false },
         else => return .{ .exists = true, .parsed_ok = false },
@@ -240,6 +246,25 @@ fn inspectHostIndex(allocator: std.mem.Allocator, io: Io, git_dir: []const u8) !
     defer allocator.free(bytes);
 
     return parseIndexBytes(bytes);
+}
+
+fn inspectHostIndex(allocator: std.mem.Allocator, io: Io, git_dir: []const u8) !IndexScan {
+    const index_path = try Dir.path.join(allocator, &.{ git_dir, "index" });
+    defer allocator.free(index_path);
+    return inspectIndexFile(allocator, io, index_path);
+}
+
+fn scanIsMethodBSafe(scan: IndexScan) bool {
+    return scan.exists and
+        scan.parsed_ok and
+        !scan.has_split_index and
+        !scan.has_sparse_index and
+        !scan.has_fsmn and
+        !scan.has_unknown_mandatory_ext and
+        !scan.has_assume_unchanged and
+        !scan.has_skip_worktree and
+        !scan.has_unmerged and
+        !scan.has_gitlink;
 }
 
 fn configIsTrue(
@@ -320,6 +345,7 @@ pub fn checkMethodBEligibility(
     if (idx_scan.has_assume_unchanged) result.has_assume_unchanged = true;
     if (idx_scan.has_skip_worktree) result.has_skip_worktree = true;
     if (idx_scan.has_unmerged) result.has_unmerged = true;
+    if (idx_scan.has_gitlink) result.has_gitlink = true;
 
     // Empty repo (no HEAD) is ineligible per DESIGN.md §5.2.
     var has_head = false;
@@ -371,6 +397,10 @@ pub fn checkMethodBEligibility(
         result.reason = "host index uses sparseIndex";
         return result;
     }
+    if (result.has_gitlink) {
+        result.reason = "host index has gitlink (submodule) entries";
+        return result;
+    }
     if (idx_scan.has_fsmn) {
         result.reason = "host index has fsmonitor (FSMN) extension";
         return result;
@@ -385,7 +415,7 @@ pub fn checkMethodBEligibility(
     return result;
 }
 
-/// Freezes the workspace baseline commit `B0` using guarded Method B (fast path)
+/// Freezes the workspace baseline commit `B0` using copy-then-validate Method B (fast path)
 /// or Method A (`read-tree` + `add -A` fallback), writing `refs/metafs/nodes/<node_id>/base`.
 /// For unborn/empty repos (`head_sha_opt == null`), `host_head_sha` and `public_base_sha` are `zero_sha`.
 pub fn freezeBase(
@@ -397,24 +427,85 @@ pub fn freezeBase(
     head_sha_opt: ?[40]u8,
     copy_index_fn_opt: ?CopyIndexFn,
 ) !FreezeBaseResult {
+    return freezeBaseWithOptions(allocator, io, env, node_id, host_root, head_sha_opt, copy_index_fn_opt, .{});
+}
+
+/// Option-bearing variant of `freezeBase` allowing callers (e.g. `--from <path>`) to disable Method B.
+/// Method B copies `<git_dir>/index` to an immutable `<index_file>.cand` FIRST, runs binary index
+/// inspection on the copied candidate bytes, and promotes it only if every guard passes.
+pub fn freezeBaseWithOptions(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    node_id: []const u8,
+    host_root: []const u8,
+    head_sha_opt: ?[40]u8,
+    copy_index_fn_opt: ?CopyIndexFn,
+    opts: FreezeBaseOptions,
+) !FreezeBaseResult {
     try runner.validateNodeId(node_id);
 
-    const elig = try checkMethodBEligibility(allocator, io, host_root, env.git_dir);
-    const use_method_b = elig.eligible and head_sha_opt != null;
+    var host_dirty_state = try detectHostDirtyState(allocator, io, host_root, env.git_dir);
 
     if (Dir.path.dirname(env.index_file)) |parent| {
         if (parent.len > 0) try Dir.cwd().createDirPath(io, parent);
     }
 
-    if (use_method_b) {
-        const src_index = try Dir.path.join(allocator, &.{ env.git_dir, "index" });
-        defer allocator.free(src_index);
-        if (copy_index_fn_opt) |copy_fn| {
-            try copy_fn(io, src_index, env.index_file);
-        } else {
-            try runner.copyFilePreserveMtime(io, src_index, env.index_file);
+    var use_method_b = false;
+    var has_gitlink = false;
+
+    if (opts.allow_method_b and head_sha_opt != null and
+        host_dirty_state != .merging and host_dirty_state != .rebasing)
+    {
+        const has_split_cfg = try configIsTrue(allocator, io, host_root, env.git_dir, "core.splitIndex");
+        const has_sparse_cfg = (try configIsTrue(allocator, io, host_root, env.git_dir, "index.sparse")) or
+            (try configIsTrue(allocator, io, host_root, env.git_dir, "extensions.sparse"));
+
+        if (!has_split_cfg and !has_sparse_cfg) {
+            const src_index = try Dir.path.join(allocator, &.{ env.git_dir, "index" });
+            defer allocator.free(src_index);
+            const cand_index = try std.fmt.allocPrint(allocator, "{s}.cand", .{env.index_file});
+            defer allocator.free(cand_index);
+            var cand_present = false;
+            defer if (cand_present) {
+                Dir.cwd().deleteFile(io, cand_index) catch {};
+            };
+
+            const copy_ok = blk: {
+                if (copy_index_fn_opt) |copy_fn| {
+                    copy_fn(io, src_index, cand_index) catch |err| switch (err) {
+                        error.FileNotFound => break :blk false,
+                        else => return err,
+                    };
+                } else {
+                    runner.copyFilePreserveMtime(io, src_index, cand_index) catch |err| switch (err) {
+                        error.FileNotFound => break :blk false,
+                        else => return err,
+                    };
+                }
+                break :blk true;
+            };
+
+            if (copy_ok) {
+                cand_present = true;
+                // Validate the exact immutable copied candidate bytes (defeats host index TOCTOU).
+                const cand_scan = inspectIndexFile(allocator, io, cand_index);
+                if (cand_scan.has_gitlink) has_gitlink = true;
+
+                // Re-check host merge/rebase state after copying.
+                const post_dirty = try detectHostDirtyState(allocator, io, host_root, env.git_dir);
+                host_dirty_state = post_dirty;
+
+                if (post_dirty != .merging and post_dirty != .rebasing and scanIsMethodBSafe(cand_scan)) {
+                    try Dir.rename(Dir.cwd(), cand_index, Dir.cwd(), env.index_file, io);
+                    cand_present = false;
+                    use_method_b = true;
+                }
+            }
         }
-    } else {
+    }
+
+    if (!use_method_b) {
         // Method A: start from a clean index to avoid inheriting unsafe flags/extensions.
         Dir.cwd().deleteFile(io, env.index_file) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -433,6 +524,12 @@ pub fn freezeBase(
         if (add_res.exit_code != 0) return error.GitFailed;
     }
 
+    // Detect gitlinks (`160000`) when Method A ran so callers can warn/reject submodules too.
+    if (!has_gitlink and !use_method_b) {
+        const final_scan = inspectIndexFile(allocator, io, env.index_file);
+        if (final_scan.has_gitlink) has_gitlink = true;
+    }
+
     const base_tree_sha: [40]u8 = blk: {
         var wt_res = try runner.runExtGit(allocator, io, env, &.{"write-tree"}, false);
         defer wt_res.deinit(allocator);
@@ -440,7 +537,6 @@ pub fn freezeBase(
         break :blk runner.parseShaHex(wt_res.stdout) orelse return error.InvalidSha;
     };
 
-    var host_dirty_state = elig.host_dirty_state;
     var base_commit_sha: [40]u8 = undefined;
     var host_head_sha: [40]u8 = runner.zero_sha;
     var public_base_sha: [40]u8 = runner.zero_sha;
@@ -498,7 +594,7 @@ pub fn freezeBase(
             allocator,
             io,
             env.git_dir,
-            &.{ "update-ref", base_ref, &base_commit_sha },
+            &.{ "update-ref", "--no-deref", base_ref, &base_commit_sha },
             false,
             env.base_environ,
         );
@@ -513,5 +609,81 @@ pub fn freezeBase(
         .public_base_sha = public_base_sha,
         .host_dirty_state = host_dirty_state,
         .used_method_b = use_method_b,
+        .has_gitlink = has_gitlink,
     };
+}
+
+pub fn freeNestedGitDirs(allocator: std.mem.Allocator, dirs: [][]u8) void {
+    for (dirs) |d| allocator.free(d);
+    allocator.free(dirs);
+}
+
+fn scanNestedGitRecursive(
+    allocator: std.mem.Allocator,
+    io: Io,
+    dir: Dir,
+    rel_dir: []const u8,
+    out: *std.ArrayList([]u8),
+) !void {
+    if (rel_dir.len > 0) {
+        if (dir.statFile(io, ".git", .{ .follow_symlinks = false })) |_| {
+            const copy = try allocator.dupe(u8, rel_dir);
+            errdefer allocator.free(copy);
+            try out.append(allocator, copy);
+            return;
+        } else |err| switch (err) {
+            error.FileNotFound, error.NotDir => {},
+            else => return err,
+        }
+    }
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.name, ".git")) continue;
+
+        const is_dir = switch (entry.kind) {
+            .directory => true,
+            .unknown => blk: {
+                const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+                break :blk st.kind == .directory;
+            },
+            else => false,
+        };
+        if (!is_dir) continue;
+
+        var sub = dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.SymLinkLoop, error.AccessDenied => continue,
+            else => return err,
+        };
+        defer sub.close(io);
+
+        const child_rel = if (rel_dir.len == 0)
+            try allocator.dupe(u8, entry.name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_dir, entry.name });
+        defer allocator.free(child_rel);
+
+        try scanNestedGitRecursive(allocator, io, sub, child_rel, out);
+    }
+}
+
+/// Detects nested `.git` directories or `.git` files (submodules / agent `git clone`/`git init`)
+/// beneath `work_tree` without following symlinks. Returns repo-relative parent paths (e.g.
+/// `"vendor/submod"`). Ignores any `.git` at the root of `work_tree` itself.
+pub fn detectNestedGitDirs(
+    allocator: std.mem.Allocator,
+    io: Io,
+    work_tree: []const u8,
+) ![][]u8 {
+    var root_dir = try Dir.cwd().openDir(io, work_tree, .{ .iterate = true, .follow_symlinks = false });
+    defer root_dir.close(io);
+
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |p| allocator.free(p);
+        out.deinit(allocator);
+    }
+
+    try scanNestedGitRecursive(allocator, io, root_dir, "", &out);
+    return out.toOwnedSlice(allocator);
 }

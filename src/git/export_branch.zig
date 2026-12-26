@@ -12,6 +12,8 @@ pub const ExportOptions = struct {
     branch: []const u8,
     message: []const u8,
     force: bool = false,
+    allow_non_metafs_branch: bool = false,
+    expected_last_export_sha: ?[]const u8 = null,
 };
 
 pub const ExportResult = struct {
@@ -42,6 +44,35 @@ fn normalizeBranchRef(allocator: std.mem.Allocator, raw_branch: []const u8) ![]u
     return full_ref;
 }
 
+fn isBranchCheckedOutInAnyWorktree(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    branch_ref: []const u8,
+    base_environ: ?*const std.process.Environ.Map,
+) !bool {
+    var wt_res = try runner.runBareGit(
+        allocator,
+        io,
+        git_dir,
+        &.{ "worktree", "list", "--porcelain" },
+        true,
+        base_environ,
+    );
+    defer wt_res.deinit(allocator);
+    if (wt_res.exit_code != 0) return error.GitFailed;
+
+    var lines = std.mem.splitScalar(u8, wt_res.stdout, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.startsWith(u8, line, "branch ")) {
+            const checked_ref = line["branch ".len..];
+            if (std.mem.eql(u8, checked_ref, branch_ref)) return true;
+        }
+    }
+    return false;
+}
+
 /// Exports the workspace snapshot as a single commit onto `opts.branch` using atomic CAS `update-ref`.
 /// Never touches host `.git/index`, host `HEAD`, or host working tree.
 pub fn exportBranch(
@@ -53,6 +84,15 @@ pub fn exportBranch(
     public_base_sha: [40]u8,
     base_commit_sha: [40]u8,
 ) !ExportResult {
+    if (node_depth >= 2 and opts.onto == .base) {
+        return error.ForkOntoBaseForbidden;
+    }
+
+    const expected_last_sha: ?[40]u8 = if (opts.expected_last_export_sha) |raw|
+        runner.parseShaHex(raw) orelse return error.InvalidSha
+    else
+        null;
+
     const branch_ref = try normalizeBranchRef(allocator, opts.branch);
     errdefer allocator.free(branch_ref);
 
@@ -68,6 +108,24 @@ pub fn exportBranch(
         );
         defer chk_res.deinit(allocator);
         if (chk_res.exit_code != 0) return error.InvalidRef;
+    }
+
+    // Reject symbolic destination refs so CAS/update-ref can never redirect onto a checked-out branch.
+    {
+        var dest_sym = try runner.runBareGit(
+            allocator,
+            io,
+            env.git_dir,
+            &.{ "symbolic-ref", "-q", branch_ref },
+            true,
+            env.base_environ,
+        );
+        defer dest_sym.deinit(allocator);
+        if (dest_sym.exit_code == 0) {
+            return error.SymbolicRefForbidden;
+        } else if (dest_sym.exit_code != 1) {
+            return error.GitFailed;
+        }
     }
 
     // Refuse overwriting the host repository's currently checked-out branch.
@@ -91,11 +149,21 @@ pub fn exportBranch(
         }
     }
 
+    // Refuse overwriting any branch checked out in any linked worktree.
+    if (try isBranchCheckedOutInAnyWorktree(allocator, io, env.git_dir, branch_ref, env.base_environ)) {
+        return error.CannotOverwriteCheckedOutBranch;
+    }
+
+    // Enforce default `refs/heads/metafs/*` namespace unless explicitly overridden.
+    if (!opts.allow_non_metafs_branch and !std.mem.startsWith(u8, branch_ref, "refs/heads/metafs/")) {
+        return error.InvalidExportNamespace;
+    }
+
     // Compute workspace tree via a temp index so failed exports leave `env.index_file` intact.
     const tree_sha = try checkpoint.currentWorkTreeSha(allocator, io, env);
 
     // Parent selection (locked Decision 1):
-    // - depth >= 2 (forked child): ALWAYS flatten onto `public_base_sha`.
+    // - depth >= 2 (forked child): ALWAYS flatten onto `public_base_sha` (`onto == .base` already rejected).
     // - depth < 2 and onto == .head: `public_base_sha`.
     // - depth < 2 and onto == .base: `base_commit_sha`.
     const flattened_fork = node_depth >= 2;
@@ -104,7 +172,7 @@ pub fn exportBranch(
     else
         base_commit_sha;
 
-    // Check existing target ref for fast-forward safety & CAS expected SHA.
+    // Check existing target ref for CAS fast-forward / same-workspace re-export safety.
     var previous_sha: ?[40]u8 = null;
     {
         var rev_res = try runner.runBareGit(
@@ -120,22 +188,13 @@ pub fn exportBranch(
             const old_sha = runner.parseShaHex(rev_res.stdout) orelse return error.InvalidSha;
             previous_sha = old_sha;
 
-            const is_ff: bool = if (runner.isZeroSha(parent_sha))
-                false
-            else ff_blk: {
-                var mb_res = try runner.runBareGit(
-                    allocator,
-                    io,
-                    env.git_dir,
-                    &.{ "merge-base", "--is-ancestor", &old_sha, &parent_sha },
-                    true,
-                    env.base_environ,
-                );
-                defer mb_res.deinit(allocator);
-                break :ff_blk mb_res.exit_code == 0;
-            };
+            const matches_last_export = if (expected_last_sha) |last|
+                std.mem.eql(u8, &old_sha, &last)
+            else
+                false;
+            const matches_parent = !runner.isZeroSha(parent_sha) and std.mem.eql(u8, &old_sha, &parent_sha);
 
-            if (!is_ff and !opts.force) {
+            if (!matches_last_export and !matches_parent and !opts.force) {
                 return error.RefNotFastForward;
             }
         } else if (rev_res.exit_code != 1) {
@@ -165,13 +224,13 @@ pub fn exportBranch(
         break :blk runner.parseShaHex(ct_res.stdout) orelse return error.InvalidSha;
     };
 
-    // Atomic CAS update-ref.
+    // Atomic CAS update-ref without dereferencing symbolic refs.
     {
         var ur_res = try runner.runBareGit(
             allocator,
             io,
             env.git_dir,
-            &.{ "update-ref", branch_ref, &commit_sha, &expected_old },
+            &.{ "update-ref", "--no-deref", branch_ref, &commit_sha, &expected_old },
             false,
             env.base_environ,
         );
