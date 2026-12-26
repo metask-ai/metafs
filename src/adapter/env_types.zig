@@ -154,7 +154,6 @@ pub const EnvListBuilder = struct {
 
     pub fn putDupe(self: *EnvListBuilder, allocator: std.mem.Allocator, key: []const u8, value: []const u8) std.mem.Allocator.Error!void {
         const owned_value = try allocator.dupe(u8, value);
-        errdefer allocator.free(owned_value);
         try self.putOwnedValue(allocator, key, owned_value);
     }
 
@@ -218,3 +217,55 @@ pub const EnvListBuilder = struct {
         };
     }
 };
+
+test "EnvListBuilder has no double-free or leak under OOM" {
+    const impl = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            {
+                var builder: EnvListBuilder = .{};
+                defer builder.deinit(allocator);
+
+                try builder.putDupe(allocator, "KEY_A", "val_a");
+                // Upsert via putDupe (exercises existing-key path with ownership transfer).
+                try builder.putDupe(allocator, "KEY_A", "val_a_v2");
+
+                const owned_new = try allocator.dupe(u8, "val_b");
+                try builder.putOwnedValue(allocator, "KEY_B", owned_new);
+
+                const owned_upsert = try allocator.dupe(u8, "val_b_v2");
+                try builder.putOwnedValue(allocator, "KEY_B", owned_upsert);
+
+                try builder.addWarningDupe(allocator, "warn one");
+                try builder.addWarningDupe(allocator, "warn two");
+
+                var env = try builder.toOwnedAdapterEnv(allocator, true);
+                defer env.deinit(allocator);
+                try std.testing.expectEqual(@as(usize, 2), env.entries.len);
+                try std.testing.expectEqualStrings("val_a_v2", env.get("KEY_A").?);
+                try std.testing.expectEqualStrings("val_b_v2", env.get("KEY_B").?);
+                try std.testing.expectEqual(@as(usize, 2), env.warnings.len);
+                try std.testing.expect(env.missing_cache_tool);
+            }
+
+            {
+                var builder: EnvListBuilder = .{};
+                defer builder.deinit(allocator);
+
+                try builder.putDupe(allocator, "PLAN_KEY", "plan_val");
+                const owned_p = try allocator.dupe(u8, "plan_owned");
+                try builder.putOwnedValue(allocator, "PLAN_OWNED", owned_p);
+                try builder.addWarningDupe(allocator, "plan warn");
+
+                var plan = try builder.toOwnedEnvPlan(allocator, true);
+                defer plan.deinit(allocator);
+                try std.testing.expectEqual(@as(usize, 2), plan.entries.len);
+                try std.testing.expectEqualStrings("plan_val", plan.get("PLAN_KEY").?);
+                try std.testing.expectEqualStrings("plan_owned", plan.get("PLAN_OWNED").?);
+                try std.testing.expectEqual(@as(usize, 1), plan.warnings.len);
+                try std.testing.expect(plan.missing_required_tools);
+            }
+        }
+    }.run;
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, impl, .{});
+}
