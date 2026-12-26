@@ -103,10 +103,67 @@ pub fn discoverRepo(allocator: std.mem.Allocator, io: Io, start_path: []const u8
     };
 }
 
-pub fn detectHostDirtyState(
+/// Discovers the canonical host repository root by walking upward from `start_path`.
+/// Zero `git` subprocesses for normal `.git` directories; falls back to a single
+/// `git rev-parse --show-toplevel` for linked worktrees / submodules (`.git` file).
+pub fn discoverRepoRoot(allocator: std.mem.Allocator, io: Io, start_path: []const u8) ![]u8 {
+    const canonical_z = try Dir.cwd().realPathFileAlloc(io, start_path, allocator);
+    defer allocator.free(canonical_z);
+
+    var cur: []const u8 = canonical_z;
+    while (true) {
+        const dot_git = try Dir.path.join(allocator, &.{ cur, ".git" });
+        defer allocator.free(dot_git);
+        if (Dir.cwd().statFile(io, dot_git, .{ .follow_symlinks = false })) |st| {
+            switch (st.kind) {
+                .directory => return allocator.dupe(u8, cur),
+                .file, .sym_link => break,
+                else => break,
+            }
+        } else |err| switch (err) {
+            error.FileNotFound, error.NotDir => {},
+            else => return err,
+        }
+        cur = Dir.path.dirname(cur) orelse return error.NotAGitRepo;
+    }
+
+    var top_res = try runner.runGitInCwd(allocator, io, cur, &.{ "rev-parse", "--show-toplevel" }, true);
+    defer top_res.deinit(allocator);
+    if (top_res.exit_code != 0) return error.NotAGitRepo;
+    return allocator.dupe(u8, runner.trimAsciiRight(top_res.stdout));
+}
+
+/// Reads the current host HEAD commit SHA via a single `git rev-parse --verify -q HEAD`.
+/// Returns `null` on exit code 1 (unborn/empty repository).
+pub fn readHeadSha(
     allocator: std.mem.Allocator,
     io: Io,
     host_root: []const u8,
+    git_dir: []const u8,
+    base_environ: ?*const std.process.Environ.Map,
+) !?[40]u8 {
+    var head_res = try runner.runHostGitWithEnv(
+        allocator,
+        io,
+        host_root,
+        git_dir,
+        &.{ "rev-parse", "--verify", "-q", "HEAD" },
+        true,
+        base_environ,
+    );
+    defer head_res.deinit(allocator);
+    if (head_res.exit_code == 0) {
+        return runner.parseShaHex(head_res.stdout) orelse return error.InvalidSha;
+    }
+    if (head_res.exit_code == 1) return null;
+    return error.GitFailed;
+}
+
+/// Pure-Zig merge/rebase state detection via `lstat` on `MERGE_HEAD`, `rebase-merge`, and
+/// `rebase-apply` (zero `git` subprocesses).
+pub fn detectHostMergeRebaseState(
+    allocator: std.mem.Allocator,
+    io: Io,
     git_dir: []const u8,
 ) !core.HostDirtyState {
     const merge_head = try Dir.path.join(allocator, &.{ git_dir, "MERGE_HEAD" });
@@ -121,6 +178,18 @@ pub fn detectHostDirtyState(
     defer allocator.free(rebase_apply);
     if (runner.pathExistsNoFollow(io, rebase_apply)) return .rebasing;
 
+    return .clean;
+}
+
+pub fn detectHostDirtyState(
+    allocator: std.mem.Allocator,
+    io: Io,
+    host_root: []const u8,
+    git_dir: []const u8,
+) !core.HostDirtyState {
+    const mr_state = try detectHostMergeRebaseState(allocator, io, git_dir);
+    if (mr_state != .clean) return mr_state;
+
     var status_res = try runner.runHostGit(allocator, io, host_root, git_dir, &.{ "status", "--porcelain" }, true);
     defer status_res.deinit(allocator);
     if (status_res.exit_code != 0) return error.GitFailed;
@@ -128,7 +197,7 @@ pub fn detectHostDirtyState(
     return if (runner.trimAsciiRight(status_res.stdout).len > 0) .dirty else .clean;
 }
 
-const IndexScan = struct {
+pub const IndexScan = struct {
     exists: bool = false,
     parsed_ok: bool = false,
     has_split_index: bool = false,
@@ -238,7 +307,7 @@ pub fn parseIndexBytes(bytes: []const u8) IndexScan {
     return scan;
 }
 
-fn inspectIndexFile(allocator: std.mem.Allocator, io: Io, index_path: []const u8) IndexScan {
+pub fn inspectIndexFile(allocator: std.mem.Allocator, io: Io, index_path: []const u8) IndexScan {
     const bytes = Dir.cwd().readFileAlloc(io, index_path, allocator, .limited(max_index_bytes)) catch |err| switch (err) {
         error.FileNotFound => return .{ .exists = false },
         else => return .{ .exists = true, .parsed_ok = false },
@@ -445,7 +514,7 @@ pub fn freezeBaseWithOptions(
 ) !FreezeBaseResult {
     try runner.validateNodeId(node_id);
 
-    var host_dirty_state = try detectHostDirtyState(allocator, io, host_root, env.git_dir);
+    var host_dirty_state = try detectHostMergeRebaseState(allocator, io, env.git_dir);
 
     if (Dir.path.dirname(env.index_file)) |parent| {
         if (parent.len > 0) try Dir.cwd().createDirPath(io, parent);
@@ -493,7 +562,7 @@ pub fn freezeBaseWithOptions(
                 if (cand_scan.has_gitlink) has_gitlink = true;
 
                 // Re-check host merge/rebase state after copying.
-                const post_dirty = try detectHostDirtyState(allocator, io, host_root, env.git_dir);
+                const post_dirty = try detectHostMergeRebaseState(allocator, io, env.git_dir);
                 host_dirty_state = post_dirty;
 
                 if (post_dirty != .merging and post_dirty != .rebasing and scanIsMethodBSafe(cand_scan)) {

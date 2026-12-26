@@ -1508,55 +1508,57 @@ test "ephemeral_excludes filters staging without .gitignore while keeping deleti
     const wt_files = try git.listTreeFiles(gpa, io, repo.git_dir, &wt_tree_sha, null);
     defer git.freeStringSlice(gpa, wt_files);
 
-    try std.testing.expectEqual(@as(usize, 4), wt_files.len);
+    try std.testing.expectEqual(@as(usize, 5), wt_files.len);
     try std.testing.expect(containsStr(wt_files, "keep.txt"));
     try std.testing.expect(containsStr(wt_files, "src.txt"));
     try std.testing.expect(containsStr(wt_files, "build_keep.txt"));
     try std.testing.expect(containsStr(wt_files, "my dir/space file.txt"));
+    // Root-anchored `cmake-build-*` excludes top-level `cmake-build-root/` only, not `sub/cmake-build-rel/`.
+    try std.testing.expect(containsStr(wt_files, "sub/cmake-build-rel/a.o"));
     try std.testing.expect(!containsStr(wt_files, "tracked_del.txt"));
     try std.testing.expect(!containsStr(wt_files, "build/app.o"));
     try std.testing.expect(!containsStr(wt_files, "build/nested dir/x.o"));
     try std.testing.expect(!containsStr(wt_files, "target/debug/bin"));
-    try std.testing.expect(!containsStr(wt_files, "sub/cmake-build-rel/a.o"));
     try std.testing.expect(!containsStr(wt_files, "cmake-build-root/r.o"));
     try std.testing.expect(!containsStr(wt_files, "sub/node_modules/pkg/index.js"));
     try std.testing.expect(!containsStr(wt_files, "packages/app/target/release/bin"));
     try std.testing.expect(!containsStr(wt_files, "out/build/out.o"));
     try std.testing.expect(!containsStr(wt_files, "dist/bundle.js"));
 
-    // 2. diffWorkspace reports only tracked_del.txt deletion + 3 added non-ephemeral files.
+    // 2. diffWorkspace reports tracked_del.txt deletion + 4 added non-ephemeral files (incl. sub/cmake-build-rel/a.o).
     var diff_res = try git.diffWorkspace(gpa, io, env, &head_sha, true);
     defer diff_res.deinit(gpa);
-    try std.testing.expectEqual(@as(u64, 4), diff_res.summary.files_changed);
+    try std.testing.expectEqual(@as(u64, 5), diff_res.summary.files_changed);
     try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "tracked_del.txt") != null);
     try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "src.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "cmake-build-rel") != null);
     try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "build/app.o") == null);
     try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "target/debug/bin") == null);
-    try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "cmake-build-rel") == null);
     try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "cmake-build-root") == null);
 
     // 3. createCheckpoint commits the exact same non-ephemeral tree and keeps deletion staged.
     var ckpt = try git.createCheckpoint(gpa, io, env, "n_eph", 1, &head_sha, "eph checkpoint");
     defer ckpt.deinit(gpa);
     try std.testing.expect(!ckpt.unchanged);
-    try std.testing.expectEqual(@as(u64, 4), ckpt.files_changed);
+    try std.testing.expectEqual(@as(u64, 5), ckpt.files_changed);
     try std.testing.expectEqualSlices(u8, &wt_tree_sha, &ckpt.tree_sha);
 
     const ckpt_files = try git.listTreeFiles(gpa, io, repo.git_dir, &ckpt.commit_sha, null);
     defer git.freeStringSlice(gpa, ckpt_files);
-    try std.testing.expectEqual(@as(usize, 4), ckpt_files.len);
+    try std.testing.expectEqual(@as(usize, 5), ckpt_files.len);
     try std.testing.expect(containsStr(ckpt_files, "src.txt"));
+    try std.testing.expect(containsStr(ckpt_files, "sub/cmake-build-rel/a.o"));
     try std.testing.expect(!containsStr(ckpt_files, "tracked_del.txt"));
     try std.testing.expect(!containsStr(ckpt_files, "build/app.o"));
     try std.testing.expect(!containsStr(ckpt_files, "target/debug/bin"));
-    try std.testing.expect(!containsStr(ckpt_files, "sub/cmake-build-rel/a.o"));
+    try std.testing.expect(!containsStr(ckpt_files, "cmake-build-root/r.o"));
 
     // 4. freezeBaseWithOptions (Method B and Method A) excludes ephemeral dirs without .gitignore.
     try repo.writeHostFile(gpa, io, "build/host.o", "host-obj\n");
     try repo.writeHostFile(gpa, io, "target/host.bin", "host-bin\n");
-    try repo.writeHostFile(gpa, io, "sub/cmake-build-rel/host.o", "host-cmake\n");
+    try repo.writeHostFile(gpa, io, "cmake-build-root/host.o", "host-cmake\n");
     try repo.writeWsFile(gpa, io, "tracked_del.txt", "delete me\n");
-    const del_files = [_][]const u8{ "src.txt", "build_keep.txt", "my dir/space file.txt" };
+    const del_files = [_][]const u8{ "src.txt", "build_keep.txt", "my dir/space file.txt", "sub/cmake-build-rel/a.o" };
     for (del_files) |rel| {
         const p = try Dir.path.join(gpa, &.{ repo.ws_path, rel });
         defer gpa.free(p);
@@ -1604,5 +1606,242 @@ test "ephemeral_excludes handles empty workspace and all-empty normalized patter
         try std.testing.expectEqual(@as(usize, 1), files.len);
         try std.testing.expect(containsStr(files, "hello.txt"));
     }
+}
+
+test "discoverRepoRoot, readHeadSha, and detectHostMergeRebaseState" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    // Unborn repository -> readHeadSha returns null.
+    try std.testing.expectEqual(@as(?[40]u8, null), try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null));
+
+    // Normal subdir resolves canonical host root directly without spawning git.
+    try repo.writeHostFile(gpa, io, "a/b/c/file.txt", "hi\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "a/b/c/file.txt" });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "init" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    var rev_res = try git.runHostGit(gpa, io, repo.host_path, repo.git_dir, &.{ "rev-parse", "HEAD" }, true);
+    defer rev_res.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, &git.parseShaHex(rev_res.stdout).?, &head_sha);
+
+    const sub_dir = try Dir.path.join(gpa, &.{ repo.host_path, "a", "b", "c" });
+    defer gpa.free(sub_dir);
+    const found_root = try git.discoverRepoRoot(gpa, io, sub_dir);
+    defer gpa.free(found_root);
+    try std.testing.expectEqualStrings(repo.host_path, found_root);
+
+    // Linked worktree (`.git` file) falls back to `git rev-parse --show-toplevel`.
+    const wt_path = try Dir.path.join(gpa, &.{ repo.root_path, "linked_wt" });
+    defer gpa.free(wt_path);
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "worktree", "add", "-b", "wt-branch", wt_path });
+    const wt_sub = try Dir.path.join(gpa, &.{ wt_path, "a", "b" });
+    defer gpa.free(wt_sub);
+    const wt_found = try git.discoverRepoRoot(gpa, io, wt_sub);
+    defer gpa.free(wt_found);
+    try std.testing.expectEqualStrings(wt_path, wt_found);
+
+    // Non-git dir outside any enclosing git repo returns error.NotAGitRepo.
+    // (`std.testing.tmpDir` resides under `.zig-cache/tmp` inside the repo worktree.)
+    const ts_ns: u128 = @bitCast(@as(i128, Io.Clock.real.now(io).toNanoseconds()));
+    const non_git = try std.fmt.allocPrint(gpa, "/private/tmp/metafs-nongit-{x}", .{ts_ns});
+    defer gpa.free(non_git);
+    try Dir.cwd().createDirPath(io, non_git);
+    defer Dir.cwd().deleteTree(io, non_git) catch {};
+    try std.testing.expectError(error.NotAGitRepo, git.discoverRepoRoot(gpa, io, non_git));
+
+    // detectHostMergeRebaseState checks MERGE_HEAD, rebase-merge, and rebase-apply.
+    try std.testing.expectEqual(core.HostDirtyState.clean, try git.detectHostMergeRebaseState(gpa, io, repo.git_dir));
+    const merge_head = try Dir.path.join(gpa, &.{ repo.git_dir, "MERGE_HEAD" });
+    defer gpa.free(merge_head);
+    try Dir.cwd().writeFile(io, .{ .sub_path = merge_head, .data = "deadbeef\n" });
+    try std.testing.expectEqual(core.HostDirtyState.merging, try git.detectHostMergeRebaseState(gpa, io, repo.git_dir));
+    try Dir.cwd().deleteFile(io, merge_head);
+
+    const rebase_merge = try Dir.path.join(gpa, &.{ repo.git_dir, "rebase-merge" });
+    defer gpa.free(rebase_merge);
+    try Dir.cwd().createDirPath(io, rebase_merge);
+    try std.testing.expectEqual(core.HostDirtyState.rebasing, try git.detectHostMergeRebaseState(gpa, io, repo.git_dir));
+    try Dir.cwd().deleteDir(io, rebase_merge);
+
+    const rebase_apply = try Dir.path.join(gpa, &.{ repo.git_dir, "rebase-apply" });
+    defer gpa.free(rebase_apply);
+    try Dir.cwd().createDirPath(io, rebase_apply);
+    try std.testing.expectEqual(core.HostDirtyState.rebasing, try git.detectHostMergeRebaseState(gpa, io, repo.git_dir));
+    try Dir.cwd().deleteDir(io, rebase_apply);
+}
+
+test "runGitAddAll fast path respects .gitignore, excludes unignored build/, and stages literal glob filenames" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, ".gitignore", "build/\n");
+    try repo.writeHostFile(gpa, io, "base.txt", "base\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", ".gitignore", "base.txt" });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "init" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+
+    try repo.copyHostToWs(gpa, io);
+    var env = repo.env;
+    env.ephemeral_excludes = &.{ "build/", "cmake-build-*" };
+
+    // 1. `.gitignore`d `build/` triggers check-ignore fast path: build/ stays clean, src.txt staged.
+    try repo.writeWsFile(gpa, io, "build/ignored.o", "obj\n");
+    try repo.writeWsFile(gpa, io, "src.txt", "src\n");
+    {
+        var rt = try git.runExtGit(gpa, io, env, &.{ "read-tree", &head_sha }, false);
+        defer rt.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), rt.exit_code);
+        var add_res = try git.runGitAddAll(gpa, io, env);
+        defer add_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), add_res.exit_code);
+    }
+    const t1 = try git.currentWorkTreeSha(gpa, io, env);
+    const f1 = try git.listTreeFiles(gpa, io, repo.git_dir, &t1, null);
+    defer git.freeStringSlice(gpa, f1);
+    try std.testing.expectEqual(@as(usize, 3), f1.len);
+    try std.testing.expect(containsStr(f1, "src.txt"));
+    try std.testing.expect(!containsStr(f1, "build/ignored.o"));
+
+    // 2. Unignored `build/` AND untracked filename with glob chars `foo[1].txt` force two-step path
+    // with GIT_LITERAL_PATHSPECS=1 on step 3 only.
+    const gi_ws = try Dir.path.join(gpa, &.{ repo.ws_path, ".gitignore" });
+    defer gpa.free(gi_ws);
+    try Dir.cwd().deleteFile(io, gi_ws);
+    try repo.writeWsFile(gpa, io, "build/out.o", "unignored-obj\n");
+    try repo.writeWsFile(gpa, io, "cmake-build-rel/cache", "root-cmake\n");
+    try repo.writeWsFile(gpa, io, "sub/cmake-build-rel/keep.txt", "nested-not-excluded\n");
+    try repo.writeWsFile(gpa, io, "foo[1].txt", "literal-brackets\n");
+    {
+        var rt = try git.runExtGit(gpa, io, env, &.{ "read-tree", &head_sha }, false);
+        defer rt.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), rt.exit_code);
+        var add_res = try git.runGitAddAll(gpa, io, env);
+        defer add_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), add_res.exit_code);
+    }
+    var wt_res = try git.runExtGit(gpa, io, env, &.{"write-tree"}, false);
+    defer wt_res.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), wt_res.exit_code);
+    const t2 = git.parseShaHex(wt_res.stdout).?;
+    const f2 = try git.listTreeFiles(gpa, io, repo.git_dir, &t2, null);
+    defer git.freeStringSlice(gpa, f2);
+    try std.testing.expect(containsStr(f2, "foo[1].txt"));
+    try std.testing.expect(containsStr(f2, "sub/cmake-build-rel/keep.txt"));
+    try std.testing.expect(!containsStr(f2, "build/out.o"));
+    try std.testing.expect(!containsStr(f2, "build/ignored.o"));
+    try std.testing.expect(!containsStr(f2, "cmake-build-rel/cache"));
+}
+
+test "parseDiffStatSummary handles singular/plural, zero changes, and rejects malformed lines" {
+    const empty = git.checkpoint.parseDiffStatSummary("").?;
+    try std.testing.expectEqual(@as(u64, 0), empty.files_changed);
+    try std.testing.expectEqual(@as(u64, 0), empty.additions);
+    try std.testing.expectEqual(@as(u64, 0), empty.deletions);
+
+    const s1 = git.checkpoint.parseDiffStatSummary(" a.txt | 1 +\n 1 file changed, 1 insertion(+)\n").?;
+    try std.testing.expectEqual(@as(u64, 1), s1.files_changed);
+    try std.testing.expectEqual(@as(u64, 1), s1.additions);
+    try std.testing.expectEqual(@as(u64, 0), s1.deletions);
+
+    const s2 = git.checkpoint.parseDiffStatSummary(" a.txt | 2 -\n 1 file changed, 2 deletions(-)\n").?;
+    try std.testing.expectEqual(@as(u64, 1), s2.files_changed);
+    try std.testing.expectEqual(@as(u64, 0), s2.additions);
+    try std.testing.expectEqual(@as(u64, 2), s2.deletions);
+
+    const s3 = git.checkpoint.parseDiffStatSummary(" b.bin | Bin 3 -> 5 bytes\n 1 file changed, 0 insertions(+), 0 deletions(-)\n").?;
+    try std.testing.expectEqual(@as(u64, 1), s3.files_changed);
+    try std.testing.expectEqual(@as(u64, 0), s3.additions);
+    try std.testing.expectEqual(@as(u64, 0), s3.deletions);
+
+    const s4 = git.checkpoint.parseDiffStatSummary(" a | 3 ++-\n b | 1 +\n 2 files changed, 3 insertions(+), 1 deletion(-)\n").?;
+    try std.testing.expectEqual(@as(u64, 2), s4.files_changed);
+    try std.testing.expectEqual(@as(u64, 3), s4.additions);
+    try std.testing.expectEqual(@as(u64, 1), s4.deletions);
+
+    try std.testing.expect(git.checkpoint.parseDiffStatSummary("unexpected output without summary\n") == null);
+}
+
+test "diffWorkspace fast path matches slow path across edits, renames, binary, mode-only, empty, and untracked fallback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, "edit.txt", "line1\nline2\n");
+    try repo.writeHostFile(gpa, io, "del.txt", "bye1\nbye2\n");
+    try repo.writeHostFile(gpa, io, "ren.txt", "rename me\n");
+    try repo.writeHostFile(gpa, io, "bin.dat", "\x00\x01\x02\x03");
+    try repo.writeHostFile(gpa, io, "mode.sh", "#!/bin/sh\necho hi\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+
+    try repo.copyHostToWs(gpa, io);
+    var env = repo.env;
+    env.ephemeral_excludes = &.{"build/"};
+
+    // Seed workspace index cleanly.
+    const fb = try git.freezeBase(gpa, io, env, "n_diff", repo.host_path, head_sha, null);
+    try std.testing.expect(fb.used_method_b);
+
+    const assertMatchesSlow = struct {
+        fn check(a: std.mem.Allocator, io_arg: Io, e: git.GitEnv, sha: [40]u8) !void {
+            for ([_]bool{ true, false }) |stat_only| {
+                var fast = try git.diffWorkspace(a, io_arg, e, &sha, stat_only);
+                defer fast.deinit(a);
+                var slow = try git.checkpoint.diffWorkspaceSlow(a, io_arg, e, sha, stat_only);
+                defer slow.deinit(a);
+                try std.testing.expectEqual(slow.summary, fast.summary);
+                try std.testing.expectEqualStrings(slow.patch, fast.patch);
+            }
+        }
+    }.check;
+
+    // 1. Empty diff (fast path).
+    try assertMatchesSlow(gpa, io, env, head_sha);
+
+    // 2. Binary-only change (fast path).
+    try repo.writeWsFile(gpa, io, "bin.dat", "\x00\x01\x02\x03\x04\x05");
+    try assertMatchesSlow(gpa, io, env, head_sha);
+
+    // 3. Mode-only change (fast path).
+    try repo.writeWsFile(gpa, io, "bin.dat", "\x00\x01\x02\x03");
+    const mode_path = try Dir.path.join(gpa, &.{ repo.ws_path, "mode.sh" });
+    defer gpa.free(mode_path);
+    {
+        const f = try Dir.cwd().openFile(io, mode_path, .{ .mode = .read_write, .follow_symlinks = false });
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+    try assertMatchesSlow(gpa, io, env, head_sha);
+
+    // 4. Edit + deletion + staged addition + staged rename + ephemeral untracked (fast path).
+    try repo.writeWsFile(gpa, io, "edit.txt", "line1\nline2_mod\nline3\n");
+    const del_path = try Dir.path.join(gpa, &.{ repo.ws_path, "del.txt" });
+    defer gpa.free(del_path);
+    try Dir.cwd().deleteFile(io, del_path);
+    try repo.writeWsFile(gpa, io, "added.txt", "new\n");
+    try repo.writeWsFile(gpa, io, "build/tmp.o", "eph\n");
+    {
+        var mv = try git.runExtGit(gpa, io, env, &.{ "mv", "ren.txt", "renamed.txt" }, false);
+        defer mv.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), mv.exit_code);
+        var add = try git.runExtGit(gpa, io, env, &.{ "add", "added.txt" }, false);
+        defer add.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), add.exit_code);
+    }
+    try repo.writeWsFile(gpa, io, "bin.dat", "\x00\x99\x88");
+    try assertMatchesSlow(gpa, io, env, head_sha);
+
+    // 5. Non-ephemeral untracked file triggers slow-path fallback and matches slow path.
+    try repo.writeWsFile(gpa, io, "untracked.txt", "hello\nworld\n");
+    try assertMatchesSlow(gpa, io, env, head_sha);
 }
 

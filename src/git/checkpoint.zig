@@ -1,6 +1,7 @@
 //! Read-only tree SHA / diff inspection and mutating checkpoint creation (DESIGN.md §5.4).
 
 const std = @import("std");
+const base = @import("base.zig");
 const runner = @import("runner.zig");
 const Io = std.Io;
 
@@ -57,8 +58,109 @@ pub fn currentWorkTreeSha(
     return runner.parseShaHex(wt_res.stdout) orelse error.InvalidSha;
 }
 
+const LsOthersCtx = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    result: ?runner.RunResult = null,
+    err: ?anyerror = null,
+};
+
+fn runLsOthersThread(ctx: *LsOthersCtx) void {
+    const res = runner.runExtGit(
+        ctx.allocator,
+        ctx.io,
+        ctx.env,
+        &.{ "ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z" },
+        true,
+    ) catch |err| {
+        ctx.err = err;
+        return;
+    };
+    ctx.result = res;
+}
+
+const ResolveTreeCtx = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    commit_sha: [40]u8,
+    base_environ: ?*const std.process.Environ.Map,
+    tree_sha: ?[40]u8 = null,
+    err: ?anyerror = null,
+};
+
+fn resolveTreeThread(ctx: *ResolveTreeCtx) void {
+    ctx.tree_sha = runner.resolveTreeSha(
+        ctx.allocator,
+        ctx.io,
+        ctx.git_dir,
+        ctx.commit_sha,
+        ctx.base_environ,
+    ) catch |err| {
+        ctx.err = err;
+        return;
+    };
+}
+
+fn hasNonEphemeralUntracked(raw: []const u8, ephemeral_excludes: []const []const u8) bool {
+    var it = std.mem.splitScalar(u8, raw, 0);
+    while (it.next()) |rec| {
+        if (rec.len == 0) continue;
+        if (!runner.matchesAnyExcludePattern(rec, ephemeral_excludes)) return true;
+    }
+    return false;
+}
+
+fn parseUintPrefix(s: []const u8, expected_a: []const u8, expected_b: []const u8) ?u64 {
+    const sp = std.mem.indexOfScalar(u8, s, ' ') orelse return null;
+    const num_str = s[0..sp];
+    const rest = s[sp + 1 ..];
+    if (!std.mem.eql(u8, rest, expected_a) and !std.mem.eql(u8, rest, expected_b)) return null;
+    return std.fmt.parseInt(u64, num_str, 10) catch null;
+}
+
+/// Parses the trailing summary line of `git diff --stat` (with `LC_ALL=C`).
+/// Returns `null` if non-empty stdout does not end with a recognized summary line.
+pub fn parseDiffStatSummary(raw: []const u8) ?DiffSummary {
+    const trimmed_end = std.mem.trimEnd(u8, raw, "\r\n");
+    if (trimmed_end.len == 0) return .{};
+
+    const line_start = if (std.mem.lastIndexOfScalar(u8, trimmed_end, '\n')) |nl| nl + 1 else 0;
+    const line = std.mem.trim(u8, trimmed_end[line_start..], " \t\r");
+    if (line.len == 0) return null;
+
+    var parts = std.mem.splitSequence(u8, line, ", ");
+    const first = parts.next() orelse return null;
+    var summary: DiffSummary = .{
+        .files_changed = parseUintPrefix(first, "file changed", "files changed") orelse return null,
+    };
+
+    var seen_ins = false;
+    var seen_del = false;
+    while (parts.next()) |part| {
+        if (!seen_ins) {
+            if (parseUintPrefix(part, "insertion(+)", "insertions(+)")) |n| {
+                summary.additions = n;
+                seen_ins = true;
+                continue;
+            }
+        }
+        if (!seen_del) {
+            if (parseUintPrefix(part, "deletion(-)", "deletions(-)")) |n| {
+                summary.deletions = n;
+                seen_del = true;
+                continue;
+            }
+        }
+        return null;
+    }
+    return summary;
+}
+
 /// Diffs the full workspace (including newly added untracked non-ignored files) against `against_sha`.
-/// Uses a temporary index copy so `env.index_file` stays untouched.
+/// Fast path avoids temp index copy and staging when `env.index_file` is valid/unmerged-free and
+/// there are zero non-ephemeral untracked entries.
 pub fn diffWorkspace(
     allocator: std.mem.Allocator,
     io: Io,
@@ -68,6 +170,71 @@ pub fn diffWorkspace(
 ) !DiffResult {
     const sha = runner.parseShaHex(against_sha) orelse return error.InvalidSha;
 
+    const idx_scan = base.inspectIndexFile(allocator, io, env.index_file);
+    if (idx_scan.exists and idx_scan.parsed_ok and !idx_scan.has_unmerged) {
+        var ls_ctx: LsOthersCtx = .{
+            .allocator = allocator,
+            .io = io,
+            .env = env,
+        };
+        var ls_thread: ?std.Thread = std.Thread.spawn(.{}, runLsOthersThread, .{&ls_ctx}) catch null;
+        if (ls_thread == null) {
+            runLsOthersThread(&ls_ctx);
+        }
+
+        const fast_diff_args: []const []const u8 = if (stat_only)
+            &.{ "diff", "--stat", &sha, "--" }
+        else
+            &.{ "diff", "--numstat", "-z", &sha, "--" };
+
+        var diff_res = runner.runExtGit(allocator, io, env, fast_diff_args, true) catch |err| {
+            if (ls_thread) |t| t.join();
+            if (ls_ctx.result) |*r| r.deinit(allocator);
+            return err;
+        };
+        defer diff_res.deinit(allocator);
+
+        if (ls_thread) |t| t.join();
+        ls_thread = null;
+        defer if (ls_ctx.result) |*r| r.deinit(allocator);
+
+        if (ls_ctx.err == null and diff_res.exit_code == 0) {
+            if (ls_ctx.result) |ls_res| {
+                if (ls_res.exit_code == 0 and !hasNonEphemeralUntracked(ls_res.stdout, env.ephemeral_excludes)) {
+                    if (stat_only) {
+                        if (parseDiffStatSummary(diff_res.stdout)) |summary| {
+                            const patch = try allocator.dupe(u8, diff_res.stdout);
+                            return .{ .summary = summary, .patch = patch };
+                        }
+                    } else {
+                        var summary: DiffSummary = .{ .has_unmerged = false };
+                        parseNumstatZ(diff_res.stdout, &summary);
+                        const patch: []u8 = if (summary.files_changed == 0)
+                            try allocator.dupe(u8, "")
+                        else blk: {
+                            var p_res = try runner.runExtGit(allocator, io, env, &.{ "diff", &sha, "--" }, true);
+                            errdefer p_res.deinit(allocator);
+                            if (p_res.exit_code != 0) return error.GitFailed;
+                            allocator.free(p_res.stderr);
+                            break :blk p_res.stdout;
+                        };
+                        return .{ .summary = summary, .patch = patch };
+                    }
+                }
+            }
+        }
+    }
+
+    return diffWorkspaceSlow(allocator, io, env, sha, stat_only);
+}
+
+pub fn diffWorkspaceSlow(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    sha: [40]u8,
+    stat_only: bool,
+) !DiffResult {
     var tmp = try runner.createTempIndexCopy(allocator, io, env);
     defer tmp.deinit(allocator, io);
 
@@ -169,6 +336,19 @@ pub fn createCheckpoint(
     const git_ref = try runner.formatHiddenCheckpointRef(allocator, node_id, seq);
     errdefer allocator.free(git_ref);
 
+    var parent_tree_ctx: ResolveTreeCtx = .{
+        .allocator = allocator,
+        .io = io,
+        .git_dir = env.git_dir,
+        .commit_sha = parent_sha,
+        .base_environ = env.base_environ,
+    };
+    var tree_thread: ?std.Thread = std.Thread.spawn(.{}, resolveTreeThread, .{&parent_tree_ctx}) catch null;
+    if (tree_thread == null) {
+        resolveTreeThread(&parent_tree_ctx);
+    }
+    defer if (tree_thread) |t| t.join();
+
     {
         var add_res = try runner.runGitAddAll(allocator, io, env);
         defer add_res.deinit(allocator);
@@ -182,7 +362,11 @@ pub fn createCheckpoint(
         break :blk runner.parseShaHex(wt_res.stdout) orelse return error.InvalidSha;
     };
 
-    const parent_tree_sha = try runner.resolveTreeSha(allocator, io, env.git_dir, parent_sha, env.base_environ);
+    if (tree_thread) |t| {
+        t.join();
+        tree_thread = null;
+    }
+    const parent_tree_sha = if (parent_tree_ctx.err) |e| return e else parent_tree_ctx.tree_sha.?;
     if (std.mem.eql(u8, &tree_sha, &parent_tree_sha)) {
         return .{
             .commit_sha = parent_sha,
