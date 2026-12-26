@@ -132,6 +132,10 @@ fn splitSegments(path: []const u8, buf: *[max_inline_segs][]const u8) ?[]const [
     return buf[0..count];
 }
 
+fn firstSegment(norm_path: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, norm_path, '/')) |idx| norm_path[0..idx] else norm_path;
+}
+
 fn pathMatchesRulePattern(norm_path: []const u8, raw_pattern: []const u8) bool {
     const pat = normalizeRelPath(raw_pattern);
     if (pat.len == 0 or norm_path.len == 0) return false;
@@ -144,13 +148,10 @@ fn pathMatchesRulePattern(norm_path: []const u8, raw_pattern: []const u8) bool {
             // Exact repo-root path or directory prefix (e.g. "build", "target").
             return equalsOrInsidePrefix(norm_path, pat);
         }
-        // Basename glob without slash (e.g. "cmake-build-*"): matches any segment
-        // (and anything nested beneath that matched segment).
-        var it = std.mem.splitScalar(u8, norm_path, '/');
-        while (it.next()) |seg| {
-            if (matchGlob(pat, seg)) return true;
-        }
-        return false;
+        // Root-anchored glob without slash (e.g. "cmake-build-*"): match only the
+        // first path segment (and anything nested beneath that matched segment).
+        // Patterns with leading "**/" remain recursive via the segment matcher below.
+        return matchGlob(pat, firstSegment(norm_path));
     }
 
     if (!is_glob) {
@@ -184,8 +185,9 @@ fn ruleMayMatchInsideDir(norm_dir: []const u8, raw_pattern: []const u8) bool {
             // itself is `pat` or inside `pat`.
             return equalsOrInsidePrefix(norm_dir, pat);
         }
-        // Unanchored basename glob (e.g. "cmake-build-*") can match at any depth.
-        return true;
+        // Root-anchored glob without slash (e.g. "cmake-build-*"): can only affect
+        // `norm_dir` or its descendants when the first segment of `norm_dir` matches.
+        return matchGlob(pat, firstSegment(norm_dir));
     }
 
     if (!is_glob) {
@@ -296,18 +298,36 @@ test "policy excludes builtin .git, exact/prefix rules, and basename globs" {
     try std.testing.expect(!dirMayContainExcluded("include", &policy));
 }
 
-test "policy basename glob and nested path glob stay sound" {
+test "policy root-anchored globs short-circuit and **/ globs stay recursive" {
     const glob_rules = [_]PolicyRule{
         .{ .rel_pattern = "cmake-build-*", .policy = .ephemeral, .source_rule = "adapter:cpp" },
     };
     const glob_policy: CompiledPolicy = .{ .rules = &glob_rules };
 
     try std.testing.expect(isExcluded("cmake-build-debug", &glob_policy));
+    try std.testing.expect(isExcluded("cmake-build-debug/CMakeCache.txt", &glob_policy));
     try std.testing.expect(isExcluded("cmake-build-release/CMakeCache.txt", &glob_policy));
-    try std.testing.expect(isExcluded("sub/cmake-build-relwithdebinfo", &glob_policy));
+    try std.testing.expect(!isExcluded("sub/cmake-build-rel", &glob_policy));
     try std.testing.expect(!isExcluded("src/main.cpp", &glob_policy));
-    // Soundness: basename glob may match inside any subdirectory.
-    try std.testing.expect(dirMayContainExcluded("sub", &glob_policy));
+    // Root-anchored glob preserves O(1) directory short-circuit for clean top-level dirs.
+    try std.testing.expect(dirMayContainExcluded("cmake-build-debug", &glob_policy));
+    try std.testing.expect(dirMayContainExcluded("cmake-build-debug/nested", &glob_policy));
+    try std.testing.expect(!dirMayContainExcluded("src", &glob_policy));
+    try std.testing.expect(!dirMayContainExcluded("sub", &glob_policy));
+
+    const recursive_rules = [_]PolicyRule{
+        .{ .rel_pattern = "**/cmake-build-*", .policy = .ephemeral, .source_rule = "config:.metafs.json" },
+    };
+    const recursive_policy: CompiledPolicy = .{ .rules = &recursive_rules };
+
+    try std.testing.expect(isExcluded("cmake-build-debug", &recursive_policy));
+    try std.testing.expect(isExcluded("cmake-build-debug/CMakeCache.txt", &recursive_policy));
+    try std.testing.expect(isExcluded("sub/cmake-build-rel", &recursive_policy));
+    try std.testing.expect(isExcluded("a/b/cmake-build-rel/CMakeCache.txt", &recursive_policy));
+    try std.testing.expect(!isExcluded("src/main.cpp", &recursive_policy));
+    // Recursive **/ pattern disables directory short-circuiting so soundness holds.
+    try std.testing.expect(dirMayContainExcluded("sub", &recursive_policy));
+    try std.testing.expect(dirMayContainExcluded("src", &recursive_policy));
 
     const scoped_rules = [_]PolicyRule{
         .{ .rel_pattern = "packages/*/target", .policy = .ephemeral, .source_rule = "adapter:rust" },

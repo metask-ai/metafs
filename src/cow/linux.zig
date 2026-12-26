@@ -57,6 +57,10 @@ pub fn fsInfoFromMagic(magic: u64) struct { fs_type: []const u8, cow_capability:
     };
 }
 
+pub fn selectBackendUsed(fallback_copies: u64, dst_cap: CowCapability) BackendUsed {
+    return if (fallback_copies > 0 or dst_cap == .copy_fallback) .copy_fallback else .linux_ficlone;
+}
+
 pub fn ficlone(dst_fd: std.os.linux.fd_t, src_fd: std.os.linux.fd_t) std.os.linux.E {
     const rc = std.os.linux.ioctl(dst_fd, FICLONE, @intCast(src_fd));
     return std.os.linux.errno(rc);
@@ -214,9 +218,13 @@ pub fn cloneTree(
     try posix.renameAt(dst_parent_fd, staging.name.ptr, dst_parent_fd, dst_base_z);
     staging_active = false;
 
+    const dst_magic = queryFsMagic(dst_parent_fd) catch 0;
+    const dst_cap = fsInfoFromMagic(dst_magic).cow_capability;
+    const actual_backend = selectBackendUsed(stats.fallback_copies, dst_cap);
+
     const end_ms = posix.nowMs();
     return .{
-        .backend = .linux_ficlone,
+        .backend = actual_backend,
         .entries_cloned = stats.entries_cloned,
         .entries_excluded = stats.entries_excluded,
         .bytes_logical = stats.bytes_logical,

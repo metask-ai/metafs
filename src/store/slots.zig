@@ -383,6 +383,90 @@ const linux = if (builtin.os.tag == .linux) struct {
         };
     }
 
+    const ReadStatResult = union(enum) {
+        ok: []const u8,
+        not_found,
+        failed,
+    };
+
+    fn readStatFile(path: [*:0]const u8, buf: []u8) ReadStatResult {
+        const open_rc = std.os.linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        const open_err = std.os.linux.errno(open_rc);
+        if (open_err == .NOENT) return .not_found;
+        if (open_err != .SUCCESS) return .failed;
+        const fd: std.os.linux.fd_t = @intCast(open_rc);
+        defer _ = std.os.linux.close(fd);
+
+        var total: usize = 0;
+        while (total < buf.len) {
+            const rc = std.os.linux.read(fd, buf[total..].ptr, buf.len - total);
+            const err = std.os.linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err == .NOENT or err == .SRCH) return .not_found;
+            if (err != .SUCCESS) return .failed;
+            if (rc == 0) break;
+            total += rc;
+        }
+        return .{ .ok = buf[0..total] };
+    }
+
+    fn isAllAsciiDigits(name: []const u8) bool {
+        if (name.len == 0) return false;
+        for (name) |c| {
+            if (c < '0' or c > '9') return false;
+        }
+        return true;
+    }
+
+    fn isPidZombie(pid: i64) bool {
+        if (pid <= 0 or pid > std.math.maxInt(i32)) return false;
+        var path_buf: [64]u8 = undefined;
+        const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/stat", .{pid}) catch return false;
+        var stat_buf: [4096]u8 = undefined;
+        const content = readAllFixed(path.ptr, &stat_buf) orelse return false;
+        const parsed = parseProcStatStateAndPgrp(content) orelse return false;
+        return parsed.state == 'Z' or parsed.state == 'X';
+    }
+
+    fn hasLiveNonZombieInPgid(pgid: i64) ?bool {
+        if (pgid <= 0 or pgid > std.math.maxInt(i32)) return false;
+        var path_buf: [64]u8 = undefined;
+        var stat_buf: [4096]u8 = undefined;
+
+        // Fast path: inspect the process-group leader first.
+        const leader_path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/stat", .{pgid}) catch return null;
+        switch (readStatFile(leader_path.ptr, &stat_buf)) {
+            .ok => |content| {
+                if (parseProcStatStateAndPgrp(content)) |parsed| {
+                    if (parsed.pgrp == pgid and parsed.state != 'Z' and parsed.state != 'X') {
+                        return true;
+                    }
+                }
+            },
+            .not_found => {},
+            .failed => return null,
+        }
+
+        // Slow path: leader is zombie/dead/missing or moved groups; scan numeric /proc entries.
+        const dir = std.c.opendir("/proc") orelse return null;
+        defer _ = std.c.closedir(dir);
+
+        while (std.c.readdir(dir)) |entry| {
+            const name = std.mem.sliceTo(&entry.name, 0);
+            if (!isAllAsciiDigits(name)) continue;
+            const entry_path = std.fmt.bufPrintZ(&path_buf, "/proc/{s}/stat", .{name}) catch continue;
+            const content = switch (readStatFile(entry_path.ptr, &stat_buf)) {
+                .ok => |c| c,
+                .not_found, .failed => continue,
+            };
+            const parsed = parseProcStatStateAndPgrp(content) orelse continue;
+            if (parsed.pgrp == pgid and parsed.state != 'Z' and parsed.state != 'X') {
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn getProcessStartTimeMs(pid: i64) ?i64 {
         if (pid <= 0 or pid > std.math.maxInt(i32)) return null;
         var path_buf: [64]u8 = undefined;
@@ -428,6 +512,24 @@ fn parseProcMeminfo(content: []const u8) ProcMeminfo {
         }
     }
     return out;
+}
+
+const ProcStatStateAndPgrp = struct {
+    state: u8,
+    pgrp: i64,
+};
+
+fn parseProcStatStateAndPgrp(content: []const u8) ?ProcStatStateAndPgrp {
+    const close_idx = std.mem.lastIndexOfScalar(u8, content, ')') orelse return null;
+    if (close_idx + 1 >= content.len) return null;
+    var it = std.mem.tokenizeAny(u8, content[close_idx + 1 ..], " \t\r\n");
+    // Field 3 (`state`) is token 0; field 4 (`ppid`) is token 1; field 5 (`pgrp`) is token 2.
+    const state_tok = it.next() orelse return null;
+    if (state_tok.len == 0) return null;
+    _ = it.next() orelse return null;
+    const pgrp_tok = it.next() orelse return null;
+    const pgrp = std.fmt.parseInt(i64, pgrp_tok, 10) catch return null;
+    return .{ .state = state_tok[0], .pgrp = pgrp };
 }
 
 fn parseProcStatStartTicks(content: []const u8) ?u64 {
@@ -511,12 +613,18 @@ pub fn isLeaseRecordAlive(
                 if (!startTimeMatches(actual_ms, pgid_start_ms)) return false;
             }
         }
+        if (builtin.os.tag == .linux) {
+            if (linux.hasLiveNonZombieInPgid(holder_pgid)) |alive| return alive;
+        }
         return true;
     }
 
     if (!lock.isPidAlive(holder_pid)) return false;
     if (getProcessStartTimeMs(holder_pid)) |actual_ms| {
-        return startTimeMatches(actual_ms, expected_start_ms);
+        if (!startTimeMatches(actual_ms, expected_start_ms)) return false;
+    }
+    if (builtin.os.tag == .linux) {
+        if (linux.isPidZombie(holder_pid)) return false;
     }
     return true;
 }
@@ -930,6 +1038,29 @@ test "probeHostResources and computeGlobalMaxJobs bounds" {
     try std.testing.expectEqual(@as(?u64, 123456), parseProcStatStartTicks(stat_line));
     try std.testing.expectEqual(@as(?u64, 1_700_000_000), parseProcStatBtimeLine("btime 1700000000"));
     try std.testing.expect(parseProcStatBtimeLine("cpu 1 2 3") == null);
+}
+
+test "parseProcStatStateAndPgrp parses states, pgrp, and nested comm parens" {
+    const running = parseProcStatStateAndPgrp("100 (worker) R 1 100 100 0 -1").?;
+    try std.testing.expectEqual(@as(u8, 'R'), running.state);
+    try std.testing.expectEqual(@as(i64, 100), running.pgrp);
+
+    const sleeping = parseProcStatStateAndPgrp("200 (sleep) S 10 200 10 0 -1").?;
+    try std.testing.expectEqual(@as(u8, 'S'), sleeping.state);
+    try std.testing.expectEqual(@as(i64, 200), sleeping.pgrp);
+
+    const zombie = parseProcStatStateAndPgrp("4242 (my (weird) proc) Z 1 4242 4242 0 -1").?;
+    try std.testing.expectEqual(@as(u8, 'Z'), zombie.state);
+    try std.testing.expectEqual(@as(i64, 4242), zombie.pgrp);
+
+    const dead = parseProcStatStateAndPgrp("500 (exited (child)) X 1 4242 4242 0 -1").?;
+    try std.testing.expectEqual(@as(u8, 'X'), dead.state);
+    try std.testing.expectEqual(@as(i64, 4242), dead.pgrp);
+
+    try std.testing.expect(parseProcStatStateAndPgrp("no-parens Z 1 2") == null);
+    try std.testing.expect(parseProcStatStateAndPgrp("123 (only-state) Z") == null);
+    try std.testing.expect(parseProcStatStateAndPgrp("123 (bad-pgrp) Z 1 notanint") == null);
+    try std.testing.expect(parseProcStatStateAndPgrp("123 (empty)") == null);
 }
 
 test "getProcessStartTimeMs and isLeaseHolderAlive detect PID reuse" {

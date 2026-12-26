@@ -104,6 +104,24 @@ pub fn excludeFromTimeMachine(dst: []const u8) void {
     }
 }
 
+/// Explicit FD-anchored byte-copy tree clone (e.g. cross-FS seeding into a Linux loopback pool).
+pub fn cloneTreeCopyFallback(
+    allocator: std.mem.Allocator,
+    src: []const u8,
+    dst: []const u8,
+    compiled_policy: *const CompiledPolicy,
+) CowError!CloneReport {
+    const res = try fallback.cloneTreeFallback(allocator, src, dst, compiled_policy);
+    return .{
+        .backend = res.backend,
+        .entries_cloned = res.entries_cloned,
+        .entries_excluded = res.entries_excluded,
+        .bytes_logical = res.bytes_logical,
+        .fallback_copies = res.fallback_copies,
+        .duration_ms = res.duration_ms,
+    };
+}
+
 /// Cross-platform FD-anchored copy fallback backend.
 pub const CopyFallbackBackend = struct {
     var instance_token: u8 = 0;
@@ -128,15 +146,7 @@ pub const CopyFallbackBackend = struct {
         dst: []const u8,
         compiled_policy: *const CompiledPolicy,
     ) anyerror!CloneReport {
-        const res = try fallback.cloneTreeFallback(allocator, src, dst, compiled_policy);
-        return .{
-            .backend = res.backend,
-            .entries_cloned = res.entries_cloned,
-            .entries_excluded = res.entries_excluded,
-            .bytes_logical = res.bytes_logical,
-            .fallback_copies = res.fallback_copies,
-            .duration_ms = res.duration_ms,
-        };
+        return cloneTreeCopyFallback(allocator, src, dst, compiled_policy);
     }
 
     fn removeSubtreeImpl(_: *anyopaque, allowed_root_path: []const u8, rel_subpath: []const u8) anyerror!void {
@@ -436,6 +446,15 @@ test "native APFS cloneTree and CopyFallbackBackend satisfy full invariants" {
     try std.testing.expect(fb_report.fallback_copies >= 2);
     try assertClonedTreeInvariants(allocator, io, src_abs, fb_dst_abs, outside_secret_abs, false);
 
+    // Direct cloneTreeCopyFallback helper matches CopyFallbackBackend behavior.
+    const helper_dst_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "dst_fallback_helper" });
+    defer allocator.free(helper_dst_abs);
+    const helper_report = try cloneTreeCopyFallback(allocator, src_abs, helper_dst_abs, &compiled_policy);
+    try std.testing.expectEqual(BackendUsed.copy_fallback, helper_report.backend);
+    try std.testing.expectEqual(@as(u64, 2), helper_report.entries_excluded);
+    try std.testing.expect(helper_report.fallback_copies >= 2);
+    try assertClonedTreeInvariants(allocator, io, src_abs, helper_dst_abs, outside_secret_abs, false);
+
     // 2. Native backend test (macOS APFS clonefileat).
     if (builtin.os.tag == .macos) {
         const native_dst_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "dst_apfs" });
@@ -572,4 +591,33 @@ test "removeSubtree resists traversal, absolute paths, and symlink escapes" {
     const victim_after_sub = try tmp.dir.readFileAlloc(io, "victim/keep.txt", allocator, .limited(64));
     defer allocator.free(victim_after_sub);
     try std.testing.expectEqualStrings("MUST_SURVIVE", victim_after_sub);
+}
+
+test "linux fsInfoFromMagic and selectBackendUsed report fallback accurately" {
+    const linux_mod = @import("linux.zig");
+
+    const btrfs = linux_mod.fsInfoFromMagic(linux_mod.BTRFS_SUPER_MAGIC);
+    try std.testing.expectEqualStrings("btrfs", btrfs.fs_type);
+    try std.testing.expectEqual(CowCapability.linux_ficlone, btrfs.cow_capability);
+
+    const xfs = linux_mod.fsInfoFromMagic(linux_mod.XFS_SUPER_MAGIC);
+    try std.testing.expectEqualStrings("xfs", xfs.fs_type);
+    try std.testing.expectEqual(CowCapability.linux_ficlone, xfs.cow_capability);
+
+    const bcachefs = linux_mod.fsInfoFromMagic(linux_mod.BCACHEFS_SUPER_MAGIC);
+    try std.testing.expectEqualStrings("bcachefs", bcachefs.fs_type);
+    try std.testing.expectEqual(CowCapability.linux_ficlone, bcachefs.cow_capability);
+
+    const ext4 = linux_mod.fsInfoFromMagic(linux_mod.EXT4_SUPER_MAGIC);
+    try std.testing.expectEqualStrings("ext4", ext4.fs_type);
+    try std.testing.expectEqual(CowCapability.copy_fallback, ext4.cow_capability);
+
+    const other = linux_mod.fsInfoFromMagic(0);
+    try std.testing.expectEqualStrings("other", other.fs_type);
+    try std.testing.expectEqual(CowCapability.copy_fallback, other.cow_capability);
+
+    try std.testing.expectEqual(BackendUsed.linux_ficlone, linux_mod.selectBackendUsed(0, .linux_ficlone));
+    try std.testing.expectEqual(BackendUsed.copy_fallback, linux_mod.selectBackendUsed(1, .linux_ficlone));
+    try std.testing.expectEqual(BackendUsed.copy_fallback, linux_mod.selectBackendUsed(0, .copy_fallback));
+    try std.testing.expectEqual(BackendUsed.copy_fallback, linux_mod.selectBackendUsed(2, .copy_fallback));
 }
