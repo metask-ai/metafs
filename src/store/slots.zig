@@ -432,6 +432,7 @@ const linux = if (builtin.os.tag == .linux) struct {
         if (pgid <= 0 or pgid > std.math.maxInt(i32)) return false;
         var path_buf: [64]u8 = undefined;
         var stat_buf: [4096]u8 = undefined;
+        var saw_indeterminate = false;
 
         // Fast path: inspect the process-group leader first.
         const leader_path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/stat", .{pgid}) catch return null;
@@ -439,8 +440,10 @@ const linux = if (builtin.os.tag == .linux) struct {
             .ok => |content| {
                 if (parseProcStatStateAndPgrp(content)) |parsed| {
                     if (parsed.pgrp == pgid and parsed.state != 'Z' and parsed.state != 'X') {
-                        return true;
+                        return aggregateProcScan(true, saw_indeterminate);
                     }
+                } else {
+                    saw_indeterminate = true;
                 }
             },
             .not_found => {},
@@ -454,17 +457,27 @@ const linux = if (builtin.os.tag == .linux) struct {
         while (std.c.readdir(dir)) |entry| {
             const name = std.mem.sliceTo(&entry.name, 0);
             if (!isAllAsciiDigits(name)) continue;
-            const entry_path = std.fmt.bufPrintZ(&path_buf, "/proc/{s}/stat", .{name}) catch continue;
+            const entry_path = std.fmt.bufPrintZ(&path_buf, "/proc/{s}/stat", .{name}) catch {
+                saw_indeterminate = true;
+                continue;
+            };
             const content = switch (readStatFile(entry_path.ptr, &stat_buf)) {
                 .ok => |c| c,
-                .not_found, .failed => continue,
+                .not_found => continue,
+                .failed => {
+                    saw_indeterminate = true;
+                    continue;
+                },
             };
-            const parsed = parseProcStatStateAndPgrp(content) orelse continue;
+            const parsed = parseProcStatStateAndPgrp(content) orelse {
+                saw_indeterminate = true;
+                continue;
+            };
             if (parsed.pgrp == pgid and parsed.state != 'Z' and parsed.state != 'X') {
-                return true;
+                return aggregateProcScan(true, saw_indeterminate);
             }
         }
-        return false;
+        return aggregateProcScan(false, saw_indeterminate);
     }
 
     fn getProcessStartTimeMs(pid: i64) ?i64 {
@@ -518,6 +531,12 @@ const ProcStatStateAndPgrp = struct {
     state: u8,
     pgrp: i64,
 };
+
+fn aggregateProcScan(saw_live: bool, saw_indeterminate: bool) ?bool {
+    if (saw_live) return true;
+    if (saw_indeterminate) return null;
+    return false;
+}
 
 fn parseProcStatStateAndPgrp(content: []const u8) ?ProcStatStateAndPgrp {
     const close_idx = std.mem.lastIndexOfScalar(u8, content, ')') orelse return null;
@@ -608,7 +627,7 @@ pub fn isLeaseRecordAlive(
 ) bool {
     if (holder_pgid > 0) {
         if (!lock.isProcessGroupAlive(holder_pgid)) return false;
-        if (lock.isPidAlive(holder_pgid)) {
+        if (pgid_start_ms > 0 and lock.isPidAlive(holder_pgid)) {
             if (getProcessStartTimeMs(holder_pgid)) |actual_ms| {
                 if (!startTimeMatches(actual_ms, pgid_start_ms)) return false;
             }
@@ -620,8 +639,10 @@ pub fn isLeaseRecordAlive(
     }
 
     if (!lock.isPidAlive(holder_pid)) return false;
-    if (getProcessStartTimeMs(holder_pid)) |actual_ms| {
-        if (!startTimeMatches(actual_ms, expected_start_ms)) return false;
+    if (expected_start_ms > 0) {
+        if (getProcessStartTimeMs(holder_pid)) |actual_ms| {
+            if (!startTimeMatches(actual_ms, expected_start_ms)) return false;
+        }
     }
     if (builtin.os.tag == .linux) {
         if (linux.isPidZombie(holder_pid)) return false;
@@ -1063,6 +1084,13 @@ test "parseProcStatStateAndPgrp parses states, pgrp, and nested comm parens" {
     try std.testing.expect(parseProcStatStateAndPgrp("123 (empty)") == null);
 }
 
+test "aggregateProcScan preserves tri-state semantics" {
+    try std.testing.expectEqual(@as(?bool, true), aggregateProcScan(true, false));
+    try std.testing.expectEqual(@as(?bool, true), aggregateProcScan(true, true));
+    try std.testing.expectEqual(@as(?bool, false), aggregateProcScan(false, false));
+    try std.testing.expectEqual(@as(?bool, null), aggregateProcScan(false, true));
+}
+
 test "getProcessStartTimeMs and isLeaseHolderAlive detect PID reuse" {
     const pid = currentPid();
     const ts1 = getProcessStartTimeMs(pid) orelse return error.TestUnexpectedResult;
@@ -1072,6 +1100,7 @@ test "getProcessStartTimeMs and isLeaseHolderAlive detect PID reuse" {
 
     try std.testing.expect(isLeaseHolderAlive(pid, ts1));
     try std.testing.expect(isLeaseHolderAlive(pid, ts1 + 1500));
+    try std.testing.expect(isLeaseHolderAlive(pid, 0));
     try std.testing.expect(!isLeaseHolderAlive(pid, ts1 + 60_000));
     try std.testing.expect(!isLeaseHolderAlive(pid, std.math.maxInt(i64)));
     try std.testing.expect(!isLeaseHolderAlive(999_999_999, 1));
@@ -1490,6 +1519,7 @@ test "holder_pgid keeps lease alive across dead holder_pid and reclaims after ch
     const child_start_ms = getProcessStartTimeMs(child_pid) orelse return error.TestUnexpectedResult;
     try std.testing.expect(lock.isProcessGroupAlive(child_pid));
     try std.testing.expect(isLeaseRecordAlive(999_999, 1000, child_pid, child_start_ms));
+    try std.testing.expect(isLeaseRecordAlive(999_999, 1000, child_pid, 0));
     try std.testing.expect(!isLeaseRecordAlive(999_999, 1000, child_pid, child_start_ms + 60_000));
 
     // Insert a lease with a dead holder_pid (999999), then bind it to the live child PGID.

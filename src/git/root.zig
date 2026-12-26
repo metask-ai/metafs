@@ -68,6 +68,7 @@ pub const DiffSummary = checkpoint.DiffSummary;
 pub const DiffResult = checkpoint.DiffResult;
 pub const CheckpointResult = checkpoint.CheckpointResult;
 pub const currentWorkTreeSha = checkpoint.currentWorkTreeSha;
+pub const isWorkTreeCleanAgainst = checkpoint.isWorkTreeCleanAgainst;
 pub const diffWorkspace = checkpoint.diffWorkspace;
 pub const createCheckpoint = checkpoint.createCheckpoint;
 

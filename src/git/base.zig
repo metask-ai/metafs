@@ -587,6 +587,13 @@ pub fn freezeBaseWithOptions(
         }
     }
 
+    // Best-effort: enable untracked cache without probing `work_tree`.
+    // Never use `--untracked-cache` without `--force-`, which creates a test file inside `work_tree`.
+    if (runner.runExtGit(allocator, io, env, &.{ "update-index", "--force-untracked-cache" }, false)) |res_val| {
+        var uc_res = res_val;
+        uc_res.deinit(allocator);
+    } else |_| {}
+
     {
         var add_res = try runner.runGitAddAll(allocator, io, env);
         defer add_res.deinit(allocator);
