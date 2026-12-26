@@ -55,6 +55,7 @@ extern "c" fn sqlite3_errmsg(db: *sqlite3) [*:0]const u8;
 extern "c" fn sqlite3_errcode(db: *sqlite3) c_int;
 extern "c" fn sqlite3_extended_errcode(db: *sqlite3) c_int;
 extern "c" fn sqlite3_changes(db: *sqlite3) c_int;
+extern "c" fn sqlite3_last_insert_rowid(db: *sqlite3) i64;
 extern "c" fn sqlite3_prepare_v2(
     db: *sqlite3,
     zSql: [*]const u8,
@@ -467,6 +468,10 @@ pub const Db = struct {
 
     pub fn changes(self: *const Db) i64 {
         return sqlite3_changes(self.handle);
+    }
+
+    pub fn lastInsertRowId(self: *const Db) i64 {
+        return sqlite3_last_insert_rowid(self.handle);
     }
 
     pub fn prepare(self: *Db, sql: [:0]const u8) Error!Stmt {
