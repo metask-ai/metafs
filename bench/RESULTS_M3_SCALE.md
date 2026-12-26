@@ -15,7 +15,8 @@
 > - **PASS — `10×` concurrent `10k create`**: **`1,611.27 ms` wall** (`4.30×` faster than `5e7fcb2`), `10/10 ok`, `10/10` Method B, **`0` `SQLITE_BUSY`**, APFS **`5.65 MiB` (`statvfs` & `diskutil`, `0.116×`/`0.115×`)* (`< 1.5×`)**, `0` refs left after single `gc` (`11.81 ms`).
 > - **PASS — Full 3-language × 4-case Anti-Stale Matrix**: **`12/12 (100%) PASS`** — C++ `4/4`, Rust `4/4`, Zig `4/4` (all via real `metafs`; zero stale binaries; clock-skew clamping emitted **no** `'cmake-build-*'` wildcard warning on `b01dc26`!).
 > - **PASS — Final-commit the private Zig monorepo 8-agent dogfood (`b01dc26`)**: `create 8× = 6.02 s / 198.68 MiB` (`0.122×` of 1 `ws-0` `du` `1,633.86 MiB`, `21.58×` faster than `5e7fcb2` `cp -cR`), `exec 8× = 32.31 s` (`8/8 ok`, `pooled=5/9`, RSS `5,452.02 MiB`, `0 SQLITE_BUSY`), `fork/diff/ckpt/rb/doctor` all `rc=0`, single `gc = 30.14 ms` (**`native_gc_zero_refs_without_fallback: true`**), **`zero_pollution_ok: true`**.
-> - **HONEST MISS — `50k` end-to-end CLI state ops (still above raw M0 targets)**:
+> - **Track 2 UPDATE (`17a64b7`, see §6 below) — `50k` latency targets NOW PASS under moderate load (`loadavg_1m=9.65`):** `diff --stat` P95 **`53.39 ms`** (`< 60 ms`), `checkpoint` P95 **`84.92 ms`** (`< 150 ms`), `12/12` anti-stale, `10k create` Method B P95 `332.52 ms`. Under an elevated `loadavg_1m=15.05` spike, `diff --stat` P95 hit `63.59 ms` (med `57.66 ms`) while `checkpoint` P95 stayed at `98.66 ms`. Historical `b01dc26` (`v0.1.0`) results below are preserved verbatim as the Track 2 baseline.
+> - **HONEST MISS (Historical `b01dc26` baseline) — `50k` end-to-end CLI state ops (above raw M0 targets prior to Track 2)**:
 >   - **`50k diff --stat` P95**: **`100.48 ms`** on `b01dc26` (`loadavg_1m=4.57`, concurrent release build; med `86.30 ms`, min `74.14 ms`, max `102.44 ms`; `9427e47`, `loadavg_1m=9.03`, standalone run: `78.56 ms` P95 / `71.63 ms` med) — **`+40.48 ms` (`+18.56 ms` on `9427e47`) over `< 60 ms`**.
 >   - **`50k checkpoint` P95**: **`250.25 ms`** on `b01dc26` (`loadavg_1m=4.57`, concurrent release build; med `182.36 ms`, min `173.76 ms`, max `251.06 ms`; `9427e47`, `loadavg_1m=9.03`, standalone run: `182.84 ms` P95 / `174.10 ms` med) — **`+100.25 ms` (`+32.84 ms` on `9427e47`) over `< 150 ms`**.
 >   - *Context*: `b01dc26` (`loadavg_1m=4.57`) ran concurrently with Track 3B's 3 `ReleaseSafe` tarball builds + Docker on the same host (causing `iter 1–2` spikes). In the standalone `9427e47` run (`loadavg_1m=9.03`), `core.untrackedCache=true` + parallel `inspectIndexFile` did not bring full CLI `50k diff` / `checkpoint` under raw M0 bare-git targets (`51.34 ms` / `128.43 ms`).
@@ -122,3 +123,36 @@ Stored under `final_commit_verification` in [results_m3_scale.json](results_m3_s
   - **Lifecycle (`ws-0`)**: `fork --copy-build-cache` `rc=0` (`618.35 ms`, `backend_used="clonefile"`, `seed_files_count=23`, `copied_build_dirs=[".zig-cache", "zig-out"]`); `diff` `rc=0` (`22.81 ms`); `checkpoint` `rc=0` (`38.02 ms`); `rollback --to ckpt-1` `rc=0` (`185.07 ms`); `doctor` `rc=0` (`3.82 ms`, `healthy=true`).
   - **Single `gc --purge-tombstones`**: `rm --force` all `9` (`0` failures); single `gc`: **`24.46 ms`**, `checkpoints_deleted=2`, `tombstones_purged=9`, `refs_after_single_gc=[]`, **`native_gc_zero_refs_without_fallback: true`**.
   - **Post-flight zero-pollution**: `HEAD=<redacted-head-sha>`, `status=""`, `refs/metafs=""`, top-level unchanged (**`zero_pollution_ok: true`**).
+
+---
+
+## 6. Track 2: Pure-Zig `index_fast`, Tier 0/1/2 Checkpoint & Rollback `TREE` Rebuild (`17a64b7`)
+
+Raw datasets saved to [results_m3_scale_track2.json](results_m3_scale_track2.json) (both the full `loadavg_1m=15.05` run and the `loadavg_1m=9.65` `50k` re-check). Binary: ReleaseSafe `/Users/david/prj/Metafs/zig-out/bin/metafs` (`3,489,544` B / `3.33 MiB`, `git_commit: "17a64b734a0a"`, Mach-O `arm64`, built with Zig `0.16.0` + SQLite `3.55.0`).
+
+Changes: added pure-Zig zero-libc `src/git/index_fast.zig` (parallel FD-anchored scan with comptime-gated Darwin `getattrlistbulk` and Linux `statx` fallback, recursive `TREE` cache-tree parsing, `S_IXUSR` `0o100` exec-bit check, racy-git re-hash, loose commit reader, overlapped trailer SHA-1 verification, Tier 1 in-place blob/tree/index patching), pathspec-scoped `GIT_LITERAL_PATHSPECS=1` `diffWorkspace` / Tier 0–2 `createCheckpoint` (parallel `check-ignore` & `hash-object`), and post-rollback best-effort `update-index` + `write-tree` `TREE` rebuild strictly after `bumped_mtime_ns`.
+
+### 6.1 Before (`b01dc26` / `9427e47`) vs After (`17a64b7`)
+
+| Metric | Target (`§9.2`) | `9427e47` (`load=9.03`) | `b01dc26` (`load=4.57`) | **`17a64b7` (`load=15.05`)** | **`17a64b7` (`load=9.65`)** | Gate |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`50k init` / `create` (ms)** | — | `120.76 / 1,038.51` | `119.02 / 1,110.35` | `155.44 / 1,104.38` | `112.90 / 1,046.43` | — |
+| **`50k diff --stat` med / P95 (ms)** | `< 60` P95 | `71.63 / 78.56` | `86.30 / 100.48` | `57.66 / 63.59` *(spike)* | **`50.66 / 53.39`** | **PASS** *(moderate load)* |
+| **`50k checkpoint` med / P95 (ms)** | `< 150` P95 | `174.10 / 182.84` | `182.36 / 250.25` | **`86.46 / 98.66`** | **`80.81 / 84.92`** | **PASS** *(both runs)* |
+| **`50k rollback --to base` med / P95 (ms)** | `5/5` revert | `1,794.67 / 1,904.73` | `1,912.31 / 3,091.23` | `1,818.56 / 2,047.49` | `1,971.04 / 2,138.68` | **PASS** (`post_diff=0`) |
+| **`10k create` Method B med / P95 (ms)** | `< 1,000` P95 | `257.79 / 274.60` | `290.28 / 317.55` | **`309.98 / 332.52`** | *(not re-run)* | **PASS** |
+| **`10k create` Method A `--from` med / P95 (ms)** | *(fallback)* | `1,274.17 / 1,462.01` | `1,321.02 / 1,349.19` | `1,530.95 / 1,701.55` | *(not re-run)* | *(fallback)* |
+| **`10×` conc. `10k create` wall (ms)** | `0 SQLITE_BUSY` | `2,130.10` | `1,611.27` | **`1,624.09`** (`10/10 ok`, `0 busy`) | *(not re-run)* | **PASS** |
+| **3-lang anti-stale matrix** | `12/12` | C++ `4/4` | `12/12` | **`12/12 PASS`** | *(not re-run)* | **PASS** |
+
+- **Raw `50k` samples (`17a64b7`, `loadavg_1m=9.65 10.71 8.85`)**:
+  - `diff --stat`: `[50.656, 51.467, 50.426, 53.874, 47.952]` ms (min `47.952`, max `53.874`, mean `50.875`)
+  - `checkpoint`: `[78.753, 85.531, 80.814, 82.467, 77.289]` ms (min `77.289`, max `85.531`, mean `80.971`)
+  - `rollback --to base`: `[1971.038, 2155.709, 1856.53, 1812.12, 2070.569]` ms (`all_rollbacks_reverted: true`, `gc = 6.71 ms`, `refs_after_single_gc = []`)
+- **Raw `50k` samples (`17a64b7`, `loadavg_1m=15.05 11.24 8.69`)**:
+  - `diff --stat`: `[60.497, 64.362, 57.658, 48.535, 46.656]` ms (P95 `63.589` — `target_diff_p95_lt_60ms: false` during initial load spike; settled below `50 ms` on iters 3–4)
+  - `checkpoint`: `[99.153, 96.704, 86.46, 78.119, 82.842]` ms (P95 `98.663` — `target_ckpt_p95_lt_150ms: true`)
+  - `rollback --to base`: `[2053.142, 2024.886, 1751.347, 1618.593, 1818.56]` ms (`gc = 4.45 ms`, `refs_after_single_gc = []`)
+- **`10×` concurrent `10k` APFS delta caveat**: system-wide APFS `statvfs` / `diskutil` recorded `-57.4 MiB` (`-1.173×`) / `-56.81 MiB` (`-1.161×`) due to concurrent OS background reclaim (`du` sum `652.27 MiB` = `13.334×` shared-extent overcount).
+- **Non-blocking observations**: `parseTreeExtNode` has no explicit recursion depth cap; racy-git raw-byte re-hash does not evaluate `core.autocrlf` (worst case false-dirty routed to `git hash-object` -> `actual_changed == 0`); `50k rollback` remains `~1.8–2.1 s`.
+- **Verification**: `zig build test --summary all` **`19/19` steps, `149/149` tests passed** (`0` leaks, incl. `41/41` `git` with 11 new adversarial equivalence tests & `git fsck --strict --full`); `x86_64-linux-musl` & `aarch64-linux-musl` cross-compiles both exit `0`.

@@ -54,6 +54,7 @@ Measured on Apple M5 (10 cores, 32 GiB RAM, macOS APFS), native Ubuntu 22.04 `x8
 | --- | --- | --- | --- |
 | `10k`-file `create` (Method B) | **274.60–317.55 ms P95** | Target `< 1,000 ms` (**PASS**) | `274.60 ms` (`loadavg_1m=9.03`, standalone); `317.55 ms` (`loadavg_1m=4.57`, concurrent release build) |
 | `10×` concurrent `10k create` | **1.61–2.13 s wall**, **1.01–1.20× APFS**, **`0 SQLITE_BUSY`** | Target `< 1.5×` physical (**PASS**) | `10/10 ok`, Method B on all 10 workspaces |
+| `50k`-file `diff --stat` / `checkpoint` | **`53.39 ms` / `84.92 ms` P95** (`loadavg_1m=9.65`) | `< 60 ms` / `< 150 ms` (**PASS**) | Pure-Zig `index_fast` + Darwin `getattrlistbulk` + Tier 0/1/2 patch + rollback `TREE` rebuild; down from `78.56–100.48 ms` / `182.84–250.25 ms` (hit `63.59 ms` / `98.66 ms` under `load=15.05` spike) |
 | Large Zig monorepo (`~1.6 GiB`, 8 agents) | **`6.10 s` create** · **`250.65 MiB` APFS** · **`4,402 MiB` peak RSS** | `cp -cR`: `129.89 s` (`6,881 MiB` RSS) · `cp -R`: `299.96 s` (`13,818 MiB`) | **`21.3×` faster create vs `cp -cR`**, **`49.2×` vs `cp -R`**, **`55.1×` less disk vs `cp -R`**, **`36.0%` lower peak RSS**, `0 SQLITE_BUSY`, `0` leaked refs, `0` host pollution |
 | 3-language anti-stale matrix | **`12/12 PASS` (100%)** | C++ / Rust / Zig × 4 cases | Equal ts, `+120 s` future artifact mtime, deleted header/module, interrupted build |
 | Linux native `btrfs` / `xfs (reflink=1)` | **`12/12 PASS`** (`6/6` each) · seq `10k`: `btrfs` **`286.39 ms`** (`1.42×`), `xfs` **`111.24 ms`** (`2.14×`) | Real `FICLONE` + `pool init` + `10×` conc | `5×40 MiB` random: `btrfs` `0.006×`, `xfs` `0.0038×` · `10×` conc `10k`: `0 SQLITE_BUSY`, `btrfs` `Data +8.85 MB` (`0.1733×`, `Metadata DUP +53.62 MB × 2`, raw `statvfs 2.2737×`, `filefrag 20/20 shared`, `2.41 s`), `xfs` raw `statvfs 68.67 MB` (`1.3448× < 1.5×`, `5.74 s` on loopback) · see [RESULTS_M3_LINUX.md](bench/RESULTS_M3_LINUX.md) |
@@ -130,12 +131,12 @@ metafs gc --purge-tombstones --purge-warm-cache
 
 ## Known Limitations & Roadmap
 
-- **`50k`-file latency targets miss `DESIGN.md §9.2`:** `50k diff --stat` P95 is `78.56–100.48 ms` (target `< 60 ms`) and `50k checkpoint` P95 is `182.84–250.25 ms` (target `< 150 ms`). `core.untrackedCache` and parallel index inspection are already enabled; further gains require bypassing repeated Git process overhead.
+- **`50k` latency under heavy load & rollback cost:** On `17a64b7` (`loadavg_1m=9.65`), `50k diff --stat` P95 is **`53.39 ms`** (`< 60 ms`) and `50k checkpoint` P95 is **`84.92 ms`** (`< 150 ms`), meeting `DESIGN.md §9.2` (under a `loadavg_1m=15.05` spike, `diff --stat` P95 reached `63.59 ms` while `checkpoint` P95 was `98.66 ms`). `50k rollback --to base` remains `~1.8–2.1 s`. Linux `50k` uses pure-Zig `statx` (no `getattrlistbulk`) and has not yet been re-benchmarked.
 - **Zig `0.16.0` cross-path `.zig-cache`:** Distinct absolute workspace paths still cause partial object rebuilds.
 - **Roadmap:**
   - `metafs create --ref <branch|tag|sha>` to create workspaces directly from arbitrary Git refs.
   - Native kernel verification for `bcachefs` / `btrfs_subvol` and reducing `xfs` concurrent `10k` metadata contention on loopback.
-  - Additional language adapters (Go, Python/Node native extensions) and faster `50k` state ops.
+  - Additional language adapters (Go, Python/Node native extensions) and faster `50k` rollback / Linux `50k` benchmarking.
 
 ## Documentation & License
 

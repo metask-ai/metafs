@@ -1,0 +1,1069 @@
+{
+  "commit": "17a64b734a0af52a085cfeb0c41a33fc1a405a2e",
+  "release_safe_bin": {
+    "path": "/Users/david/prj/Metafs/zig-out/bin/metafs",
+    "size_bytes": 3489544,
+    "size_mib": 3.33,
+    "version_rc": 0,
+    "version_json": {
+      "ok": true,
+      "schema_version": 1,
+      "command": "version",
+      "data": {
+        "version": "0.1.0",
+        "git_commit": "17a64b734a0a",
+        "zig_version": "0.16.0",
+        "sqlite_version": "3.55.0"
+      },
+      "warnings": []
+    }
+  },
+  "environment": {
+    "timestamp_utc": "2026-12-26T19:12:14Z",
+    "os": "ProductName: macOS | ProductVersion: 27.2.1 | BuildVersion: 26B131",
+    "kernel": "macOS-27.2.1-arm64-arm-64bit",
+    "cpu": "Apple M5",
+    "logical_cpus": 10,
+    "ram_bytes": 34359738368,
+    "ram_gib": 32.0,
+    "repo_root": "/Users/david/prj/Metafs",
+    "repo_st_dev": 16777234,
+    "bench_base_dir": "/private/tmp/metafs-m3-bench",
+    "bench_st_dev": 16777234,
+    "same_volume": true,
+    "mount_point": "/System/Volumes/Data",
+    "fs_type": "APFS",
+    "allocation_block_size": 4096,
+    "apfs_local_snapshots_count": 0,
+    "clonefile_available": true,
+    "tools": {
+      "zig": "0.16.0",
+      "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+      "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+      "sccache": "sccache 0.15.0",
+      "ccache": "ccache version 4.14.4",
+      "cmake": "cmake version 4.3.2",
+      "ninja": "1.13.2",
+      "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+      "clang++": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+      "git": "git version 2.54.0 (Apple Git-157)",
+      "python3": "3.9.6"
+    }
+  },
+  "full_run_load_15_05": {
+    "pre_suite_uptime": {
+      "uptime_raw": "3:12  up 16 days,  3:04, 2 users, load averages: 15.05 11.24 8.69",
+      "loadavg_1m": 15.05,
+      "loadavg_5m": 11.24,
+      "loadavg_15m": 8.69
+    },
+    "exp_10k_create": {
+      "rounds": 5,
+      "repo_stats": {
+        "src_count": 10000,
+        "src_logical_mib": 48.92,
+        "build_count": 50,
+        "build_logical_mib": 25.0,
+        "git_logical_mib": 10.45,
+        "single_cloned_tree_files": 10003,
+        "single_cloned_tree_logical_bytes": 51291858,
+        "single_cloned_tree_logical_mib": 48.92,
+        "head_sha": "1f8ce3a08197c78b2609c59fc2e555e0da4b82b6"
+      },
+      "init_wall_ms": 84.51,
+      "init_data": {
+        "repo_id": "19ffebc0ab9d0bd4",
+        "host_root_path": "/private/tmp/metafs-m3-bench/exp_10k/repo",
+        "git_dir_path": "/private/tmp/metafs-m3-bench/exp_10k/repo/.git",
+        "ws_root_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root",
+        "fs_type": "apfs",
+        "cow_capability": "clonefile",
+        "default_adapters": [
+          "cpp",
+          "rust",
+          "zig"
+        ],
+        "default_excludes": [],
+        "already_initialized": false
+      },
+      "pre_uptime": {
+        "uptime_raw": "3:12  up 16 days,  3:04, 2 users, load averages: 14.41 11.17 8.68",
+        "loadavg_1m": 14.41,
+        "loadavg_5m": 11.17,
+        "loadavg_15m": 8.68
+      },
+      "method_b": {
+        "wall_ms": {
+          "n": 5,
+          "min_ms": 302.6,
+          "median_ms": 309.982,
+          "p95_ms": 332.521,
+          "max_ms": 332.677,
+          "mean_ms": 316.751,
+          "samples_ms": [
+            331.894,
+            332.677,
+            306.605,
+            302.6,
+            309.982
+          ]
+        },
+        "internal_duration_ms": {
+          "n": 5,
+          "min_ms": 298.0,
+          "median_ms": 306.0,
+          "p95_ms": 327.8,
+          "max_ms": 328.0,
+          "mean_ms": 312.2,
+          "samples_ms": [
+            328.0,
+            327.0,
+            302.0,
+            298.0,
+            306.0
+          ]
+        },
+        "used_method_b_flags": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "all_used_method_b": true,
+        "target_p95_lt_1000ms": true,
+        "warnings": [],
+        "cleanup": {
+          "rm_failures": [],
+          "gc_rc": 0,
+          "gc_wall_ms": 6.07,
+          "gc_data": {
+            "dry_run": false,
+            "purge_tombstones": true,
+            "purge_warm_cache": false,
+            "checkpoints_deleted": 0,
+            "checkpoints_skipped": 0,
+            "tombstones_purged": 5,
+            "warm_caches_purged": 0
+          },
+          "refs_after_single_gc": [],
+          "zero_refs_after_single_gc": true
+        }
+      },
+      "method_a_forced_from": {
+        "wall_ms": {
+          "n": 5,
+          "min_ms": 1371.067,
+          "median_ms": 1530.953,
+          "p95_ms": 1701.55,
+          "max_ms": 1715.734,
+          "mean_ms": 1546.792,
+          "samples_ms": [
+            1471.389,
+            1715.734,
+            1530.953,
+            1644.815,
+            1371.067
+          ]
+        },
+        "internal_duration_ms": {
+          "n": 5,
+          "min_ms": 1367.0,
+          "median_ms": 1524.0,
+          "p95_ms": 1697.8,
+          "max_ms": 1712.0,
+          "mean_ms": 1542.2,
+          "samples_ms": [
+            1467.0,
+            1712.0,
+            1524.0,
+            1641.0,
+            1367.0
+          ]
+        },
+        "used_method_b_flags": [
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "all_used_method_a": true,
+        "target_p95_lt_1000ms": false,
+        "warnings": [],
+        "cleanup": {
+          "rm_failures": [],
+          "gc_rc": 0,
+          "gc_wall_ms": 5.18,
+          "gc_data": {
+            "dry_run": false,
+            "purge_tombstones": true,
+            "purge_warm_cache": false,
+            "checkpoints_deleted": 0,
+            "checkpoints_skipped": 0,
+            "tombstones_purged": 5,
+            "warm_caches_purged": 0
+          },
+          "refs_after_single_gc": [],
+          "zero_refs_after_single_gc": true
+        }
+      },
+      "concurrent_10x": {
+        "n": 10,
+        "ok_count": 10,
+        "used_method_b_count": 10,
+        "sqlite_busy_count": 0,
+        "total_wall_ms": 1624.09,
+        "per_create_wall_ms": {
+          "n": 10,
+          "min_ms": 1595.75,
+          "median_ms": 1605.595,
+          "p95_ms": 1616.568,
+          "max_ms": 1617.36,
+          "mean_ms": 1607.412,
+          "samples_ms": [
+            1609.96,
+            1615.6,
+            1611.62,
+            1605.14,
+            1617.36,
+            1606.05,
+            1603.94,
+            1604.47,
+            1595.75,
+            1604.23
+          ]
+        },
+        "apfs_delta": {
+          "statvfs_bavail_consumed_bytes": -60190720,
+          "statvfs_bavail_consumed_mib": -57.4,
+          "statvfs_used_delta_bytes": -60190720,
+          "statvfs_used_delta_mib": -57.4,
+          "diskutil_volume_used_delta_bytes": -59568128,
+          "diskutil_volume_used_delta_mib": -56.81,
+          "before": {
+            "statvfs_bavail_bytes": 232242585600,
+            "statvfs_used_bytes": 762367569920,
+            "diskutil_volume_used_bytes": 735094513664
+          },
+          "after": {
+            "statvfs_bavail_bytes": 232302776320,
+            "statvfs_used_bytes": 762307379200,
+            "diskutil_volume_used_bytes": 735034945536
+          }
+        },
+        "apfs_bavail_ratio_vs_single_logical_tree": -1.173,
+        "apfs_diskutil_ratio_vs_single_logical_tree": -1.161,
+        "target_apfs_lt_1_5x": true,
+        "du_work_sum_mib": 652.27,
+        "du_work_sum_ratio_vs_single_logical_tree": 13.334,
+        "du_home_mib": 0.18,
+        "du_caveat": "macOS du sums st_blocks per directory entry and double-counts APFS shared clonefile extents; use statvfs/diskutil for physical delta (noting background APFS reclaim noise).",
+        "host_git_mid_refs_count": 10,
+        "host_head_unchanged": true,
+        "host_status_clean": true,
+        "load_pre": {
+          "uptime_raw": "3:12  up 16 days,  3:04, 2 users, load averages: 14.15 11.28 8.76",
+          "loadavg_1m": 14.15,
+          "loadavg_5m": 11.28,
+          "loadavg_15m": 8.76
+        },
+        "load_post": {
+          "uptime_raw": "3:12  up 16 days,  3:04, 2 users, load averages: 13.50 11.19 8.74",
+          "loadavg_1m": 13.5,
+          "loadavg_5m": 11.19,
+          "loadavg_15m": 8.74
+        },
+        "cleanup": {
+          "rm_failures": [],
+          "gc_rc": 0,
+          "gc_wall_ms": 12.64,
+          "gc_data": {
+            "dry_run": false,
+            "purge_tombstones": true,
+            "purge_warm_cache": false,
+            "checkpoints_deleted": 0,
+            "checkpoints_skipped": 0,
+            "tombstones_purged": 10,
+            "warm_caches_purged": 0
+          },
+          "refs_after_single_gc": [],
+          "zero_refs_after_single_gc": true
+        },
+        "per_workspace": [
+          {
+            "name": "ws-c-0",
+            "rc": 0,
+            "ok": true,
+            "wall_ms": 1609.96,
+            "internal_duration_ms": 1606,
+            "used_method_b": true,
+            "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_10536e4885b9f0d4/work",
+            "sqlite_busy": false,
+            "stderr_tail": ""
+          },
+          {
+            "name": "ws-c-1",
+            "rc": 0,
+            "ok": true,
+            "wall_ms": 1615.6,
+            "internal_duration_ms": 1610,
+            "used_method_b": true,
+            "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_f2e06e6cae592fff/work",
+            "sqlite_busy": false,
+            "stderr_tail": ""
+          },
+          {
+            "name": "ws-c-2",
+            "rc": 0,
+            "ok": true,
+            "wall_ms": 1611.62,
+            "internal_duration_ms": 1607,
+            "used_method_b": true,
+            "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_20d8f5394d3228b0/work",
+            "sqlite_busy": false,
+            "stderr_tail": ""
+          },
+          {
+            "name": "ws-c-3",
+            "rc": 0,
+            "ok": true,
+            "wall_ms": 1605.14,
+            "internal_duration_ms": 1598,
+            "used_method_b": true,
+            "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_44b21eaeb9797c0c/work",
+            "sqlite_busy": false,
+            "stderr_tail": ""
+          },
+          {
+            "name": "ws-c-4",
+            "rc": 0,
+            "ok": true,
+            "wall_ms": 1617.36,
+            "internal_duration_ms": 1611,
+            "used_method_b": true,
+            "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_b760b0f964f2e1c6/work",
+            "sqlite_busy": false,
+            "stderr_tail": ""
+          },
+          {
+            "name": "ws-c-5",
+            "rc": 0,
+            "ok": true,
+            "wall_ms": 1606.05,
+            "internal_duration_ms": 1599,
+            "used_method_b": true,
+            "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_770c1b821a58272e/work",
+            "sqlite_busy": false,
+            "stderr_tail": ""
+          },
+          {
+            "name": "ws-c-6",
+            "rc": 0,
+            "ok": true,
+            "wall_ms": 1603.94,
+            "internal_duration_ms": 1599,
+            "used_method_b": true,
+            "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_6ee4c394f770b889/work",
+            "sqlite_busy": false,
+            "stderr_tail": ""
+          },
+          {
+            "name": "ws-c-7",
+            "rc": 0,
+            "ok": true,
+            "wall_ms": 1604.47,
+            "internal_duration_ms": 1599,
+            "used_method_b": true,
+            "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_d2468055793f27a0/work",
+            "sqlite_busy": false,
+            "stderr_tail": ""
+          },
+          {
+            "name": "ws-c-8",
+            "rc": 0,
+            "ok": true,
+            "wall_ms": 1595.75,
+            "internal_duration_ms": 1584,
+            "used_method_b": true,
+            "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_f33fc0c8e491cbbf/work",
+            "sqlite_busy": false,
+            "stderr_tail": ""
+          },
+          {
+            "name": "ws-c-9",
+            "rc": 0,
+            "ok": true,
+            "wall_ms": 1604.23,
+            "internal_duration_ms": 1600,
+            "used_method_b": true,
+            "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_725f220d2f9f8569/work",
+            "sqlite_busy": false,
+            "stderr_tail": ""
+          }
+        ]
+      }
+    },
+    "exp_50k_state": {
+      "rounds": 5,
+      "modified_per_round": 10,
+      "repo_stats": {
+        "src_count": 50000,
+        "src_logical_mib": 243.75,
+        "build_logical_mib": 25.0,
+        "git_logical_mib": 51.96,
+        "gen_seconds": 34.16
+      },
+      "init_wall_ms": 155.44,
+      "create_wall_ms": 1104.38,
+      "create_used_method_b": true,
+      "diff_stat_wall_ms": {
+        "n": 5,
+        "min_ms": 46.656,
+        "median_ms": 57.658,
+        "p95_ms": 63.589,
+        "max_ms": 64.362,
+        "mean_ms": 55.542,
+        "samples_ms": [
+          60.497,
+          64.362,
+          57.658,
+          48.535,
+          46.656
+        ]
+      },
+      "checkpoint_wall_ms": {
+        "n": 5,
+        "min_ms": 78.119,
+        "median_ms": 86.46,
+        "p95_ms": 98.663,
+        "max_ms": 99.153,
+        "mean_ms": 88.656,
+        "samples_ms": [
+          99.153,
+          96.704,
+          86.46,
+          78.119,
+          82.842
+        ]
+      },
+      "rollback_wall_ms": {
+        "n": 5,
+        "min_ms": 1618.593,
+        "median_ms": 1818.56,
+        "p95_ms": 2047.491,
+        "max_ms": 2053.142,
+        "mean_ms": 1853.305,
+        "samples_ms": [
+          2053.142,
+          2024.886,
+          1751.347,
+          1618.593,
+          1818.56
+        ]
+      },
+      "target_diff_p95_lt_60ms": false,
+      "target_ckpt_p95_lt_150ms": true,
+      "all_rollbacks_reverted": true,
+      "iterations": [
+        {
+          "iter": 0,
+          "diff_wall_ms": 60.5,
+          "diff_files_changed": 10,
+          "ckpt_wall_ms": 99.15,
+          "ckpt_seq": 1,
+          "ckpt_unchanged": false,
+          "ckpt_files_changed": 10,
+          "rollback_wall_ms": 2053.14,
+          "reverted_ok": true,
+          "post_rollback_files_changed": 0
+        },
+        {
+          "iter": 1,
+          "diff_wall_ms": 64.36,
+          "diff_files_changed": 10,
+          "ckpt_wall_ms": 96.7,
+          "ckpt_seq": 2,
+          "ckpt_unchanged": false,
+          "ckpt_files_changed": 10,
+          "rollback_wall_ms": 2024.89,
+          "reverted_ok": true,
+          "post_rollback_files_changed": 0
+        },
+        {
+          "iter": 2,
+          "diff_wall_ms": 57.66,
+          "diff_files_changed": 10,
+          "ckpt_wall_ms": 86.46,
+          "ckpt_seq": 3,
+          "ckpt_unchanged": false,
+          "ckpt_files_changed": 10,
+          "rollback_wall_ms": 1751.35,
+          "reverted_ok": true,
+          "post_rollback_files_changed": 0
+        },
+        {
+          "iter": 3,
+          "diff_wall_ms": 48.54,
+          "diff_files_changed": 10,
+          "ckpt_wall_ms": 78.12,
+          "ckpt_seq": 4,
+          "ckpt_unchanged": false,
+          "ckpt_files_changed": 10,
+          "rollback_wall_ms": 1618.59,
+          "reverted_ok": true,
+          "post_rollback_files_changed": 0
+        },
+        {
+          "iter": 4,
+          "diff_wall_ms": 46.66,
+          "diff_files_changed": 10,
+          "ckpt_wall_ms": 82.84,
+          "ckpt_seq": 5,
+          "ckpt_unchanged": false,
+          "ckpt_files_changed": 10,
+          "rollback_wall_ms": 1818.56,
+          "reverted_ok": true,
+          "post_rollback_files_changed": 0
+        }
+      ],
+      "cleanup": {
+        "rm_failures": [],
+        "gc_rc": 0,
+        "gc_wall_ms": 4.45,
+        "gc_data": {
+          "dry_run": false,
+          "purge_tombstones": true,
+          "purge_warm_cache": false,
+          "checkpoints_deleted": 0,
+          "checkpoints_skipped": 0,
+          "tombstones_purged": 1,
+          "warm_caches_purged": 0
+        },
+        "refs_after_single_gc": [],
+        "zero_refs_after_single_gc": true
+      }
+    },
+    "exp_anti_stale_matrix": {
+      "cpp_4_case_matrix": {
+        "equal_timestamp": {
+          "v2_build": {
+            "rc": 0,
+            "wall_ms": 1030.04,
+            "stdout": "V2_EDIT:OK",
+            "stderr_tail": ""
+          },
+          "aligned_eq_ts": 1798312414.0,
+          "exe_mtime_before_rb": 1798312414.0,
+          "hdr_mtime_after_rb": 1798312415.0,
+          "hdr_bumped_gt_exe": true,
+          "rollback_data": {
+            "node_id": "n_9a68cc50f7906ec8",
+            "target_checkpoint_id": "ckpt_38143108d5f4ff52",
+            "target_commit_sha": "9769613573f0707a5cb113809cc2554a21552c41",
+            "dry_run": false,
+            "build_generation": 1,
+            "tracked_restored": 1,
+            "tracked_deleted": 0,
+            "seeds_preserved": 0,
+            "post_clone_ignored_preserved": 0,
+            "ephemeral_preserved": 1,
+            "ephemeral_deleted": 0,
+            "untracked_deleted": 0,
+            "bumped_mtime_ns": 1798312415000000000
+          },
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 618.04,
+            "stdout": "V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "future_artifact_mtime": {
+          "v2_build": {
+            "rc": 0,
+            "wall_ms": 757.62,
+            "stdout": "V2_FUTURE:OK",
+            "stderr_tail": ""
+          },
+          "future_artifact_ts": 1798312536.0,
+          "build_files_pushed_future": 18,
+          "build_max_mtime_after_rb": 1798312414.527052,
+          "hdr_mtime_after_rb": 1798312416.528014,
+          "hdr_bumped_gt_future": false,
+          "hdr_bumped_gt_build_after_rb": true,
+          "rollback_data": {
+            "node_id": "n_681dfc369f9e84d0",
+            "target_checkpoint_id": "ckpt_f1ebc8c8a76b74a8",
+            "target_commit_sha": "9769613573f0707a5cb113809cc2554a21552c41",
+            "dry_run": false,
+            "build_generation": 1,
+            "tracked_restored": 1,
+            "tracked_deleted": 0,
+            "seeds_preserved": 0,
+            "post_clone_ignored_preserved": 0,
+            "ephemeral_preserved": 1,
+            "ephemeral_deleted": 0,
+            "untracked_deleted": 0,
+            "bumped_mtime_ns": 1798312416528014000
+          },
+          "rollback_warnings": [
+            "clamped 18 future-dated ephemeral artifact(s) to wall clock - 2s to avoid build tool clock-skew loops"
+          ],
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 275.33,
+            "stdout": "V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "deleted_header": {
+          "initial_build": {
+            "rc": 0,
+            "wall_ms": 415.23,
+            "stdout": "V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "after_delete_build_rc": 1,
+          "after_delete_failed_as_expected": true,
+          "header_restored_after_rb": true,
+          "rollback_data": {
+            "node_id": "n_61741d3eb13c69a6",
+            "target_checkpoint_id": "ckpt_4750b783d0534c38",
+            "target_commit_sha": "9769613573f0707a5cb113809cc2554a21552c41",
+            "dry_run": false,
+            "build_generation": 1,
+            "tracked_restored": 1,
+            "tracked_deleted": 0,
+            "seeds_preserved": 0,
+            "post_clone_ignored_preserved": 0,
+            "ephemeral_preserved": 1,
+            "ephemeral_deleted": 0,
+            "untracked_deleted": 0,
+            "bumped_mtime_ns": 1798312418504672932
+          },
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 272.2,
+            "stdout": "V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "interrupted_build": {
+          "initial_build": {
+            "rc": 0,
+            "wall_ms": 423.01,
+            "stdout": "V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "corrupted_objects": [
+            "build/CMakeFiles/probe.dir/src/main.cpp.o"
+          ],
+          "interrupted_exec_rc": 137,
+          "default_rollback_data": {
+            "node_id": "n_9a132ade35067949",
+            "target_checkpoint_id": "ckpt_b29566b2c9a886c9",
+            "target_commit_sha": "9769613573f0707a5cb113809cc2554a21552c41",
+            "dry_run": false,
+            "build_generation": 1,
+            "tracked_restored": 1,
+            "tracked_deleted": 0,
+            "seeds_preserved": 0,
+            "post_clone_ignored_preserved": 0,
+            "ephemeral_preserved": 1,
+            "ephemeral_deleted": 0,
+            "untracked_deleted": 0,
+            "bumped_mtime_ns": 1798312419706842141
+          },
+          "default_post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 269.92,
+            "stdout": "V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "default_rollback_recovered": true,
+          "clean_build_fallback": null,
+          "passed": true
+        }
+      },
+      "cpp_passed_count": 4,
+      "cpp_total_count": 4,
+      "cpp_all_passed": true,
+      "cpp_cleanup": {
+        "rm_failures": [],
+        "gc_rc": 0,
+        "gc_wall_ms": 4.88,
+        "gc_data": {
+          "dry_run": false,
+          "purge_tombstones": true,
+          "purge_warm_cache": false,
+          "checkpoints_deleted": 0,
+          "checkpoints_skipped": 0,
+          "tombstones_purged": 4,
+          "warm_caches_purged": 0
+        },
+        "refs_after_single_gc": [],
+        "zero_refs_after_single_gc": true
+      },
+      "rust_4_case_matrix": {
+        "equal_timestamp": {
+          "v2_build": {
+            "rc": 0,
+            "wall_ms": 1081.64,
+            "stdout": "RUST_V2_EDIT:OK",
+            "stderr_tail": ""
+          },
+          "aligned_eq_ts": 1798312420.0,
+          "src_mtime_after_rb": 1798312421.0,
+          "bumped_mtime_ns": 1798312421000000000,
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 343.38,
+            "stdout": "RUST_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "future_artifact_mtime": {
+          "v2_build": {
+            "rc": 0,
+            "wall_ms": 451.82,
+            "stdout": "RUST_V2_FUTURE:OK",
+            "stderr_tail": ""
+          },
+          "future_ts": 1798312541.0,
+          "target_max_mtime_after_rb": 1798312419.635504,
+          "src_mtime_after_rb": 1798312421.636296,
+          "src_bumped_gt_future": false,
+          "src_bumped_gt_artifact_after_rb": true,
+          "bumped_mtime_ns": 1798312421636296000,
+          "rollback_warnings": [
+            "clamped 12 future-dated ephemeral artifact(s) to wall clock - 2s to avoid build tool clock-skew loops"
+          ],
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 345.19,
+            "stdout": "RUST_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "deleted_module": {
+          "initial_build": {
+            "rc": 0,
+            "wall_ms": 452.91,
+            "stdout": "RUST_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "after_delete_build_rc": 101,
+          "module_restored_after_rb": true,
+          "bumped_mtime_ns": 1798312423759318500,
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 283.51,
+            "stdout": "RUST_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "interrupted_build": {
+          "initial_build": {
+            "rc": 0,
+            "wall_ms": 470.36,
+            "stdout": "RUST_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "corrupted_objects": [
+            "target/debug/deps/rust_stale_probe-70144639463ca1ce.rust_stale_probe.b43b7e58492b130-cgu.0.rcgu.o"
+          ],
+          "interrupted_exec_rc": 137,
+          "bumped_mtime_ns": 1798312424755813605,
+          "default_post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 277.93,
+            "stdout": "RUST_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "default_rollback_recovered": true,
+          "clean_build_fallback": null,
+          "passed": true
+        }
+      },
+      "rust_passed_count": 4,
+      "rust_total_count": 4,
+      "rust_cleanup": {
+        "rm_failures": [],
+        "gc_rc": 0,
+        "gc_wall_ms": 4.55,
+        "gc_data": {
+          "dry_run": false,
+          "purge_tombstones": true,
+          "purge_warm_cache": false,
+          "checkpoints_deleted": 0,
+          "checkpoints_skipped": 0,
+          "tombstones_purged": 4,
+          "warm_caches_purged": 0
+        },
+        "refs_after_single_gc": [],
+        "zero_refs_after_single_gc": true
+      },
+      "zig_4_case_matrix": {
+        "equal_timestamp": {
+          "v2_build": {
+            "rc": 0,
+            "wall_ms": 5170.66,
+            "stdout": "ZIG_V2_EDIT:OK",
+            "stderr_tail": ""
+          },
+          "aligned_eq_ts": 1798312429.0,
+          "src_mtime_after_rb": 1798312430.0,
+          "bumped_mtime_ns": 1798312430000000000,
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 1184.75,
+            "stdout": "ZIG_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "future_artifact_mtime": {
+          "v2_build": {
+            "rc": 0,
+            "wall_ms": 3899.35,
+            "stdout": "ZIG_V2_FUTURE:OK",
+            "stderr_tail": ""
+          },
+          "future_ts": 1798312555.0,
+          "artifact_max_mtime_after_rb": 1798312433.017823,
+          "src_mtime_after_rb": 1798312435.018628,
+          "src_bumped_gt_future": false,
+          "src_bumped_gt_artifact_after_rb": true,
+          "bumped_mtime_ns": 1798312435018628000,
+          "rollback_warnings": [
+            "clamped 13 future-dated ephemeral artifact(s) to wall clock - 2s to avoid build tool clock-skew loops"
+          ],
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 1198.15,
+            "stdout": "ZIG_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "deleted_module": {
+          "initial_build": {
+            "rc": 0,
+            "wall_ms": 3918.77,
+            "stdout": "ZIG_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "after_delete_build_rc": 1,
+          "module_restored_after_rb": true,
+          "bumped_mtime_ns": 1798312441493288746,
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 114.21,
+            "stdout": "ZIG_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "interrupted_build": {
+          "initial_build": {
+            "rc": 0,
+            "wall_ms": 3957.56,
+            "stdout": "ZIG_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "corrupted_objects": [
+            ".zig-cache/o/a219f7b5bef6289c5b60bdaa0f795db7/zig_stale_probe_zcu.o",
+            ".zig-cache/o/11ba29a95cf37e804e07b36257101d10/build_zcu.o"
+          ],
+          "interrupted_exec_rc": 137,
+          "bumped_mtime_ns": 1798312445771988838,
+          "default_post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 315.57,
+            "stdout": "ZIG_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "default_rollback_recovered": true,
+          "clean_build_fallback": null,
+          "passed": true
+        }
+      },
+      "zig_passed_count": 4,
+      "zig_total_count": 4,
+      "zig_cleanup": {
+        "rm_failures": [],
+        "gc_rc": 0,
+        "gc_wall_ms": 4.97,
+        "gc_data": {
+          "dry_run": false,
+          "purge_tombstones": true,
+          "purge_warm_cache": false,
+          "checkpoints_deleted": 0,
+          "checkpoints_skipped": 0,
+          "tombstones_purged": 4,
+          "warm_caches_purged": 0
+        },
+        "refs_after_single_gc": [],
+        "zero_refs_after_single_gc": true
+      },
+      "matrix_12_passed": 12,
+      "matrix_12_total": 12,
+      "matrix_12_all_passed": true
+    }
+  },
+  "moderate_load_50k_recheck_load_9_65": {
+    "pre_suite_uptime": {
+      "uptime_raw": "3:14  up 16 days,  3:06, 2 users, load averages: 9.65 10.71 8.85",
+      "loadavg_1m": 9.65,
+      "loadavg_5m": 10.71,
+      "loadavg_15m": 8.85
+    },
+    "exp_50k_state": {
+      "rounds": 5,
+      "modified_per_round": 10,
+      "repo_stats": {
+        "src_count": 50000,
+        "src_logical_mib": 243.75,
+        "build_logical_mib": 25.0,
+        "git_logical_mib": 51.96,
+        "gen_seconds": 23.74
+      },
+      "init_wall_ms": 112.9,
+      "create_wall_ms": 1046.43,
+      "create_used_method_b": true,
+      "diff_stat_wall_ms": {
+        "n": 5,
+        "min_ms": 47.952,
+        "median_ms": 50.656,
+        "p95_ms": 53.393,
+        "max_ms": 53.874,
+        "mean_ms": 50.875,
+        "samples_ms": [
+          50.656,
+          51.467,
+          50.426,
+          53.874,
+          47.952
+        ]
+      },
+      "checkpoint_wall_ms": {
+        "n": 5,
+        "min_ms": 77.289,
+        "median_ms": 80.814,
+        "p95_ms": 84.918,
+        "max_ms": 85.531,
+        "mean_ms": 80.971,
+        "samples_ms": [
+          78.753,
+          85.531,
+          80.814,
+          82.467,
+          77.289
+        ]
+      },
+      "rollback_wall_ms": {
+        "n": 5,
+        "min_ms": 1812.12,
+        "median_ms": 1971.038,
+        "p95_ms": 2138.681,
+        "max_ms": 2155.709,
+        "mean_ms": 1973.193,
+        "samples_ms": [
+          1971.038,
+          2155.709,
+          1856.53,
+          1812.12,
+          2070.569
+        ]
+      },
+      "target_diff_p95_lt_60ms": true,
+      "target_ckpt_p95_lt_150ms": true,
+      "all_rollbacks_reverted": true,
+      "iterations": [
+        {
+          "iter": 0,
+          "diff_wall_ms": 50.66,
+          "diff_files_changed": 10,
+          "ckpt_wall_ms": 78.75,
+          "ckpt_seq": 1,
+          "ckpt_unchanged": false,
+          "ckpt_files_changed": 10,
+          "rollback_wall_ms": 1971.04,
+          "reverted_ok": true,
+          "post_rollback_files_changed": 0
+        },
+        {
+          "iter": 1,
+          "diff_wall_ms": 51.47,
+          "diff_files_changed": 10,
+          "ckpt_wall_ms": 85.53,
+          "ckpt_seq": 2,
+          "ckpt_unchanged": false,
+          "ckpt_files_changed": 10,
+          "rollback_wall_ms": 2155.71,
+          "reverted_ok": true,
+          "post_rollback_files_changed": 0
+        },
+        {
+          "iter": 2,
+          "diff_wall_ms": 50.43,
+          "diff_files_changed": 10,
+          "ckpt_wall_ms": 80.81,
+          "ckpt_seq": 3,
+          "ckpt_unchanged": false,
+          "ckpt_files_changed": 10,
+          "rollback_wall_ms": 1856.53,
+          "reverted_ok": true,
+          "post_rollback_files_changed": 0
+        },
+        {
+          "iter": 3,
+          "diff_wall_ms": 53.87,
+          "diff_files_changed": 10,
+          "ckpt_wall_ms": 82.47,
+          "ckpt_seq": 4,
+          "ckpt_unchanged": false,
+          "ckpt_files_changed": 10,
+          "rollback_wall_ms": 1812.12,
+          "reverted_ok": true,
+          "post_rollback_files_changed": 0
+        },
+        {
+          "iter": 4,
+          "diff_wall_ms": 47.95,
+          "diff_files_changed": 10,
+          "ckpt_wall_ms": 77.29,
+          "ckpt_seq": 5,
+          "ckpt_unchanged": false,
+          "ckpt_files_changed": 10,
+          "rollback_wall_ms": 2070.57,
+          "reverted_ok": true,
+          "post_rollback_files_changed": 0
+        }
+      ],
+      "cleanup": {
+        "rm_failures": [],
+        "gc_rc": 0,
+        "gc_wall_ms": 6.71,
+        "gc_data": {
+          "dry_run": false,
+          "purge_tombstones": true,
+          "purge_warm_cache": false,
+          "checkpoints_deleted": 0,
+          "checkpoints_skipped": 0,
+          "tombstones_purged": 1,
+          "warm_caches_purged": 0
+        },
+        "refs_after_single_gc": [],
+        "zero_refs_after_single_gc": true
+      }
+    }
+  }
+}
