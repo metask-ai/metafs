@@ -1,0 +1,1929 @@
+{
+  "environment": {
+    "timestamp_utc": "2026-12-26T09:46:22Z",
+    "os": "ProductName: macOS | ProductVersion: 27.2.1 | BuildVersion: 26B131",
+    "kernel": "macOS-27.2.1-arm64-arm-64bit",
+    "cpu": "Apple M5",
+    "logical_cpus": 10,
+    "ram_bytes": 34359738368,
+    "ram_gib": 32.0,
+    "repo_root": "/Users/david/prj/Metafs",
+    "repo_st_dev": 16777234,
+    "bench_base_dir": "/private/tmp/metafs-cow-bench",
+    "bench_st_dev": 16777234,
+    "same_volume": true,
+    "mount_point": "/System/Volumes/Data",
+    "fs_type": "APFS",
+    "allocation_block_size": 4096,
+    "apfs_local_snapshots_count": 0,
+    "clonefile_available": true,
+    "tools": {
+      "zig": "0.16.0",
+      "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+      "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+      "sccache": "sccache 0.15.0",
+      "ccache": "ccache version 4.14.4",
+      "cmake": "cmake version 4.3.2",
+      "ninja": "1.13.2",
+      "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+      "clang++": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+      "git": "git version 2.54.0 (Apple Git-157)",
+      "python3": "3.9.6"
+    }
+  },
+  "zig_cow_cache": {
+    "Debug": {
+      "ws1_cold_ms": 9621.01,
+      "ws1_warm_same_path_ms": 191.62,
+      "ws1_warm_o_diff": {
+        "before_entries": 4,
+        "after_entries": 4,
+        "reused_unchanged": 4,
+        "modified_entries": 0,
+        "added_entries": 0
+      },
+      "ws1_local_cache_bytes": 22131108,
+      "ws2_empty_cache_ms": 7929.41,
+      "clonefile_zig_cache_ms": 3.43,
+      "clonefile_statvfs_delta_bytes": 8192,
+      "ws2_cow_clean_ms": 2019.82,
+      "ws2_cow_after_build_statvfs_delta_bytes": 7303168,
+      "ws2_cow_clean_o_diff": {
+        "before_entries": 4,
+        "after_entries": 6,
+        "reused_unchanged": 4,
+        "modified_entries": 0,
+        "added_entries": 2
+      },
+      "ws2_cow_1file_edit_ms": 1902.72,
+      "ws2_cow_edit_o_diff": {
+        "before_entries": 6,
+        "after_entries": 7,
+        "reused_unchanged": 6,
+        "modified_entries": 0,
+        "added_entries": 1
+      },
+      "speedup_cow_vs_ws1_cold_x": 4.76,
+      "speedup_cow_vs_ws2_empty_x": 3.93,
+      "ratio_cow_vs_ws1_warm_same_path": 10.54,
+      "outputs_match": true
+    },
+    "ReleaseSafe": {
+      "ws1_cold_ms": 15340.4,
+      "ws1_warm_same_path_ms": 218.25,
+      "ws1_warm_o_diff": {
+        "before_entries": 4,
+        "after_entries": 4,
+        "reused_unchanged": 4,
+        "modified_entries": 0,
+        "added_entries": 0
+      },
+      "ws1_local_cache_bytes": 19818225,
+      "ws2_empty_cache_ms": 13528.45,
+      "clonefile_zig_cache_ms": 0.99,
+      "clonefile_statvfs_delta_bytes": 1060864,
+      "ws2_cow_clean_ms": 8428.63,
+      "ws2_cow_after_build_statvfs_delta_bytes": 15360000,
+      "ws2_cow_clean_o_diff": {
+        "before_entries": 4,
+        "after_entries": 6,
+        "reused_unchanged": 4,
+        "modified_entries": 0,
+        "added_entries": 2
+      },
+      "ws2_cow_1file_edit_ms": 8501.89,
+      "ws2_cow_edit_o_diff": {
+        "before_entries": 6,
+        "after_entries": 7,
+        "reused_unchanged": 6,
+        "modified_entries": 0,
+        "added_entries": 1
+      },
+      "speedup_cow_vs_ws1_cold_x": 1.82,
+      "speedup_cow_vs_ws2_empty_x": 1.61,
+      "ratio_cow_vs_ws1_warm_same_path": 38.62,
+      "outputs_match": true
+    }
+  },
+  "rust_warm_target_cow": {
+    "offline_12crate_plus_ext": {
+      "skipped": false,
+      "target_logical_bytes": 8544018,
+      "target_du_bytes": 8994816,
+      "incremental_stripped": {
+        "removed_dirs": 1,
+        "removed_bytes": 0
+      },
+      "clonefile_target_ms": 3.06,
+      "clonefile_statvfs_delta_bytes": 86016,
+      "after_ws2_clean_statvfs_delta_bytes": 167936,
+      "ws1_cold": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 2055.19,
+        "total_artifacts": 13,
+        "fresh_artifacts": 0,
+        "recompiled_artifacts": 13,
+        "fresh_pct": 0.0,
+        "registry_total": 0,
+        "registry_fresh": 0,
+        "registry_fresh_pct": null,
+        "build_scripts_executed": 1,
+        "artifacts": [
+          {
+            "name": "ext_dep",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "bench_macros",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_codec",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_graph",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_math",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_query",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_sched",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_storage",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_syntax",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_runtime",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "bench_app",
+            "kind": [
+              "bin"
+            ],
+            "fresh": false,
+            "is_registry": false
+          }
+        ]
+      },
+      "ws1_warm_same_path": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 46.43,
+        "total_artifacts": 13,
+        "fresh_artifacts": 13,
+        "recompiled_artifacts": 0,
+        "fresh_pct": 100.0,
+        "registry_total": 0,
+        "registry_fresh": 0,
+        "registry_fresh_pct": null,
+        "build_scripts_executed": 1,
+        "artifacts": [
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "bench_macros",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "ext_dep",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_codec",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_graph",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_math",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_query",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_sched",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_storage",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_syntax",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_runtime",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "bench_app",
+            "kind": [
+              "bin"
+            ],
+            "fresh": true,
+            "is_registry": false
+          }
+        ]
+      },
+      "ws2_empty_cold": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 1643.69,
+        "total_artifacts": 13,
+        "fresh_artifacts": 0,
+        "recompiled_artifacts": 13,
+        "fresh_pct": 0.0,
+        "registry_total": 0,
+        "registry_fresh": 0,
+        "registry_fresh_pct": null,
+        "build_scripts_executed": 1,
+        "artifacts": [
+          {
+            "name": "ext_dep",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "bench_macros",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_codec",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_graph",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_math",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_query",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_sched",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_storage",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_syntax",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_runtime",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "bench_app",
+            "kind": [
+              "bin"
+            ],
+            "fresh": false,
+            "is_registry": false
+          }
+        ]
+      },
+      "ws2_cow_inws_clean": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 68.32,
+        "total_artifacts": 13,
+        "fresh_artifacts": 13,
+        "recompiled_artifacts": 0,
+        "fresh_pct": 100.0,
+        "registry_total": 0,
+        "registry_fresh": 0,
+        "registry_fresh_pct": null,
+        "build_scripts_executed": 1,
+        "artifacts": [
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "bench_macros",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "ext_dep",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_codec",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_graph",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_math",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_query",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_sched",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_storage",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_syntax",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_runtime",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "bench_app",
+            "kind": [
+              "bin"
+            ],
+            "fresh": true,
+            "is_registry": false
+          }
+        ]
+      },
+      "ws2_cow_inws_top_edit": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 375.81,
+        "total_artifacts": 13,
+        "fresh_artifacts": 12,
+        "recompiled_artifacts": 1,
+        "fresh_pct": 92.31,
+        "registry_total": 0,
+        "registry_fresh": 0,
+        "registry_fresh_pct": null,
+        "build_scripts_executed": 1,
+        "artifacts": [
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "bench_macros",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "ext_dep",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_codec",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_graph",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_math",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_query",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_sched",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_storage",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_syntax",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_runtime",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "bench_app",
+            "kind": [
+              "bin"
+            ],
+            "fresh": false,
+            "is_registry": false
+          }
+        ]
+      },
+      "ws2_cow_inws_bottom_edit": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 1079.13,
+        "total_artifacts": 13,
+        "fresh_artifacts": 3,
+        "recompiled_artifacts": 10,
+        "fresh_pct": 23.08,
+        "registry_total": 0,
+        "registry_fresh": 0,
+        "registry_fresh_pct": null,
+        "build_scripts_executed": 1,
+        "artifacts": [
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "bench_macros",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "ext_dep",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_codec",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_graph",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_math",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_query",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_sched",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_storage",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_syntax",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_runtime",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "bench_app",
+            "kind": [
+              "bin"
+            ],
+            "fresh": false,
+            "is_registry": false
+          }
+        ]
+      },
+      "ws2_cow_external_target_clean": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 1082.49,
+        "total_artifacts": 13,
+        "fresh_artifacts": 3,
+        "recompiled_artifacts": 10,
+        "fresh_pct": 23.08,
+        "registry_total": 0,
+        "registry_fresh": 0,
+        "registry_fresh_pct": null,
+        "build_scripts_executed": 1,
+        "artifacts": [
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "bench_macros",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "ext_dep",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": false
+          },
+          {
+            "name": "lib_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_codec",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_graph",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_math",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_query",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_sched",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_storage",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_syntax",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "lib_runtime",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": false
+          },
+          {
+            "name": "bench_app",
+            "kind": [
+              "bin"
+            ],
+            "fresh": false,
+            "is_registry": false
+          }
+        ]
+      },
+      "speedup_cow_vs_ws1_cold_x": 30.08,
+      "speedup_cow_vs_ws2_empty_x": 24.06,
+      "ratio_cow_vs_ws1_warm_same_path": 1.47
+    },
+    "real_crates_io_control": {
+      "skipped": false,
+      "target_logical_bytes": 43976301,
+      "target_du_bytes": 44564480,
+      "incremental_stripped": {
+        "removed_dirs": 1,
+        "removed_bytes": 0
+      },
+      "clonefile_target_ms": 4.75,
+      "clonefile_statvfs_delta_bytes": 90112,
+      "after_ws2_clean_statvfs_delta_bytes": 65536,
+      "ws1_cold": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 4802.32,
+        "total_artifacts": 18,
+        "fresh_artifacts": 0,
+        "recompiled_artifacts": 18,
+        "fresh_pct": 0.0,
+        "registry_total": 17,
+        "registry_fresh": 0,
+        "registry_fresh_pct": 0.0,
+        "build_scripts_executed": 6,
+        "artifacts": [
+          {
+            "name": "unicode_ident",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "itoa",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "memchr",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "zmij",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "proc_macro2",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "quote",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "serde_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "syn",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "serde_json",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "serde_derive",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "serde",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "real_dep_bench",
+            "kind": [
+              "bin"
+            ],
+            "fresh": false,
+            "is_registry": false
+          }
+        ]
+      },
+      "ws1_warm_same_path": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 46.59,
+        "total_artifacts": 18,
+        "fresh_artifacts": 18,
+        "recompiled_artifacts": 0,
+        "fresh_pct": 100.0,
+        "registry_total": 17,
+        "registry_fresh": 17,
+        "registry_fresh_pct": 100.0,
+        "build_scripts_executed": 6,
+        "artifacts": [
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "unicode_ident",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "memchr",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "itoa",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "proc_macro2",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "quote",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "zmij",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "syn",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde_json",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde_derive",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "real_dep_bench",
+            "kind": [
+              "bin"
+            ],
+            "fresh": true,
+            "is_registry": false
+          }
+        ]
+      },
+      "ws2_empty_cold": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 4366.97,
+        "total_artifacts": 18,
+        "fresh_artifacts": 0,
+        "recompiled_artifacts": 18,
+        "fresh_pct": 0.0,
+        "registry_total": 17,
+        "registry_fresh": 0,
+        "registry_fresh_pct": 0.0,
+        "build_scripts_executed": 6,
+        "artifacts": [
+          {
+            "name": "unicode_ident",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "itoa",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "memchr",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "zmij",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "proc_macro2",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "quote",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "serde_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "syn",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "serde_json",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "serde_derive",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "serde",
+            "kind": [
+              "lib"
+            ],
+            "fresh": false,
+            "is_registry": true
+          },
+          {
+            "name": "real_dep_bench",
+            "kind": [
+              "bin"
+            ],
+            "fresh": false,
+            "is_registry": false
+          }
+        ]
+      },
+      "ws2_cow_inws_clean": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 70.03,
+        "total_artifacts": 18,
+        "fresh_artifacts": 18,
+        "recompiled_artifacts": 0,
+        "fresh_pct": 100.0,
+        "registry_total": 17,
+        "registry_fresh": 17,
+        "registry_fresh_pct": 100.0,
+        "build_scripts_executed": 6,
+        "artifacts": [
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "unicode_ident",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "itoa",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "memchr",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "proc_macro2",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "quote",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "zmij",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "syn",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde_json",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde_derive",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "real_dep_bench",
+            "kind": [
+              "bin"
+            ],
+            "fresh": true,
+            "is_registry": false
+          }
+        ]
+      },
+      "ws2_cow_inws_top_edit": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 608.86,
+        "total_artifacts": 18,
+        "fresh_artifacts": 17,
+        "recompiled_artifacts": 1,
+        "fresh_pct": 94.44,
+        "registry_total": 17,
+        "registry_fresh": 17,
+        "registry_fresh_pct": 100.0,
+        "build_scripts_executed": 6,
+        "artifacts": [
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "unicode_ident",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "itoa",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "memchr",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "proc_macro2",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "quote",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "zmij",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "syn",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde_json",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde_derive",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "real_dep_bench",
+            "kind": [
+              "bin"
+            ],
+            "fresh": false,
+            "is_registry": false
+          }
+        ]
+      },
+      "ws2_cow_inws_bottom_edit": null,
+      "ws2_cow_external_target_clean": {
+        "ok": true,
+        "rc": 0,
+        "elapsed_ms": 656.44,
+        "total_artifacts": 18,
+        "fresh_artifacts": 17,
+        "recompiled_artifacts": 1,
+        "fresh_pct": 94.44,
+        "registry_total": 17,
+        "registry_fresh": 17,
+        "registry_fresh_pct": 100.0,
+        "build_scripts_executed": 6,
+        "artifacts": [
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "unicode_ident",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "build-script-build",
+            "kind": [
+              "custom-build"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "itoa",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "memchr",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "proc_macro2",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "quote",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde_core",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "zmij",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "syn",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde_json",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde_derive",
+            "kind": [
+              "proc-macro"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "serde",
+            "kind": [
+              "lib"
+            ],
+            "fresh": true,
+            "is_registry": true
+          },
+          {
+            "name": "real_dep_bench",
+            "kind": [
+              "bin"
+            ],
+            "fresh": false,
+            "is_registry": false
+          }
+        ]
+      },
+      "speedup_cow_vs_ws1_cold_x": 68.58,
+      "speedup_cow_vs_ws2_empty_x": 62.36,
+      "ratio_cow_vs_ws1_warm_same_path": 1.5,
+      "variant": "serde_json"
+    }
+  }
+}

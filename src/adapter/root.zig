@@ -1,4 +1,4 @@
-//! Language adapter vtable interface (DESIGN.md §6.1).
+//! Language adapter vtable interface (DESIGN.md §6.1, Gate 0 v1.1).
 //! Dependency rule (DESIGN.md §2.2): depends ONLY on `core`.
 
 const std = @import("std");
@@ -6,6 +6,8 @@ const core = @import("core");
 
 pub const AdapterConfig = core.AdapterConfig;
 pub const PolicyRule = core.PolicyRule;
+pub const Placement = core.Placement;
+pub const SeedMode = core.SeedMode;
 pub const AdapterEnvPlan = core.AdapterEnvPlan;
 pub const AdapterHealth = core.AdapterHealth;
 
@@ -55,10 +57,16 @@ pub const LanguageAdapter = struct {
     }
 };
 
-test "LanguageAdapter vtable dispatch smoke test" {
+test "LanguageAdapter vtable dispatch with orthogonal placement and seed_mode" {
     const Dummy = struct {
         const rules = [_]PolicyRule{
-            .{ .rel_pattern = "zig-out/", .policy = .ephemeral, .source_rule = "adapter:zig" },
+            .{
+                .rel_pattern = "zig-out/",
+                .policy = .ephemeral,
+                .source_rule = "adapter:zig",
+                .placement = .in_work_tree,
+                .seed_mode = .empty,
+            },
         };
 
         fn id(_: *anyopaque) []const u8 {
@@ -100,7 +108,10 @@ test "LanguageAdapter vtable dispatch smoke test" {
 
     try std.testing.expectEqualStrings("zig", adapter.id());
     try std.testing.expect(adapter.detect("/repo"));
-    try std.testing.expectEqual(@as(usize, 1), adapter.policyRules().len);
+    const rules = adapter.policyRules();
+    try std.testing.expectEqual(@as(usize, 1), rules.len);
+    try std.testing.expectEqual(Placement.in_work_tree, rules[0].placement);
+    try std.testing.expectEqual(SeedMode.empty, rules[0].seed_mode);
     const plan = try adapter.buildEnv(std.testing.allocator, &ctx);
     try std.testing.expectEqual(@as(usize, 0), plan.entries.len);
     try std.testing.expect(adapter.healthCheck(std.testing.allocator).ok);

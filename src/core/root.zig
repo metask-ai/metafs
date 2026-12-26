@@ -6,10 +6,11 @@ const std = @import("std");
 pub const app_version: []const u8 = "0.1.0";
 pub const schema_version: u32 = 1;
 
+/// 5-state node lifecycle (Gate 0 v1.1 / F5): export freshness is derived from
+/// `last_export_tree_sha == current_tree_sha`, not stored as a `committed` state.
 pub const NodeState = enum {
     creating,
     ready,
-    committed,
     pruning,
     pruned,
     corrupted,
@@ -19,31 +20,109 @@ pub const NodeState = enum {
     }
 
     pub fn canTransitionTo(self: NodeState, next: NodeState) bool {
-        // Matches DESIGN.md §3.2 legal transition table verbatim.
         return switch (self) {
             .creating => next == .ready or next == .corrupted,
-            .ready => next == .committed or next == .pruning,
-            .committed => next == .ready or next == .pruning,
-            .pruning => next == .pruned,
-            .pruned => false,
+            .ready => next == .pruning or next == .corrupted,
+            .pruning => next == .pruned or next == .corrupted,
             .corrupted => next == .pruning,
+            .pruned => false,
         };
     }
 };
 
-pub const BackendKind = enum {
+/// Filesystem CoW capability detected during `init` / probing (excludes `host_direct`).
+pub const CowCapability = enum {
     apfs_clonefile,
     linux_ficlone,
     linux_btrfs_subvol,
     copy_fallback,
 
-    pub fn dbName(self: BackendKind) []const u8 {
+    pub fn dbName(self: CowCapability) []const u8 {
         return switch (self) {
             .apfs_clonefile => "clonefile",
             .linux_ficlone => "ficlone",
             .linux_btrfs_subvol => "btrfs_subvol",
             .copy_fallback => "copy_fallback",
         };
+    }
+};
+
+/// Actual backend recorded for a `clone_nodes` row (includes `host_direct` for `host_root`).
+pub const BackendUsed = enum {
+    host_direct,
+    apfs_clonefile,
+    linux_ficlone,
+    linux_btrfs_subvol,
+    copy_fallback,
+
+    pub fn dbName(self: BackendUsed) []const u8 {
+        return switch (self) {
+            .host_direct => "host_direct",
+            .apfs_clonefile => "clonefile",
+            .linux_ficlone => "ficlone",
+            .linux_btrfs_subvol => "btrfs_subvol",
+            .copy_fallback => "copy_fallback",
+        };
+    }
+};
+
+pub const HostDirtyState = enum {
+    clean,
+    dirty,
+    merging,
+    rebasing,
+
+    pub fn asString(self: HostDirtyState) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const Placement = enum {
+    in_work_tree,
+    external_dir,
+
+    pub fn asString(self: Placement) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const SeedMode = enum {
+    empty,
+    cow_from_parent,
+    cow_from_warm_base,
+
+    pub fn asString(self: SeedMode) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const SeedEntryKind = enum {
+    file,
+    symlink,
+    dir,
+
+    pub fn asString(self: SeedEntryKind) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const ExportOnto = enum {
+    head,
+    base,
+
+    pub fn asString(self: ExportOnto) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const RollbackFileClass = enum {
+    tracked,
+    inherited_seed,
+    post_clone_ignored,
+    untracked,
+
+    pub fn asString(self: RollbackFileClass) []const u8 {
+        return @tagName(self);
     }
 };
 
@@ -74,6 +153,8 @@ pub const PolicyRule = struct {
     rel_pattern: []const u8,
     policy: PolicyKind,
     source_rule: []const u8,
+    placement: Placement = .in_work_tree,
+    seed_mode: SeedMode = .empty,
 };
 
 pub const CompiledPolicy = struct {
@@ -171,15 +252,28 @@ test "parse minimal and full MetafsConfig" {
     try std.testing.expectEqual(@as(u32, 0), defaults.value.build.max_jobs_per_ws);
 }
 
-test "NodeState transitions and ExitCode values" {
+test "5-state NodeState transitions, split backend enums, and domain enums" {
+    try std.testing.expectEqual(@as(usize, 5), @typeInfo(NodeState).@"enum".fields.len);
     try std.testing.expect(NodeState.creating.canTransitionTo(.ready));
-    try std.testing.expect(NodeState.ready.canTransitionTo(.committed));
-    try std.testing.expect(NodeState.committed.canTransitionTo(.ready));
-    try std.testing.expect(!NodeState.pruned.canTransitionTo(.ready));
+    try std.testing.expect(NodeState.creating.canTransitionTo(.corrupted));
+    try std.testing.expect(!NodeState.creating.canTransitionTo(.pruning));
+    try std.testing.expect(NodeState.ready.canTransitionTo(.pruning));
+    try std.testing.expect(NodeState.ready.canTransitionTo(.corrupted));
+    try std.testing.expect(NodeState.pruning.canTransitionTo(.pruned));
+    try std.testing.expect(NodeState.pruning.canTransitionTo(.corrupted));
     try std.testing.expect(NodeState.corrupted.canTransitionTo(.pruning));
+    try std.testing.expect(!NodeState.pruned.canTransitionTo(.ready));
 
     try std.testing.expectEqual(@as(u8, 0), @intFromEnum(ExitCode.ok));
     try std.testing.expectEqual(@as(u8, 2), @intFromEnum(ExitCode.usage_or_config));
     try std.testing.expectEqual(@as(u8, 6), @intFromEnum(ExitCode.slot_timeout));
-    try std.testing.expectEqualStrings("clonefile", BackendKind.apfs_clonefile.dbName());
+
+    try std.testing.expectEqualStrings("clonefile", CowCapability.apfs_clonefile.dbName());
+    try std.testing.expectEqualStrings("host_direct", BackendUsed.host_direct.dbName());
+    try std.testing.expectEqualStrings("merging", HostDirtyState.merging.asString());
+    try std.testing.expectEqualStrings("in_work_tree", Placement.in_work_tree.asString());
+    try std.testing.expectEqualStrings("cow_from_warm_base", SeedMode.cow_from_warm_base.asString());
+    try std.testing.expectEqualStrings("dir", SeedEntryKind.dir.asString());
+    try std.testing.expectEqualStrings("head", ExportOnto.head.asString());
+    try std.testing.expectEqualStrings("post_clone_ignored", RollbackFileClass.post_clone_ignored.asString());
 }

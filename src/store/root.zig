@@ -47,6 +47,7 @@ extern "c" fn sqlite3_column_bytes(stmt: *sqlite3_stmt, iCol: c_int) c_int;
 
 pub const Error = error{
     OpenFailed,
+    PragmaInitFailed,
     ExecFailed,
     PrepareFailed,
     StepFailed,
@@ -69,15 +70,7 @@ pub fn isFts5Enabled() bool {
     return sqlite3_compileoption_used("ENABLE_FTS5") != 0;
 }
 
-/// Connection PRAGMAs required on every opened SQLite handle (DESIGN.md §3.3).
-pub const connection_pragmas_sql: [:0]const u8 =
-    \\PRAGMA journal_mode = WAL;
-    \\PRAGMA synchronous = NORMAL;
-    \\PRAGMA foreign_keys = ON;
-    \\PRAGMA busy_timeout = 5000;
-;
-
-/// Complete v1 DDL (7 tables + indexes) per DESIGN.md §3.3.
+/// Complete Gate 0 v1.1 DDL (7 tables + indexes) per DESIGN.md §3.3.
 pub const schema_v1_sql: [:0]const u8 =
     \\CREATE TABLE IF NOT EXISTS repos (
     \\    repo_id          TEXT PRIMARY KEY,
@@ -99,17 +92,20 @@ pub const schema_v1_sql: [:0]const u8 =
     \\    parent_node_id       TEXT REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
     \\    origin_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
     \\    depth                INTEGER NOT NULL CHECK (depth >= 0),
-    \\    state                TEXT NOT NULL CHECK (state IN ('creating', 'ready', 'committed', 'pruning', 'pruned', 'corrupted')),
+    \\    state                TEXT NOT NULL CHECK (state IN ('creating', 'ready', 'pruning', 'pruned', 'corrupted')),
     \\    backend_used         TEXT NOT NULL CHECK (backend_used IN ('host_direct', 'clonefile', 'ficlone', 'btrfs_subvol', 'copy_fallback')),
     \\    work_path            TEXT NOT NULL,
     \\    ephemeral_root_path  TEXT,
     \\    index_path           TEXT,
     \\    base_commit_sha      TEXT,
     \\    host_head_sha        TEXT,
-    \\    host_dirty_at_clone  INTEGER NOT NULL DEFAULT 0 CHECK (host_dirty_at_clone IN (0, 1)),
+    \\    public_base_sha      TEXT,
+    \\    host_dirty_state     TEXT NOT NULL DEFAULT 'clean' CHECK (host_dirty_state IN ('clean', 'dirty', 'merging', 'rebasing')),
     \\    active_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE SET NULL,
     \\    last_export_ref      TEXT,
     \\    last_export_sha      TEXT,
+    \\    last_export_tree_sha TEXT,
+    \\    build_generation     INTEGER NOT NULL DEFAULT 0 CHECK (build_generation >= 0),
     \\    created_at_ms        INTEGER NOT NULL,
     \\    updated_at_ms        INTEGER NOT NULL,
     \\    pruned_at_ms         INTEGER,
@@ -163,6 +159,8 @@ pub const schema_v1_sql: [:0]const u8 =
     \\    rel_path    TEXT NOT NULL,
     \\    entry_kind  TEXT NOT NULL CHECK (entry_kind IN ('dir', 'file', 'symlink', 'pattern')),
     \\    policy      TEXT NOT NULL CHECK (policy IN ('cow', 'excluded_git', 'ephemeral', 'fallback_copy', 'shared_cache')),
+    \\    placement   TEXT NOT NULL DEFAULT 'in_work_tree' CHECK (placement IN ('in_work_tree', 'external_dir')),
+    \\    seed_mode   TEXT NOT NULL DEFAULT 'empty' CHECK (seed_mode IN ('empty', 'cow_from_parent', 'cow_from_warm_base')),
     \\    source_rule TEXT NOT NULL,
     \\    bytes_hint  INTEGER NOT NULL DEFAULT 0 CHECK (bytes_hint >= 0),
     \\    PRIMARY KEY (node_id, rel_path)
@@ -172,8 +170,8 @@ pub const schema_v1_sql: [:0]const u8 =
     \\    node_id      TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE CASCADE,
     \\    rel_path     TEXT NOT NULL,
     \\    origin       TEXT NOT NULL CHECK (origin IN ('host_ignored', 'parent_inherited')),
-    \\    entry_kind   TEXT NOT NULL CHECK (entry_kind IN ('file', 'symlink')),
-    \\    size_bytes   INTEGER NOT NULL CHECK (size_bytes >= 0),
+    \\    entry_kind   TEXT NOT NULL CHECK (entry_kind IN ('file', 'symlink', 'dir')),
+    \\    size_bytes   INTEGER CHECK (size_bytes IS NULL OR size_bytes >= 0),
     \\    mtime_ns     INTEGER NOT NULL,
     \\    mode         INTEGER NOT NULL,
     \\    sha256       TEXT,
@@ -212,11 +210,16 @@ pub const schema_v1_sql: [:0]const u8 =
     \\
     \\CREATE INDEX IF NOT EXISTS idx_op_journal_status
     \\    ON op_journal(status, updated_at_ms);
+    \\
+    \\CREATE UNIQUE INDEX IF NOT EXISTS idx_op_journal_node_pending
+    \\    ON op_journal(node_id)
+    \\    WHERE status = 'pending' AND node_id IS NOT NULL;
 ;
 
 pub const Db = struct {
     handle: *sqlite3,
 
+    /// Opens an in-memory SQLite connection with mandatory PRAGMAs initialized and verified.
     pub fn openMemory() Error!Db {
         var handle: ?*sqlite3 = null;
         const rc = sqlite3_open_v2(
@@ -229,9 +232,14 @@ pub const Db = struct {
             if (handle) |h| _ = sqlite3_close_v2(h);
             return error.OpenFailed;
         }
-        return .{ .handle = handle.? };
+        var db: Db = .{ .handle = handle.? };
+        errdefer db.close();
+        try db.initConnectionPragmas(false);
+        return db;
     }
 
+    /// Opens a file-backed SQLite connection with mandatory WAL/FK/busy_timeout PRAGMAs
+    /// executed and verified before returning (Astra #3).
     pub fn openFile(path: [:0]const u8) Error!Db {
         var handle: ?*sqlite3 = null;
         const rc = sqlite3_open_v2(
@@ -244,7 +252,27 @@ pub const Db = struct {
             if (handle) |h| _ = sqlite3_close_v2(h);
             return error.OpenFailed;
         }
-        return .{ .handle = handle.? };
+        var db: Db = .{ .handle = handle.? };
+        errdefer db.close();
+        try db.initConnectionPragmas(true);
+        return db;
+    }
+
+    fn initConnectionPragmas(self: *Db, file_backed: bool) Error!void {
+        // busy_timeout MUST be installed first so WAL negotiation waits rather than failing fast.
+        self.exec("PRAGMA busy_timeout = 5000;") catch return error.PragmaInitFailed;
+        const timeout = self.queryInt("PRAGMA busy_timeout;") catch return error.PragmaInitFailed;
+        if (timeout != 5000) return error.PragmaInitFailed;
+
+        const expected_mode: []const u8 = if (file_backed) "wal" else "memory";
+        if (!self.queryTextEquals("PRAGMA journal_mode = WAL;", expected_mode)) {
+            return error.PragmaInitFailed;
+        }
+
+        self.exec("PRAGMA synchronous = NORMAL;") catch return error.PragmaInitFailed;
+        self.exec("PRAGMA foreign_keys = ON;") catch return error.PragmaInitFailed;
+        const fk = self.queryInt("PRAGMA foreign_keys;") catch return error.PragmaInitFailed;
+        if (fk != 1) return error.PragmaInitFailed;
     }
 
     pub fn close(self: *Db) void {
@@ -275,6 +303,20 @@ pub const Db = struct {
         return sqlite3_column_int64(stmt.?, 0);
     }
 
+    fn queryTextEquals(self: *Db, sql: [:0]const u8, expected: []const u8) bool {
+        var stmt: ?*sqlite3_stmt = null;
+        const len_c: c_int = @intCast(sql.len);
+        if (sqlite3_prepare_v2(self.handle, sql.ptr, len_c, &stmt, null) != SQLITE_OK or stmt == null) {
+            return false;
+        }
+        defer _ = sqlite3_finalize(stmt.?);
+
+        if (sqlite3_step(stmt.?) != SQLITE_ROW) return false;
+        const ptr = sqlite3_column_text(stmt.?, 0) orelse return false;
+        const nbytes: usize = @intCast(sqlite3_column_bytes(stmt.?, 0));
+        return std.ascii.eqlIgnoreCase(ptr[0..nbytes], expected);
+    }
+
     pub fn queryTextAlloc(
         self: *Db,
         allocator: std.mem.Allocator,
@@ -296,12 +338,7 @@ pub const Db = struct {
         return try allocator.dupe(u8, ptr[0..nbytes]);
     }
 
-    pub fn applyConnectionPragmas(self: *Db) Error!void {
-        try self.exec(connection_pragmas_sql);
-    }
-
     pub fn initSchemaV1(self: *Db) Error!void {
-        try self.applyConnectionPragmas();
         try self.exec(schema_v1_sql);
     }
 };
@@ -315,37 +352,7 @@ test "sqlite compile options and version" {
     try std.testing.expectEqual(@as(u32, 1), core.schema_version);
 }
 
-test "in-memory pragmas, 7-table schema v1, and foreign key enforcement" {
-    const gpa = std.testing.allocator;
-    var db = try Db.openMemory();
-    defer db.close();
-
-    try db.initSchemaV1();
-
-    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("PRAGMA foreign_keys;"));
-    try std.testing.expectEqual(@as(i64, 5000), try db.queryInt("PRAGMA busy_timeout;"));
-
-    const mode = (try db.queryTextAlloc(gpa, "PRAGMA journal_mode;")).?;
-    defer gpa.free(mode);
-    // Pure in-memory databases report "memory" even after requesting WAL.
-    try std.testing.expectEqualStrings("memory", mode);
-
-    const table_count = try db.queryInt(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN (" ++
-            "'repos','clone_nodes','checkpoints','node_policy_map'," ++
-            "'node_seed_entries','build_slot_leases','op_journal');",
-    );
-    try std.testing.expectEqual(@as(i64, 7), table_count);
-
-    // Foreign key violation must be rejected when foreign_keys=ON.
-    const fk_res = db.exec(
-        "INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, depth, state, backend_used, work_path, created_at_ms, updated_at_ms) " ++
-            "VALUES ('n_1', 'missing_repo', 'ws', 'host_root', 0, 'ready', 'host_direct', '/tmp', 0, 0);",
-    );
-    try std.testing.expectError(error.ExecFailed, fk_res);
-}
-
-test "file-backed Db.openFile activates real WAL mode and schema v1" {
+test "Db.openFile enforces WAL, foreign_keys, and busy_timeout without initSchemaV1" {
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -356,14 +363,25 @@ test "file-backed Db.openFile activates real WAL mode and schema v1" {
     var db = try Db.openFile(db_path);
     defer db.close();
 
-    try db.initSchemaV1();
-
     const mode = (try db.queryTextAlloc(gpa, "PRAGMA journal_mode;")).?;
     defer gpa.free(mode);
     try std.testing.expectEqualStrings("wal", mode);
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("PRAGMA foreign_keys;"));
+    try std.testing.expectEqual(@as(i64, 5000), try db.queryInt("PRAGMA busy_timeout;"));
+}
+
+test "schema v1 enforces 5-state check, FK, pending op uniqueness, and v1.1 columns" {
+    const gpa = std.testing.allocator;
+    var db = try Db.openMemory();
+    defer db.close();
 
     try std.testing.expectEqual(@as(i64, 1), try db.queryInt("PRAGMA foreign_keys;"));
     try std.testing.expectEqual(@as(i64, 5000), try db.queryInt("PRAGMA busy_timeout;"));
+    const mode = (try db.queryTextAlloc(gpa, "PRAGMA journal_mode;")).?;
+    defer gpa.free(mode);
+    try std.testing.expectEqualStrings("memory", mode);
+
+    try db.initSchemaV1();
 
     const table_count = try db.queryInt(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN (" ++
@@ -371,4 +389,56 @@ test "file-backed Db.openFile activates real WAL mode and schema v1" {
             "'node_seed_entries','build_slot_leases','op_journal');",
     );
     try std.testing.expectEqual(@as(i64, 7), table_count);
+
+    // Foreign key violation must be rejected immediately.
+    try std.testing.expectError(error.ExecFailed, db.exec(
+        "INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, depth, state, backend_used, work_path, created_at_ms, updated_at_ms) " ++
+            "VALUES ('n_bad', 'missing_repo', 'ws', 'host_root', 0, 'ready', 'host_direct', '/tmp', 0, 0);",
+    ));
+
+    try db.exec(
+        "INSERT INTO repos (repo_id, host_root_path, git_dir_path, ws_root_path, fs_type, cow_capability, created_at_ms, updated_at_ms) " ++
+            "VALUES ('r_1', '/repo', '/repo/.git', '/ws', 'apfs', 'clonefile', 1, 1);",
+    );
+
+    // Removed 'committed' state must be rejected by clone_nodes.state CHECK.
+    try std.testing.expectError(error.ExecFailed, db.exec(
+        "INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, depth, state, backend_used, work_path, created_at_ms, updated_at_ms) " ++
+            "VALUES ('n_root', 'r_1', 'host', 'host_root', 0, 'committed', 'host_direct', '/repo', 1, 1);",
+    ));
+
+    // Valid host_root with new v1.1 columns.
+    try db.exec(
+        "INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, depth, state, backend_used, work_path, host_dirty_state, public_base_sha, last_export_tree_sha, build_generation, created_at_ms, updated_at_ms) " ++
+            "VALUES ('n_root', 'r_1', 'host', 'host_root', 0, 'ready', 'host_direct', '/repo', 'merging', NULL, NULL, 0, 1, 1);",
+    );
+
+    // Orthogonal node_policy_map placement + seed_mode and nullable dir seed entries.
+    try db.exec(
+        "INSERT INTO node_policy_map (node_id, rel_path, entry_kind, policy, placement, seed_mode, source_rule) " ++
+            "VALUES ('n_root', 'target', 'dir', 'ephemeral', 'external_dir', 'cow_from_warm_base', 'adapter:rust');",
+    );
+    try db.exec(
+        "INSERT INTO node_seed_entries (node_id, rel_path, origin, entry_kind, size_bytes, mtime_ns, mode, sha256) " ++
+            "VALUES ('n_root', 'config/local', 'host_ignored', 'dir', NULL, 100, 493, NULL);",
+    );
+
+    // Partial unique index idx_op_journal_node_pending rejects duplicate pending ops for same node_id.
+    try db.exec(
+        "INSERT INTO op_journal (op_id, repo_id, node_id, op_type, step, status, pid, started_at_ms, updated_at_ms) " ++
+            "VALUES ('op_1', 'r_1', 'n_root', 'checkpoint', 'init', 'pending', 123, 1, 1);",
+    );
+    try std.testing.expectError(error.ExecFailed, db.exec(
+        "INSERT INTO op_journal (op_id, repo_id, node_id, op_type, step, status, pid, started_at_ms, updated_at_ms) " ++
+            "VALUES ('op_2', 'r_1', 'n_root', 'rm', 'init', 'pending', 124, 2, 2);",
+    ));
+    // Non-pending rows and NULL node_id pending rows remain allowed.
+    try db.exec(
+        "INSERT INTO op_journal (op_id, repo_id, node_id, op_type, step, status, pid, started_at_ms, updated_at_ms) " ++
+            "VALUES ('op_3', 'r_1', 'n_root', 'checkpoint', 'done', 'committed', 123, 1, 3);",
+    );
+    try db.exec(
+        "INSERT INTO op_journal (op_id, repo_id, node_id, op_type, step, status, pid, started_at_ms, updated_at_ms) " ++
+            "VALUES ('op_4', 'r_1', NULL, 'gc', 'scan', 'pending', 125, 4, 4);",
+    );
 }

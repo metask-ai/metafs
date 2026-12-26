@@ -1,14 +1,26 @@
-//! Block-level CoW storage engine vtable interface (DESIGN.md §4.1).
+//! Block-level CoW storage engine vtable interface (DESIGN.md §4.1, Gate 0 v1.1).
 //! Dependency rule (DESIGN.md §2.2): depends ONLY on `core`.
 
 const std = @import("std");
 const core = @import("core");
 
-pub const BackendKind = core.BackendKind;
+pub const CowCapability = core.CowCapability;
+pub const BackendUsed = core.BackendUsed;
 pub const CompiledPolicy = core.CompiledPolicy;
 
+/// Distinct storage errors (Astra #2): `CrossDeviceExdev` (e.g. ext4 -> Btrfs loopback pool)
+/// must NEVER be conflated with `UnsupportedCapability` or symlink escape errors.
+pub const CowError = error{
+    CrossDeviceExdev,
+    UnsupportedCapability,
+    SymlinkEscape,
+    NotFound,
+    IoFailed,
+    OutOfMemory,
+};
+
 pub const CloneReport = struct {
-    backend: BackendKind,
+    backend: BackendUsed,
     entries_cloned: u64,
     entries_excluded: u64,
     bytes_logical: u64,
@@ -19,7 +31,7 @@ pub const CloneReport = struct {
 pub const FsProbe = struct {
     same_fs: bool,
     fs_type: []const u8,
-    cow_capability: BackendKind,
+    cow_capability: CowCapability,
 };
 
 pub const CowBackend = struct {
@@ -27,7 +39,7 @@ pub const CowBackend = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        kind: *const fn (ptr: *anyopaque) BackendKind,
+        capability: *const fn (ptr: *anyopaque) CowCapability,
         probeSameFs: *const fn (ptr: *anyopaque, src: []const u8, dst_parent: []const u8) anyerror!FsProbe,
         /// Clone src -> dst according to compiled policy, short-circuiting excluded dirs before cloning.
         cloneTree: *const fn (
@@ -37,12 +49,18 @@ pub const CowBackend = struct {
             dst: []const u8,
             policy: *const CompiledPolicy,
         ) anyerror!CloneReport,
-        /// Safely delete target strictly inside allowed_root (no symlink escape).
-        removeTree: *const fn (ptr: *anyopaque, target: []const u8, allowed_root: []const u8) anyerror!void,
+        /// FD-anchored subtree deletion (Astra #2): implementations open `allowed_root_path`
+        /// as a trusted directory FD and traverse `rel_subpath` component-by-component with
+        /// `openat(..., O_NOFOLLOW)` + `unlinkat` — never canonicalize-then-delete-by-absolute-path.
+        removeSubtree: *const fn (
+            ptr: *anyopaque,
+            allowed_root_path: []const u8,
+            rel_subpath: []const u8,
+        ) anyerror!void,
     };
 
-    pub fn kind(self: CowBackend) BackendKind {
-        return self.vtable.kind(self.ptr);
+    pub fn capability(self: CowBackend) CowCapability {
+        return self.vtable.capability(self.ptr);
     }
 
     pub fn probeSameFs(self: CowBackend, src: []const u8, dst_parent: []const u8) anyerror!FsProbe {
@@ -59,14 +77,18 @@ pub const CowBackend = struct {
         return self.vtable.cloneTree(self.ptr, allocator, src, dst, policy);
     }
 
-    pub fn removeTree(self: CowBackend, target: []const u8, allowed_root: []const u8) anyerror!void {
-        return self.vtable.removeTree(self.ptr, target, allowed_root);
+    pub fn removeSubtree(
+        self: CowBackend,
+        allowed_root_path: []const u8,
+        rel_subpath: []const u8,
+    ) anyerror!void {
+        return self.vtable.removeSubtree(self.ptr, allowed_root_path, rel_subpath);
     }
 };
 
-test "CowBackend vtable dispatch smoke test" {
+test "CowBackend vtable dispatch and distinct CowError variants" {
     const Dummy = struct {
-        fn kind(_: *anyopaque) BackendKind {
+        fn capability(_: *anyopaque) CowCapability {
             return .apfs_clonefile;
         }
         fn probe(_: *anyopaque, _: []const u8, _: []const u8) anyerror!FsProbe {
@@ -88,13 +110,15 @@ test "CowBackend vtable dispatch smoke test" {
                 .duration_ms = 1,
             };
         }
-        fn remove(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {}
+        fn removeSub(_: *anyopaque, _: []const u8, rel_subpath: []const u8) anyerror!void {
+            if (std.mem.indexOf(u8, rel_subpath, "..") != null) return CowError.SymlinkEscape;
+        }
 
         const vtable: CowBackend.VTable = .{
-            .kind = kind,
+            .capability = capability,
             .probeSameFs = probe,
             .cloneTree = clone,
-            .removeTree = remove,
+            .removeSubtree = removeSub,
         };
     };
 
@@ -102,10 +126,13 @@ test "CowBackend vtable dispatch smoke test" {
     const backend: CowBackend = .{ .ptr = @ptrCast(&dummy), .vtable = &Dummy.vtable };
     const policy: CompiledPolicy = .{};
 
-    try std.testing.expectEqual(BackendKind.apfs_clonefile, backend.kind());
+    try std.testing.expectEqual(CowCapability.apfs_clonefile, backend.capability());
     const fs_probe = try backend.probeSameFs("/a", "/b");
     try std.testing.expect(fs_probe.same_fs);
     const report = try backend.cloneTree(std.testing.allocator, "/a", "/b", &policy);
+    try std.testing.expectEqual(BackendUsed.apfs_clonefile, report.backend);
     try std.testing.expectEqual(@as(u64, 10), report.entries_cloned);
-    try backend.removeTree("/b/work", "/b");
+    try backend.removeSubtree("/allowed", "nodes/n_1/work");
+    try std.testing.expectError(CowError.SymlinkEscape, backend.removeSubtree("/allowed", "../escape"));
+    try std.testing.expect(CowError.CrossDeviceExdev != CowError.UnsupportedCapability);
 }
