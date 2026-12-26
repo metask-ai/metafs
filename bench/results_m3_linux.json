@@ -1,0 +1,295 @@
+{
+  "metafs_git_head": "b01dc2661578ab921447334093e7541e993c8f78",
+  "docker_image": "nginx:alpine",
+  "binary_source": {
+    "type": "tarball",
+    "path": "dist/metafs-0.1.0-aarch64-linux-musl.tar.gz",
+    "tarball_size_bytes": 4848543,
+    "tarball_sha256": "115fa9747be0a0130eae981f16931d1bca0d1fcc29ba85696bf9488ee6a58cd4",
+    "binary_size_bytes": 15512072,
+    "binary_sha256": "badb76f31ba368270728fad2c7336f422e54fc00722d0e923c8f9437d20890cf"
+  },
+  "all_passed": true,
+  "runs": {
+    "init": {
+      "passed": true,
+      "rc": 0,
+      "results": {
+        "env": {
+          "mode": "init",
+          "pid1": "init",
+          "uname": "Linux 2aadda279352 6.18.58 #3 SMP Thu Nov 19 05:52:24 UTC 2026 aarch64 Linux",
+          "git": "git version 2.54.1",
+          "df": "overlay              overlay     65478188   1808724  63653080   3% /",
+          "mem_total_mib": 8018,
+          "mem_avail_mib": 978,
+          "cpus": 2
+        },
+        "version_json": {
+          "pass": true,
+          "data": {
+            "version": "0.1.0",
+            "git_commit": "b01dc2661578",
+            "zig_version": "0.16.0",
+            "sqlite_version": "3.55.0"
+          }
+        },
+        "init_and_fs_probe": {
+          "pass": true,
+          "fs_type": "ext4_fallback",
+          "cow_capability": "copy_fallback",
+          "warnings": [
+            "copy_fallback active: filesystem does not support native block-level CoW"
+          ]
+        },
+        "create_and_backend": {
+          "pass": true,
+          "create_backend": "copy_fallback",
+          "list_backend": "copy_fallback",
+          "status_backend": "copy_fallback",
+          "warnings": [
+            "copy_fallback used"
+          ]
+        },
+        "pool_init_checks": {
+          "pass": true,
+          "dry_run_data": {
+            "pool_dir": "/tmp/metafs_linux_72vk9tu4/home/pool",
+            "image_path": "/tmp/metafs_linux_72vk9tu4/home/pool.img",
+            "fs_type": "btrfs",
+            "size_str": "512M",
+            "size_bytes": 536870912,
+            "parent_fs_type": "other",
+            "parent_cow_capability": "copy_fallback",
+            "dry_run": true,
+            "mounted": false,
+            "commands": [
+              "truncate -s 512M /tmp/metafs_linux_72vk9tu4/home/pool.img",
+              "mkfs.btrfs -f /tmp/metafs_linux_72vk9tu4/home/pool.img",
+              "mount -o loop /tmp/metafs_linux_72vk9tu4/home/pool.img /tmp/metafs_linux_72vk9tu4/home/pool"
+            ],
+            "next_steps": [
+              "sudo mount -o loop /tmp/metafs_linux_72vk9tu4/home/pool.img /tmp/metafs_linux_72vk9tu4/home/pool",
+              "metafs init --ws-root /tmp/metafs_linux_72vk9tu4/home/pool"
+            ]
+          },
+          "root_err": "INVALID_PATH",
+          "dotdot_err": "INVALID_PATH",
+          "sym_parent_err": "INVALID_PATH",
+          "sym_mount_err": "INVALID_PATH",
+          "non_empty_err": "POOL_DIR_NOT_EMPTY",
+          "mkfs_stub_called": false,
+          "non_empty_img_created": false
+        },
+        "linux_proc_meminfo_slot_sizing": {
+          "pass": true,
+          "got_jobs": 1,
+          "mem_avail_mib": 978,
+          "cpus": 2
+        },
+        "full_lifecycle": {
+          "pass": true,
+          "files_changed": 1,
+          "rollback_txt": "hello-linux-v2",
+          "export_txt": "hello-linux-v2",
+          "fork_backend": "copy_fallback",
+          "fork_status_backend": "copy_fallback",
+          "fork_list_backend": "copy_fallback",
+          "fork_warnings": [
+            "copy_fallback used"
+          ]
+        },
+        "exec_barrier_and_exit_42": {
+          "pass": true,
+          "rc": 42,
+          "barrier_txt": "n_2914688f2ea6825b|1"
+        },
+        "noslot_unpooled_exclusion": {
+          "pass": true,
+          "rows": [
+            [
+              98,
+              1798297229410,
+              99,
+              1798297229410,
+              "unpooled"
+            ]
+          ],
+          "rm_err": "ACTIVE_BUILD_LEASE",
+          "rb_err": "ACTIVE_BUILD_LEASE"
+        },
+        "sigkill_pgid_survival_and_proc_stat": {
+          "pass": true,
+          "recorded_pgid_start": 1798297229570,
+          "expected_pgid_start": 1798297229570,
+          "diff_ms": 0,
+          "leader_pid": 103,
+          "leader_state_after": "gone",
+          "alive_zombie_found": 0,
+          "repaired_zombies": 1,
+          "repaired_healthy": true,
+          "doctor_issues": [
+            "zombie build slot 3 (pid=102, pgid=103, adapter=cpp)"
+          ]
+        },
+        "doctor_orphan_and_single_gc": {
+          "pass": true,
+          "orphan_temp_dirs_removed": 1,
+          "rm1_ckpts": 0,
+          "rm2_ckpts": 1,
+          "gc": {
+            "dry_run": false,
+            "purge_tombstones": true,
+            "purge_warm_cache": true,
+            "checkpoints_deleted": 2,
+            "checkpoints_skipped": 0,
+            "tombstones_purged": 2,
+            "warm_caches_purged": 0
+          },
+          "refs_after": ""
+        }
+      },
+      "stderr_tail": "warning: CACHE_TOOL_MISSING: neither ccache nor sccache found in PATH"
+    },
+    "no_init": {
+      "passed": true,
+      "rc": 0,
+      "results": {
+        "env": {
+          "mode": "no_init",
+          "pid1": "python3",
+          "uname": "Linux 545ac9056aa0 6.18.58 #3 SMP Thu Nov 19 05:52:24 UTC 2026 aarch64 Linux",
+          "git": "git version 2.54.1",
+          "df": "overlay              overlay     65478188   1808724  63653080   3% /",
+          "mem_total_mib": 8018,
+          "mem_avail_mib": 378,
+          "cpus": 2
+        },
+        "version_json": {
+          "pass": true,
+          "data": {
+            "version": "0.1.0",
+            "git_commit": "b01dc2661578",
+            "zig_version": "0.16.0",
+            "sqlite_version": "3.55.0"
+          }
+        },
+        "init_and_fs_probe": {
+          "pass": true,
+          "fs_type": "ext4_fallback",
+          "cow_capability": "copy_fallback",
+          "warnings": [
+            "copy_fallback active: filesystem does not support native block-level CoW"
+          ]
+        },
+        "create_and_backend": {
+          "pass": true,
+          "create_backend": "copy_fallback",
+          "list_backend": "copy_fallback",
+          "status_backend": "copy_fallback",
+          "warnings": [
+            "copy_fallback used"
+          ]
+        },
+        "pool_init_checks": {
+          "pass": true,
+          "dry_run_data": {
+            "pool_dir": "/tmp/metafs_linux_iqpj9t1t/home/pool",
+            "image_path": "/tmp/metafs_linux_iqpj9t1t/home/pool.img",
+            "fs_type": "btrfs",
+            "size_str": "512M",
+            "size_bytes": 536870912,
+            "parent_fs_type": "other",
+            "parent_cow_capability": "copy_fallback",
+            "dry_run": true,
+            "mounted": false,
+            "commands": [
+              "truncate -s 512M /tmp/metafs_linux_iqpj9t1t/home/pool.img",
+              "mkfs.btrfs -f /tmp/metafs_linux_iqpj9t1t/home/pool.img",
+              "mount -o loop /tmp/metafs_linux_iqpj9t1t/home/pool.img /tmp/metafs_linux_iqpj9t1t/home/pool"
+            ],
+            "next_steps": [
+              "sudo mount -o loop /tmp/metafs_linux_iqpj9t1t/home/pool.img /tmp/metafs_linux_iqpj9t1t/home/pool",
+              "metafs init --ws-root /tmp/metafs_linux_iqpj9t1t/home/pool"
+            ]
+          },
+          "root_err": "INVALID_PATH",
+          "dotdot_err": "INVALID_PATH",
+          "sym_parent_err": "INVALID_PATH",
+          "sym_mount_err": "INVALID_PATH",
+          "non_empty_err": "POOL_DIR_NOT_EMPTY",
+          "mkfs_stub_called": false,
+          "non_empty_img_created": false
+        },
+        "linux_proc_meminfo_slot_sizing": {
+          "pass": true,
+          "got_jobs": 1,
+          "mem_avail_mib": 378,
+          "cpus": 2
+        },
+        "full_lifecycle": {
+          "pass": true,
+          "files_changed": 1,
+          "rollback_txt": "hello-linux-v2",
+          "export_txt": "hello-linux-v2",
+          "fork_backend": "copy_fallback",
+          "fork_status_backend": "copy_fallback",
+          "fork_list_backend": "copy_fallback",
+          "fork_warnings": [
+            "copy_fallback used"
+          ]
+        },
+        "exec_barrier_and_exit_42": {
+          "pass": true,
+          "rc": 42,
+          "barrier_txt": "n_207c1620a489335f|1"
+        },
+        "noslot_unpooled_exclusion": {
+          "pass": true,
+          "rows": [
+            [
+              97,
+              1798297237030,
+              98,
+              1798297237030,
+              "unpooled"
+            ]
+          ],
+          "rm_err": "ACTIVE_BUILD_LEASE",
+          "rb_err": "ACTIVE_BUILD_LEASE"
+        },
+        "sigkill_pgid_survival_and_proc_stat": {
+          "pass": true,
+          "recorded_pgid_start": 1798297237200,
+          "expected_pgid_start": 1798297237200,
+          "diff_ms": 0,
+          "leader_pid": 102,
+          "leader_state_after": "Z",
+          "alive_zombie_found": 0,
+          "repaired_zombies": 1,
+          "repaired_healthy": true,
+          "doctor_issues": [
+            "zombie build slot 3 (pid=101, pgid=102, adapter=cpp)"
+          ]
+        },
+        "doctor_orphan_and_single_gc": {
+          "pass": true,
+          "orphan_temp_dirs_removed": 1,
+          "rm1_ckpts": 0,
+          "rm2_ckpts": 1,
+          "gc": {
+            "dry_run": false,
+            "purge_tombstones": true,
+            "purge_warm_cache": true,
+            "checkpoints_deleted": 2,
+            "checkpoints_skipped": 0,
+            "tombstones_purged": 2,
+            "warm_caches_purged": 0
+          },
+          "refs_after": ""
+        }
+      },
+      "stderr_tail": "warning: CACHE_TOOL_MISSING: neither ccache nor sccache found in PATH"
+    }
+  }
+}

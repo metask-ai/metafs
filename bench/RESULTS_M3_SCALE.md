@@ -1,156 +1,109 @@
-# MetaFS M3 Batch 2 Scale, Anti-Stale & Fair `cp -cR` Baseline Results
+# MetaFS `v0.1.0` (`b01dc26`) Scale, 12-Case Anti-Stale & `metacodes` Dogfood Results
 
-- **Commit tested (After)**: `9427e473ac2ba8fa399ce7b27daa41ecefbca605` (`main`, M3 Batch 2 Step 2)
-- **Baseline commit (Before)**: `5e7fcb27b7b395d75002573505495261d41d2ea7` (`fe646c131f65999ba8eaef928d08e6a88c4efe5c:bench/results_m3_scale.json`)
-- **Script**: [run_m3_scale_bench.py](file:///Users/david/prj/Metafs/bench/run_m3_scale_bench.py) (stdlib-only Python 3.9.6; run with `--skip-metacodes-cpcr`)
+- **Commit tested (Final)**: `b01dc2661578ab921447334093e7541e993c8f78` (`main`, embedded `git_commit: "b01dc2661578"`)
+- **Prior checkpoints**: `5e7fcb27b7b395d75002573505495261d41d2ea7` (`fe646c13`) and `9427e473ac2ba8fa399ce7b27daa41ecefbca605` (`a121c30`)
+- **Script**: [run_m3_scale_bench.py](file:///Users/david/prj/Metafs/bench/run_m3_scale_bench.py) (stdlib-only Python 3.9.6; run with `--bin /private/tmp/metafs-bench-bin/bin/metafs --exps 10k,50k,stale,metacodes,dogfood --skip-metacodes-cpcr`)
 - **Raw dataset**: [results_m3_scale.json](file:///Users/david/prj/Metafs/bench/results_m3_scale.json)
 - **Cross-session reference**: [results_m2_w3d.json](file:///Users/david/prj/Metafs/bench/results_m2_w3d.json) (`ffc01cc167fb025071d136f6dc90d92dfd183893`, labeled below)
 - **Host / OS**: Apple M5 (`10` logical CPUs, `32.0 GiB` RAM), macOS `27.2.1` (`26B131`), APFS (`/System/Volumes/Data`, `4096 B` blocks, `st_dev = 16777234`, `0` local snapshots)
-- **Binary**: ReleaseSafe `/private/tmp/metafs-m3-bench/rel-out/bin/metafs` (`3,202,072` B / `3.05 MiB`, `metafs 0.1.0 / zig 0.16.0 / sqlite 3.55.0`; deleted in `finally:`, repo `zig-out/bin/metafs` untouched)
+- **Binary**: ReleaseSafe `/private/tmp/metafs-bench-bin/bin/metafs` (`3,221,000` B / `3.07 MiB`, `metafs 0.1.0 (b01dc2661578, zig 0.16.0, sqlite 3.55.0)`; deleted after run, repo `zig-out/bin/metafs` untouched)
 - **Tools**: `zig 0.16.0`, `cargo/rustc 1.95.0`, `ccache 4.14.4`, `sccache 0.15.0`, `cmake 4.3.2`, `ninja 1.13.2`, `Apple clang++ 21.0.0`, `git 2.54.0`
-- **Pre-suite host load**: `loadavg_1m = 9.03` (Before `5e7fcb2`: `6.23`)
+- **Pre-suite host load**: `loadavg_1m = 4.57` *(note: concurrent Track 3B `scripts/build_release.sh` + Docker ran on the same 10-core host during part of this run)*
 
-> **Executive Summary (Before `5e7fcb2` vs After `9427e47` vs `DESIGN.md §9.2` Targets)**
-> - **PASS — `10k create` Method B P95**: **`2,203.71 → 274.60 ms` (`8.03×` faster)**, **`3.64×` under `< 1.0 s` target** (`5/5 used_method_b=true`).
-> - **PASS — `10×` concurrent `10k create`**: **`6,925.12 → 2,130.10 ms` wall (`3.25×` faster)**, `10/10 ok`, `10/10` Method B, `0` `SQLITE_BUSY`, APFS **`58.67 MiB` (`statvfs`, `1.199×`) / `61.52 MiB` (`diskutil`, `1.258×`)** (target `< 1.5×`), `0` refs left after single `gc` (`5.28 ms`).
-> - **PASS — Anti-stale matrix (real `metafs`)**: **C++ `4/4 PASS`** (up from `3/4`; `future_artifact_mtime` now clamps `+120 s` ephemeral files to `wall clock - 2s` and rebuilds `V1_BASE:OK` with `rc=0`) + **bonus Rust/Zig `2/2 PASS`**.
-> - **PASS (reused) — Fair `metacodes` APFS `cp -cR` baseline (`n=3`)**: reused from `5e7fcb2` via `--skip-metacodes-cpcr` (`med 129.89 s`, `199.23 MiB` APFS, `zero_pollution_ok: true`; zero `metacodes` reads/writes in this run).
-> - **HONEST MISS (much closer after `5.79×` / `2.73×` speedups, still slightly over end-to-end CLI target)**:
->   - **`50k diff --stat` P95**: **`454.57 → 78.56 ms` (`5.79×` faster)** — **`+18.56 ms` (`1.31×`) over `< 60 ms` target** (`4/5` samples `71.00–74.68 ms`, one `79.53 ms`; real CLI wall time incl. process startup, `discoverRepoRoot`, `inspectIndexFile`, and parallel `git diff --stat` + `git ls-files --others`).
->   - **`50k checkpoint` P95**: **`499.85 → 182.84 ms` (`2.73×` faster)** — **`+32.84 ms` (`1.22×`) over `< 150 ms` target** (med `174.10 ms`, min `161.50 ms`).
->   - *Note*: `10k` **Method A** (`--from` full-scan fallback) improved `4,702.10 → 1,462.01 ms` P95 (`3.22×` faster), still `> 1.0 s` as expected for non-Method-B fallback.
+> **Executive Summary (`b01dc26` vs `DESIGN.md §9.2` Targets)**
+> - **PASS — `10k create` Method B P95**: **`317.55 ms`** (med `290.28 ms`, internal P95 `311.80 ms`) — **`3.15×` under `< 1.0 s`**, **`6.94×` faster** than `5e7fcb2` (`2,203.71 ms`).
+> - **PASS — `10×` concurrent `10k create`**: **`1,611.27 ms` wall** (`4.30×` faster than `5e7fcb2`), `10/10 ok`, `10/10` Method B, **`0` `SQLITE_BUSY`**, APFS **`5.65 MiB` (`statvfs` & `diskutil`, `0.116×`/`0.115×`)* (`< 1.5×`)**, `0` refs left after single `gc` (`11.81 ms`).
+> - **PASS — Full 3-language × 4-case Anti-Stale Matrix**: **`12/12 (100%) PASS`** — C++ `4/4`, Rust `4/4`, Zig `4/4` (all via real `metafs`; zero stale binaries; clock-skew clamping emitted **no** `'cmake-build-*'` wildcard warning on `b01dc26`!).
+> - **PASS — Final-commit `metacodes` 8-agent dogfood (`b01dc26`)**: `create 8× = 6.02 s / 198.68 MiB` (`0.122×` of 1 `ws-0` `du` `1,633.86 MiB`, `21.58×` faster than `5e7fcb2` `cp -cR`), `exec 8× = 32.31 s` (`8/8 ok`, `pooled=5/9`, RSS `5,452.02 MiB`, `0 SQLITE_BUSY`), `fork/diff/ckpt/rb/doctor` all `rc=0`, single `gc = 30.14 ms` (**`native_gc_zero_refs_without_fallback: true`**), **`zero_pollution_ok: true`**.
+> - **HONEST MISS — `50k` end-to-end CLI state ops (still above raw M0 targets)**:
+>   - **`50k diff --stat` P95**: **`100.48 ms`** on `b01dc26` (med `86.30 ms`, min `74.14 ms`, max `102.44 ms`; `9427e47` quiet run: `78.56 ms` P95 / `71.63 ms` med) — **`+40.48 ms` (`+18.56 ms` on `9427e47`) over `< 60 ms`**.
+>   - **`50k checkpoint` P95**: **`250.25 ms`** on `b01dc26` (med `182.36 ms`, min `173.76 ms`, max `251.06 ms`; `9427e47` quiet run: `182.84 ms` P95 / `174.10 ms` med) — **`+100.25 ms` (`+32.84 ms` on `9427e47`) over `< 150 ms`**.
+>   - *Context*: `b01dc26` ran while Track 3B built 3 `ReleaseSafe` release tarballs + Docker on the same host (causing `iter 1–2` spikes); even without contention (`9427e47`), `core.untrackedCache=true` + parallel `inspectIndexFile` did not bring full CLI `50k diff` / `checkpoint` under raw M0 bare-git targets (`51.34 ms` / `128.43 ms`).
 
 ---
 
-## 0. Before (`5e7fcb2`) vs After (`9427e47`) Comparison Table
+## 0. Three-Checkpoint Progression (`5e7fcb2` → `9427e47` → `b01dc26`)
 
-| Benchmark Metric | Target (`§9.2`) | Before (`5e7fcb2`) | After (`9427e47`) | Speedup | Status |
+| Metric | Target (`§9.2`) | `5e7fcb2` (Batch 1) | `9427e47` (Batch 2) | **`b01dc26` (`v0.1.0`)** | Status |
 | --- | ---: | ---: | ---: | ---: | :---: |
-| **`10k init` (ms)** | — | `123.65` | **`69.07`** | `1.79×` | — |
-| **`10k create` Method B med / P95 (ms)** | `< 1,000` P95 | `1,985.60 / 2,203.71` | **`257.79 / 274.60`** | **`7.70× / 8.03×`** | **PASS** |
-| **`10k create` Method A `--from` med / P95 (ms)** | *(fallback)* | `3,853.49 / 4,702.10` | **`1,274.17 / 1,462.01`** | `3.02× / 3.22×` | *(fallback)* |
-| **`10×` concurrent `10k create` wall (ms)** | `0 SQLITE_BUSY` | `6,925.12` | **`2,130.10`** | **`3.25×`** | **PASS** |
-| **`10×` concurrent APFS `statvfs` ratio** | `< 1.5×` | `1.009×` (`49.35 MiB`) | **`1.199×` (`58.67 MiB`)** | — | **PASS** |
-| **`50k init` (ms)** | — | `194.51` | **`120.76`** | `1.61×` | — |
-| **`50k create` (ms, Method B)** | — | `8,301.03` | **`1,038.51`** | **`7.99×`** | — |
-| **`50k diff --stat` med / P95 (ms)** | `< 60` P95 | `409.66 / 454.57` | **`71.63 / 78.56`** | **`5.72× / 5.79×`** | **FAIL (`+18.56 ms`)** |
-| **`50k checkpoint` med / P95 (ms)** | `< 150` P95 | `479.93 / 499.85` | **`174.10 / 182.84`** | **`2.76× / 2.73×`** | **FAIL (`+32.84 ms`)** |
-| **`50k rollback --to base` med / P95 (ms)** | `5/5` revert | `3,056.17 / 3,327.13` | **`1,794.67 / 1,904.73`** | `1.70× / 1.75×` | **Correctness PASS** |
-| **`gc --purge-tombstones` (`10k B / 10k A / 10× / 50k`, ms)** | `0` refs left | `122.94 / 136.07 / 133.48 / 191.32` | **`4.39 / 5.06 / 5.28 / 13.46`** | **`14.2–28.0×`** | **PASS (`0` refs)** |
-| **C++ 4-case anti-stale matrix** | `4/4` | `3/4` *(future Ninja loop)* | **`4/4`** | — | **PASS** |
-| **Bonus Rust & Zig `future_artifact_mtime`** | `2/2` | `2/2` | **`2/2`** | — | **PASS** |
+| **`10k init` (ms)** | — | `123.65` | `69.07` | **`71.39`** | — |
+| **`10k create` Method B med / P95 (ms)** | `< 1,000` P95 | `1,985.60 / 2,203.71` | `257.79 / 274.60` | **`290.28 / 317.55`** | **PASS** |
+| **`10k create` Method A `--from` med / P95 (ms)** | *(fallback)* | `3,853.49 / 4,702.10` | `1,274.17 / 1,462.01` | **`1,321.02 / 1,349.19`** | *(fallback)* |
+| **`10×` conc. `10k create` wall (ms)** | `0 SQLITE_BUSY` | `6,925.12` | `2,130.10` | **`1,611.27`** | **PASS** |
+| **`10×` conc. APFS `statvfs` ratio** | `< 1.5×` | `1.009×` (`49.35 MiB`) | `1.199×` (`58.67 MiB`) | **`0.116×` (`5.65 MiB`)\*** | **PASS** |
+| **`50k init` / `create` (ms)** | — | `194.51 / 8,301.03` | `120.76 / 1,038.51` | **`119.02 / 1,110.35`** | — |
+| **`50k diff --stat` med / P95 (ms)** | `< 60` P95 | `409.66 / 454.57` | `71.63 / 78.56` | **`86.30 / 100.48`** | **FAIL** |
+| **`50k checkpoint` med / P95 (ms)** | `< 150` P95 | `479.93 / 499.85` | `174.10 / 182.84` | **`182.36 / 250.25`** | **FAIL** |
+| **`50k rollback --to base` med / P95 (ms)** | `5/5` revert | `3,056.17 / 3,327.13` | `1,794.67 / 1,904.73` | **`1,912.31 / 3,091.23`** | **Correctness PASS** |
+| **`gc --purge-tombstones` (`10k B/A/10×/50k`, ms)** | `0` refs left | `122.94/136.07/133.48/191.32` | `4.39/5.06/5.28/13.46` | **`4.66/4.79/11.81/4.76`** | **PASS (`0` refs)** |
+| **Anti-stale matrix** | `100%` | C++ `3/4` *(Ninja loop)* | C++ `4/4` (+`2/2` bonus) | **C++ `4/4`, Rust `4/4`, Zig `4/4` (`12/12`)** | **PASS** |
 
-*Note*: `gc` sped up **`14.2–28.0×`** because `openRepoContextOrErr` switched from `git status --porcelain` to pure-Zig `discoverRepoRoot` (plus `50k` / `10k` fast paths). Before load was `6.23` vs After load `9.03` — Batch 2 achieved these gains under *higher* host load.
+*\*System-wide APFS `statvfs`/`diskutil` deltas include concurrent background reclaim noise (`b01dc26` measured `5.65 MiB` during parallel Track 3B activity; earlier runs measured `49.35 MiB` = `1.009×` and `58.67 MiB` = `1.199×`).*
 
 ---
 
-## 1. 10,000-File `metafs create` Latency & 10× Concurrency (`9427e47`)
+## 1. 10,000-File `metafs create` & 10× Concurrency (`b01dc26`)
 
-Synthetic repo (`seed=42`): `10,000` nested `.rs`/`.cpp`/`.zig` files (`48.92 MiB`), `50` excluded `build/` files (`25.00 MiB`), `.git/` (`10.45 MiB`); single cloned working tree (`10,003` files excl. `.git/` & `build/`): **`51,291,858` B (`48.92 MiB`)**. Initialized with `--adapters cpp,rust,zig` (`init = 69.07 ms`).
+Repo (`seed=42`): `10,000` source files (`48.92 MiB`), `50` excluded `build/` files (`25.00 MiB`), `.git/` (`10.45 MiB`); single cloned working tree (`10,003` files excl. `.git/` & `build/`): **`51,291,858` B (`48.92 MiB`)**.
 
-### 1.1 Method B vs Forced `--from` Method A (`n=5` sequential)
-
-| Mode | Wall median (ms) | Wall P95 (ms) | Min / Max (ms) | Internal `duration_ms` P95 | M0 §9.2 baseline (P95) | Target (`< 1.0 s`) | `used_method_b` | Single-GC refs left |
-| --- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: |
-| **Method B** (default `create`) | **257.79** | **274.60** | 248.30 / 275.96 | 270.80 | `175.44 ms` *(1.57×)* | **PASS** *(3.64× under)* | `5/5 true` | `0` (`4.39 ms`) |
-| **Method A** (`--from` clone, no `.git`) | **1,274.17** | **1,462.01** | 1,251.61 / 1,505.82 | 1,458.40 | `1,296.90 ms` *(1.13×)* | *(fallback > 1.0 s)* | `5/5 false` | `0` (`5.06 ms`) |
-
-*Raw wall samples (ms)*:
-- Method B: `[269.149, 257.788, 275.963, 248.303, 253.789]` (`warnings = []`).
-- Method A: `[1251.612, 1261.081, 1286.771, 1274.173, 1505.822]` (`warnings = []`).
-
-### 1.2 10 Concurrent `metafs create` (10k repo)
-
-| Metric | Measured (`9427e47`) | Target / Status |
-| --- | --- | :---: |
-| Succeeded / Method B / `SQLITE_BUSY` | **`10/10` / `10/10` / `0`** | **PASS** |
-| Batch wall / per-create med / P95 | **`2,130.10 ms`** / `2,108.44 ms` / `2,120.87 ms` *(min `2,074.65`, max `2,121.30`)* | **PASS** *(3.25× faster vs `5e7fcb2`)* |
-| APFS physical delta (`statvfs` `bavail` & `used`) | **`58.67 MiB`** (`61,521,920` B) = **`1.199×`** single cloned logical tree | **PASS** (`< 1.5×`) |
-| APFS physical delta (`diskutil info`) | **`61.52 MiB`** = **`1.258×`** | **PASS** (`< 1.5×`) |
-| `du -sk` sum of 10 `work/` dirs *(caveat)* | `652.27 MiB` = **`13.334×`** (`home` `du` = `0.18 MiB`) | Overcounts shared APFS extents + 4 KiB rounding |
-| Host Git integrity & cleanup | `HEAD` unchanged, `status == ""`, `mid_refs = 10`, single `gc` left **`0` refs** (`5.28 ms`) | **PASS** |
-| Host loadavg (`1m`) | `9.76` (pre) → `9.54` (post) | — |
+- **Method B (`n=5`)**: med **`290.28 ms`**, P95 **`317.55 ms`** (min `279.80`, max `318.86`, internal P95 `311.80 ms`), samples `[290.282, 318.856, 312.322, 282.858, 279.799]`, `5/5 used_method_b=true`, `gc = 4.66 ms` (`0` refs). **PASS (`< 1.0 s`)**.
+- **Method A `--from` (`n=5`)**: med **`1,321.02 ms`**, P95 **`1,349.19 ms`** (internal P95 `1,345.00 ms`), samples `[1293.502, 1321.021, 1307.385, 1328.636, 1354.328]`, `5/5 used_method_b=false`, `gc = 4.79 ms` (`0` refs). *(Full-scan fallback.)*
+- **10× concurrent `create`**: **`10/10 ok`**, `10/10` Method B, **`0` `SQLITE_BUSY`**, batch wall **`1,611.27 ms`** (per-create med `1,596.23 ms`, P95 `1,601.20 ms`), APFS **`5.65 MiB` (`statvfs`, `0.116×`) / `5.65 MiB` (`diskutil`, `0.115×`)**, `du -sk` sum `652.27 MiB` (`13.334×` overcount caveat: shared extents + 4 KiB block rounding), load `4.27 → 4.25`, `gc = 11.81 ms` (`0` refs).
 
 ---
 
-## 2. 50,000-File State Operations (`n=5`, 10 Modified Files / Round)
+## 2. 50,000-File State Operations (`n=5`, 10 Modified Files / Round, `b01dc26`)
 
-Synthetic repo (`seed=99`): `50,000` source files (`243.75 MiB`), `build/` (`25.00 MiB`), `.git/` (`51.96 MiB`), generated in `24.1 s`. `init = 120.76 ms`, `create ws-50k = 1,038.51 ms` (`used_method_b = true`). Each round appended a unique marker to 10 distinct files, ran `diff --stat`, `checkpoint`, `rollback --to base`, verified all 10 files reverted, and confirmed `diff --against base --stat` returned `files_changed = 0`.
+Repo (`seed=99`): `50,000` source files (`243.75 MiB`), `build/` (`25.00 MiB`), `.git/` (`51.96 MiB`), generated in `22.12 s`. `init = 119.02 ms`, `create = 1,110.35 ms` (`used_method_b = true`), `gc = 4.76 ms` (`0` refs).
 
-| Operation (`n=5`) | Median (ms) | P95 (ms) | Min / Max (ms) | M0 §9.2 baseline (P95) | Target | Status |
-| --- | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`metafs diff --stat`** | **71.63** | **78.56** | 71.00 / 79.53 | `51.34 ms` *(1.53×)* | `< 60 ms` | **FAIL** *(+18.56 ms)* |
-| **`metafs checkpoint`** | **174.10** | **182.84** | 161.50 / 184.13 | `128.43 ms` *(1.42×)* | `< 150 ms` | **FAIL** *(+32.84 ms)* |
-| **`metafs rollback --to base`** | **1,794.67** | **1,904.73** | 1,597.21 / 1,909.01 | — | `5/5` clean revert | **Correctness PASS** |
+| Operation (`n=5`) | Median (ms) | P95 (ms) | Min / Max (ms) | Raw samples (ms) | Target | Status |
+| --- | ---: | ---: | ---: | --- | ---: | :---: |
+| **`metafs diff --stat`** | **86.30** | **100.48** | 74.14 / 102.44 | `[86.295, 102.436, 92.635, 75.317, 74.137]` | `< 60 ms` | **FAIL** *(+40.48 ms; `9427e47`: +18.56 ms)* |
+| **`metafs checkpoint`** | **182.36** | **250.25** | 173.76 / 251.06 | `[182.357, 251.057, 247.028, 178.15, 173.764]` | `< 150 ms` | **FAIL** *(+100.25 ms; `9427e47`: +32.84 ms)* |
+| **`metafs rollback --to base`** | **1,912.31** | **3,091.23** | 1,606.12 / 3,367.00 | `[1988.184, 3366.996, 1912.308, 1606.117, 1810.005]` | `5/5` revert | **Correctness PASS** |
 
-*Per-iteration samples (`9427e47`)*:
-- `diff_wall_ms`: `[71.003, 79.534, 71.634, 71.232, 74.684]` (all `files_changed = 10`).
-- `ckpt_wall_ms`: `[177.663, 184.129, 174.099, 168.704, 161.504]` (`seq = 1..5`, all `unchanged = false`, `files_changed = 10`).
-- `rollback_wall_ms`: `[1887.589, 1909.011, 1663.302, 1597.208, 1794.672]` (`5/5` `reverted_ok = true`, `post_rollback_files_changed = 0`).
-- Single `gc --purge-tombstones` (`13.46 ms`): `refs_after_single_gc = []`.
-
-*Why `diff` and `checkpoint` still sit `18–33 ms` above the raw M0 microbenchmark targets*: M0 measured bare `git diff --stat` (`51.34 ms`) and raw 4-call `checkpoint` (`128.43 ms`) inside a single shell loop without spawning `metafs`, opening SQLite, running `discoverRepoRoot` / `inspectIndexFile`, or running `git ls-files --others` concurrently alongside `git diff --stat`. Achieving `< 60 ms` / `< 150 ms` end-to-end on 50k files will likely require Git's `core.untrackedCache=true` or `core.fsmonitor` (outside Batch 2 scope). *(Script note: `_safe_rmtree` was hardened in `run_m3_scale_bench.py` to retry `ENOENT`/`ENOTEMPTY` races caused by background `git gc --auto` repacking `.git/objects/` during temp-dir cleanup.)*
+All `5/5` iterations reported `files_changed = 10`, `reverted_ok = true`, and `post_rollback_files_changed = 0`. Note `iters 3–4` settled to `75.32 / 74.14 ms` (`diff`) and `178.15 / 173.76 ms` (`checkpoint`) once host release-build contention eased.
 
 ---
 
-## 3. 4-Case Anti-Stale Matrix (Real `metafs`, `9427e47`)
+## 3. Full 12-Case Anti-Stale Matrix (3 Languages × 4 Cases, Real `metafs`, `b01dc26`)
 
-### 3.1 C++ (CMake + Ninja, `clang++ 21.0.0`, real `metafs exec` & `rollback`)
-
-| Case | Setup / Adversarial Condition | Post-rollback mtime state | Default `rollback` result | Build `rc` / stdout | Pass? |
+| Language | Case | Key Check / Condition | `bumped_mtime_ns` / Warning | Build `rc` / Exact stdout | Pass? |
 | --- | --- | --- | --- | --- | :---: |
-| **1. `equal_timestamp`** | `V2_EDIT` built; `src`, `hdr`, and all `build/` files aligned to exact integer ts | `hdr > exe` (`bumped=true`) | `tracked_restored=1`, `gen=1` | `0` / **`V1_BASE:OK`** (`847.48 ms`) | **PASS** |
-| **2. `future_artifact_mtime`** | `V2_FUTURE` built; all `18` files in `build/` pushed `+120 s` | `hdr=1798295592.0 > build_max=1798295590.0` (clamped to `now - 2s`) | `18` files clamped; warning emitted | `0` / **`V1_BASE:OK`** (`546.90 ms`) | **PASS** |
-| **3. `deleted_header`** | `include/extra.h` deleted → rebuild failed (`rc=1`); rolled back to `base` | `hdr` bumped (`now`) | `header_restored=true`, `gen=1` | `0` / **`V1_BASE:OK`** (`256.83 ms`) | **PASS** |
-| **4. `interrupted_build`** | `main.cpp.o` overwritten with truncated garbage, `build/probe` deleted, `exec exit 137` | `hdr` bumped (`now`) | Recovered without `--clean-build` | `0` / **`V1_BASE:OK`** (`278.79 ms`) | **PASS** |
+| **C++** *(CMake+Ninja)* | `equal_timestamp` | `src`/`hdr`/`build/` aligned to int ts | `1798297330000000000` | `0` / **`V1_BASE:OK`** | **PASS** |
+| **C++** *(CMake+Ninja)* | `future_artifact_mtime` | all `18` `build/` files `+120 s` | `1798297331722023000`; clamped `18` files (`now - 2s`) | `0` / **`V1_BASE:OK`** | **PASS** |
+| **C++** *(CMake+Ninja)* | `deleted_header` | `include/extra.h` deleted (`rc=1`) → restored | `1798297334296194661` | `0` / **`V1_BASE:OK`** | **PASS** |
+| **C++** *(CMake+Ninja)* | `interrupted_build` | corrupt `.o`, delete exe, `exit 137`, default `rb` | *(no `--clean-build` needed)* | `0` / **`V1_BASE:OK`** | **PASS** |
+| **Rust** *(Cargo offline)* | `equal_timestamp` | `main.rs`/`msg.rs`/`target/` aligned to int ts | `1798297337000000000` | `0` / **`RUST_V1_BASE:OK`** | **PASS** |
+| **Rust** *(Cargo offline)* | `future_artifact_mtime` | `target/` files `+120 s` | `1798297337631608000`; clamped `12` files (`now - 2s`) | `0` / **`RUST_V1_BASE:OK`** | **PASS** |
+| **Rust** *(Cargo offline)* | `deleted_module` | `src/msg.rs` deleted (`rc=101`) → restored | `1798297339985658523` | `0` / **`RUST_V1_BASE:OK`** | **PASS** |
+| **Rust** *(Cargo offline)* | `interrupted_build` | corrupt `.o`, delete bin, `exit 137`, default `rb` | `1798297341003755367` | `0` / **`RUST_V1_BASE:OK`** | **PASS** |
+| **Zig** *(`zig build`)* | `equal_timestamp` | `main.zig`/`msg.zig`/caches aligned to int ts | `1798297347000000000` | `0` / **`ZIG_V1_BASE:OK`** | **PASS** |
+| **Zig** *(`zig build`)* | `future_artifact_mtime` | `.zig-cache/` + `zig-out/` `+120 s` | `1798297351741998000`; clamped `13` files (`now - 2s`) | `0` / **`ZIG_V1_BASE:OK`** | **PASS** |
+| **Zig** *(`zig build`)* | `deleted_module` | `src/msg.zig` deleted (`rc=1`) → restored | `1798297358493089947` | `0` / **`ZIG_V1_BASE:OK`** | **PASS** |
+| **Zig** *(`zig build`)* | `interrupted_build` | corrupt `.o`, delete bin, `exit 137`, default `rb` | `1798297362767672442` | `0` / **`ZIG_V1_BASE:OK`** | **PASS** |
 
-- **Exact `future_artifact_mtime` rollback warnings (verbatim from JSON)**:
-  1. `"artifact mtime scan skipped wildcard ephemeral pattern 'cmake-build-*'"`
-  2. `"clamped 18 future-dated ephemeral artifact(s) to wall clock - 2s to avoid build tool clock-skew loops"`
-- *Note*: Wildcard ephemeral directories (like `cmake-build-*`) are skipped by the clock-skew scanner — honest non-blocking caveat for projects using out-of-default wildcard build dirs.
-
-### 3.2 Bonus Rust & Zig `future_artifact_mtime` Checks (`9427e47`)
-
-| Language | Future timestamp (`+120 s`) | Post-rollback `src` / artifact mtime | Build `rc` / stdout | Pass? |
-| --- | ---: | --- | --- | :---: |
-| **Rust** (minimal std Cargo) | `1798295715.0` | `src=1798295595.83 > target_max=1798295593.83` (`gt_future=false`, `gt_art_after=true`) | `0` / **`RUST_V1_BASE`** | **PASS** |
-| **Zig** (`zig build`) | `1798295721.0` | `src=1798295601.66` (`gt_future=false`, clamped) | `0` / **`ZIG_V1_BASE`** | **PASS** |
+- **Total**: **`12/12 PASS (100%)`**. Notice `b01dc26`'s `resolveEphemeralDirs` eliminated the `'cmake-build-*'` skipped-wildcard warning seen on `9427e47`.
 
 ---
 
-## 4. Fair `metacodes` APFS `cp -cR` Baseline (`n=3`, Reused from `5e7fcb2`)
+## 4. Final-Commit 8-Agent `metacodes` Dogfood (`b01dc26`, Zero Pollution)
 
-> **Provenance note**: Skipped re-run in this `9427e47` invocation via `--skip-metacodes-cpcr` (`reused_from_commit: "5e7fcb27b7b395d75002573505495261d41d2ea7"`, blob `fe646c131f65999ba8eaef928d08e6a88c4efe5c:bench/results_m3_scale.json`). Zero reads/writes occurred inside `/Users/david/prj/cc-t2z/metacodes` during the `9427e47` run.
+Isolated `METAFS_HOME` and `ws_root` under `/private/tmp/metafs-v010-dogfood-*-1798297362` (removed in `finally:`). Only `init --adapters zig --exclude .claude` was passed (no `build/` or `runs/` override).
 
-Exclusion set: `[".claude", ".git", ".zig-cache", "zig-out"]` (matching Wave 3D `naive_8x_baseline`; ignored `evals/runs/` and `tests/e2e/runs/` copied identically to Wave 3D MetaFS `r0..r2`; `build/eval.zig` present on all runs).
+| Step | Measured (`b01dc26`) | Cross-session refs |
+| --- | --- | --- |
+| **`init`** | `67.74 ms`, `warnings: []` | — |
+| **`create` 8×** | **`6,019.85 ms`**, **`198.68 MiB`** (`statvfs` & `diskutil`, `0.122×` of 1 `ws-0` `du` `1,633.86 MiB`), `build/eval.zig=True` (all 8), `.claude` absent (all 8), **`0 SQLITE_BUSY`** | W3D MetaFS: `8.42–8.98 s` (`197.2–332.0 MiB`); `5e7fcb2` `cp -cR`: **`129.89 s`** (`199.23 MiB`, **`21.58×` slower**); W3D `cp -R`: `299.96 s` (`13,817.82 MiB`) |
+| **`exec` 8×** *(`zig build sandbox:helper --jobs 2`)* | **`32,311.09 ms`** (`8/8 ok`, P50 `18,530.79 ms`, P95 `32,285.61 ms`), peak RSS **`5,452.02 MiB`**, `pooled=5/9`, `unpooled=0`, APFS `369.43 MiB`, `io_peak=158.05 MB/s`, **`0 SQLITE_BUSY`**, load `5.23 → 5.82` | `5e7fcb2` `cp -cR r0`: `44.90 s` / `6,880.92 MiB` RSS; W3D MetaFS `r0/r1`: `55.07 / 49.56 s` |
+| **Lifecycle (`ws-0`)** | `fork --copy-build-cache` `rc=0` (**`641.46 ms`**, `backend_used="clonefile"`, `seed_files_count=23`, `copied_build_dirs=[".zig-cache", "zig-out"]`); `diff` `rc=0` (`25.18 ms`); `checkpoint` `rc=0` (`42.13 ms`); `rollback --to ckpt-1` `rc=0` (`199.37 ms`); `doctor` `rc=0` (`4.31 ms`, `healthy=true`) | — |
+| **Single `gc --purge-tombstones`** | `rm --force` all `9` (`0` failures); single `gc`: **`30.14 ms`**, `checkpoints_deleted=2`, `tombstones_purged=9`, `refs_after_single_gc=[]`, **`native_gc_zero_refs_without_fallback: true`** | — |
+| **Post-flight zero-pollution** | `HEAD=4cf1b35ffe54257104ddf70942ba73f766e48693`, `status=""`, `refs/metafs=""`, top-level unchanged (**`zero_pollution_ok: true`**) | — |
 
-### 4.1 `cp -cR` `n=3` Raw Rounds (`5e7fcb2`)
+### 4.1 Reused `metacodes` Fair APFS `cp -cR` Baseline (`5e7fcb2`, `n=3`)
 
-| Round | 8× `cp -cR` prep (ms) | Create APFS `statvfs` (MiB) | Create APFS `diskutil` (MiB) | `exec` 8× `sandbox:helper -j2` |
-| --- | ---: | ---: | ---: | --- |
-| **`r0`** | `131,690.20` | `286.62` | `286.55` | `44,904.43 ms` (`8/8 ok`, P50 `44,684.10 ms`, RSS **`6,880.92 MiB`**, APFS `368.48 MiB`, `io_peak=219.83 MB/s`) |
-| **`r1`** | `125,807.91` | `69.36` | `88.80` | *(create-only)* |
-| **`r2`** | `129,886.98` | `199.23` | `199.23` | *(create-only)* |
-| **Summary** | **med `129,886.98` / P95 `131,509.88`** | **med `199.23`** *(min `69.36`, max `286.62`)* | — | — |
-
-### 4.2 Cross-Session Comparison (`metacodes`, 8 Agents)
-
-*(Wave 3D MetaFS and `cp -R` numbers from [results_m2_w3d.json](file:///Users/david/prj/Metafs/bench/results_m2_w3d.json) on `ffc01cc`; `cp -cR` from `5e7fcb2`.)*
-
-| Method (`excl = .git,.zig-cache,.claude,zig-out`) | Create wall (s) | Create APFS (MiB) | Exec 8× wall (s) | Total `create+exec` (s) | Peak RSS (MiB) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **Naive `cp -R`** *(Wave 3D, `n=1`)* | `299.96` | `13,817.82` | `40.39` | `340.36` | `6,595.66` |
-| **Fair APFS `cp -cR`** *(`5e7fcb2`, `n=3` create / `r0` exec)* | `125.81–131.69` *(med `129.89`)* | `199.23` *(med)* | `44.90` | `176.59` *(r0)* | `6,880.92` |
-| **MetaFS** *(Wave 3D `r0/r1/r2`, `n=3`, pooled `4/8`)* | **`8.42–8.98`** *(med `8.85`)* | `197.19–331.97` *(med `204.80`)* | `55.07 / 49.56 / 115.19*` | **`57.98–124.04`** | **`3,652.72–4,529.55`** |
-
-*\*Wave 3D `r2` exec hit `462.58 MB/s` background `disk0` load.*
-
-- **Honest takeaway**: APFS `clonefile` drives the `~69×` disk savings vs `cp -R` (`199.23` vs `13,817.82 MiB`), while MetaFS's directory-level `clonefile(2)` beats `/bin/cp -cR` file-by-file cloning by **`14.67×` at median create** (`8.85 s` vs `129.89 s`) and cuts peak RSS by **`1.52–1.88×`** (`3,652.72–4,529.55` vs `6,880.92 MiB`).
-- **`metacodes` post-flight (`5e7fcb2` run)**: `HEAD = 4cf1b35ffe54257104ddf70942ba73f766e48693`, `status_short = ""`, `refs_metafs = ""`, identical top-level entries (**`zero_pollution_ok: true`**).
-
----
-
-## 5. Remaining Open Items (Post-Batch 2)
-
-1. **`50k diff --stat` (`78.56 ms` P95 vs `< 60 ms`) & `50k checkpoint` (`182.84 ms` P95 vs `< 150 ms`)**: huge wins (`5.79×` / `2.73×`) but still slightly over raw M0 targets. Closing the last `19–33 ms` requires `core.untrackedCache=true` or `core.fsmonitor` (worth evaluating only if 50k+ repos are a primary target; otherwise document as the real CLI-overhead ceiling).
-2. **Wildcard ephemeral clock-skew warning**: `cmake-build-*` is skipped during `future_artifact_mtime` clamping (emitted explicitly as a warning).
+Skipped re-run via `--skip-metacodes-cpcr` (`reused_from_commit: "5e7fcb27b7b395d75002573505495261d41d2ea7"`, blob `fe646c131f65999ba8eaef928d08e6a88c4efe5c:bench/results_m3_scale.json`). Exact exclusion set `[".claude", ".git", ".zig-cache", "zig-out"]`:
+- `r0`: `131,690.20 ms` / `286.62 MiB` APFS (`exec`: `44,904.43 ms`, RSS `6,880.92 MiB`)
+- `r1`: `125,807.91 ms` / `69.36 MiB` APFS
+- `r2`: `129,886.98 ms` / `199.23 MiB` APFS
+- Summary: med **`129,886.98 ms`** / P95 `131,509.88 ms`, APFS med **`199.23 MiB`**.
