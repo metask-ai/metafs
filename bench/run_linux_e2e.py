@@ -215,8 +215,11 @@ def main():
             env=env,
             expect_rc=2,
         )
-        non_empty_dir = os.path.join(base, "non_empty_pool")
-        os.makedirs(non_empty_dir)
+        non_empty_parent = os.path.join(base, "non_empty_parent")
+        os.makedirs(non_empty_parent, mode=0o700)
+        os.chmod(non_empty_parent, 0o700)
+        non_empty_dir = os.path.join(non_empty_parent, "pool")
+        os.makedirs(non_empty_dir, mode=0o700)
         open(os.path.join(non_empty_dir, "keep.txt"), "w").write("do not touch\n")
         fake_bin = os.path.join(base, "fake_bin")
         os.makedirs(fake_bin)
@@ -259,6 +262,92 @@ def main():
             "non_empty_err": pool_non_empty["error"]["code"],
             "mkfs_stub_called": os.path.exists(mkfs_sentinel),
             "non_empty_img_created": os.path.exists(non_empty_dir + ".img"),
+        }
+
+        # 4b. pool_untrusted_parent (0o777 non-sticky parent must fail exit 2 UNTRUSTED_PARENT_DIR before mkfs)
+        untrusted_parent = os.path.join(base, "untrusted_parent")
+        os.makedirs(untrusted_parent)
+        os.chmod(untrusted_parent, 0o777)
+        untrusted_sentinel = os.path.join(base, "mkfs_untrusted_called")
+        untrusted_bin = os.path.join(base, "untrusted_bin")
+        os.makedirs(untrusted_bin)
+        untrusted_mkfs = os.path.join(untrusted_bin, "mkfs.btrfs")
+        open(untrusted_mkfs, "w").write(f"#!/bin/sh\necho called > '{untrusted_sentinel}'\nexit 1\n")
+        os.chmod(untrusted_mkfs, 0o755)
+        untrusted_env = env.copy()
+        untrusted_env["PATH"] = untrusted_bin + ":" + untrusted_env.get("PATH", "")
+        _, pool_untrusted = run_json(
+            [
+                METAFS,
+                "pool",
+                "init",
+                "--size",
+                "256M",
+                "--fs",
+                "btrfs",
+                "--path",
+                os.path.join(untrusted_parent, "pool"),
+                "--json",
+            ],
+            cwd=repo,
+            env=untrusted_env,
+            expect_rc=2,
+        )
+        RESULTS["pool_untrusted_parent"] = {
+            "pass": (
+                pool_untrusted["error"]["code"] == "UNTRUSTED_PARENT_DIR"
+                and not os.path.exists(untrusted_sentinel)
+                and not os.path.exists(os.path.join(untrusted_parent, "pool.img"))
+            ),
+            "parent_mode": oct(os.stat(untrusted_parent).st_mode & 0o777),
+            "error_code": pool_untrusted["error"]["code"],
+            "mkfs_stub_called": os.path.exists(untrusted_sentinel),
+            "img_created": os.path.exists(os.path.join(untrusted_parent, "pool.img")),
+        }
+
+        # 4c. pool_private_staging_linkat (0o700 staging dir + fchdir ./image.img + linkat + cleanup + mount exit 5)
+        stage_parent = os.path.join(base, "stage_parent")
+        os.makedirs(stage_parent, mode=0o700)
+        os.chmod(stage_parent, 0o700)
+        stage_pool = os.path.join(stage_parent, "pool")
+        stage_log = os.path.join(base, "mkfs_stage.json")
+        stage_bin = os.path.join(base, "stage_bin")
+        os.makedirs(stage_bin)
+        stage_mkfs = os.path.join(stage_bin, "mkfs.btrfs")
+        open(stage_mkfs, "w").write(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"open({stage_log!r}, 'w').write(json.dumps({{'cwd': os.getcwd(), 'argv': sys.argv, 'mode': oct(os.stat('.').st_mode & 0o777)}}))\n"
+            "sys.exit(0)\n"
+        )
+        os.chmod(stage_mkfs, 0o755)
+        stage_env = env.copy()
+        stage_env["PATH"] = stage_bin + ":" + stage_env.get("PATH", "")
+        _, pool_stage = run_json(
+            [METAFS, "pool", "init", "--size", "256M", "--fs", "btrfs", "--path", stage_pool, "--json"],
+            cwd=repo,
+            env=stage_env,
+            expect_rc=5,
+        )
+        stage_info = json.load(open(stage_log)) if os.path.exists(stage_log) else {}
+        leftover_stages = [n for n in os.listdir(stage_parent) if n.startswith(".metafs-pool-stage-")]
+        stage_img = stage_pool + ".img"
+        stage_img_size = os.path.getsize(stage_img) if os.path.exists(stage_img) else -1
+        RESULTS["pool_private_staging_linkat"] = {
+            "pass": (
+                stage_info.get("argv", [None, None, None])[1:] == ["-f", "./image.img"]
+                and stage_info.get("mode") == "0o700"
+                and os.path.dirname(stage_info.get("cwd", "")) == stage_parent
+                and os.path.basename(stage_info.get("cwd", "")).startswith(".metafs-pool-stage-")
+                and stage_img_size == 256 * 1024 * 1024
+                and leftover_stages == []
+                and pool_stage["error"]["code"] == "MOUNT_PERMISSION_REQUIRED"
+            ),
+            "mkfs_log": stage_info,
+            "img_exists": os.path.exists(stage_img),
+            "img_size_bytes": stage_img_size,
+            "leftover_stages": leftover_stages,
+            "error_code": pool_stage["error"]["code"],
         }
 
         # 5. linux_proc_meminfo_slot_sizing
