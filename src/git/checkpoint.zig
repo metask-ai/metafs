@@ -58,26 +58,74 @@ pub fn currentWorkTreeSha(
     return runner.parseShaHex(wt_res.stdout) orelse error.InvalidSha;
 }
 
-const LsOthersCtx = struct {
+const GitCmdCtx = struct {
     allocator: std.mem.Allocator,
     io: Io,
     env: runner.GitEnv,
+    args: []const []const u8,
     result: ?runner.RunResult = null,
     err: ?anyerror = null,
 };
 
-fn runLsOthersThread(ctx: *LsOthersCtx) void {
+fn runExtGitReadOnlyThread(ctx: *GitCmdCtx) void {
     const res = runner.runExtGit(
         ctx.allocator,
         ctx.io,
         ctx.env,
-        &.{ "ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z" },
+        ctx.args,
         true,
     ) catch |err| {
         ctx.err = err;
         return;
     };
     ctx.result = res;
+}
+
+fn hasNestedExcludePattern(ephemeral_excludes: []const []const u8) bool {
+    for (ephemeral_excludes) |raw_pat| {
+        const pat = runner.normalizeExcludePattern(raw_pat);
+        if (std.mem.indexOfScalar(u8, pat, '/') != null) return true;
+    }
+    return false;
+}
+
+fn lsOthersArgs(ephemeral_excludes: []const []const u8) []const []const u8 {
+    return if (hasNestedExcludePattern(ephemeral_excludes))
+        &.{ "ls-files", "--others", "--exclude-standard", "-z" }
+    else
+        &.{ "ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z" };
+}
+
+/// Genuinely read-only cleanliness check against `target_sha`.
+/// Performs zero temp index copies, zero `git add`, zero `git write-tree`,
+/// and zero writes to `.git/objects/`.
+pub fn isWorkTreeCleanAgainst(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    target_sha: []const u8,
+) !bool {
+    const sha = runner.parseShaHex(target_sha) orelse return error.InvalidSha;
+
+    const idx_scan = base.inspectIndexFile(allocator, io, env.index_file);
+    if (!idx_scan.exists or !idx_scan.parsed_ok or idx_scan.has_unmerged) {
+        return false;
+    }
+
+    {
+        var diff_res = try runner.runExtGit(allocator, io, env, &.{ "diff", "--quiet", &sha, "--" }, true);
+        defer diff_res.deinit(allocator);
+        switch (diff_res.exit_code) {
+            0 => {},
+            1 => return false,
+            else => return error.GitFailed,
+        }
+    }
+
+    var ls_res = try runner.runExtGit(allocator, io, env, lsOthersArgs(env.ephemeral_excludes), true);
+    defer ls_res.deinit(allocator);
+    if (ls_res.exit_code != 0) return error.GitFailed;
+    return !hasNonEphemeralUntracked(ls_res.stdout, env.ephemeral_excludes);
 }
 
 const ResolveTreeCtx = struct {
@@ -170,60 +218,77 @@ pub fn diffWorkspace(
 ) !DiffResult {
     const sha = runner.parseShaHex(against_sha) orelse return error.InvalidSha;
 
+    const fast_diff_args: []const []const u8 = if (stat_only)
+        &.{ "diff", "--stat", &sha, "--" }
+    else
+        &.{ "diff", "--numstat", "-z", &sha, "--" };
+
+    var ls_ctx: GitCmdCtx = .{
+        .allocator = allocator,
+        .io = io,
+        .env = env,
+        .args = lsOthersArgs(env.ephemeral_excludes),
+    };
+    var diff_ctx: GitCmdCtx = .{
+        .allocator = allocator,
+        .io = io,
+        .env = env,
+        .args = fast_diff_args,
+    };
+
+    const ls_thread: ?std.Thread = std.Thread.spawn(.{}, runExtGitReadOnlyThread, .{&ls_ctx}) catch null;
+    const diff_thread: ?std.Thread = std.Thread.spawn(.{}, runExtGitReadOnlyThread, .{&diff_ctx}) catch null;
+
+    // Overlap index parsing 100% with `git ls-files` and `git diff`.
     const idx_scan = base.inspectIndexFile(allocator, io, env.index_file);
-    if (idx_scan.exists and idx_scan.parsed_ok and !idx_scan.has_unmerged) {
-        var ls_ctx: LsOthersCtx = .{
-            .allocator = allocator,
-            .io = io,
-            .env = env,
-        };
-        var ls_thread: ?std.Thread = std.Thread.spawn(.{}, runLsOthersThread, .{&ls_ctx}) catch null;
-        if (ls_thread == null) {
-            runLsOthersThread(&ls_ctx);
-        }
 
-        const fast_diff_args: []const []const u8 = if (stat_only)
-            &.{ "diff", "--stat", &sha, "--" }
-        else
-            &.{ "diff", "--numstat", "-z", &sha, "--" };
+    if (ls_thread == null) runExtGitReadOnlyThread(&ls_ctx);
+    if (diff_thread == null) runExtGitReadOnlyThread(&diff_ctx);
 
-        var diff_res = runner.runExtGit(allocator, io, env, fast_diff_args, true) catch |err| {
-            if (ls_thread) |t| t.join();
-            if (ls_ctx.result) |*r| r.deinit(allocator);
-            return err;
-        };
-        defer diff_res.deinit(allocator);
+    if (ls_thread) |t| t.join();
+    if (diff_thread) |t| t.join();
 
-        if (ls_thread) |t| t.join();
-        ls_thread = null;
-        defer if (ls_ctx.result) |*r| r.deinit(allocator);
-
-        if (ls_ctx.err == null and diff_res.exit_code == 0) {
-            if (ls_ctx.result) |ls_res| {
-                if (ls_res.exit_code == 0 and !hasNonEphemeralUntracked(ls_res.stdout, env.ephemeral_excludes)) {
-                    if (stat_only) {
-                        if (parseDiffStatSummary(diff_res.stdout)) |summary| {
-                            const patch = try allocator.dupe(u8, diff_res.stdout);
-                            return .{ .summary = summary, .patch = patch };
-                        }
-                    } else {
-                        var summary: DiffSummary = .{ .has_unmerged = false };
-                        parseNumstatZ(diff_res.stdout, &summary);
-                        const patch: []u8 = if (summary.files_changed == 0)
-                            try allocator.dupe(u8, "")
-                        else blk: {
-                            var p_res = try runner.runExtGit(allocator, io, env, &.{ "diff", &sha, "--" }, true);
-                            errdefer p_res.deinit(allocator);
-                            if (p_res.exit_code != 0) return error.GitFailed;
-                            allocator.free(p_res.stderr);
-                            break :blk p_res.stdout;
-                        };
-                        return .{ .summary = summary, .patch = patch };
-                    }
-                }
+    const fast_result: ?DiffResult = blk: {
+        defer {
+            if (ls_ctx.result) |*r| {
+                r.deinit(allocator);
+                ls_ctx.result = null;
+            }
+            if (diff_ctx.result) |*r| {
+                r.deinit(allocator);
+                diff_ctx.result = null;
             }
         }
-    }
+
+        if (!idx_scan.exists or !idx_scan.parsed_ok or idx_scan.has_unmerged) break :blk null;
+        if (diff_ctx.err) |e| return e;
+        if (ls_ctx.err != null) break :blk null;
+
+        const diff_res = diff_ctx.result orelse break :blk null;
+        const ls_res = ls_ctx.result orelse break :blk null;
+        if (diff_res.exit_code != 0 or ls_res.exit_code != 0) break :blk null;
+        if (hasNonEphemeralUntracked(ls_res.stdout, env.ephemeral_excludes)) break :blk null;
+
+        if (stat_only) {
+            const summary = parseDiffStatSummary(diff_res.stdout) orelse break :blk null;
+            const patch = try allocator.dupe(u8, diff_res.stdout);
+            break :blk .{ .summary = summary, .patch = patch };
+        }
+
+        var summary: DiffSummary = .{ .has_unmerged = false };
+        parseNumstatZ(diff_res.stdout, &summary);
+        const patch: []u8 = if (summary.files_changed == 0)
+            try allocator.dupe(u8, "")
+        else pblk: {
+            var p_res = try runner.runExtGit(allocator, io, env, &.{ "diff", &sha, "--" }, true);
+            errdefer p_res.deinit(allocator);
+            if (p_res.exit_code != 0) return error.GitFailed;
+            allocator.free(p_res.stderr);
+            break :pblk p_res.stdout;
+        };
+        break :blk .{ .summary = summary, .patch = patch };
+    };
+    if (fast_result) |res| return res;
 
     return diffWorkspaceSlow(allocator, io, env, sha, stat_only);
 }

@@ -1845,3 +1845,183 @@ test "diffWorkspace fast path matches slow path across edits, renames, binary, m
     try assertMatchesSlow(gpa, io, env, head_sha);
 }
 
+fn countFilesRecursive(gpa: std.mem.Allocator, io: Io, root: []const u8) !usize {
+    var dir = try Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .directory) {
+            const sub = try Dir.path.join(gpa, &.{ root, entry.name });
+            defer gpa.free(sub);
+            count += try countFilesRecursive(gpa, io, sub);
+        } else {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+test "isWorkTreeCleanAgainst is read-only and handles tracked, untracked, nested ephemeral, and bad index" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, "a.txt", "alpha\n");
+    try repo.writeHostFile(gpa, io, "b.txt", "beta\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+
+    try repo.copyHostToWs(gpa, io);
+    var env = repo.env;
+    env.ephemeral_excludes = &.{ "build/", "out/cache" };
+
+    // Missing index returns false rather than crashing or mutating objects.
+    try std.testing.expect(!(try git.isWorkTreeCleanAgainst(gpa, io, env, &head_sha)));
+    try std.testing.expectError(error.InvalidSha, git.isWorkTreeCleanAgainst(gpa, io, env, "not-a-sha"));
+
+    const fb = try git.freezeBase(gpa, io, env, "n_clean", repo.host_path, head_sha, null);
+    try std.testing.expect(fb.used_method_b);
+
+    // 1. Clean workspace -> true.
+    try std.testing.expect(try git.isWorkTreeCleanAgainst(gpa, io, env, &head_sha));
+
+    // 2. Untracked ephemeral (top-level and nested) -> still true.
+    try repo.writeWsFile(gpa, io, "build/app.o", "obj\n");
+    try repo.writeWsFile(gpa, io, "out/cache/item.bin", "cached\n");
+    try std.testing.expect(try git.isWorkTreeCleanAgainst(gpa, io, env, &head_sha));
+
+    // 3. Nested non-ephemeral sibling under `out/` -> false.
+    try repo.writeWsFile(gpa, io, "out/keep.txt", "important\n");
+    try std.testing.expect(!(try git.isWorkTreeCleanAgainst(gpa, io, env, &head_sha)));
+    const keep_path = try Dir.path.join(gpa, &.{ repo.ws_path, "out/keep.txt" });
+    defer gpa.free(keep_path);
+    try Dir.cwd().deleteFile(io, keep_path);
+    try std.testing.expect(try git.isWorkTreeCleanAgainst(gpa, io, env, &head_sha));
+
+    const objects_dir = try Dir.path.join(gpa, &.{ repo.git_dir, "objects" });
+    defer gpa.free(objects_dir);
+
+    // 4. Modified tracked + deleted tracked + untracked non-ephemeral -> false, with zero `.git/objects/` writes.
+    try repo.writeWsFile(gpa, io, "a.txt", "alpha-modified\n");
+    const b_path = try Dir.path.join(gpa, &.{ repo.ws_path, "b.txt" });
+    defer gpa.free(b_path);
+    try Dir.cwd().deleteFile(io, b_path);
+    try repo.writeWsFile(gpa, io, "new.txt", "untracked\n");
+
+    const obj_before = try countFilesRecursive(gpa, io, objects_dir);
+    try std.testing.expect(!(try git.isWorkTreeCleanAgainst(gpa, io, env, &head_sha)));
+    try std.testing.expectEqual(obj_before, try countFilesRecursive(gpa, io, objects_dir));
+
+    // Individual checks: modified tracked only, deleted tracked only, untracked non-ephemeral only.
+    const new_path = try Dir.path.join(gpa, &.{ repo.ws_path, "new.txt" });
+    defer gpa.free(new_path);
+    try Dir.cwd().deleteFile(io, new_path);
+    try repo.writeWsFile(gpa, io, "b.txt", "beta\n");
+    const obj_mod_before = try countFilesRecursive(gpa, io, objects_dir);
+    try std.testing.expect(!(try git.isWorkTreeCleanAgainst(gpa, io, env, &head_sha)));
+    try std.testing.expectEqual(obj_mod_before, try countFilesRecursive(gpa, io, objects_dir));
+
+    try repo.writeWsFile(gpa, io, "a.txt", "alpha\n");
+    try Dir.cwd().deleteFile(io, b_path);
+    const obj_del_before = try countFilesRecursive(gpa, io, objects_dir);
+    try std.testing.expect(!(try git.isWorkTreeCleanAgainst(gpa, io, env, &head_sha)));
+    try std.testing.expectEqual(obj_del_before, try countFilesRecursive(gpa, io, objects_dir));
+
+    try repo.writeWsFile(gpa, io, "b.txt", "beta\n");
+    try repo.writeWsFile(gpa, io, "new.txt", "untracked\n");
+    const obj_unt_before = try countFilesRecursive(gpa, io, objects_dir);
+    try std.testing.expect(!(try git.isWorkTreeCleanAgainst(gpa, io, env, &head_sha)));
+    try std.testing.expectEqual(obj_unt_before, try countFilesRecursive(gpa, io, objects_dir));
+}
+
+test "parseIndexBytes accepts real index written with update-index --force-untracked-cache" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, "file.txt", "hello\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+
+    try repo.copyHostToWs(gpa, io);
+    const fb = try git.freezeBase(gpa, io, repo.env, "n_untr", repo.host_path, head_sha, null);
+    try std.testing.expect(fb.used_method_b);
+
+    {
+        var uc = try git.runExtGit(gpa, io, repo.env, &.{ "update-index", "--force-untracked-cache" }, false);
+        defer uc.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), uc.exit_code);
+    }
+
+    const bytes = try Dir.cwd().readFileAlloc(io, repo.env.index_file, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "UNTR") != null);
+
+    const scan = git.base.parseIndexBytes(bytes);
+    try std.testing.expect(scan.exists);
+    try std.testing.expect(scan.parsed_ok);
+    try std.testing.expect(!scan.has_split_index);
+    try std.testing.expect(!scan.has_sparse_index);
+    try std.testing.expect(!scan.has_fsmn);
+    try std.testing.expect(!scan.has_unknown_mandatory_ext);
+    try std.testing.expect(!scan.has_unmerged);
+}
+
+test "diffWorkspace parallel fast path falls back cleanly for unmerged index" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, "conflict.txt", "base\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+
+    try repo.copyHostToWs(gpa, io);
+    {
+        var rt = try git.runExtGit(gpa, io, repo.env, &.{ "read-tree", &head_sha }, false);
+        defer rt.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), rt.exit_code);
+    }
+    var blob_res = try git.runBareGit(gpa, io, repo.git_dir, &.{ "rev-parse", "HEAD:conflict.txt" }, true, null);
+    defer blob_res.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), blob_res.exit_code);
+    const blob_sha = git.parseShaHex(blob_res.stdout).?;
+
+    // Inject stage-1/2/3 unmerged index entries for conflict.txt.
+    const index_info = try std.fmt.allocPrint(
+        gpa,
+        "100644 {s} 1\tconflict.txt\n100644 {s} 2\tconflict.txt\n100644 {s} 3\tconflict.txt\n",
+        .{ &blob_sha, &blob_sha, &blob_sha },
+    );
+    defer gpa.free(index_info);
+    {
+        var ui = try git.runExtGitWithStdin(gpa, io, repo.env, &.{ "update-index", "--index-info" }, index_info, false);
+        defer ui.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ui.exit_code);
+    }
+
+    try std.testing.expect(!(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &head_sha)));
+
+    for ([_]bool{ true, false }) |stat_only| {
+        var res = try git.diffWorkspace(gpa, io, repo.env, &head_sha, stat_only);
+        defer res.deinit(gpa);
+        try std.testing.expect(res.summary.has_unmerged);
+
+        var slow = try git.checkpoint.diffWorkspaceSlow(gpa, io, repo.env, head_sha, stat_only);
+        defer slow.deinit(gpa);
+        try std.testing.expectEqual(slow.summary, res.summary);
+        try std.testing.expectEqualStrings(slow.patch, res.patch);
+    }
+}
+

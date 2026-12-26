@@ -265,6 +265,8 @@ fn runExtGitWithStdinOpts(
         "core.fsmonitor=false",
         "-c",
         "core.splitIndex=false",
+        "-c",
+        "core.untrackedCache=true",
     });
     try argv.appendSlice(allocator, args);
 
@@ -305,6 +307,8 @@ pub fn runExtGit(
         "core.fsmonitor=false",
         "-c",
         "core.splitIndex=false",
+        "-c",
+        "core.untrackedCache=true",
     });
     try argv.appendSlice(allocator, args);
 
