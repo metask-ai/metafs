@@ -176,6 +176,7 @@ pub const RepoInsert = struct {
     fs_type: FsType,
     cow_capability: core.CowCapability,
     default_adapters_json: []const u8 = "[]",
+    default_excludes_json: []const u8 = "[]",
     created_at_ms: i64,
     updated_at_ms: i64,
 };
@@ -188,6 +189,7 @@ pub const RepoRecord = struct {
     fs_type: FsType,
     cow_capability: core.CowCapability,
     default_adapters_json: []u8,
+    default_excludes_json: []u8,
     created_at_ms: i64,
     updated_at_ms: i64,
 
@@ -197,6 +199,7 @@ pub const RepoRecord = struct {
         allocator.free(self.git_dir_path);
         allocator.free(self.ws_root_path);
         allocator.free(self.default_adapters_json);
+        allocator.free(self.default_excludes_json);
     }
 };
 

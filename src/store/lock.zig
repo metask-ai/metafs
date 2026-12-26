@@ -111,6 +111,21 @@ pub fn isPidAlive(pid: i64) bool {
     };
 }
 
+/// Cross-platform POSIX process-group liveness check via `kill(-pgid, 0)`.
+/// Returns `false` for invalid PGIDs (`<= 0` or exceeding `pid_t`) or `ESRCH`.
+/// Returns `true` on `0` or `EPERM` (at least one process in the group exists).
+/// Fails safe (`true`) on unexpected errno so live groups are not reclaimed.
+pub fn isProcessGroupAlive(pgid: i64) bool {
+    if (pgid <= 0) return false;
+    if (pgid > std.math.maxInt(std.c.pid_t)) return false;
+    const target: std.c.pid_t = -@as(std.c.pid_t, @intCast(pgid));
+    return switch (std.c.errno(std.c.kill(target, @enumFromInt(0)))) {
+        .SUCCESS, .PERM => true,
+        .SRCH => false,
+        else => true,
+    };
+}
+
 pub const dead_holder_error_message: []const u8 = "holder pid died before completion";
 
 /// Returns the active `pending` `op_journal` row for `node_id`, if any.
