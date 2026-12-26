@@ -26,6 +26,13 @@ pub const DiffResult = struct {
     }
 };
 
+pub const CheckpointRefTarget = struct {
+    git_ref: []const u8,
+    expected_old_sha: [40]u8 = runner.zero_sha,
+    pin_ref: ?[]const u8 = null,
+    pin_sha: ?[40]u8 = null,
+};
+
 pub const CheckpointResult = struct {
     commit_sha: [40]u8,
     tree_sha: [40]u8,
@@ -153,7 +160,7 @@ fn diffTreeCountThread(ctx: *DiffTreeCtx) void {
     };
     defer dt_res.deinit(ctx.allocator);
     if (dt_res.exit_code != 0) {
-        ctx.err = error.GitFailed;
+        ctx.err = if (runner.isObjectPrunedStderr(dt_res.stderr)) error.ObjectPruned else error.GitFailed;
         return;
     }
     var count: u64 = 0;
@@ -773,6 +780,7 @@ fn finalizeCheckpointCommit(
     io: Io,
     env: runner.GitEnv,
     git_ref: []u8,
+    target: CheckpointRefTarget,
     parent_sha: [40]u8,
     parent_tree_sha: [40]u8,
     tree_sha: [40]u8,
@@ -813,7 +821,9 @@ fn finalizeCheckpointCommit(
             env.base_environ,
         );
         defer ct_res.deinit(allocator);
-        if (ct_res.exit_code != 0) return error.GitFailed;
+        if (ct_res.exit_code != 0) {
+            return if (runner.isObjectPrunedStderr(ct_res.stderr)) error.ObjectPruned else error.GitFailed;
+        }
         break :blk runner.parseShaHex(ct_res.stdout) orelse return error.InvalidSha;
     };
 
@@ -828,19 +838,31 @@ fn finalizeCheckpointCommit(
         break :blk dt_ctx.files_changed;
     };
 
-    // CAS with zero old SHA enforces monotonic, non-overwriting checkpoint refs.
-    {
-        var ur_res = try runner.runBareGit(
-            allocator,
-            io,
-            env.git_dir,
-            &.{ "update-ref", "--no-deref", git_ref, &commit_sha, &runner.zero_sha },
-            false,
-            env.base_environ,
-        );
-        defer ur_res.deinit(allocator);
-        if (ur_res.exit_code != 0) return error.CasMismatch;
+    // Pin the previous divergent head BEFORE advancing `target.git_ref` so concurrent host
+    // `git gc --prune=now` always sees the old head commit reachable from a ref.
+    if (target.pin_ref) |pin_ref| {
+        const pin_sha = target.pin_sha orelse return error.InvalidSha;
+        runner.updateRefCas(allocator, io, env.git_dir, pin_ref, pin_sha, runner.zero_sha, env.base_environ) catch |err| switch (err) {
+            error.CasMismatch => {
+                // Idempotent retry if `pin_ref` already exists at `pin_sha`.
+                var check = try runner.runBareGit(
+                    allocator,
+                    io,
+                    env.git_dir,
+                    &.{ "rev-parse", "--verify", "-q", pin_ref },
+                    true,
+                    env.base_environ,
+                );
+                defer check.deinit(allocator);
+                if (check.exit_code != 0) return error.CasMismatch;
+                const existing_sha = runner.parseShaHex(check.stdout) orelse return error.CasMismatch;
+                if (!std.mem.eql(u8, &existing_sha, &pin_sha)) return error.CasMismatch;
+            },
+            else => return err,
+        };
     }
+
+    try runner.updateRefCas(allocator, io, env.git_dir, git_ref, commit_sha, target.expected_old_sha, env.base_environ);
 
     return .{
         .commit_sha = commit_sha,
@@ -863,9 +885,108 @@ pub fn createCheckpoint(
     message: []const u8,
 ) !CheckpointResult {
     try runner.validateNodeId(node_id);
+    const git_ref = try runner.formatHiddenCheckpointRef(allocator, node_id, seq);
+    defer allocator.free(git_ref);
+    return createCheckpointAtRef(allocator, io, env, node_id, .{
+        .git_ref = git_ref,
+        .expected_old_sha = runner.zero_sha,
+    }, parent_commit_sha, message);
+}
+
+/// Captures a workspace checkpoint commit using all Tier 0/1/2/3 fast paths and atomically
+/// publishes it to `target.git_ref` (creating `target.pin_ref` first if divergent).
+/// On `error.ObjectPruned` (concurrent host `git gc --prune=now` deleting unreferenced loose
+/// objects mid-attempt), retries against a fresh temp index seeded from `parent_sha`.
+pub fn createCheckpointAtRef(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    node_id: []const u8,
+    target: CheckpointRefTarget,
+    parent_commit_sha: []const u8,
+    message: []const u8,
+) !CheckpointResult {
+    try runner.validateNodeId(node_id);
+    try runner.validateRefArg(target.git_ref);
+    if (target.pin_ref) |pin_ref| {
+        try runner.validateRefArg(pin_ref);
+        if (target.pin_sha == null) return error.InvalidSha;
+    }
     const parent_sha = runner.parseShaHex(parent_commit_sha) orelse return error.InvalidSha;
 
-    const git_ref = try runner.formatHiddenCheckpointRef(allocator, node_id, seq);
+    return createCheckpointAtRefOnce(allocator, io, env, target, parent_sha, message) catch |err| switch (err) {
+        error.ObjectPruned => return retryCheckpointAfterObjectPruned(allocator, io, env, target, parent_sha, message),
+        else => return err,
+    };
+}
+
+const gc_retry_delays_ms: []const u64 = &.{ 30, 60, 90, 120, 150, 180, 210, 240 };
+
+fn retryCheckpointAfterObjectPruned(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    target: CheckpointRefTarget,
+    parent_sha: [40]u8,
+    message: []const u8,
+) !CheckpointResult {
+    const Dir = Io.Dir;
+    var attempt: usize = 0;
+    while (attempt < gc_retry_delays_ms.len) : (attempt += 1) {
+        io.sleep(Io.Duration.fromMilliseconds(@intCast(gc_retry_delays_ms[attempt])), .awake) catch {};
+
+        const now_ns = Io.Clock.real.now(io).toNanoseconds();
+        const tmp_idx = try std.fmt.allocPrint(allocator, "{s}.gcr.{x}.{d}", .{
+            env.index_file,
+            @as(u128, @bitCast(@as(i128, now_ns))),
+            attempt,
+        });
+        defer allocator.free(tmp_idx);
+        var renamed = false;
+        defer if (!renamed) {
+            Dir.cwd().deleteFile(io, tmp_idx) catch {};
+        };
+
+        var tmp_env = env;
+        tmp_env.index_file = tmp_idx;
+
+        // Rebuild index from the ref-reachable `parent_sha` so pruned blobs/trees are re-hashed from disk.
+        {
+            var rt_res = try runner.runExtGit(allocator, io, tmp_env, &.{ "read-tree", &parent_sha }, false);
+            defer rt_res.deinit(allocator);
+            if (rt_res.exit_code != 0) {
+                if (runner.isObjectPrunedStderr(rt_res.stderr)) continue;
+                return error.GitFailed;
+            }
+        }
+
+        const git_ref_dup = try allocator.dupe(u8, target.git_ref);
+        var res = createCheckpointSlowWithRef(allocator, io, tmp_env, git_ref_dup, target, parent_sha, message) catch |err| {
+            allocator.free(git_ref_dup);
+            switch (err) {
+                error.ObjectPruned => continue,
+                else => return err,
+            }
+        };
+        errdefer res.deinit(allocator);
+        if (!res.unchanged) {
+            try Dir.rename(Dir.cwd(), tmp_idx, Dir.cwd(), env.index_file, io);
+            renamed = true;
+        }
+        return res;
+    }
+    return error.ObjectPruned;
+}
+
+fn createCheckpointAtRefOnce(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    target: CheckpointRefTarget,
+    parent_sha: [40]u8,
+    message: []const u8,
+) !CheckpointResult {
+    const git_ref = try allocator.dupe(u8, target.git_ref);
     errdefer allocator.free(git_ref);
 
     if (index_fast.parseIndexUnverified(allocator, io, env)) |parsed_val| {
@@ -1014,6 +1135,7 @@ pub fn createCheckpoint(
                                         io,
                                         env,
                                         git_ref,
+                                        target,
                                         parent_sha,
                                         parent_tree_sha,
                                         patch.tree_sha,
@@ -1092,7 +1214,9 @@ pub fn createCheckpoint(
                         const tree_sha: [40]u8 = blk: {
                             var wt_res = try runner.runExtGit(allocator, io, env, &.{"write-tree"}, false);
                             defer wt_res.deinit(allocator);
-                            if (wt_res.exit_code != 0) return error.GitFailed;
+                            if (wt_res.exit_code != 0) {
+                                return if (runner.isObjectPrunedStderr(wt_res.stderr)) error.ObjectPruned else error.GitFailed;
+                            }
                             break :blk runner.parseShaHex(wt_res.stdout) orelse return error.InvalidSha;
                         };
                         return finalizeCheckpointCommit(
@@ -1100,6 +1224,7 @@ pub fn createCheckpoint(
                             io,
                             env,
                             git_ref,
+                            target,
                             parent_sha,
                             parent_tree_sha,
                             tree_sha,
@@ -1113,7 +1238,7 @@ pub fn createCheckpoint(
     }
 
     // Tier 3: full `git add -A` + `write-tree`.
-    return createCheckpointSlowWithRef(allocator, io, env, git_ref, parent_sha, message);
+    return createCheckpointSlowWithRef(allocator, io, env, git_ref, target, parent_sha, message);
 }
 
 /// Slow reference implementation (`git add -A` + `write-tree`), exposed for equivalence tests.
@@ -1130,7 +1255,8 @@ pub fn createCheckpointSlow(
     const parent_sha = runner.parseShaHex(parent_commit_sha) orelse return error.InvalidSha;
     const git_ref = try runner.formatHiddenCheckpointRef(allocator, node_id, seq);
     errdefer allocator.free(git_ref);
-    return createCheckpointSlowWithRef(allocator, io, env, git_ref, parent_sha, message);
+    const target: CheckpointRefTarget = .{ .git_ref = git_ref, .expected_old_sha = runner.zero_sha };
+    return createCheckpointSlowWithRef(allocator, io, env, git_ref, target, parent_sha, message);
 }
 
 fn createCheckpointSlowWithRef(
@@ -1138,6 +1264,7 @@ fn createCheckpointSlowWithRef(
     io: Io,
     env: runner.GitEnv,
     git_ref: []u8,
+    target: CheckpointRefTarget,
     parent_sha: [40]u8,
     message: []const u8,
 ) !CheckpointResult {
@@ -1163,7 +1290,9 @@ fn createCheckpointSlowWithRef(
     const tree_sha: [40]u8 = blk: {
         var wt_res = try runner.runExtGit(allocator, io, env, &.{"write-tree"}, false);
         defer wt_res.deinit(allocator);
-        if (wt_res.exit_code != 0) return error.GitFailed;
+        if (wt_res.exit_code != 0) {
+            return if (runner.isObjectPrunedStderr(wt_res.stderr)) error.ObjectPruned else error.GitFailed;
+        }
         break :blk runner.parseShaHex(wt_res.stdout) orelse return error.InvalidSha;
     };
 
@@ -1178,6 +1307,7 @@ fn createCheckpointSlowWithRef(
         io,
         env,
         git_ref,
+        target,
         parent_sha,
         parent_tree_sha,
         tree_sha,

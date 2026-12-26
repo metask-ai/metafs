@@ -24,9 +24,82 @@ const DoctorOpPayload = struct {
     proposed_sha: ?[]const u8 = null,
     parent_checkpoint_id: ?[]const u8 = null,
     checkpoint_id: ?[]const u8 = null,
+    checkpoint_ids: ?[]const []const u8 = null,
     old_sha: ?[]const u8 = null,
+    new_sha: ?[]const u8 = null,
+    new_tip_checkpoint_id: ?[]const u8 = null,
+    pin_ref: ?[]const u8 = null,
+    pin_sha: ?[]const u8 = null,
+    pin_checkpoint_id: ?[]const u8 = null,
+    action: ?[]const u8 = null,
     message: ?[]const u8 = null,
 };
+
+fn inferNodeGitRefKind(ref_name: []const u8) store.NodeGitRefKind {
+    if (std.mem.endsWith(u8, ref_name, "/base")) return .base;
+    if (std.mem.endsWith(u8, ref_name, "/head")) return .head;
+    if (std.mem.indexOf(u8, ref_name, "/pin-") != null) return .pin;
+    return .legacy_ckpt;
+}
+
+fn isRefRegisteredInDb(
+    allocator: std.mem.Allocator,
+    db: *store.Db,
+    node_id: []const u8,
+    ref_name: []const u8,
+) bool {
+    const refs = store.listNodeGitRefs(allocator, db, node_id) catch return false;
+    defer store.freeRecords(store.NodeGitRefRecord, allocator, refs);
+    for (refs) |r| {
+        if (std.mem.eql(u8, r.ref_name, ref_name)) return true;
+    }
+    return false;
+}
+
+fn cleanupOrphanPinRef(
+    allocator: std.mem.Allocator,
+    io: Io,
+    db: *store.Db,
+    git_dir: []const u8,
+    base_env: *const std.process.Environ.Map,
+    node_id: []const u8,
+    pin_ref_opt: ?[]const u8,
+    pin_sha_opt: ?[]const u8,
+    orphan_refs_deleted: *usize,
+) bool {
+    const pin_ref = pin_ref_opt orelse return true;
+    if (isRefRegisteredInDb(allocator, db, node_id, pin_ref)) return true;
+    const pin_sha_str = pin_sha_opt orelse return false;
+    const pin_sha = git.parseShaHex(pin_sha_str) orelse return false;
+    const cur_sha = resolveRefIfExists(allocator, io, git_dir, pin_ref, base_env) orelse return true;
+    if (!std.mem.eql(u8, &cur_sha, &pin_sha)) return false;
+    git.deleteRefCas(allocator, io, git_dir, pin_ref, pin_sha) catch |err| switch (err) {
+        error.CasMismatch => return resolveRefIfExists(allocator, io, git_dir, pin_ref, base_env) == null,
+        else => return false,
+    };
+    orphan_refs_deleted.* += 1;
+    return true;
+}
+
+fn deleteCheckpointIdsIdempotent(
+    allocator: std.mem.Allocator,
+    db: *store.Db,
+    cids: []const []const u8,
+) bool {
+    for (cids) |cid| {
+        if (store.deleteCheckpointRow(db, cid)) |_| {
+            continue;
+        } else |_| {
+            const maybe_ckpt = store.getCheckpointById(allocator, db, cid) catch return false;
+            if (maybe_ckpt) |existing_val| {
+                var existing = existing_val;
+                existing.deinit(allocator);
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 fn resolveRefIfExists(
     allocator: std.mem.Allocator,
@@ -177,76 +250,277 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
 
         if (parsed_opt) |parsed| {
             const pl = parsed.value;
-            if (pl.git_ref) |git_ref| {
-                if (op.op_type == .gc) {
-                    if (pl.old_sha) |old_sha_str| {
-                        if (git.parseShaHex(old_sha_str)) |old_sha| {
-                            const ref_gone = blk: {
-                                git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, old_sha) catch |err| switch (err) {
-                                    error.CasMismatch => break :blk resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, git_ref, env.environ_map) == null,
+            if (op.op_type == .gc) {
+                const action_kind: store.GcRefActionKind = if (pl.action) |act_str|
+                    (store.GcRefActionKind.fromDbName(act_str) catch {
+                        final_status = .needs_doctor;
+                        final_msg = "gc payload has unknown action";
+                        store.markOpStatus(&ctx.db, op.op_id, final_status, final_msg, commands.nowMs(env.io)) catch continue;
+                        continue;
+                    })
+                else
+                    .delete_ref;
+
+                var single_cid_buf: [1][]const u8 = undefined;
+                const cids: []const []const u8 = if (pl.checkpoint_ids) |arr|
+                    arr
+                else if (pl.checkpoint_id) |cid| blk: {
+                    single_cid_buf[0] = cid;
+                    break :blk single_cid_buf[0..1];
+                } else &.{};
+
+                switch (action_kind) {
+                    .delete_orphan_ckpt => {
+                        const db_ok = blk: {
+                            ctx.db.beginImmediate() catch break :blk false;
+                            var ok_tx = false;
+                            defer if (!ok_tx) ctx.db.rollback();
+                            if (!deleteCheckpointIdsIdempotent(a, &ctx.db, cids)) break :blk false;
+                            ctx.db.commit() catch break :blk false;
+                            ok_tx = true;
+                            break :blk true;
+                        };
+                        if (db_ok) {
+                            final_status = .committed;
+                            final_msg = null;
+                        } else {
+                            final_status = .needs_doctor;
+                            final_msg = "gc orphan checkpoint delete failed; retry doctor --repair";
+                        }
+                    },
+                    .rewind_ref => {
+                        const git_ref = pl.git_ref;
+                        const old_sha_str = pl.old_sha;
+                        const new_sha_str = pl.new_sha;
+                        const new_tip = pl.new_tip_checkpoint_id;
+                        if (git_ref == null or old_sha_str == null or new_sha_str == null or new_tip == null) {
+                            final_status = .needs_doctor;
+                            final_msg = "gc rewind payload missing required fields";
+                        } else if (git.parseShaHex(old_sha_str.?) == null or git.parseShaHex(new_sha_str.?) == null) {
+                            final_status = .needs_doctor;
+                            final_msg = "gc rewind payload has invalid SHA";
+                        } else {
+                            const old_sha = git.parseShaHex(old_sha_str.?).?;
+                            const new_sha = git.parseShaHex(new_sha_str.?).?;
+                            const ref_rewound = blk: {
+                                git.updateRefCas(a, env.io, ctx.repo.git_dir_path, git_ref.?, new_sha, old_sha, env.environ_map) catch |err| switch (err) {
+                                    error.CasMismatch => {
+                                        const cur = resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, git_ref.?, env.environ_map) orelse break :blk false;
+                                        break :blk std.mem.eql(u8, &cur, &new_sha);
+                                    },
                                     else => break :blk false,
                                 };
-                                orphan_refs_deleted += 1;
                                 break :blk true;
                             };
-                            if (ref_gone) {
-                                if (pl.checkpoint_id) |cid| {
-                                    if (store.deleteCheckpointRow(&ctx.db, cid)) |_| {
-                                        final_status = .committed;
-                                        final_msg = null;
-                                    } else |_| {
-                                        if (store.getCheckpointById(a, &ctx.db, cid)) |maybe_ckpt| {
-                                            if (maybe_ckpt) |existing_val| {
-                                                var existing = existing_val;
-                                                existing.deinit(a);
-                                                final_status = .needs_doctor;
-                                                final_msg = "gc checkpoint row delete failed; retry doctor --repair";
-                                            } else {
-                                                final_status = .committed;
-                                                final_msg = null;
-                                            }
-                                        } else |_| {
-                                            final_status = .needs_doctor;
-                                            final_msg = "gc checkpoint row delete failed; retry doctor --repair";
-                                        }
-                                    }
-                                } else {
+                            if (ref_rewound) {
+                                const now = commands.nowMs(env.io);
+                                const db_ok = blk: {
+                                    ctx.db.beginImmediate() catch break :blk false;
+                                    var ok_tx = false;
+                                    defer if (!ok_tx) ctx.db.rollback();
+                                    // Update `node_git_refs` first (idempotent if already pointing to `new_tip`).
+                                    var upd = ctx.db.prepare(
+                                        \\UPDATE node_git_refs
+                                        \\SET tip_checkpoint_id = ?, tip_commit_sha = ?, updated_at_ms = ?
+                                        \\WHERE ref_name = ?;
+                                    ) catch break :blk false;
+                                    defer upd.deinit();
+                                    upd.bindText(1, new_tip.?) catch break :blk false;
+                                    upd.bindText(2, &new_sha) catch break :blk false;
+                                    upd.bindInt64(3, now) catch break :blk false;
+                                    upd.bindText(4, git_ref.?) catch break :blk false;
+                                    upd.execDone() catch break :blk false;
+                                    if (!deleteCheckpointIdsIdempotent(a, &ctx.db, cids)) break :blk false;
+                                    ctx.db.commit() catch break :blk false;
+                                    ok_tx = true;
+                                    break :blk true;
+                                };
+                                if (db_ok) {
                                     final_status = .committed;
                                     final_msg = null;
+                                } else {
+                                    final_status = .needs_doctor;
+                                    final_msg = "gc rewind DB finalize failed; retry doctor --repair";
                                 }
                             } else {
                                 final_status = .needs_doctor;
-                                final_msg = "gc ref deletion failed; retry doctor --repair";
+                                final_msg = "gc ref rewind failed; retry doctor --repair";
+                            }
+                        }
+                    },
+                    .delete_ref => {
+                        if (pl.git_ref) |git_ref| {
+                            if (pl.old_sha) |old_sha_str| {
+                                if (git.parseShaHex(old_sha_str)) |old_sha| {
+                                    const ref_gone = blk: {
+                                        git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, old_sha) catch |err| switch (err) {
+                                            error.CasMismatch => break :blk resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, git_ref, env.environ_map) == null,
+                                            else => break :blk false,
+                                        };
+                                        orphan_refs_deleted += 1;
+                                        break :blk true;
+                                    };
+                                    if (ref_gone) {
+                                        const db_ok = blk: {
+                                            ctx.db.beginImmediate() catch break :blk false;
+                                            var ok_tx = false;
+                                            defer if (!ok_tx) ctx.db.rollback();
+                                            if (store.deleteNodeGitRef(&ctx.db, git_ref)) |_| {} else |err| switch (err) {
+                                                error.NotFound => {},
+                                                else => break :blk false,
+                                            }
+                                            if (!deleteCheckpointIdsIdempotent(a, &ctx.db, cids)) break :blk false;
+                                            ctx.db.commit() catch break :blk false;
+                                            ok_tx = true;
+                                            break :blk true;
+                                        };
+                                        if (db_ok) {
+                                            final_status = .committed;
+                                            final_msg = null;
+                                        } else {
+                                            final_status = .needs_doctor;
+                                            final_msg = "gc checkpoint row delete failed; retry doctor --repair";
+                                        }
+                                    } else {
+                                        final_status = .needs_doctor;
+                                        final_msg = "gc ref deletion failed; retry doctor --repair";
+                                    }
+                                } else {
+                                    final_status = .needs_doctor;
+                                    final_msg = "gc payload has invalid old_sha";
+                                }
+                            } else {
+                                final_status = .needs_doctor;
+                                final_msg = "gc payload missing old_sha";
                             }
                         } else {
                             final_status = .needs_doctor;
-                            final_msg = "gc payload has invalid old_sha";
+                            final_msg = "gc payload missing git_ref";
                         }
-                    } else {
-                        final_status = .needs_doctor;
-                        final_msg = "gc payload missing old_sha";
-                    }
-                } else if (op.op_type == .checkpoint) {
-                    if (resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, git_ref, env.environ_map)) |ref_sha| {
+                    },
+                }
+            } else if (pl.git_ref) |git_ref| {
+                if (op.op_type == .checkpoint) {
+                    const expected_old: [40]u8 = if (pl.expected_old_sha) |s|
+                        (git.parseShaHex(s) orelse git.zero_sha)
+                    else
+                        git.zero_sha;
+                    const expected_is_zero = git.isZeroSha(expected_old);
+                    const ref_sha_opt = resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, git_ref, env.environ_map);
+                    const unchanged_ref = (expected_is_zero and ref_sha_opt == null) or
+                        (!expected_is_zero and ref_sha_opt != null and std.mem.eql(u8, &ref_sha_opt.?, &expected_old));
+
+                    if (unchanged_ref) {
+                        var pin_ok = true;
                         if (op.node_id) |nid| {
-                            const already_in_db = hasCheckpointWithRef(a, &ctx.db, nid, git_ref);
-                            if (already_in_db) {
+                            pin_ok = cleanupOrphanPinRef(a, env.io, &ctx.db, ctx.repo.git_dir_path, env.environ_map, nid, pl.pin_ref, pl.pin_sha, &orphan_refs_deleted);
+                        }
+                        if (pin_ok) {
+                            final_status = .aborted;
+                        } else {
+                            final_status = .needs_doctor;
+                            final_msg = "orphan pin ref cleanup failed; retry doctor --repair";
+                        }
+                    } else if (ref_sha_opt == null) {
+                        final_status = .needs_doctor;
+                        final_msg = "checkpoint head ref missing unexpectedly; manual inspection required";
+                    } else if (op.node_id) |nid| {
+                        const ref_sha = ref_sha_opt.?;
+                        var existing_opt: ?store.CheckpointRecord = if (pl.seq) |s|
+                            store.getCheckpointBySeq(a, &ctx.db, nid, s) catch null
+                        else
+                            null;
+                        defer if (existing_opt) |*e| e.deinit(a);
+                        const already_in_db = existing_opt != null or
+                            (expected_is_zero and pl.seq == null and hasCheckpointWithRef(a, &ctx.db, nid, git_ref));
+
+                        if (already_in_db) {
+                            const now = commands.nowMs(env.io);
+                            const ref_kind = inferNodeGitRefKind(git_ref);
+                            const pin_sha_ok = if (pl.pin_ref) |pr| blk: {
+                                const ps = pl.pin_sha orelse break :blk false;
+                                const p_arr = git.parseShaHex(ps) orelse break :blk false;
+                                const cur_p = resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, pr, env.environ_map) orelse break :blk false;
+                                break :blk std.mem.eql(u8, &cur_p, &p_arr);
+                            } else true;
+                            const synced = blk: {
+                                if (!pin_sha_ok) break :blk false;
+                                ctx.db.beginImmediate() catch break :blk false;
+                                var ok_tx = false;
+                                defer if (!ok_tx) ctx.db.rollback();
+                                if (pl.pin_ref) |pr| {
+                                    store.upsertNodeGitRef(&ctx.db, .{
+                                        .ref_name = pr,
+                                        .node_id = nid,
+                                        .ref_kind = .pin,
+                                        .tip_checkpoint_id = pl.pin_checkpoint_id,
+                                        .tip_commit_sha = pl.pin_sha.?,
+                                        .created_at_ms = now,
+                                        .updated_at_ms = now,
+                                    }) catch break :blk false;
+                                }
+                                if (existing_opt) |existing| {
+                                    store.upsertNodeGitRef(&ctx.db, .{
+                                        .ref_name = git_ref,
+                                        .node_id = nid,
+                                        .ref_kind = ref_kind,
+                                        .tip_checkpoint_id = existing.checkpoint_id,
+                                        .tip_commit_sha = &ref_sha,
+                                        .created_at_ms = now,
+                                        .updated_at_ms = now,
+                                    }) catch break :blk false;
+                                }
+                                ctx.db.commit() catch break :blk false;
+                                ok_tx = true;
+                                break :blk true;
+                            };
+                            if (synced) {
                                 final_status = .committed;
                                 final_msg = null;
                             } else {
-                                var node_opt = store.getNodeById(a, &ctx.db, nid) catch null;
-                                defer if (node_opt) |*n| n.deinit(a);
-                                const can_adopt = node_opt != null and node_opt.?.state == .ready and pl.seq != null;
-                                if (can_adopt) {
+                                final_status = .needs_doctor;
+                                final_msg = "node_git_refs sync failed; retry doctor --repair";
+                            }
+                        } else {
+                            var node_opt = store.getNodeById(a, &ctx.db, nid) catch null;
+                            defer if (node_opt) |*n| n.deinit(a);
+                            const proposed_matches = if (pl.proposed_sha) |ps| blk: {
+                                const p_arr = git.parseShaHex(ps) orelse break :blk false;
+                                break :blk std.mem.eql(u8, &p_arr, &ref_sha);
+                            } else true;
+                            const pin_valid = if (pl.pin_ref) |pr| blk: {
+                                const ps = pl.pin_sha orelse break :blk false;
+                                const p_arr = git.parseShaHex(ps) orelse break :blk false;
+                                const cur_p = resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, pr, env.environ_map) orelse break :blk false;
+                                break :blk std.mem.eql(u8, &cur_p, &p_arr);
+                            } else true;
+                            const can_adopt = node_opt != null and node_opt.?.state == .ready and pl.seq != null;
+                            if (can_adopt) {
+                                if (!proposed_matches or !pin_valid) {
+                                    final_status = .needs_doctor;
+                                    final_msg = "checkpoint ref/pin SHA mismatch; manual inspection required";
+                                } else {
                                     var adopted = false;
                                     const ckpt_id = store.generateId(a, "ckpt", env.io) catch null;
                                     if (ckpt_id) |cid| {
                                         defer a.free(cid);
                                         const now = commands.nowMs(env.io);
+                                        const ref_kind = inferNodeGitRefKind(git_ref);
                                         adopted = adopt: {
                                             ctx.db.beginImmediate() catch break :adopt false;
                                             var ok_tx = false;
                                             defer if (!ok_tx) ctx.db.rollback();
+                                            if (pl.pin_ref) |pr| {
+                                                store.upsertNodeGitRef(&ctx.db, .{
+                                                    .ref_name = pr,
+                                                    .node_id = nid,
+                                                    .ref_kind = .pin,
+                                                    .tip_checkpoint_id = pl.pin_checkpoint_id,
+                                                    .tip_commit_sha = pl.pin_sha.?,
+                                                    .created_at_ms = now,
+                                                    .updated_at_ms = now,
+                                                }) catch break :adopt false;
+                                            }
                                             store.insertCheckpoint(&ctx.db, .{
                                                 .checkpoint_id = cid,
                                                 .node_id = nid,
@@ -258,6 +532,15 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                                                 .message = pl.message orelse "recovered by doctor",
                                                 .files_changed = 0,
                                                 .created_at_ms = now,
+                                            }) catch break :adopt false;
+                                            store.upsertNodeGitRef(&ctx.db, .{
+                                                .ref_name = git_ref,
+                                                .node_id = nid,
+                                                .ref_kind = ref_kind,
+                                                .tip_checkpoint_id = cid,
+                                                .tip_commit_sha = &ref_sha,
+                                                .created_at_ms = now,
+                                                .updated_at_ms = now,
                                             }) catch break :adopt false;
                                             store.updateNodeActiveCheckpoint(&ctx.db, nid, cid, false, now) catch break :adopt false;
                                             ctx.db.commit() catch break :adopt false;
@@ -273,13 +556,21 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                                         final_status = .needs_doctor;
                                         final_msg = "checkpoint adoption failed; retry doctor --repair";
                                     }
-                                } else {
-                                    if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, ref_sha)) |_| {
-                                        orphan_refs_deleted += 1;
-                                    } else |_| {
-                                        final_status = .needs_doctor;
-                                        final_msg = "checkpoint orphan ref deletion failed; retry doctor --repair";
-                                    }
+                                }
+                            } else {
+                                const revert_ok = if (expected_is_zero) blk: {
+                                    git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, ref_sha) catch break :blk false;
+                                    orphan_refs_deleted += 1;
+                                    break :blk true;
+                                } else blk: {
+                                    git.updateRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, expected_old, ref_sha, env.environ_map) catch break :blk false;
+                                    orphan_refs_deleted += 1;
+                                    break :blk true;
+                                };
+                                const pin_ok = cleanupOrphanPinRef(a, env.io, &ctx.db, ctx.repo.git_dir_path, env.environ_map, nid, pl.pin_ref, pl.pin_sha, &orphan_refs_deleted);
+                                if (!revert_ok or !pin_ok) {
+                                    final_status = .needs_doctor;
+                                    final_msg = "checkpoint orphan ref revert failed; retry doctor --repair";
                                 }
                             }
                         }

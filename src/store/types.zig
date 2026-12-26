@@ -51,6 +51,35 @@ pub const CheckpointKind = enum {
     }
 };
 
+pub const NodeGitRefKind = enum {
+    base,
+    head,
+    pin,
+    legacy_ckpt,
+
+    pub fn dbName(self: NodeGitRefKind) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromDbName(raw: []const u8) Error!NodeGitRefKind {
+        return std.meta.stringToEnum(NodeGitRefKind, raw) orelse error.InvalidEnum;
+    }
+};
+
+pub const GcRefActionKind = enum {
+    delete_ref,
+    rewind_ref,
+    delete_orphan_ckpt,
+
+    pub fn dbName(self: GcRefActionKind) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromDbName(raw: []const u8) Error!GcRefActionKind {
+        return std.meta.stringToEnum(GcRefActionKind, raw) orelse error.InvalidEnum;
+    }
+};
+
 pub const PolicyEntryKind = enum {
     dir,
     file,
@@ -454,5 +483,52 @@ pub const PurgeableTombstone = struct {
         allocator.free(self.node_id);
         allocator.free(self.repo_id);
         allocator.free(self.name);
+    }
+};
+
+pub const NodeGitRefInsert = struct {
+    ref_name: []const u8,
+    node_id: []const u8,
+    ref_kind: NodeGitRefKind,
+    tip_checkpoint_id: ?[]const u8 = null,
+    tip_commit_sha: []const u8,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+};
+
+pub const NodeGitRefRecord = struct {
+    ref_name: []u8,
+    node_id: []u8,
+    ref_kind: NodeGitRefKind,
+    tip_checkpoint_id: ?[]u8,
+    tip_commit_sha: []u8,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+
+    pub fn deinit(self: *NodeGitRefRecord, allocator: std.mem.Allocator) void {
+        allocator.free(self.ref_name);
+        allocator.free(self.node_id);
+        freeOpt(allocator, self.tip_checkpoint_id);
+        allocator.free(self.tip_commit_sha);
+    }
+};
+
+pub const GcRefAction = struct {
+    node_id: []u8,
+    action: GcRefActionKind,
+    git_ref: ?[]u8,
+    old_sha: ?[]u8,
+    new_sha: ?[]u8,
+    new_tip_checkpoint_id: ?[]u8,
+    checkpoint_ids: [][]u8,
+
+    pub fn deinit(self: *GcRefAction, allocator: std.mem.Allocator) void {
+        allocator.free(self.node_id);
+        freeOpt(allocator, self.git_ref);
+        freeOpt(allocator, self.old_sha);
+        freeOpt(allocator, self.new_sha);
+        freeOpt(allocator, self.new_tip_checkpoint_id);
+        for (self.checkpoint_ids) |cid| allocator.free(cid);
+        allocator.free(self.checkpoint_ids);
     }
 };

@@ -513,3 +513,322 @@ test "isLeaseRecordAlive full holder_pid x holder_pgid truth table" {
         }
     }
 }
+
+test "legacy schema migration drops UNIQUE(git_ref), backfills node_git_refs, and preserves FKs" {
+    const gpa = std.testing.allocator;
+    var db = try Db.openMemory();
+    defer db.close();
+
+    // Create legacy schema with UNIQUE constraint on checkpoints.git_ref and NO node_git_refs table.
+    try db.exec(
+        \\CREATE TABLE repos (
+        \\    repo_id          TEXT PRIMARY KEY,
+        \\    host_root_path   TEXT NOT NULL UNIQUE,
+        \\    git_dir_path     TEXT NOT NULL,
+        \\    ws_root_path     TEXT NOT NULL,
+        \\    fs_type          TEXT NOT NULL,
+        \\    cow_capability   TEXT NOT NULL,
+        \\    default_adapters TEXT NOT NULL DEFAULT '[]',
+        \\    created_at_ms    INTEGER NOT NULL,
+        \\    updated_at_ms    INTEGER NOT NULL
+        \\);
+        \\CREATE TABLE clone_nodes (
+        \\    node_id              TEXT PRIMARY KEY,
+        \\    repo_id              TEXT NOT NULL REFERENCES repos(repo_id) ON DELETE RESTRICT,
+        \\    name                 TEXT NOT NULL,
+        \\    node_kind            TEXT NOT NULL,
+        \\    parent_node_id       TEXT REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
+        \\    origin_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
+        \\    depth                INTEGER NOT NULL,
+        \\    state                TEXT NOT NULL,
+        \\    backend_used         TEXT NOT NULL,
+        \\    work_path            TEXT NOT NULL,
+        \\    ephemeral_root_path  TEXT,
+        \\    index_path           TEXT,
+        \\    base_commit_sha      TEXT,
+        \\    host_head_sha        TEXT,
+        \\    public_base_sha      TEXT,
+        \\    host_dirty_state     TEXT NOT NULL DEFAULT 'clean',
+        \\    active_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE SET NULL,
+        \\    last_export_ref      TEXT,
+        \\    last_export_sha      TEXT,
+        \\    last_export_tree_sha TEXT,
+        \\    build_generation     INTEGER NOT NULL DEFAULT 0,
+        \\    created_at_ms        INTEGER NOT NULL,
+        \\    updated_at_ms        INTEGER NOT NULL,
+        \\    pruned_at_ms         INTEGER,
+        \\    metadata_json        TEXT NOT NULL DEFAULT '{}'
+        \\);
+        \\CREATE TABLE checkpoints (
+        \\    checkpoint_id        TEXT PRIMARY KEY,
+        \\    node_id              TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
+        \\    seq                  INTEGER NOT NULL CHECK (seq >= 0),
+        \\    kind                 TEXT NOT NULL CHECK (kind IN ('base', 'checkpoint', 'export')),
+        \\    git_commit_sha       TEXT NOT NULL,
+        \\    git_ref              TEXT NOT NULL UNIQUE,
+        \\    parent_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
+        \\    message              TEXT NOT NULL DEFAULT '',
+        \\    files_changed        INTEGER NOT NULL DEFAULT 0 CHECK (files_changed >= 0),
+        \\    pinned_for_fork      INTEGER NOT NULL DEFAULT 0 CHECK (pinned_for_fork >= 0),
+        \\    created_at_ms        INTEGER NOT NULL,
+        \\    UNIQUE (node_id, seq)
+        \\);
+        \\CREATE INDEX idx_checkpoints_node_seq ON checkpoints(node_id, seq DESC);
+    );
+
+    const repo_id = "repolegacy000001";
+    try db.exec(
+        "INSERT INTO repos (repo_id, host_root_path, git_dir_path, ws_root_path, fs_type, cow_capability, created_at_ms, updated_at_ms) " ++
+            "VALUES ('repolegacy000001', '/legacy', '/legacy/.git', '/legacy-ws', 'apfs', 'clonefile', 1, 1);",
+    );
+    try db.exec(
+        "INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, depth, state, backend_used, work_path, created_at_ms, updated_at_ms) " ++
+            "VALUES ('n_root', 'repolegacy000001', 'host_root', 'host_root', 0, 'ready', 'host_direct', '/legacy', 1, 1);" ++
+            "INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, parent_node_id, depth, state, backend_used, work_path, created_at_ms, updated_at_ms) " ++
+            "VALUES ('n_leg', 'repolegacy000001', 'leg', 'workspace', 'n_root', 1, 'ready', 'clonefile', '/legacy-ws/n_leg/work', 2, 2);",
+    );
+    try db.exec(
+        "INSERT INTO checkpoints (checkpoint_id, node_id, seq, kind, git_commit_sha, git_ref, parent_checkpoint_id, created_at_ms) VALUES " ++
+            "('c_0', 'n_leg', 0, 'base', '0000000000000000000000000000000000000000', 'refs/metafs/nodes/n_leg/base', NULL, 10)," ++
+            "('c_1', 'n_leg', 1, 'checkpoint', '1111111111111111111111111111111111111111', 'refs/metafs/nodes/n_leg/ckpt-1', 'c_0', 11)," ++
+            "('c_2', 'n_leg', 2, 'checkpoint', '2222222222222222222222222222222222222222', 'refs/metafs/nodes/n_leg/ckpt-2', 'c_1', 12);",
+    );
+
+    // Run migration twice (must be idempotent).
+    try db.initSchemaV1();
+    try db.initSchemaV1();
+
+    // FK enforcement must still be active and clean.
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("PRAGMA foreign_keys;"));
+    var fk_stmt = try db.prepare("PRAGMA foreign_key_check;");
+    defer fk_stmt.deinit();
+    try std.testing.expect(!(try fk_stmt.step()));
+
+    // Backfilled node_git_refs: base + 2 legacy_ckpt rows.
+    const refs = try store.listNodeGitRefs(gpa, &db, "n_leg");
+    defer store.freeRecords(store.NodeGitRefRecord, gpa, refs);
+    try std.testing.expectEqual(@as(usize, 3), refs.len);
+    var saw_base = false;
+    var legacy_count: usize = 0;
+    for (refs) |r| {
+        if (r.ref_kind == .base) {
+            saw_base = true;
+            try std.testing.expectEqualStrings("c_0", r.tip_checkpoint_id.?);
+        } else if (r.ref_kind == .legacy_ckpt) {
+            legacy_count += 1;
+        }
+    }
+    try std.testing.expect(saw_base);
+    try std.testing.expectEqual(@as(usize, 2), legacy_count);
+
+    // Shared `.../head` git_ref across multiple checkpoint rows MUST now be allowed!
+    try store.insertCheckpoint(&db, .{
+        .checkpoint_id = "c_3",
+        .node_id = "n_leg",
+        .seq = 3,
+        .kind = .checkpoint,
+        .git_commit_sha = "3333333333333333333333333333333333333333",
+        .git_ref = "refs/metafs/nodes/n_leg/head",
+        .parent_checkpoint_id = "c_2",
+        .created_at_ms = 13,
+    });
+    try store.insertCheckpoint(&db, .{
+        .checkpoint_id = "c_4",
+        .node_id = "n_leg",
+        .seq = 4,
+        .kind = .checkpoint,
+        .git_commit_sha = "4444444444444444444444444444444444444444",
+        .git_ref = "refs/metafs/nodes/n_leg/head",
+        .parent_checkpoint_id = "c_3",
+        .created_at_ms = 14,
+    });
+    // Subsequent initSchemaV1() must NOT resurrect deleted `node_git_refs` rows on live DBs!
+    try db.initSchemaV1();
+    try std.testing.expect((try store.getNodeHeadRef(gpa, &db, "n_leg")) == null);
+    try std.testing.expectEqualStrings(repo_id, repo_id);
+
+    // Dropping node_git_refs simulates upgrading a legacy DB with shared .../head -> picks highest seq (c_4).
+    try db.exec("DROP TABLE node_git_refs;");
+    try db.initSchemaV1();
+    var head_ref = (try store.getNodeHeadRef(gpa, &db, "n_leg")).?;
+    defer head_ref.deinit(gpa);
+    try std.testing.expectEqualStrings("c_4", head_ref.tip_checkpoint_id.?);
+
+    // Verify self-FK on checkpoints is preserved after rebuild.
+    try std.testing.expectError(error.ConstraintViolation, store.insertCheckpoint(&db, .{
+        .checkpoint_id = "c_bad_fk",
+        .node_id = "n_leg",
+        .seq = 9,
+        .kind = .checkpoint,
+        .git_commit_sha = "9999999999999999999999999999999999999999",
+        .git_ref = "refs/metafs/nodes/n_leg/head",
+        .parent_checkpoint_id = "missing_parent",
+        .created_at_ms = 19,
+    }));
+}
+
+test "findGcRefActions collapses 50-ckpt chains, rewinds pinned ancestors, deletes pins, and guards tombstones" {
+    const gpa = std.testing.allocator;
+    const sha_prefix = "00000000000000000000000000000000000000";
+
+    // 1. 50-checkpoint linear chain collapses into 1 delete_ref (head: 50..1) + 1 delete_ref (base: 0).
+    {
+        var db = try Db.openMemory();
+        defer db.close();
+        const repo_id = try setupMatrixRepo(&db);
+        try insertWsInState(&db, &repo_id, "n_lin", "lin", .pruned, "n_root", 1, null, null);
+
+        var prev_id_buf: [16]u8 = undefined;
+        var prev_id: ?[]const u8 = null;
+        var tip_sha: [40]u8 = undefined;
+        var seq: i64 = 0;
+        while (seq <= 50) : (seq += 1) {
+            var cid_buf: [16]u8 = undefined;
+            var sha_buf: [40]u8 = undefined;
+            const cid = try std.fmt.bufPrint(&cid_buf, "c_{d}", .{seq});
+            const sha = try std.fmt.bufPrint(&sha_buf, "{s}{x:0>2}", .{ sha_prefix, @as(u8, @intCast(seq)) });
+            const ref_name: []const u8 = if (seq == 0) "refs/metafs/nodes/n_lin/base" else "refs/metafs/nodes/n_lin/head";
+            try store.insertCheckpoint(&db, .{
+                .checkpoint_id = cid,
+                .node_id = "n_lin",
+                .seq = seq,
+                .kind = if (seq == 0) .base else .checkpoint,
+                .git_commit_sha = sha,
+                .git_ref = ref_name,
+                .parent_checkpoint_id = prev_id,
+                .created_at_ms = seq + 1,
+            });
+            @memcpy(&tip_sha, sha);
+            @memcpy(prev_id_buf[0..cid.len], cid);
+            prev_id = prev_id_buf[0..cid.len];
+        }
+        try store.upsertNodeGitRef(&db, .{
+            .ref_name = "refs/metafs/nodes/n_lin/base",
+            .node_id = "n_lin",
+            .ref_kind = .base,
+            .tip_checkpoint_id = "c_0",
+            .tip_commit_sha = sha_prefix ++ "00",
+            .created_at_ms = 1,
+            .updated_at_ms = 1,
+        });
+        try store.upsertNodeGitRef(&db, .{
+            .ref_name = "refs/metafs/nodes/n_lin/head",
+            .node_id = "n_lin",
+            .ref_kind = .head,
+            .tip_checkpoint_id = "c_50",
+            .tip_commit_sha = &tip_sha,
+            .created_at_ms = 2,
+            .updated_at_ms = 51,
+        });
+
+        // findCoveringRefForCheckpoint covers intermediate ckpt-17 via head and ckpt-0 via base.
+        const cov17 = (try store.findCoveringRefForCheckpoint(gpa, &db, "n_lin", "c_17")).?;
+        defer gpa.free(cov17);
+        try std.testing.expectEqualStrings("refs/metafs/nodes/n_lin/head", cov17);
+        const cov0 = (try store.findCoveringRefForCheckpoint(gpa, &db, "n_lin", "c_0")).?;
+        defer gpa.free(cov0);
+        try std.testing.expectEqualStrings("refs/metafs/nodes/n_lin/base", cov0);
+
+        const acts1 = try store.findGcRefActions(gpa, &db, &repo_id);
+        defer store.freeRecords(store.GcRefAction, gpa, acts1);
+        try std.testing.expectEqual(@as(usize, 1), acts1.len);
+        try std.testing.expectEqual(store.GcRefActionKind.delete_ref, acts1[0].action);
+        try std.testing.expectEqualStrings("refs/metafs/nodes/n_lin/head", acts1[0].git_ref.?);
+        try std.testing.expectEqual(@as(usize, 50), acts1[0].checkpoint_ids.len);
+        try std.testing.expectEqualStrings("c_50", acts1[0].checkpoint_ids[0]);
+        try std.testing.expectEqualStrings("c_1", acts1[0].checkpoint_ids[49]);
+
+        const cids1 = try gpa.alloc([]const u8, acts1[0].checkpoint_ids.len);
+        defer gpa.free(cids1);
+        for (acts1[0].checkpoint_ids, 0..) |id, idx| cids1[idx] = id;
+        try store.finalizeGcRefAction(&db, acts1[0].action, acts1[0].git_ref, null, null, cids1, 100);
+
+        const acts2 = try store.findGcRefActions(gpa, &db, &repo_id);
+        defer store.freeRecords(store.GcRefAction, gpa, acts2);
+        try std.testing.expectEqual(@as(usize, 1), acts2.len);
+        try std.testing.expectEqual(store.GcRefActionKind.delete_ref, acts2[0].action);
+        try std.testing.expectEqualStrings("refs/metafs/nodes/n_lin/base", acts2[0].git_ref.?);
+        try std.testing.expectEqual(@as(usize, 1), acts2[0].checkpoint_ids.len);
+        const cids2 = try gpa.alloc([]const u8, acts2[0].checkpoint_ids.len);
+        defer gpa.free(cids2);
+        cids2[0] = acts2[0].checkpoint_ids[0];
+        try store.finalizeGcRefAction(&db, acts2[0].action, acts2[0].git_ref, null, null, cids2, 101);
+
+        const tombs = try store.findPurgeableTombstones(gpa, &db, &repo_id);
+        defer store.freeRecords(store.PurgeableTombstone, gpa, tombs);
+        try std.testing.expectEqual(@as(usize, 1), tombs.len);
+    }
+
+    // 2. Pinned-ancestor fast-rewind (head 4->3->2(pinned)->1->0(base)) + divergent pin delete.
+    {
+        var db = try Db.openMemory();
+        defer db.close();
+        const repo_id = try setupMatrixRepo(&db);
+        try insertWsInState(&db, &repo_id, "n_p", "p", .pruned, "n_root", 1, null, null);
+        try store.insertCheckpoint(&db, .{ .checkpoint_id = "p0", .node_id = "n_p", .seq = 0, .kind = .base, .git_commit_sha = sha_prefix ++ "00", .git_ref = "refs/metafs/nodes/n_p/base", .created_at_ms = 1 });
+        try store.insertCheckpoint(&db, .{ .checkpoint_id = "p1", .node_id = "n_p", .seq = 1, .kind = .checkpoint, .git_commit_sha = sha_prefix ++ "01", .git_ref = "refs/metafs/nodes/n_p/head", .parent_checkpoint_id = "p0", .created_at_ms = 2 });
+        try store.insertCheckpoint(&db, .{ .checkpoint_id = "p2", .node_id = "n_p", .seq = 2, .kind = .checkpoint, .git_commit_sha = sha_prefix ++ "02", .git_ref = "refs/metafs/nodes/n_p/head", .parent_checkpoint_id = "p1", .created_at_ms = 3 });
+        try store.insertCheckpoint(&db, .{ .checkpoint_id = "p3", .node_id = "n_p", .seq = 3, .kind = .checkpoint, .git_commit_sha = sha_prefix ++ "03", .git_ref = "refs/metafs/nodes/n_p/head", .parent_checkpoint_id = "p2", .created_at_ms = 4 });
+        try store.insertCheckpoint(&db, .{ .checkpoint_id = "p4", .node_id = "n_p", .seq = 4, .kind = .checkpoint, .git_commit_sha = sha_prefix ++ "04", .git_ref = "refs/metafs/nodes/n_p/head", .parent_checkpoint_id = "p3", .created_at_ms = 5 });
+        try store.upsertNodeGitRef(&db, .{ .ref_name = "refs/metafs/nodes/n_p/base", .node_id = "n_p", .ref_kind = .base, .tip_checkpoint_id = "p0", .tip_commit_sha = sha_prefix ++ "00", .created_at_ms = 1, .updated_at_ms = 1 });
+        try store.upsertNodeGitRef(&db, .{ .ref_name = "refs/metafs/nodes/n_p/head", .node_id = "n_p", .ref_kind = .head, .tip_checkpoint_id = "p4", .tip_commit_sha = sha_prefix ++ "04", .created_at_ms = 2, .updated_at_ms = 5 });
+        try insertWsInState(&db, &repo_id, "n_kid", "kid", .ready, "n_p", 2, "p2", null);
+
+        const acts = try store.findGcRefActions(gpa, &db, &repo_id);
+        defer store.freeRecords(store.GcRefAction, gpa, acts);
+        try std.testing.expectEqual(@as(usize, 1), acts.len);
+        try std.testing.expectEqual(store.GcRefActionKind.rewind_ref, acts[0].action);
+        try std.testing.expectEqualStrings("p2", acts[0].new_tip_checkpoint_id.?);
+        try std.testing.expectEqualStrings(sha_prefix ++ "02", acts[0].new_sha.?);
+        try std.testing.expectEqual(@as(usize, 2), acts[0].checkpoint_ids.len);
+        try std.testing.expectEqualStrings("p4", acts[0].checkpoint_ids[0]);
+        try std.testing.expectEqualStrings("p3", acts[0].checkpoint_ids[1]);
+
+        const cids = try gpa.alloc([]const u8, acts[0].checkpoint_ids.len);
+        defer gpa.free(cids);
+        cids[0] = acts[0].checkpoint_ids[0];
+        cids[1] = acts[0].checkpoint_ids[1];
+        try store.finalizeGcRefAction(&db, acts[0].action, acts[0].git_ref, acts[0].new_tip_checkpoint_id, acts[0].new_sha, cids, 10);
+
+        // Now p2 is pinned at head tip -> no further GC actions!
+        const acts_none = try store.findGcRefActions(gpa, &db, &repo_id);
+        defer store.freeRecords(store.GcRefAction, gpa, acts_none);
+        try std.testing.expectEqual(@as(usize, 0), acts_none.len);
+
+        // Add divergent unpinned pin branch p5 off p1; GC emits delete_ref for pin-5 without touching head.
+        try store.insertCheckpoint(&db, .{ .checkpoint_id = "p5", .node_id = "n_p", .seq = 5, .kind = .checkpoint, .git_commit_sha = sha_prefix ++ "05", .git_ref = "refs/metafs/nodes/n_p/pin-5", .parent_checkpoint_id = "p1", .created_at_ms = 6 });
+        try store.upsertNodeGitRef(&db, .{ .ref_name = "refs/metafs/nodes/n_p/pin-5", .node_id = "n_p", .ref_kind = .pin, .tip_checkpoint_id = "p5", .tip_commit_sha = sha_prefix ++ "05", .created_at_ms = 6, .updated_at_ms = 6 });
+        const pin_acts = try store.findGcRefActions(gpa, &db, &repo_id);
+        defer store.freeRecords(store.GcRefAction, gpa, pin_acts);
+        try std.testing.expectEqual(@as(usize, 1), pin_acts.len);
+        try std.testing.expectEqual(store.GcRefActionKind.delete_ref, pin_acts[0].action);
+        try std.testing.expectEqualStrings("refs/metafs/nodes/n_p/pin-5", pin_acts[0].git_ref.?);
+        try std.testing.expectEqual(@as(usize, 1), pin_acts[0].checkpoint_ids.len);
+    }
+
+    // 3. Tombstone guard rejects purged node if any node_git_refs row remains (even with 0 checkpoints).
+    {
+        var db = try Db.openMemory();
+        defer db.close();
+        const repo_id = try setupMatrixRepo(&db);
+        try insertWsInState(&db, &repo_id, "n_refonly", "refonly", .pruned, "n_root", 1, null, null);
+        try store.upsertNodeGitRef(&db, .{
+            .ref_name = "refs/metafs/nodes/n_refonly/head",
+            .node_id = "n_refonly",
+            .ref_kind = .head,
+            .tip_checkpoint_id = null,
+            .tip_commit_sha = sha_prefix ++ "00",
+            .created_at_ms = 1,
+            .updated_at_ms = 1,
+        });
+        const tombs = try store.findPurgeableTombstones(gpa, &db, &repo_id);
+        defer store.freeRecords(store.PurgeableTombstone, gpa, tombs);
+        try std.testing.expectEqual(@as(usize, 0), tombs.len);
+        try std.testing.expectError(error.StateConflict, store.deleteTombstoneNodeRow(&db, "n_refonly"));
+        try store.deleteNodeGitRef(&db, "refs/metafs/nodes/n_refonly/head");
+        const tombs2 = try store.findPurgeableTombstones(gpa, &db, &repo_id);
+        defer store.freeRecords(store.PurgeableTombstone, gpa, tombs2);
+        try std.testing.expectEqual(@as(usize, 1), tombs2.len);
+        try store.deleteTombstoneNodeRow(&db, "n_refonly");
+    }
+}

@@ -668,26 +668,7 @@ pub fn freezeBaseWithOptions(
 
     const base_ref = try runner.formatHiddenBaseRef(allocator, node_id);
     defer allocator.free(base_ref);
-    {
-        var ur_res = try runner.runBareGit(
-            allocator,
-            io,
-            env.git_dir,
-            &.{ "update-ref", "--no-deref", base_ref, &base_commit_sha, &runner.zero_sha },
-            false,
-            env.base_environ,
-        );
-        defer ur_res.deinit(allocator);
-        if (ur_res.exit_code != 0) {
-            if (std.mem.indexOf(u8, ur_res.stderr, "cannot lock ref") != null or
-                std.mem.indexOf(u8, ur_res.stderr, "expected") != null or
-                std.mem.indexOf(u8, ur_res.stderr, "is at ") != null)
-            {
-                return error.CasMismatch;
-            }
-            return error.GitFailed;
-        }
-    }
+    try runner.updateRefCas(allocator, io, env.git_dir, base_ref, base_commit_sha, runner.zero_sha, env.base_environ);
 
     return .{
         .base_commit_sha = base_commit_sha,

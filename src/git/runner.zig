@@ -41,6 +41,7 @@ pub const GitError = error{
     UnexpectedDirectory,
     RefNotFastForward,
     CasMismatch,
+    ObjectPruned,
     IndexParseError,
 };
 
@@ -897,6 +898,115 @@ pub fn formatHiddenBaseRef(
     return std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/base", .{node_id});
 }
 
+pub fn formatHiddenHeadRef(
+    allocator: std.mem.Allocator,
+    node_id: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/head", .{node_id});
+}
+
+pub fn formatHiddenPinRef(
+    allocator: std.mem.Allocator,
+    node_id: []const u8,
+    seq: u64,
+) std.mem.Allocator.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/pin-{d}", .{ node_id, seq });
+}
+
+const RefUpdateFailure = enum {
+    cas_mismatch,
+    object_pruned,
+    transient_lock,
+    fatal,
+};
+
+/// Detects transient Git object-missing diagnostics caused by a concurrent external
+/// `git gc --prune=now` deleting unreferenced loose blobs/trees/commits mid-checkpoint.
+pub fn isObjectPrunedStderr(stderr: []const u8) bool {
+    return std.mem.indexOf(u8, stderr, "nonexistent object") != null or
+        std.mem.indexOf(u8, stderr, "is not a valid object") != null or
+        std.mem.indexOf(u8, stderr, "not a valid object name") != null or
+        std.mem.indexOf(u8, stderr, "bad object") != null or
+        std.mem.indexOf(u8, stderr, "does not exist") != null or
+        std.mem.indexOf(u8, stderr, "unable to read") != null or
+        std.mem.indexOf(u8, stderr, "missing blob") != null or
+        std.mem.indexOf(u8, stderr, "missing tree") != null;
+}
+
+fn classifyRefUpdateFailure(stderr: []const u8) RefUpdateFailure {
+    // Genuine CAS mismatches fail immediately without retry.
+    if (std.mem.indexOf(u8, stderr, "is at ") != null or
+        std.mem.indexOf(u8, stderr, "but expected") != null or
+        std.mem.indexOf(u8, stderr, "expected") != null or
+        std.mem.indexOf(u8, stderr, "reference already exists") != null)
+    {
+        return .cas_mismatch;
+    }
+    if (isObjectPrunedStderr(stderr)) {
+        return .object_pruned;
+    }
+    // Transient `.lock` contention (e.g. concurrent `git pack-refs --all && git gc --prune=now`).
+    if ((std.mem.indexOf(u8, stderr, "Unable to create") != null or
+        std.mem.indexOf(u8, stderr, "cannot lock ref") != null) and
+        std.mem.indexOf(u8, stderr, ".lock") != null)
+    {
+        return .transient_lock;
+    }
+    if (std.mem.indexOf(u8, stderr, "cannot lock ref") != null) {
+        return .cas_mismatch;
+    }
+    return .fatal;
+}
+
+const ref_lock_retry_delays_ms: []const u64 = &.{ 20, 40, 60, 80, 100 };
+
+/// Atomically updates `ref_name` from `expected_old_sha` to `new_sha` (`--no-deref`) with
+/// lock-timeout configs and bounded retry on transient `.lock` contention.
+pub fn updateRefCas(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    ref_name: []const u8,
+    new_sha: [40]u8,
+    expected_old_sha: [40]u8,
+    base_environ: ?*const std.process.Environ.Map,
+) !void {
+    try validateRefArg(ref_name);
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        var res = try runBareGit(
+            allocator,
+            io,
+            git_dir,
+            &.{
+                "-c",
+                "core.filesRefLockTimeout=5000",
+                "-c",
+                "core.packedRefsTimeout=5000",
+                "update-ref",
+                "--no-deref",
+                ref_name,
+                &new_sha,
+                &expected_old_sha,
+            },
+            false,
+            base_environ,
+        );
+        defer res.deinit(allocator);
+
+        if (res.exit_code == 0) return;
+        switch (classifyRefUpdateFailure(res.stderr)) {
+            .cas_mismatch => return error.CasMismatch,
+            .object_pruned => return error.ObjectPruned,
+            .transient_lock => {
+                if (attempt >= ref_lock_retry_delays_ms.len) return error.GitFailed;
+                io.sleep(Io.Duration.fromMilliseconds(@intCast(ref_lock_retry_delays_ms[attempt])), .awake) catch {};
+            },
+            .fatal => return error.GitFailed,
+        }
+    }
+}
+
 /// Atomically deletes `ref_name` only if it still points to `expected_old_sha` (CAS ref deletion).
 pub fn deleteRefCas(
     allocator: std.mem.Allocator,
@@ -906,24 +1016,38 @@ pub fn deleteRefCas(
     expected_old_sha: [40]u8,
 ) !void {
     try validateRefArg(ref_name);
-    var res = try runBareGit(
-        allocator,
-        io,
-        git_dir,
-        &.{ "update-ref", "--no-deref", "-d", ref_name, &expected_old_sha },
-        false,
-        null,
-    );
-    defer res.deinit(allocator);
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        var res = try runBareGit(
+            allocator,
+            io,
+            git_dir,
+            &.{
+                "-c",
+                "core.filesRefLockTimeout=5000",
+                "-c",
+                "core.packedRefsTimeout=5000",
+                "update-ref",
+                "--no-deref",
+                "-d",
+                ref_name,
+                &expected_old_sha,
+            },
+            false,
+            null,
+        );
+        defer res.deinit(allocator);
 
-    if (res.exit_code != 0) {
-        if (std.mem.indexOf(u8, res.stderr, "cannot lock ref") != null or
-            std.mem.indexOf(u8, res.stderr, "expected") != null or
-            std.mem.indexOf(u8, res.stderr, "is at ") != null)
-        {
-            return error.CasMismatch;
+        if (res.exit_code == 0) return;
+        switch (classifyRefUpdateFailure(res.stderr)) {
+            .cas_mismatch => return error.CasMismatch,
+            .object_pruned => return error.ObjectPruned,
+            .transient_lock => {
+                if (attempt >= ref_lock_retry_delays_ms.len) return error.GitFailed;
+                io.sleep(Io.Duration.fromMilliseconds(@intCast(ref_lock_retry_delays_ms[attempt])), .awake) catch {};
+            },
+            .fatal => return error.GitFailed,
         }
-        return error.GitFailed;
     }
 }
 

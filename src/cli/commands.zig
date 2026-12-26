@@ -90,8 +90,83 @@ const MutationOpPayload = struct {
     proposed_sha: ?[]const u8 = null,
     parent_checkpoint_id: ?[]const u8 = null,
     checkpoint_id: ?[]const u8 = null,
+    pin_ref: ?[]const u8 = null,
+    pin_sha: ?[]const u8 = null,
+    pin_checkpoint_id: ?[]const u8 = null,
     message: ?[]const u8 = null,
 };
+
+const PlannedHeadCheckpoint = struct {
+    head_ref: []u8,
+    expected_old_sha: [40]u8,
+    pin_ref: ?[]u8 = null,
+    pin_sha: ?[40]u8 = null,
+    pin_checkpoint_id: ?[]u8 = null,
+
+    fn deinit(self: *PlannedHeadCheckpoint, allocator: std.mem.Allocator) void {
+        allocator.free(self.head_ref);
+        if (self.pin_ref) |p| allocator.free(p);
+        if (self.pin_checkpoint_id) |c| allocator.free(c);
+    }
+
+    fn gitTarget(self: *const PlannedHeadCheckpoint) git.CheckpointRefTarget {
+        return .{
+            .git_ref = self.head_ref,
+            .expected_old_sha = self.expected_old_sha,
+            .pin_ref = self.pin_ref,
+            .pin_sha = self.pin_sha,
+        };
+    }
+};
+
+fn prepareHeadCheckpointTarget(
+    allocator: std.mem.Allocator,
+    db: *store.Db,
+    node_id: []const u8,
+    parent_ckpt_id_opt: ?[]const u8,
+) !PlannedHeadCheckpoint {
+    const head_ref = try git.formatHiddenHeadRef(allocator, node_id);
+    errdefer allocator.free(head_ref);
+
+    var head_opt = try store.getNodeHeadRef(allocator, db, node_id);
+    defer if (head_opt) |*h| h.deinit(allocator);
+
+    if (head_opt == null) {
+        return .{
+            .head_ref = head_ref,
+            .expected_old_sha = git.zero_sha,
+        };
+    }
+
+    const head = head_opt.?;
+    const expected_old_sha = git.parseShaHex(head.tip_commit_sha) orelse return error.InvalidSha;
+
+    const head_tip_id = head.tip_checkpoint_id orelse return error.InvalidInput;
+    const is_linear = if (parent_ckpt_id_opt) |pid| std.mem.eql(u8, head_tip_id, pid) else false;
+    if (is_linear) {
+        return .{
+            .head_ref = head_ref,
+            .expected_old_sha = expected_old_sha,
+        };
+    }
+
+    // Rollback divergence: pin the previous head commit before moving `head` onto the new branch.
+    var old_head_ckpt = (try store.getCheckpointById(allocator, db, head_tip_id)) orelse return error.NotFound;
+    defer old_head_ckpt.deinit(allocator);
+
+    const pin_ref = try git.formatHiddenPinRef(allocator, node_id, @intCast(old_head_ckpt.seq));
+    errdefer allocator.free(pin_ref);
+    const pin_ckpt_id = try allocator.dupe(u8, old_head_ckpt.checkpoint_id);
+    errdefer allocator.free(pin_ckpt_id);
+
+    return .{
+        .head_ref = head_ref,
+        .expected_old_sha = expected_old_sha,
+        .pin_ref = pin_ref,
+        .pin_sha = expected_old_sha,
+        .pin_checkpoint_id = pin_ckpt_id,
+    };
+}
 
 fn serializeOpPayload(allocator: std.mem.Allocator, payload: MutationOpPayload) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, payload, .{ .emit_null_optional_fields = false });
@@ -847,9 +922,8 @@ fn ensureZeroRefCas(
     sha: []const u8,
     base_env: *const std.process.Environ.Map,
 ) !void {
-    var res = try git.runBareGit(allocator, io, git_dir, &.{ "update-ref", ref_name, sha, &git.zero_sha }, false, base_env);
-    defer res.deinit(allocator);
-    if (res.exit_code != 0) return error.CasMismatch;
+    const new_sha = git.parseShaHex(sha) orelse return error.InvalidSha;
+    try git.updateRefCas(allocator, io, git_dir, ref_name, new_sha, git.zero_sha, base_env);
 }
 
 fn cleanupPartialNodeDir(allocator: std.mem.Allocator, ws_root: []const u8, node_id: []const u8) void {
@@ -1822,6 +1896,17 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         }) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert base checkpoint", false, "");
         };
+        store.upsertNodeGitRef(&ctx.db, .{
+            .ref_name = base_ref,
+            .node_id = node_id,
+            .ref_kind = .base,
+            .tip_checkpoint_id = ckpt_id,
+            .tip_commit_sha = &freeze.base_commit_sha,
+            .created_at_ms = now,
+            .updated_at_ms = now,
+        }) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert base node_git_ref", false, "");
+        };
         store.putPolicyEntries(&ctx.db, node_id, policy.policy_entries) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to save policy map", false, "");
         };
@@ -2098,19 +2183,33 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         };
         var tgt = target;
         defer tgt.deinit(a);
-        // Verify external Git ref still exists so fork never pins a checkpoint whose ref GC removed.
-        var ref_check = git.runBareGit(a, env.io, ctx.repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", tgt.git_ref }, true, env.environ_map) catch {
+        // Verify covering hidden Git ref AND commit object still exist so fork never pins a GC'd checkpoint.
+        const covering_ref = (store.findCoveringRefForCheckpoint(a, &ctx.db, parent.node_id, tgt.checkpoint_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to resolve covering Git ref for checkpoint", false, "");
+        }) orelse {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "CHECKPOINT_REF_MISSING", "target checkpoint has no covering Git ref; run metafs doctor --repair", false, "run `metafs doctor --repair`");
+        };
+        defer a.free(covering_ref);
+        var ref_check = git.runBareGit(a, env.io, ctx.repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", covering_ref }, true, env.environ_map) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to verify target checkpoint Git ref", false, "");
         };
         defer ref_check.deinit(a);
         if (ref_check.exit_code != 0) {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "CHECKPOINT_REF_MISSING", "target checkpoint Git ref is missing; run metafs doctor --repair", false, "run `metafs doctor --repair`");
         }
-        origin_ckpt_id = a.dupe(u8, tgt.checkpoint_id) catch return .general_error;
         origin_commit_sha = git.parseShaHex(tgt.git_commit_sha) orelse {
-            a.free(origin_ckpt_id);
             return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "INVALID_SHA", "corrupt checkpoint SHA", false, "");
         };
+        const commit_spec = std.fmt.allocPrint(a, "{s}^{{commit}}", .{origin_commit_sha}) catch return .general_error;
+        defer a.free(commit_spec);
+        var obj_check = git.runBareGit(a, env.io, ctx.repo.git_dir_path, &.{ "cat-file", "-e", commit_spec }, true, env.environ_map) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to verify target checkpoint commit object", false, "");
+        };
+        defer obj_check.deinit(a);
+        if (obj_check.exit_code != 0) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "CHECKPOINT_REF_MISSING", "target checkpoint commit object is missing", false, "run `metafs doctor --repair`");
+        }
+        origin_ckpt_id = a.dupe(u8, tgt.checkpoint_id) catch return .general_error;
     } else {
         const parent_idx = parent.index_path orelse {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "parent node lacks external index", false, "");
@@ -2131,13 +2230,19 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
 
         const parent_op_id = store.generateId(a, "op", env.io) catch return .general_error;
         defer a.free(parent_op_id);
-        const planned_ref = git.formatHiddenCheckpointRef(a, parent.node_id, @intCast(next_seq)) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to format auto-checkpoint ref", false, "");
-        defer a.free(planned_ref);
+        var plan = prepareHeadCheckpointTarget(a, &ctx.db, parent.node_id, active_ckpt.checkpoint_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to plan auto-checkpoint head ref", false, "");
+        };
+        defer plan.deinit(a);
+        const pin_sha_slice: ?[]const u8 = if (plan.pin_sha) |*ps| ps[0..] else null;
         const parent_ckpt_payload = serializeOpPayload(a, .{
             .seq = next_seq,
-            .git_ref = planned_ref,
-            .expected_old_sha = &git.zero_sha,
+            .git_ref = plan.head_ref,
+            .expected_old_sha = &plan.expected_old_sha,
             .parent_checkpoint_id = active_ckpt.checkpoint_id,
+            .pin_ref = plan.pin_ref,
+            .pin_sha = pin_sha_slice,
+            .pin_checkpoint_id = plan.pin_checkpoint_id,
             .message = auto_msg,
         }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize auto-checkpoint op payload", false, "");
         defer a.free(parent_ckpt_payload);
@@ -2154,7 +2259,8 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             store.finishOp(&ctx.db, parent_op_id, fail_status, fail_msg, nowMs(env.io)) catch {};
         };
 
-        var ckpt_res = git.createCheckpoint(a, env.io, parent_env, parent.node_id, @intCast(next_seq), active_ckpt.git_commit_sha, auto_msg) catch {
+        var ckpt_res = git.createCheckpointAtRef(a, env.io, parent_env, parent.node_id, plan.gitTarget(), active_ckpt.git_commit_sha, auto_msg) catch {
+            if (plan.pin_ref != null) parent_ref_published = true;
             return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "AUTO_CHECKPOINT_FAILED", "failed to auto-checkpoint parent before fork", false, "");
         };
         defer ckpt_res.deinit(a);
@@ -2173,9 +2279,12 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             if (serializeOpPayload(a, .{
                 .seq = next_seq,
                 .git_ref = ckpt_res.git_ref,
-                .expected_old_sha = &git.zero_sha,
+                .expected_old_sha = &plan.expected_old_sha,
                 .proposed_sha = &ckpt_res.commit_sha,
                 .parent_checkpoint_id = active_ckpt.checkpoint_id,
+                .pin_ref = plan.pin_ref,
+                .pin_sha = pin_sha_slice,
+                .pin_checkpoint_id = plan.pin_checkpoint_id,
                 .message = auto_msg,
             })) |ref_payload| {
                 defer a.free(ref_payload);
@@ -2191,6 +2300,20 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             var committed = false;
             defer if (!committed) ctx.db.rollback();
 
+            if (plan.pin_ref) |pref| {
+                store.upsertNodeGitRef(&ctx.db, .{
+                    .ref_name = pref,
+                    .node_id = parent.node_id,
+                    .ref_kind = .pin,
+                    .tip_checkpoint_id = plan.pin_checkpoint_id,
+                    .tip_commit_sha = pin_sha_slice.?,
+                    .created_at_ms = now,
+                    .updated_at_ms = now,
+                }) catch {
+                    a.free(auto_id);
+                    return .general_error;
+                };
+            }
             store.insertCheckpoint(&ctx.db, .{
                 .checkpoint_id = auto_id,
                 .node_id = parent.node_id,
@@ -2202,6 +2325,18 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
                 .message = auto_msg,
                 .files_changed = @intCast(ckpt_res.files_changed),
                 .created_at_ms = now,
+            }) catch {
+                a.free(auto_id);
+                return .general_error;
+            };
+            store.upsertNodeGitRef(&ctx.db, .{
+                .ref_name = ckpt_res.git_ref,
+                .node_id = parent.node_id,
+                .ref_kind = .head,
+                .tip_checkpoint_id = auto_id,
+                .tip_commit_sha = &ckpt_res.commit_sha,
+                .created_at_ms = now,
+                .updated_at_ms = now,
             }) catch {
                 a.free(auto_id);
                 return .general_error;
@@ -2578,6 +2713,15 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             .pinned_for_fork = 0,
             .created_at_ms = now,
         }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert child base checkpoint", false, "");
+        store.upsertNodeGitRef(&ctx.db, .{
+            .ref_name = child_base_ref,
+            .node_id = child_id,
+            .ref_kind = .base,
+            .tip_checkpoint_id = child_ckpt_id,
+            .tip_commit_sha = &origin_commit_sha,
+            .created_at_ms = now,
+            .updated_at_ms = now,
+        }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert child base node_git_ref", false, "");
         store.putPolicyEntries(&ctx.db, child_id, child_policy_entries) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to persist child policy", false, "");
         store.putSeedEntries(&ctx.db, child_id, seed_records_to_save.items) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to persist child seeds", false, "");
         store.updateNodeReady(
@@ -2981,13 +3125,19 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
         fresh.base_commit_sha orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_BASE", "workspace node lacks base_commit_sha", false, "");
 
     const seq = store.nextCheckpointSeq(&ctx.db, fresh.node_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to allocate checkpoint seq", false, "");
-    const planned_ref = git.formatHiddenCheckpointRef(a, fresh.node_id, @intCast(seq)) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to format checkpoint ref", false, "");
-    defer a.free(planned_ref);
+    var plan = prepareHeadCheckpointTarget(a, &ctx.db, fresh.node_id, parent_ckpt_id_opt) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to plan checkpoint head ref", false, "");
+    };
+    defer plan.deinit(a);
+    const pin_sha_slice: ?[]const u8 = if (plan.pin_sha) |*ps| ps[0..] else null;
     const ckpt_payload = serializeOpPayload(a, .{
         .seq = seq,
-        .git_ref = planned_ref,
-        .expected_old_sha = &git.zero_sha,
+        .git_ref = plan.head_ref,
+        .expected_old_sha = &plan.expected_old_sha,
         .parent_checkpoint_id = parent_ckpt_id_opt,
+        .pin_ref = plan.pin_ref,
+        .pin_sha = pin_sha_slice,
+        .pin_checkpoint_id = plan.pin_checkpoint_id,
         .message = args.message,
     }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize checkpoint op payload", false, "");
     defer a.free(ckpt_payload);
@@ -3007,7 +3157,8 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
     var ckpt_eph = loadNodeEphemeralExcludes(a, &ctx.db, fresh.node_id) catch return .general_error;
     defer ckpt_eph.deinit(a);
     const g_env = makeGitEnv(ctx.repo.git_dir_path, fresh.work_path, fresh.index_path.?, env.environ_map, ckpt_eph.patterns);
-    var res = git.createCheckpoint(a, env.io, g_env, fresh.node_id, @intCast(seq), parent_commit_sha, args.message) catch {
+    var res = git.createCheckpointAtRef(a, env.io, g_env, fresh.node_id, plan.gitTarget(), parent_commit_sha, args.message) catch {
+        if (plan.pin_ref != null) ref_published = true;
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKPOINT_FAILED", "failed to create git checkpoint", false, "");
     };
     defer res.deinit(a);
@@ -3036,9 +3187,12 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
     if (serializeOpPayload(a, .{
         .seq = seq,
         .git_ref = res.git_ref,
-        .expected_old_sha = &git.zero_sha,
+        .expected_old_sha = &plan.expected_old_sha,
         .proposed_sha = &res.commit_sha,
         .parent_checkpoint_id = parent_ckpt_id_opt,
+        .pin_ref = plan.pin_ref,
+        .pin_sha = pin_sha_slice,
+        .pin_checkpoint_id = plan.pin_checkpoint_id,
         .message = args.message,
     })) |ref_payload| {
         defer a.free(ref_payload);
@@ -3052,6 +3206,17 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
     var committed = false;
     defer if (!committed) ctx.db.rollback();
 
+    if (plan.pin_ref) |pref| {
+        store.upsertNodeGitRef(&ctx.db, .{
+            .ref_name = pref,
+            .node_id = fresh.node_id,
+            .ref_kind = .pin,
+            .tip_checkpoint_id = plan.pin_checkpoint_id,
+            .tip_commit_sha = pin_sha_slice.?,
+            .created_at_ms = now,
+            .updated_at_ms = now,
+        }) catch return .general_error;
+    }
     store.insertCheckpoint(&ctx.db, .{
         .checkpoint_id = ckpt_id,
         .node_id = fresh.node_id,
@@ -3063,6 +3228,15 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
         .message = args.message,
         .files_changed = @intCast(res.files_changed),
         .created_at_ms = now,
+    }) catch return .general_error;
+    store.upsertNodeGitRef(&ctx.db, .{
+        .ref_name = res.git_ref,
+        .node_id = fresh.node_id,
+        .ref_kind = .head,
+        .tip_checkpoint_id = ckpt_id,
+        .tip_commit_sha = &res.commit_sha,
+        .created_at_ms = now,
+        .updated_at_ms = now,
     }) catch return .general_error;
     store.updateNodeActiveCheckpoint(&ctx.db, fresh.node_id, ckpt_id, false, now) catch return .general_error;
     store.finishOp(&ctx.db, op_id, .committed, null, now) catch return .general_error;
@@ -3508,10 +3682,46 @@ const GcStats = struct {
 };
 
 const GcOpPayload = struct {
-    checkpoint_id: []const u8,
-    git_ref: []const u8,
-    old_sha: []const u8,
+    checkpoint_id: ?[]const u8 = null,
+    checkpoint_ids: ?[]const []const u8 = null,
+    git_ref: ?[]const u8 = null,
+    old_sha: ?[]const u8 = null,
+    new_sha: ?[]const u8 = null,
+    new_tip_checkpoint_id: ?[]const u8 = null,
+    action: []const u8,
 };
+
+fn dupeGcRefAction(allocator: std.mem.Allocator, src: store.GcRefAction) !store.GcRefAction {
+    const nid = try allocator.dupe(u8, src.node_id);
+    errdefer allocator.free(nid);
+    const g_ref: ?[]u8 = if (src.git_ref) |s| try allocator.dupe(u8, s) else null;
+    errdefer if (g_ref) |s| allocator.free(s);
+    const o_sha: ?[]u8 = if (src.old_sha) |s| try allocator.dupe(u8, s) else null;
+    errdefer if (o_sha) |s| allocator.free(s);
+    const n_sha: ?[]u8 = if (src.new_sha) |s| try allocator.dupe(u8, s) else null;
+    errdefer if (n_sha) |s| allocator.free(s);
+    const n_tip: ?[]u8 = if (src.new_tip_checkpoint_id) |s| try allocator.dupe(u8, s) else null;
+    errdefer if (n_tip) |s| allocator.free(s);
+    const ids = try allocator.alloc([]u8, src.checkpoint_ids.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (ids[0..initialized]) |id| allocator.free(id);
+        allocator.free(ids);
+    }
+    for (src.checkpoint_ids, 0..) |id, idx| {
+        ids[idx] = try allocator.dupe(u8, id);
+        initialized += 1;
+    }
+    return .{
+        .node_id = nid,
+        .action = src.action,
+        .git_ref = g_ref,
+        .old_sha = o_sha,
+        .new_sha = n_sha,
+        .new_tip_checkpoint_id = n_tip,
+        .checkpoint_ids = ids,
+    };
+}
 
 fn runGcPass(
     allocator: std.mem.Allocator,
@@ -3530,7 +3740,7 @@ fn runGcPass(
     // and parent tombstones within a single `gc --purge-tombstones` call.
     const Claimed = struct {
         op_id: []u8,
-        cand: store.GcCheckpointCandidate,
+        act: store.GcRefAction,
         node_lock: ?store.NodeLock,
     };
     var outer_pass: usize = 0;
@@ -3544,7 +3754,7 @@ fn runGcPass(
                 for (claimed.items) |*c| {
                     if (c.node_lock) |*l| l.release();
                     allocator.free(c.op_id);
-                    c.cand.deinit(allocator);
+                    c.act.deinit(allocator);
                 }
                 claimed.deinit(allocator);
             }
@@ -3554,34 +3764,25 @@ fn runGcPass(
                 var committed = false;
                 defer if (!committed) db.rollback();
 
-                const cands = try store.findGcEligibleCheckpoints(allocator, db, repo.repo_id);
-                defer store.freeRecords(store.GcCheckpointCandidate, allocator, cands);
+                const actions = try store.findGcRefActions(allocator, db, repo.repo_id);
+                defer store.freeRecords(store.GcRefAction, allocator, actions);
 
                 const now = nowMs(io);
-                for (cands) |cand| {
+                for (actions) |act| {
                     if (filter_node_id) |nid| {
-                        if (!std.mem.eql(u8, cand.node_id, nid)) continue;
+                        if (!std.mem.eql(u8, act.node_id, nid)) continue;
                     }
                     if (dry_run) {
-                        stats.checkpoints_deleted += 1;
-                        iter_ckpts_deleted += 1;
+                        stats.checkpoints_deleted += act.checkpoint_ids.len;
+                        iter_ckpts_deleted += act.checkpoint_ids.len;
                         continue;
                     }
-                    // Claim at most one checkpoint per node per pass (per-node lock + pending unique index).
-                    var already_claimed = false;
-                    for (claimed.items) |existing| {
-                        if (std.mem.eql(u8, existing.cand.node_id, cand.node_id)) {
-                            already_claimed = true;
-                            break;
-                        }
-                    }
-                    if (already_claimed) continue;
 
                     var node_lock_opt: ?store.NodeLock = null;
                     if (lock_nodes) {
                         // Non-blocking per-node lock prevents racing with `fork --at` between ref lookup and insert.
-                        node_lock_opt = (store.NodeLock.tryAcquire(io, locks_dir, cand.node_id) catch null) orelse {
-                            stats.checkpoints_skipped += 1;
+                        node_lock_opt = (store.NodeLock.tryAcquire(io, locks_dir, act.node_id) catch null) orelse {
+                            stats.checkpoints_skipped += act.checkpoint_ids.len;
                             continue;
                         };
                     }
@@ -3590,14 +3791,27 @@ fn runGcPass(
                     const oid = try store.generateId(allocator, "op", io);
                     errdefer allocator.free(oid);
 
+                    const cids_const = try allocator.alloc([]const u8, act.checkpoint_ids.len);
+                    defer allocator.free(cids_const);
+                    for (act.checkpoint_ids, 0..) |id, idx| cids_const[idx] = id;
+
                     const payload_json = try std.json.Stringify.valueAlloc(allocator, GcOpPayload{
-                        .checkpoint_id = cand.checkpoint_id,
-                        .git_ref = cand.git_ref,
-                        .old_sha = cand.git_commit_sha,
-                    }, .{});
+                        .checkpoint_id = if (act.checkpoint_ids.len > 0) act.checkpoint_ids[0] else null,
+                        .checkpoint_ids = if (act.checkpoint_ids.len > 0) cids_const else null,
+                        .git_ref = act.git_ref,
+                        .old_sha = act.old_sha,
+                        .new_sha = act.new_sha,
+                        .new_tip_checkpoint_id = act.new_tip_checkpoint_id,
+                        .action = act.action.dbName(),
+                    }, .{ .emit_null_optional_fields = false });
                     defer allocator.free(payload_json);
 
-                    store.beginOp(db, oid, repo.repo_id, cand.node_id, .gc, "delete_ref_pending", payload_json, currentPid(), now) catch |err| switch (err) {
+                    const step_name: []const u8 = switch (act.action) {
+                        .delete_ref => "delete_ref_pending",
+                        .rewind_ref => "rewind_ref_pending",
+                        .delete_orphan_ckpt => "delete_orphan_pending",
+                    };
+                    store.beginOp(db, oid, repo.repo_id, act.node_id, .gc, step_name, payload_json, currentPid(), now) catch |err| switch (err) {
                         error.PendingOpExists => {
                             if (node_lock_opt) |*l| l.release();
                             allocator.free(oid);
@@ -3605,13 +3819,8 @@ fn runGcPass(
                         },
                         else => return err,
                     };
-                    const dup_cand: store.GcCheckpointCandidate = .{
-                        .checkpoint_id = try allocator.dupe(u8, cand.checkpoint_id),
-                        .node_id = try allocator.dupe(u8, cand.node_id),
-                        .git_ref = try allocator.dupe(u8, cand.git_ref),
-                        .git_commit_sha = try allocator.dupe(u8, cand.git_commit_sha),
-                    };
-                    try claimed.append(allocator, .{ .op_id = oid, .cand = dup_cand, .node_lock = node_lock_opt });
+                    const dup_act = try dupeGcRefAction(allocator, act);
+                    try claimed.append(allocator, .{ .op_id = oid, .act = dup_act, .node_lock = node_lock_opt });
                 }
 
                 try db.commit();
@@ -3620,45 +3829,80 @@ fn runGcPass(
 
             if (dry_run or claimed.items.len == 0) break;
 
-            var pass_deleted: usize = 0;
+            var pass_progressed: usize = 0;
             for (claimed.items) |*item| {
-                const ref_deleted = blk: {
-                    const expected_sha = git.parseShaHex(item.cand.git_commit_sha) orelse break :blk false;
-                    git.deleteRefCas(allocator, io, repo.git_dir_path, item.cand.git_ref, expected_sha) catch |err| switch (err) {
-                        error.CasMismatch => {
-                            // Check if ref is already absent (idempotent crash recovery).
-                            var check = git.runBareGit(allocator, io, repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", item.cand.git_ref }, true, null) catch break :blk false;
-                            defer check.deinit(allocator);
-                            break :blk check.exit_code == 1;
-                        },
-                        else => break :blk false,
-                    };
-                    break :blk true;
+                const ref_ok = switch (item.act.action) {
+                    .delete_orphan_ckpt => true,
+                    .delete_ref => blk: {
+                        const g_ref = item.act.git_ref orelse break :blk false;
+                        const old_s = item.act.old_sha orelse break :blk false;
+                        const expected_sha = git.parseShaHex(old_s) orelse break :blk false;
+                        git.deleteRefCas(allocator, io, repo.git_dir_path, g_ref, expected_sha) catch |err| switch (err) {
+                            error.CasMismatch => {
+                                var check = git.runBareGit(allocator, io, repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", g_ref }, true, null) catch break :blk false;
+                                defer check.deinit(allocator);
+                                break :blk check.exit_code == 1;
+                            },
+                            else => break :blk false,
+                        };
+                        break :blk true;
+                    },
+                    .rewind_ref => blk: {
+                        const g_ref = item.act.git_ref orelse break :blk false;
+                        const old_s = item.act.old_sha orelse break :blk false;
+                        const new_s = item.act.new_sha orelse break :blk false;
+                        const old_sha = git.parseShaHex(old_s) orelse break :blk false;
+                        const new_sha = git.parseShaHex(new_s) orelse break :blk false;
+                        git.updateRefCas(allocator, io, repo.git_dir_path, g_ref, new_sha, old_sha, null) catch |err| switch (err) {
+                            error.CasMismatch => {
+                                var check = git.runBareGit(allocator, io, repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", g_ref }, true, null) catch break :blk false;
+                                defer check.deinit(allocator);
+                                if (check.exit_code != 0) break :blk false;
+                                const cur = git.parseShaHex(check.stdout) orelse break :blk false;
+                                break :blk std.mem.eql(u8, &cur, &new_sha);
+                            },
+                            else => break :blk false,
+                        };
+                        break :blk true;
+                    },
                 };
+
+                const cids_const = try allocator.alloc([]const u8, item.act.checkpoint_ids.len);
+                defer allocator.free(cids_const);
+                for (item.act.checkpoint_ids, 0..) |id, idx| cids_const[idx] = id;
 
                 try db.beginImmediate();
                 var committed = false;
                 defer if (!committed) db.rollback();
                 const now = nowMs(io);
-                if (ref_deleted) {
-                    if (store.deleteCheckpointRow(db, item.cand.checkpoint_id)) |_| {
+                if (ref_ok) {
+                    if (store.finalizeGcRefAction(
+                        db,
+                        item.act.action,
+                        item.act.git_ref,
+                        item.act.new_tip_checkpoint_id,
+                        item.act.new_sha,
+                        cids_const,
+                        now,
+                    )) |_| {
                         store.finishOp(db, item.op_id, .committed, null, now) catch {};
-                        stats.checkpoints_deleted += 1;
-                        iter_ckpts_deleted += 1;
-                        pass_deleted += 1;
+                        stats.checkpoints_deleted += item.act.checkpoint_ids.len;
+                        iter_ckpts_deleted += item.act.checkpoint_ids.len;
+                        pass_progressed += 1;
                     } else |_| {
-                        store.finishOp(db, item.op_id, .needs_doctor, "checkpoint row delete failed", now) catch {};
-                        stats.checkpoints_skipped += 1;
+                        store.finishOp(db, item.op_id, .needs_doctor, "gc db finalize failed", now) catch {};
+                        stats.checkpoints_skipped += item.act.checkpoint_ids.len;
                     }
                 } else {
-                    store.finishOp(db, item.op_id, .needs_doctor, "CAS ref deletion failed", now) catch {};
-                    stats.checkpoints_skipped += 1;
+                    const fail_msg = if (item.act.action == .rewind_ref) "CAS ref rewind failed" else "CAS ref deletion failed";
+                    store.finishOp(db, item.op_id, .needs_doctor, fail_msg, now) catch {};
+                    stats.checkpoints_skipped += item.act.checkpoint_ids.len;
                 }
                 try db.commit();
                 committed = true;
             }
 
-            if (pass_deleted == 0) break;
+            if (pass_progressed == 0) break;
         }
 
         // Purge unreferenced leaf tombstones when requested.
