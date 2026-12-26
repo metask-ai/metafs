@@ -1065,10 +1065,10 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         .base_environ = env.environ_map,
         .ephemeral_excludes = warm_eph.patterns,
     };
-    const cur_tree_sha = git.currentWorkTreeSha(a, env.io, g_env) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to compute workspace tree SHA", false, "");
+    const clean_pre = git.isWorkTreeCleanAgainst(a, env.io, g_env, &b0_tree_sha) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to verify workspace cleanliness against B0", false, "");
     };
-    if (!std.mem.eql(u8, &cur_tree_sha, &b0_tree_sha)) {
+    if (!clean_pre) {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "WARM_DIRTY_WORKSPACE", "workspace tracked tree differs from B0; warm cache requires a clean baseline workspace", false, "create a clean workspace or revert and commit baseline before running metafs warm");
     }
 
@@ -1212,10 +1212,10 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             .base_environ = env.environ_map,
             .ephemeral_excludes = warm_eph.patterns,
         };
-        const locked_tree_sha = git.currentWorkTreeSha(a, env.io, locked_g_env) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to compute workspace tree SHA", false, "");
+        const clean_locked = git.isWorkTreeCleanAgainst(a, env.io, locked_g_env, &b0_tree_sha) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to verify workspace cleanliness against B0", false, "");
         };
-        if (!std.mem.eql(u8, &locked_tree_sha, &b0_tree_sha)) {
+        if (!clean_locked) {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "WARM_DIRTY_WORKSPACE", "workspace tracked tree differs from B0; warm cache requires a clean baseline workspace", false, "create a clean workspace or revert and commit baseline before running metafs warm");
         }
 

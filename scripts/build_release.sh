@@ -1,8 +1,42 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.1.0"
+ALLOW_DIRTY=0
+CHECK_TAG=0
+for arg in "$@"; do
+  case "$arg" in
+    --allow-dirty) ALLOW_DIRTY=1 ;;
+    --check-tag) CHECK_TAG=1 ;;
+    *)
+      echo "usage: $0 [--allow-dirty] [--check-tag]" >&2
+      exit 2
+      ;;
+  esac
+done
+
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="$(sed -nE 's/^pub const app_version: \[\]const u8 = "([^"]+)";/\1/p' "$REPO_ROOT/src/core/root.zig")"
+if [[ -z "$VERSION" ]]; then
+  echo "error: failed to parse app_version from src/core/root.zig" >&2
+  exit 1
+fi
+
+if [[ "$ALLOW_DIRTY" -eq 0 ]]; then
+  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
+    echo "error: working tree is dirty (commit changes or pass --allow-dirty)" >&2
+    exit 1
+  fi
+fi
+
+if [[ "$CHECK_TAG" -eq 1 ]]; then
+  HEAD_TAG="$(git -C "$REPO_ROOT" describe --exact-match --tags HEAD 2>/dev/null || true)"
+  if [[ "$HEAD_TAG" != "v${VERSION}" ]]; then
+    echo "error: HEAD tag '${HEAD_TAG:-<none>}' does not match expected 'v${VERSION}'" >&2
+    exit 1
+  fi
+fi
+
+GIT_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 DIST_DIR="$REPO_ROOT/dist"
 TARGETS=(
   "aarch64-macos"
@@ -20,14 +54,17 @@ for target in "${TARGETS[@]}"; do
   tar_path="$DIST_DIR/${pkg_name}.tar.gz"
 
   mkdir -p "$stage_dir/$pkg_name/docs"
-  zig build -Dtarget="$target" -Doptimize=ReleaseSafe -p "$prefix_dir" --prefix-exe-dir bin
+  zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dgit-commit="$GIT_COMMIT" -p "$prefix_dir" --prefix-exe-dir bin
 
   cp "$prefix_dir/bin/metafs" "$stage_dir/$pkg_name/metafs"
   chmod 0755 "$stage_dir/$pkg_name/metafs"
+  cp "$REPO_ROOT/LICENSE" "$stage_dir/$pkg_name/LICENSE"
+  cp "$REPO_ROOT/README.md" "$stage_dir/$pkg_name/README.md"
+  cp "$REPO_ROOT/CHANGELOG.md" "$stage_dir/$pkg_name/CHANGELOG.md"
   cp "$REPO_ROOT/DESIGN.md" "$stage_dir/$pkg_name/DESIGN.md"
   cp "$REPO_ROOT/docs/JSON_SCHEMA_V1.md" "$stage_dir/$pkg_name/docs/JSON_SCHEMA_V1.md"
 
-  tar -C "$stage_dir" -czf "$tar_path" "$pkg_name"
+  COPYFILE_DISABLE=1 tar -C "$stage_dir" -czf "$tar_path" "$pkg_name"
   rm -rf "$stage_dir" "$prefix_dir"
 done
 

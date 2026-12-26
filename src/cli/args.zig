@@ -96,6 +96,7 @@ pub const RmArgs = struct {
 
 pub const GcArgs = struct {
     purge_tombstones: bool = false,
+    purge_warm_cache: bool = false,
 };
 
 pub const DoctorArgs = struct {
@@ -675,6 +676,7 @@ fn parseGc(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult 
     var json = json_in;
     var dry_run = dry_in;
     var purge = false;
+    var purge_warm = false;
     for (rest) |a| {
         if (std.mem.eql(u8, a, "--json")) {
             json = true;
@@ -682,11 +684,13 @@ fn parseGc(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult 
             dry_run = true;
         } else if (std.mem.eql(u8, a, "--purge-tombstones")) {
             purge = true;
+        } else if (std.mem.eql(u8, a, "--purge-warm-cache")) {
+            purge_warm = true;
         } else {
-            return fail("gc", a, "usage: metafs gc [--purge-tombstones] [--dry-run] [--json]");
+            return fail("gc", a, "usage: metafs gc [--purge-tombstones] [--purge-warm-cache] [--dry-run] [--json]");
         }
     }
-    return .{ .ok = .{ .command = .{ .gc = .{ .purge_tombstones = purge } }, .json = json, .dry_run = dry_run } };
+    return .{ .ok = .{ .command = .{ .gc = .{ .purge_tombstones = purge, .purge_warm_cache = purge_warm } }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseDoctor(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {

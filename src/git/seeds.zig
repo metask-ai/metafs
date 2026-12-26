@@ -60,6 +60,13 @@ pub fn matchesPathPattern(raw_path: []const u8, raw_pattern: []const u8) bool {
 }
 
 fn matchesExactOrPrefix(path: []const u8, pat: []const u8) bool {
+    if (std.mem.indexOfAny(u8, pat, "*?") != null) {
+        if (std.mem.indexOfScalar(u8, pat, '/') == null) {
+            const first_end = std.mem.indexOfScalar(u8, path, '/') orelse path.len;
+            return runner.matchGlob(pat, path[0..first_end]);
+        }
+        return runner.matchGlob(pat, path);
+    }
     if (std.mem.eql(u8, path, pat)) return true;
     if (path.len > pat.len and
         std.mem.startsWith(u8, path, pat) and

@@ -44,12 +44,21 @@
 | `5` | `env_missing` | Missing tool (`mkfs.*`, cache tool under `--strict-cache`), cross-FS `EXDEV`, or missing mount privilege |
 | `6` | `slot_timeout` | Timed out waiting for a global build slot |
 
-Note: `metafs exec` preserves the child process exit code (`0–255`) directly after spawning the child.
+Standard MetaFS commands use exit codes `0–6`. `metafs exec` (non-`--dry-run`) preserves the spawned child process exit code (`0–255`) directly.
+
+### Dispatcher Fallback Guarantee
+
+For all `--json` commands except non-`--dry-run` `metafs exec`, if a command returns a non-zero exit code without writing any bytes to `stdout`, the dispatcher emits a fallback JSON error envelope:
+
+```json
+{"ok":false,"schema_version":1,"command":"<command>","error":{"code":"INTERNAL_ERROR","message":"command failed without emitting structured error","retryable":false,"hint":""}}
+```
 
 ## Command `data` Schemas
 
 ### `version` (`metafs --version --json`)
 - `version`: `string`
+- `git_commit`: `string` (12-char short SHA or `"unknown"`)
 - `zig_version`: `string`
 - `sqlite_version`: `string`
 
@@ -189,12 +198,14 @@ When `dry_run == true`:
 - `dry_run`: `true`
 - `would_prune`: `true`
 
-### `gc` (`metafs gc [--purge-tombstones] [--dry-run] --json`)
+### `gc` (`metafs gc [--purge-tombstones] [--purge-warm-cache] [--dry-run] --json`)
 - `dry_run`: `boolean`
 - `purge_tombstones`: `boolean`
+- `purge_warm_cache`: `boolean`
 - `checkpoints_deleted`: `integer`
 - `checkpoints_skipped`: `integer`
 - `tombstones_purged`: `integer`
+- `warm_caches_purged`: `integer`
 
 ### `doctor` (`metafs doctor [--repair] [--dry-run] --json`)
 - `healthy`: `boolean`
@@ -259,7 +270,7 @@ When `dry_run == true`:
 - `cargo_argv`: `string[]`
 
 ### `pool init` (`metafs pool init [--size <40G|512M|...>] [--fs <btrfs|xfs>] [--path <dir>] [--dry-run] --json`)
-Linux only (non-Linux hosts return exit `2`, error code `POOL_LINUX_ONLY`).
+Emits `command: "pool"` in the envelope. Linux only (non-Linux hosts return exit `2`, error code `POOL_LINUX_ONLY`).
 - `pool_dir`: `string`
 - `image_path`: `string`
 - `fs_type`: `"btrfs" | "xfs"`

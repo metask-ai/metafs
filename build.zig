@@ -24,6 +24,23 @@ comptime {
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const git_commit_opt = b.option([]const u8, "git-commit", "Git commit SHA embedded in --version");
+    const git_commit: []const u8 = if (git_commit_opt) |c| blk: {
+        const trimmed = std.mem.trim(u8, c, " \t\r\n");
+        break :blk if (trimmed.len > 0) trimmed else "unknown";
+    } else blk: {
+        var rc: u8 = 0;
+        const out = b.runAllowFail(
+            &.{ "git", "rev-parse", "--short=12", "HEAD" },
+            &rc,
+            .ignore,
+        ) catch break :blk "unknown";
+        if (rc != 0) break :blk "unknown";
+        const trimmed = std.mem.trim(u8, out, " \t\r\n");
+        break :blk if (trimmed.len > 0) trimmed else "unknown";
+    };
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "git_commit", git_commit);
 
     // Strict unidirectional module DAG per DESIGN.md §2.2:
     //   core            -> std only
@@ -35,6 +52,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    core_mod.addOptions("build_options", build_options);
 
     const store_mod = b.addModule("store", .{
         .root_source_file = b.path("src/store/root.zig"),

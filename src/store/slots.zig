@@ -832,7 +832,7 @@ pub fn acquireBuildSlot(
                     global_max;
                 const mem_budget_mb: u64 = @as(u64, granted) * @as(u64, req.mem_per_job_mb);
                 const now_ms: i64 = std.Io.Clock.real.now(io).toMilliseconds();
-                const pid_start_ms: i64 = my_start_opt orelse now_ms;
+                const pid_start_ms: i64 = my_start_opt orelse 0;
 
                 const slot_id = try insertBuildSlotRow(db, my_pid, pid_start_ms, req, granted, mem_budget_mb, now_ms);
                 try db.commit();
@@ -856,7 +856,7 @@ pub fn acquireBuildSlot(
                     @max(@as(u32, 1), cap);
                 const mem_budget_mb: u64 = @as(u64, granted) * @as(u64, req.mem_per_job_mb);
                 const now_ms: i64 = std.Io.Clock.real.now(io).toMilliseconds();
-                const pid_start_ms: i64 = my_start_opt orelse now_ms;
+                const pid_start_ms: i64 = my_start_opt orelse 0;
 
                 const slot_id = try insertBuildSlotRow(db, my_pid, pid_start_ms, req, granted, mem_budget_mb, now_ms);
                 try db.commit();

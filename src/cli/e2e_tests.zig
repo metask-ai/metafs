@@ -2867,3 +2867,317 @@ test "E2E 22: frozen v1 JSON envelopes, pool init validation/Linux guard, and ro
         _ = try assertV1OkEnvelope(j.value, "gc");
     }
 }
+
+fn countFilesInDir(allocator: std.mem.Allocator, io: Io, dir_abs: []const u8) !usize {
+    var dir = Dir.cwd().openDir(io, dir_abs, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    defer dir.close(io);
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    var count: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind == .file) count += 1;
+    }
+    return count;
+}
+
+test "E2E 23: symlink escape defense on rollback/fork --copy-build-cache and cmake-build-* wildcard clamp" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    // Outside directory sibling to repo_root (never inside workspace).
+    const base_parent = Dir.path.dirname(h.repo_root).?;
+    const outside_dir = try Dir.path.join(gpa, &.{ base_parent, "outside_dir" });
+    defer gpa.free(outside_dir);
+    try h.writeFile(outside_dir, "future.o", "ext1\n");
+    try h.writeFile(outside_dir, "cache/future2.o", "ext2\n");
+    const ext_future1 = try Dir.path.join(gpa, &.{ outside_dir, "future.o" });
+    defer gpa.free(ext_future1);
+    const ext_future2 = try Dir.path.join(gpa, &.{ outside_dir, "cache/future2.o" });
+    defer gpa.free(ext_future2);
+
+    const future_ns: i128 = @as(i128, @intCast(Io.Clock.real.now(h.io).toNanoseconds())) + 3_600_000_000_000;
+    for ([_][]const u8{ ext_future1, ext_future2 }) |p| {
+        try Dir.cwd().setTimestamps(h.io, p, .{
+            .access_timestamp = .unchanged,
+            .modify_timestamp = .{ .new = .fromNanoseconds(@intCast(future_ns)) },
+        });
+    }
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--adapters", "cpp", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    const sym_cfg = try Dir.path.join(gpa, &.{ h.metafs_home, "sym.json" });
+    defer gpa.free(sym_cfg);
+    try Dir.cwd().writeFile(h.io, .{
+        .sub_path = sym_cfg,
+        .data = "{\"version\":1,\"adapters\":{\"enabled\":[\"cpp\"]},\"paths\":{\"ephemeral_exclude\":[\"out/cache/\"]}}",
+    });
+    const sym_cfg_z = try gpa.dupeZ(u8, sym_cfg);
+    defer gpa.free(sym_cfg_z);
+
+    var sym_work: []u8 = &.{};
+    defer if (sym_work.len > 0) gpa.free(sym_work);
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "sym-ws", "--config", sym_cfg_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        sym_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+
+    // 1. Symlink out -> outside_dir must NOT be scanned or clamped on rollback.
+    const link_abs = try Dir.path.join(gpa, &.{ sym_work, "out" });
+    defer gpa.free(link_abs);
+    try Dir.cwd().symLink(h.io, outside_dir, link_abs, .{ .is_directory = true });
+    try h.writeFile(sym_work, "src.txt", "v1\n");
+
+    {
+        const r = try h.runCli(&.{ "metafs", "rollback", "sym-ws", "--to", "base", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        const after_ns: i128 = @intCast(Io.Clock.real.now(h.io).toNanoseconds());
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const bumped_ns: i128 = @intCast(j.value.object.get("data").?.object.get("bumped_mtime_ns").?.integer);
+        try std.testing.expect(bumped_ns <= after_ns);
+    }
+    for ([_][]const u8{ ext_future1, ext_future2 }) |p| {
+        const st = try Dir.cwd().statFile(h.io, p, .{ .follow_symlinks = false });
+        try std.testing.expect(@as(i128, @intCast(st.mtime.toNanoseconds())) > future_ns - 5_000_000_000);
+    }
+
+    // 2. fork --copy-build-cache must NOT escape symlinked out/cache/.
+    var child_work: []u8 = &.{};
+    defer if (child_work.len > 0) gpa.free(child_work);
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", "sym-ws", "sym-child", "--copy-build-cache", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const copied = j.value.object.get("data").?.object.get("copied_build_dirs").?.array.items;
+        for (copied) |item| {
+            try std.testing.expect(!std.mem.eql(u8, item.string, "out/cache"));
+            try std.testing.expect(!std.mem.eql(u8, item.string, "out/cache/"));
+        }
+        child_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+        const child_out = try Dir.path.join(gpa, &.{ child_work, "out" });
+        defer gpa.free(child_out);
+        if (Dir.cwd().statFile(h.io, child_out, .{ .follow_symlinks = false })) |cst| {
+            try std.testing.expect(cst.kind == .sym_link);
+        } else |_| {}
+    }
+
+    // 3. Top-level wildcard cmake-build-* artifact MUST be clamped on rollback.
+    try h.writeFile(sym_work, "cmake-build-debug/future.o", "cmake-obj\n");
+    const cmake_art = try Dir.path.join(gpa, &.{ sym_work, "cmake-build-debug/future.o" });
+    defer gpa.free(cmake_art);
+    try Dir.cwd().setTimestamps(h.io, cmake_art, .{
+        .access_timestamp = .unchanged,
+        .modify_timestamp = .{ .new = .fromNanoseconds(@intCast(future_ns)) },
+    });
+    try h.writeFile(sym_work, "src.txt", "v2\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "rollback", "sym-ws", "--to", "base", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        const after_ns: i128 = @intCast(Io.Clock.real.now(h.io).toNanoseconds());
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const bumped_ns: i128 = @intCast(j.value.object.get("data").?.object.get("bumped_mtime_ns").?.integer);
+        const st = try Dir.cwd().statFile(h.io, cmake_art, .{ .follow_symlinks = false });
+        const art_ns: i128 = @intCast(st.mtime.toNanoseconds());
+        try std.testing.expect(art_ns <= after_ns);
+        try std.testing.expect(bumped_ns <= after_ns);
+        try std.testing.expect(bumped_ns > art_ns);
+        var saw_clamp = false;
+        for (j.value.object.get("warnings").?.array.items) |w| {
+            if (std.mem.indexOf(u8, w.string, "clamped 1 future-dated ephemeral artifact(s)") != null) saw_clamp = true;
+        }
+        try std.testing.expect(saw_clamp);
+    }
+}
+
+test "E2E 24: read-only warm --dry-run, clean external warm build provenance, and gc --purge-warm-cache" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+    if (std.c.getenv("PATH")) |p| {
+        try h.env_map.put("PATH", std.mem.span(p));
+    }
+    if (std.c.getenv("HOME")) |home_ptr| {
+        try h.env_map.put("HOME", std.mem.span(home_ptr));
+    }
+
+    try h.writeFile(h.repo_root, "Cargo.toml",
+        \\[package]
+        \\name = "warmhardening"
+        \\version = "0.1.0"
+        \\edition = "2021"
+        \\
+    );
+    try h.writeFile(h.repo_root, "src/main.rs", "fn main() { println!(\"OK\"); }\n");
+    {
+        const lock_res = try std.process.run(gpa, h.io, .{
+            .argv = &.{ "cargo", "generate-lockfile", "--offline" },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+        });
+        defer gpa.free(lock_res.stdout);
+        defer gpa.free(lock_res.stderr);
+        try std.testing.expectEqual(@as(u8, 0), lock_res.term.exited);
+    }
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", "Cargo.toml", "Cargo.lock", "src/main.rs" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "rust hardening crate",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--adapters", "rust", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    const warm_cfg = try Dir.path.join(gpa, &.{ h.metafs_home, "warm-h.json" });
+    defer gpa.free(warm_cfg);
+    try Dir.cwd().writeFile(h.io, .{
+        .sub_path = warm_cfg,
+        .data = "{\"version\":1,\"adapters\":{\"enabled\":[\"rust\"],\"rust\":{\"warm_target_cow\":true}}}",
+    });
+    const warm_cfg_z = try gpa.dupeZ(u8, warm_cfg);
+    defer gpa.free(warm_cfg_z);
+
+    var w_work: []u8 = &.{};
+    defer if (w_work.len > 0) gpa.free(w_work);
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w-warm", "--config", warm_cfg_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        w_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+
+    const obj_dir = try Dir.path.join(gpa, &.{ h.repo_root, ".git", "objects" });
+    defer gpa.free(obj_dir);
+
+    // 1. Dirty workspace warm --dry-run writes 0 Git objects.
+    try h.writeFile(w_work, "src/main.rs", "fn main() { println!(\"DIRTY\"); }\n");
+    const objs_before_dirty = try countFilesInDir(gpa, h.io, obj_dir);
+    {
+        const r = try h.runCli(&.{ "metafs", "warm", "w-warm", "--offline", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.state_conflict, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("WARM_DIRTY_WORKSPACE", j.value.object.get("error").?.object.get("code").?.string);
+    }
+    const objs_after_dirty = try countFilesInDir(gpa, h.io, obj_dir);
+    try std.testing.expectEqual(objs_before_dirty, objs_after_dirty);
+
+    // 2. Clean workspace warm --dry-run writes 0 Git objects.
+    try h.writeFile(w_work, "src/main.rs", "fn main() { println!(\"OK\"); }\n");
+    const objs_before_clean = try countFilesInDir(gpa, h.io, obj_dir);
+    {
+        const r = try h.runCli(&.{ "metafs", "warm", "w-warm", "--offline", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    const objs_after_clean = try countFilesInDir(gpa, h.io, obj_dir);
+    try std.testing.expectEqual(objs_before_clean, objs_after_clean);
+
+    // 3. Poisoned target/ artifact inside workspace must NOT leak into warm cache.
+    try h.writeFile(w_work, "target/POISONED.txt", "stale\n");
+    var cache_dir: []u8 = &.{};
+    defer if (cache_dir.len > 0) gpa.free(cache_dir);
+    {
+        const r = try h.runCli(&.{ "metafs", "warm", "w-warm", "--offline", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV1OkEnvelope(j.value, "warm");
+        try std.testing.expectEqualStrings("metafs_warm_clean_b0_build", data.get("provenance").?.string);
+        cache_dir = try gpa.dupe(u8, data.get("cache_dir").?.string);
+    }
+    try std.testing.expect(!h.fileExists(cache_dir, "target/POISONED.txt"));
+    const manifest_raw = try h.readFile(cache_dir, "manifest.json");
+    defer gpa.free(manifest_raw);
+    var mj = try parseJsonTree(gpa, manifest_raw);
+    defer mj.deinit();
+    try std.testing.expectEqualStrings("metafs_warm_clean_b0_build", mj.value.object.get("provenance").?.string);
+
+    // 4. gc --purge-warm-cache deletes warm cache entry.
+    {
+        const r = try h.runCli(&.{ "metafs", "gc", "--purge-warm-cache", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV1OkEnvelope(j.value, "gc");
+        try std.testing.expect(data.get("purge_warm_cache").?.bool);
+        try std.testing.expect(data.get("warm_caches_purged").?.integer >= 1);
+    }
+    try std.testing.expect(!h.fileExists(cache_dir, "manifest.json"));
+}
+
+test "E2E 25: --version --json git_commit and non-Linux pool init guard" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "--version", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV1OkEnvelope(j.value, "version");
+        const commit = data.get("git_commit").?.string;
+        try std.testing.expect(commit.len > 0);
+        if (!std.mem.eql(u8, commit, "unknown")) {
+            try std.testing.expectEqual(@as(usize, 12), commit.len);
+            for (commit) |ch| {
+                const is_hex = (ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f');
+                try std.testing.expect(is_hex);
+            }
+        }
+    }
+
+    if (@import("builtin").os.tag != .linux) {
+        const r = try h.runCli(&.{ "metafs", "pool", "init", "--size", "512M", "--fs", "btrfs", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("pool", j.value.object.get("command").?.string);
+        try std.testing.expectEqualStrings("POOL_LINUX_ONLY", j.value.object.get("error").?.object.get("code").?.string);
+    }
+}
