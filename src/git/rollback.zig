@@ -913,6 +913,35 @@ pub fn rollbackWorkspace(
             if (te.isDirLike()) continue;
             try setFileMtimeNsAtRoot(io, root_dir, rel, bumped_mtime_ns);
         }
+
+        // Refresh index stat cache for restored non-dir entries and rebuild valid `TREE`
+        // cache-tree so subsequent `diff`/`checkpoint` hit the fast path without invalidation.
+        if (restore_paths.items.len > 0 or remove_from_index.items.len > 0) {
+            if (restore_paths.items.len > 0) {
+                var refresh_buf: std.ArrayList(u8) = .empty;
+                defer refresh_buf.deinit(allocator);
+                for (restore_paths.items) |rel| {
+                    const te = target_map.get(rel) orelse continue;
+                    if (te.isDirLike()) continue;
+                    try refresh_buf.appendSlice(allocator, rel);
+                    try refresh_buf.append(allocator, 0);
+                }
+                if (refresh_buf.items.len > 0) {
+                    var rf_res = runner.runExtGitWithStdin(
+                        allocator,
+                        io,
+                        env,
+                        &.{ "update-index", "-z", "--stdin" },
+                        refresh_buf.items,
+                        false,
+                    ) catch null;
+                    if (rf_res) |*r| r.deinit(allocator);
+                }
+            }
+
+            var wt_res = runner.runExtGit(allocator, io, env, &.{"write-tree"}, false) catch null;
+            if (wt_res) |*r| r.deinit(allocator);
+        }
     }
 
     report.files = try entries.toOwnedSlice(allocator);

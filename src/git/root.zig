@@ -7,6 +7,7 @@ const core = @import("core");
 pub const runner = @import("runner.zig");
 pub const base = @import("base.zig");
 pub const seeds = @import("seeds.zig");
+pub const index_fast = @import("index_fast.zig");
 pub const checkpoint = @import("checkpoint.zig");
 pub const rollback = @import("rollback.zig");
 pub const export_branch = @import("export_branch.zig");

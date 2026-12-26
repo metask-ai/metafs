@@ -282,6 +282,29 @@ pub fn runExtGit(
     args: []const []const u8,
     optional_locks_zero: bool,
 ) !RunResult {
+    return runExtGitOpts(allocator, io, env, args, optional_locks_zero, false);
+}
+
+/// Runs `git` against an isolated external workspace with `GIT_LITERAL_PATHSPECS=1` so
+/// exact dirty paths containing `[a]`, `*`, or `?` are matched verbatim.
+pub fn runExtGitLiteral(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+    args: []const []const u8,
+    optional_locks_zero: bool,
+) !RunResult {
+    return runExtGitOpts(allocator, io, env, args, optional_locks_zero, true);
+}
+
+fn runExtGitOpts(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+    args: []const []const u8,
+    optional_locks_zero: bool,
+    literal_pathspecs: bool,
+) !RunResult {
     var env_map = try buildEnvironMap(
         allocator,
         env.base_environ,
@@ -291,6 +314,9 @@ pub fn runExtGit(
         optional_locks_zero,
     );
     defer env_map.deinit();
+    if (literal_pathspecs) {
+        try env_map.put("GIT_LITERAL_PATHSPECS", "1");
+    }
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
@@ -313,6 +339,85 @@ pub fn runExtGit(
     try argv.appendSlice(allocator, args);
 
     return execGit(allocator, io, argv.items, .{ .path = env.work_tree }, &env_map);
+}
+
+pub const IgnoreCandidate = struct {
+    rel_path: []const u8,
+    is_dir: bool,
+};
+
+pub const CheckIgnoreBatchResult = struct {
+    /// Slices borrow from input `candidates` (`rel_path`); `deinit` frees the slice buffer only.
+    non_ignored: [][]const u8,
+    all_ignored: bool,
+
+    pub fn deinit(self: *CheckIgnoreBatchResult, allocator: std.mem.Allocator) void {
+        if (self.non_ignored.len > 0) allocator.free(self.non_ignored);
+        self.* = undefined;
+    }
+};
+
+/// Checks a batch of untracked candidates with a single `git check-ignore --stdin -z`.
+/// Existing directories are sent WITHOUT a trailing `/` (Git `lstat`s them so rules like
+/// `build/` still match, whereas sending `logs/` falsely matches `logs/*` even with `!logs/keep.txt`).
+pub fn checkIgnoreBatch(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+    candidates: []const IgnoreCandidate,
+) !CheckIgnoreBatchResult {
+    if (candidates.len == 0) {
+        return .{ .non_ignored = &.{}, .all_ignored = true };
+    }
+
+    var stdin_buf: std.ArrayList(u8) = .empty;
+    defer stdin_buf.deinit(allocator);
+
+    for (candidates) |cand| {
+        const norm = normalizeRelPath(cand.rel_path);
+        try stdin_buf.appendSlice(allocator, norm);
+        try stdin_buf.append(allocator, 0);
+    }
+
+    var ci_res = try runExtGitWithStdin(
+        allocator,
+        io,
+        env,
+        &.{ "check-ignore", "--stdin", "-z" },
+        stdin_buf.items,
+        true,
+    );
+    defer ci_res.deinit(allocator);
+
+    // Exit 0 = some/all ignored, 1 = none ignored, anything else = error.
+    if (ci_res.exit_code != 0 and ci_res.exit_code != 1) return error.GitFailed;
+
+    var ignored_set: std.StringHashMapUnmanaged(void) = .empty;
+    defer ignored_set.deinit(allocator);
+
+    if (ci_res.exit_code == 0) {
+        var it = std.mem.splitScalar(u8, ci_res.stdout, 0);
+        while (it.next()) |rec| {
+            const norm = normalizeRelPath(rec);
+            if (norm.len == 0) continue;
+            try ignored_set.put(allocator, norm, {});
+        }
+    }
+
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (candidates) |cand| {
+        const norm = normalizeRelPath(cand.rel_path);
+        if (!ignored_set.contains(norm)) {
+            try out.append(allocator, cand.rel_path);
+        }
+    }
+
+    const non_ignored = try out.toOwnedSlice(allocator);
+    return .{
+        .non_ignored = non_ignored,
+        .all_ignored = non_ignored.len == 0,
+    };
 }
 
 pub fn normalizeExcludePattern(raw: []const u8) []const u8 {

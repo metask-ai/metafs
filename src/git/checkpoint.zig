@@ -2,8 +2,11 @@
 
 const std = @import("std");
 const base = @import("base.zig");
+const index_fast = @import("index_fast.zig");
 const runner = @import("runner.zig");
 const Io = std.Io;
+
+const max_argv_path_bytes: usize = 64 * 1024;
 
 /// Pure Git diff output (no store/lifecycle `NodeState` leak; export freshness invariant).
 pub const DiffSummary = struct {
@@ -63,22 +66,131 @@ const GitCmdCtx = struct {
     io: Io,
     env: runner.GitEnv,
     args: []const []const u8,
+    literal_pathspecs: bool = false,
     result: ?runner.RunResult = null,
     err: ?anyerror = null,
 };
 
 fn runExtGitReadOnlyThread(ctx: *GitCmdCtx) void {
-    const res = runner.runExtGit(
-        ctx.allocator,
-        ctx.io,
-        ctx.env,
-        ctx.args,
-        true,
-    ) catch |err| {
+    const res = (if (ctx.literal_pathspecs)
+        runner.runExtGitLiteral(ctx.allocator, ctx.io, ctx.env, ctx.args, true)
+    else
+        runner.runExtGit(ctx.allocator, ctx.io, ctx.env, ctx.args, true)) catch |err| {
         ctx.err = err;
         return;
     };
     ctx.result = res;
+}
+
+const GitStdinCtx = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    args: []const []const u8,
+    stdin_data: []const u8,
+    optional_locks_zero: bool,
+    result: ?runner.RunResult = null,
+    err: ?anyerror = null,
+};
+
+fn runExtGitStdinThread(ctx: *GitStdinCtx) void {
+    ctx.result = runner.runExtGitWithStdin(
+        ctx.allocator,
+        ctx.io,
+        ctx.env,
+        ctx.args,
+        ctx.stdin_data,
+        ctx.optional_locks_zero,
+    ) catch |err| {
+        ctx.err = err;
+        return;
+    };
+}
+
+const CheckIgnoreCtx = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    candidates: []const runner.IgnoreCandidate,
+    result: ?runner.CheckIgnoreBatchResult = null,
+    err: ?anyerror = null,
+};
+
+fn checkIgnoreThread(ctx: *CheckIgnoreCtx) void {
+    ctx.result = runner.checkIgnoreBatch(
+        ctx.allocator,
+        ctx.io,
+        ctx.env,
+        ctx.candidates,
+    ) catch |err| {
+        ctx.err = err;
+        return;
+    };
+}
+
+const DiffTreeCtx = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    parent_sha: [40]u8,
+    tree_sha: [40]u8,
+    base_environ: ?*const std.process.Environ.Map,
+    files_changed: u64 = 0,
+    err: ?anyerror = null,
+};
+
+fn diffTreeCountThread(ctx: *DiffTreeCtx) void {
+    var dt_res = runner.runBareGit(
+        ctx.allocator,
+        ctx.io,
+        ctx.git_dir,
+        &.{ "diff-tree", "-r", "--name-only", "-z", &ctx.parent_sha, &ctx.tree_sha },
+        true,
+        ctx.base_environ,
+    ) catch |err| {
+        ctx.err = err;
+        return;
+    };
+    defer dt_res.deinit(ctx.allocator);
+    if (dt_res.exit_code != 0) {
+        ctx.err = error.GitFailed;
+        return;
+    }
+    var count: u64 = 0;
+    var it = std.mem.splitScalar(u8, dt_res.stdout, 0);
+    while (it.next()) |rec| {
+        if (rec.len > 0) count += 1;
+    }
+    ctx.files_changed = count;
+}
+
+fn buildIgnoreCandidates(
+    allocator: std.mem.Allocator,
+    untracked: []const index_fast.UntrackedCandidate,
+) ![]runner.IgnoreCandidate {
+    if (untracked.len == 0) return &.{};
+    const out = try allocator.alloc(runner.IgnoreCandidate, untracked.len);
+    for (untracked, 0..) |u, i| {
+        out[i] = .{ .rel_path = u.rel_path, .is_dir = u.is_dir };
+    }
+    return out;
+}
+
+fn collectDirtyPathsBounded(
+    allocator: std.mem.Allocator,
+    parsed: *const index_fast.ParsedIndex,
+    dirty: []const index_fast.DirtyEntry,
+) !?[][]const u8 {
+    var total_bytes: usize = 0;
+    for (dirty) |d| {
+        total_bytes += parsed.entries[d.entry_idx].path.len + 1;
+        if (total_bytes > max_argv_path_bytes) return null;
+    }
+    const paths = try allocator.alloc([]const u8, dirty.len);
+    for (dirty, 0..) |d, i| {
+        paths[i] = parsed.entries[d.entry_idx].path;
+    }
+    return paths;
 }
 
 fn hasNestedExcludePattern(ephemeral_excludes: []const []const u8) bool {
@@ -106,6 +218,49 @@ pub fn isWorkTreeCleanAgainst(
     target_sha: []const u8,
 ) !bool {
     const sha = runner.parseShaHex(target_sha) orelse return error.InvalidSha;
+
+    if (index_fast.parseIndex(allocator, io, env)) |parsed_val| {
+        var parsed = parsed_val;
+        defer parsed.deinit(allocator);
+
+        if (parsed.root_tree_sha) |rts| {
+            const root_hex = std.fmt.bytesToHex(rts, .lower);
+            const target_tree = index_fast.resolveCommitTreeShaFast(allocator, io, env.git_dir, sha) orelse
+                try runner.resolveTreeSha(allocator, io, env.git_dir, sha, env.base_environ);
+
+            if (std.mem.eql(u8, &root_hex, &target_tree)) {
+                var scan = try index_fast.scanWorkTree(allocator, io, env, &parsed);
+                defer scan.deinit(allocator);
+                if (!scan.needs_fallback) {
+                    if (scan.untracked.len > 0) {
+                        const cands = try buildIgnoreCandidates(allocator, scan.untracked);
+                        defer if (cands.len > 0) allocator.free(cands);
+                        var ci = try runner.checkIgnoreBatch(allocator, io, env, cands);
+                        defer ci.deinit(allocator);
+                        if (!ci.all_ignored) return false;
+                    }
+                    if (scan.dirty.len == 0) return true;
+
+                    if (try collectDirtyPathsBounded(allocator, &parsed, scan.dirty)) |dirty_paths| {
+                        defer allocator.free(dirty_paths);
+                        var args: std.ArrayList([]const u8) = .empty;
+                        defer args.deinit(allocator);
+                        try args.ensureTotalCapacity(allocator, 4 + dirty_paths.len);
+                        args.appendSliceAssumeCapacity(&.{ "diff", "--quiet", &sha, "--" });
+                        args.appendSliceAssumeCapacity(dirty_paths);
+
+                        var diff_res = try runner.runExtGitLiteral(allocator, io, env, args.items, true);
+                        defer diff_res.deinit(allocator);
+                        return switch (diff_res.exit_code) {
+                            0 => true,
+                            1 => false,
+                            else => error.GitFailed,
+                        };
+                    }
+                }
+            }
+        }
+    }
 
     const idx_scan = base.inspectIndexFile(allocator, io, env.index_file);
     if (!idx_scan.exists or !idx_scan.parsed_ok or idx_scan.has_unmerged) {
@@ -207,8 +362,8 @@ pub fn parseDiffStatSummary(raw: []const u8) ?DiffSummary {
 }
 
 /// Diffs the full workspace (including newly added untracked non-ignored files) against `against_sha`.
-/// Fast path avoids temp index copy and staging when `env.index_file` is valid/unmerged-free and
-/// there are zero non-ephemeral untracked entries.
+/// Fast path uses `index_fast` + pathspec-scoped `git diff` when `env.index_file` is valid,
+/// its `TREE` root matches `against_sha^{tree}`, and all untracked candidates are ignored.
 pub fn diffWorkspace(
     allocator: std.mem.Allocator,
     io: Io,
@@ -217,6 +372,10 @@ pub fn diffWorkspace(
     stat_only: bool,
 ) !DiffResult {
     const sha = runner.parseShaHex(against_sha) orelse return error.InvalidSha;
+
+    if (try diffWorkspaceIndexFast(allocator, io, env, sha, stat_only)) |fast_res| {
+        return fast_res;
+    }
 
     const fast_diff_args: []const []const u8 = if (stat_only)
         &.{ "diff", "--stat", &sha, "--" }
@@ -291,6 +450,201 @@ pub fn diffWorkspace(
     if (fast_result) |res| return res;
 
     return diffWorkspaceSlow(allocator, io, env, sha, stat_only);
+}
+
+const VerifyTrailerCtx = struct {
+    parsed: *const index_fast.ParsedIndex,
+    ok: bool = false,
+};
+
+fn verifyTrailerThread(ctx: *VerifyTrailerCtx) void {
+    ctx.ok = index_fast.verifyTrailer(ctx.parsed);
+}
+
+fn diffWorkspaceIndexFast(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    sha: [40]u8,
+    stat_only: bool,
+) !?DiffResult {
+    var parsed = index_fast.parseIndexUnverified(allocator, io, env) orelse return null;
+    defer parsed.deinit(allocator);
+
+    var trailer_ctx: VerifyTrailerCtx = .{ .parsed = &parsed };
+    var trailer_thread: ?std.Thread = if (parsed.bytes.len >= 256 * 1024)
+        std.Thread.spawn(.{}, verifyTrailerThread, .{&trailer_ctx}) catch null
+    else
+        null;
+    if (trailer_thread == null) trailer_ctx.ok = index_fast.verifyTrailer(&parsed);
+    defer if (trailer_thread) |t| t.join();
+
+    const root_sha = parsed.root_tree_sha orelse return null;
+    const root_hex = std.fmt.bytesToHex(root_sha, .lower);
+
+    var tree_ctx: ResolveTreeCtx = .{
+        .allocator = allocator,
+        .io = io,
+        .git_dir = env.git_dir,
+        .commit_sha = sha,
+        .base_environ = env.base_environ,
+    };
+    var tree_thread: ?std.Thread = null;
+    const loose_tree = index_fast.resolveCommitTreeShaFast(allocator, io, env.git_dir, sha);
+    if (loose_tree == null) {
+        tree_thread = std.Thread.spawn(.{}, resolveTreeThread, .{&tree_ctx}) catch null;
+        if (tree_thread == null) resolveTreeThread(&tree_ctx);
+    }
+    defer if (tree_thread) |t| t.join();
+
+    var scan = try index_fast.scanWorkTree(allocator, io, env, &parsed);
+    defer scan.deinit(allocator);
+
+    if (trailer_thread) |t| {
+        t.join();
+        trailer_thread = null;
+    }
+    if (!trailer_ctx.ok) return null;
+
+    if (tree_thread) |t| {
+        t.join();
+        tree_thread = null;
+    }
+    const against_tree: [40]u8 = if (loose_tree) |lt|
+        lt
+    else if (tree_ctx.err) |e|
+        return e
+    else
+        tree_ctx.tree_sha.?;
+
+    if (scan.needs_fallback) return null;
+    if (!std.mem.eql(u8, &root_hex, &against_tree)) return null;
+
+    if (scan.dirty.len == 0 and scan.untracked.len == 0) {
+        return .{ .summary = .{}, .patch = try allocator.dupe(u8, "") };
+    }
+
+    const cands = try buildIgnoreCandidates(allocator, scan.untracked);
+    defer if (cands.len > 0) allocator.free(cands);
+
+    if (scan.dirty.len == 0) {
+        var ci = runner.checkIgnoreBatch(allocator, io, env, cands) catch return null;
+        defer ci.deinit(allocator);
+        if (!ci.all_ignored) return null;
+        return .{ .summary = .{}, .patch = try allocator.dupe(u8, "") };
+    }
+
+    const dirty_paths = (try collectDirtyPathsBounded(allocator, &parsed, scan.dirty)) orelse return null;
+    defer allocator.free(dirty_paths);
+
+    var ci_ctx: CheckIgnoreCtx = .{
+        .allocator = allocator,
+        .io = io,
+        .env = env,
+        .candidates = cands,
+    };
+    var ci_thread: ?std.Thread = if (cands.len > 0)
+        std.Thread.spawn(.{}, checkIgnoreThread, .{&ci_ctx}) catch null
+    else
+        null;
+    defer {
+        if (ci_thread) |t| t.join();
+        if (ci_ctx.result) |*r| r.deinit(allocator);
+    }
+
+    if (stat_only) {
+        var args: std.ArrayList([]const u8) = .empty;
+        defer args.deinit(allocator);
+        try args.ensureTotalCapacity(allocator, 4 + dirty_paths.len);
+        args.appendSliceAssumeCapacity(&.{ "diff", "--stat", &sha, "--" });
+        args.appendSliceAssumeCapacity(dirty_paths);
+
+        var diff_res = try runner.runExtGitLiteral(allocator, io, env, args.items, true);
+        defer diff_res.deinit(allocator);
+
+        if (cands.len > 0) {
+            if (ci_thread) |t| {
+                t.join();
+                ci_thread = null;
+            } else {
+                checkIgnoreThread(&ci_ctx);
+            }
+            if (ci_ctx.err != null) return null;
+            const ci_res = ci_ctx.result orelse return null;
+            if (!ci_res.all_ignored) return null;
+        }
+
+        if (diff_res.exit_code != 0) return error.GitFailed;
+        const summary = parseDiffStatSummary(diff_res.stdout) orelse return null;
+        return .{
+            .summary = summary,
+            .patch = try allocator.dupe(u8, diff_res.stdout),
+        };
+    }
+
+    var num_args: std.ArrayList([]const u8) = .empty;
+    defer num_args.deinit(allocator);
+    try num_args.ensureTotalCapacity(allocator, 5 + dirty_paths.len);
+    num_args.appendSliceAssumeCapacity(&.{ "diff", "--numstat", "-z", &sha, "--" });
+    num_args.appendSliceAssumeCapacity(dirty_paths);
+
+    var patch_args: std.ArrayList([]const u8) = .empty;
+    defer patch_args.deinit(allocator);
+    try patch_args.ensureTotalCapacity(allocator, 3 + dirty_paths.len);
+    patch_args.appendSliceAssumeCapacity(&.{ "diff", &sha, "--" });
+    patch_args.appendSliceAssumeCapacity(dirty_paths);
+
+    var num_ctx: GitCmdCtx = .{
+        .allocator = allocator,
+        .io = io,
+        .env = env,
+        .args = num_args.items,
+        .literal_pathspecs = true,
+    };
+    var patch_ctx: GitCmdCtx = .{
+        .allocator = allocator,
+        .io = io,
+        .env = env,
+        .args = patch_args.items,
+        .literal_pathspecs = true,
+    };
+
+    const num_thread: ?std.Thread = std.Thread.spawn(.{}, runExtGitReadOnlyThread, .{&num_ctx}) catch null;
+    const patch_thread: ?std.Thread = std.Thread.spawn(.{}, runExtGitReadOnlyThread, .{&patch_ctx}) catch null;
+    if (num_thread == null) runExtGitReadOnlyThread(&num_ctx);
+    if (patch_thread == null) runExtGitReadOnlyThread(&patch_ctx);
+    if (num_thread) |t| t.join();
+    if (patch_thread) |t| t.join();
+    defer {
+        if (num_ctx.result) |*r| r.deinit(allocator);
+        if (patch_ctx.result) |*r| r.deinit(allocator);
+    }
+
+    if (cands.len > 0) {
+        if (ci_thread) |t| {
+            t.join();
+            ci_thread = null;
+        } else {
+            checkIgnoreThread(&ci_ctx);
+        }
+        if (ci_ctx.err != null) return null;
+        const ci_res = ci_ctx.result orelse return null;
+        if (!ci_res.all_ignored) return null;
+    }
+
+    if (num_ctx.err) |e| return e;
+    if (patch_ctx.err) |e| return e;
+    const num_res = num_ctx.result orelse return error.GitFailed;
+    const patch_res = patch_ctx.result orelse return error.GitFailed;
+    if (num_res.exit_code != 0 or patch_res.exit_code != 0) return error.GitFailed;
+
+    var summary: DiffSummary = .{ .has_unmerged = false };
+    parseNumstatZ(num_res.stdout, &summary);
+    const patch = if (summary.files_changed == 0)
+        try allocator.dupe(u8, "")
+    else
+        try allocator.dupe(u8, patch_res.stdout);
+    return .{ .summary = summary, .patch = patch };
 }
 
 pub fn diffWorkspaceSlow(
@@ -384,6 +738,119 @@ fn parseNumstatZ(raw: []const u8, summary: *DiffSummary) void {
     }
 }
 
+fn parseHashObjectShas(allocator: std.mem.Allocator, stdout: []const u8, expected_count: usize) !?[][20]u8 {
+    var out = try allocator.alloc([20]u8, expected_count);
+    errdefer allocator.free(out);
+
+    var idx: usize = 0;
+    var it = std.mem.splitScalar(u8, stdout, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) continue;
+        if (idx >= expected_count) {
+            allocator.free(out);
+            return null;
+        }
+        const hex = runner.parseShaHex(line) orelse {
+            allocator.free(out);
+            return null;
+        };
+        _ = std.fmt.hexToBytes(&out[idx], &hex) catch {
+            allocator.free(out);
+            return null;
+        };
+        idx += 1;
+    }
+    if (idx != expected_count) {
+        allocator.free(out);
+        return null;
+    }
+    return out;
+}
+
+fn finalizeCheckpointCommit(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    git_ref: []u8,
+    parent_sha: [40]u8,
+    parent_tree_sha: [40]u8,
+    tree_sha: [40]u8,
+    known_files_changed: ?u64,
+    message: []const u8,
+) !CheckpointResult {
+    if (std.mem.eql(u8, &tree_sha, &parent_tree_sha)) {
+        return .{
+            .commit_sha = parent_sha,
+            .tree_sha = tree_sha,
+            .git_ref = git_ref,
+            .unchanged = true,
+            .files_changed = 0,
+        };
+    }
+
+    var dt_ctx: DiffTreeCtx = .{
+        .allocator = allocator,
+        .io = io,
+        .git_dir = env.git_dir,
+        .parent_sha = parent_sha,
+        .tree_sha = tree_sha,
+        .base_environ = env.base_environ,
+    };
+    var dt_thread: ?std.Thread = if (known_files_changed == null)
+        std.Thread.spawn(.{}, diffTreeCountThread, .{&dt_ctx}) catch null
+    else
+        null;
+    defer if (dt_thread) |t| t.join();
+
+    const commit_sha: [40]u8 = blk: {
+        var ct_res = try runner.runBareGit(
+            allocator,
+            io,
+            env.git_dir,
+            &.{ "commit-tree", &tree_sha, "-p", &parent_sha, "-m", message },
+            false,
+            env.base_environ,
+        );
+        defer ct_res.deinit(allocator);
+        if (ct_res.exit_code != 0) return error.GitFailed;
+        break :blk runner.parseShaHex(ct_res.stdout) orelse return error.InvalidSha;
+    };
+
+    const files_changed: u64 = if (known_files_changed) |fc| fc else blk: {
+        if (dt_thread) |t| {
+            t.join();
+            dt_thread = null;
+        } else {
+            diffTreeCountThread(&dt_ctx);
+        }
+        if (dt_ctx.err) |e| return e;
+        break :blk dt_ctx.files_changed;
+    };
+
+    // CAS with zero old SHA enforces monotonic, non-overwriting checkpoint refs.
+    {
+        var ur_res = try runner.runBareGit(
+            allocator,
+            io,
+            env.git_dir,
+            &.{ "update-ref", "--no-deref", git_ref, &commit_sha, &runner.zero_sha },
+            false,
+            env.base_environ,
+        );
+        defer ur_res.deinit(allocator);
+        if (ur_res.exit_code != 0) return error.CasMismatch;
+    }
+
+    return .{
+        .commit_sha = commit_sha,
+        .tree_sha = tree_sha,
+        .git_ref = git_ref,
+        .unchanged = false,
+        .files_changed = files_changed,
+    };
+}
+
 /// Captures a workspace checkpoint commit and creates hidden ref `refs/metafs/nodes/<node_id>/ckpt-<seq>`.
 /// Idempotent when `tree_sha == tree(parent_commit_sha)` (returns `unchanged = true`, no new commit/ref).
 pub fn createCheckpoint(
@@ -401,6 +868,279 @@ pub fn createCheckpoint(
     const git_ref = try runner.formatHiddenCheckpointRef(allocator, node_id, seq);
     errdefer allocator.free(git_ref);
 
+    if (index_fast.parseIndexUnverified(allocator, io, env)) |parsed_val| {
+        var parsed = parsed_val;
+        defer parsed.deinit(allocator);
+
+        var trailer_ctx: VerifyTrailerCtx = .{ .parsed = &parsed };
+        var trailer_thread: ?std.Thread = if (parsed.bytes.len >= 256 * 1024)
+            std.Thread.spawn(.{}, verifyTrailerThread, .{&trailer_ctx}) catch null
+        else
+            null;
+        if (trailer_thread == null) trailer_ctx.ok = index_fast.verifyTrailer(&parsed);
+        defer if (trailer_thread) |t| t.join();
+
+        var parent_tree_ctx: ResolveTreeCtx = .{
+            .allocator = allocator,
+            .io = io,
+            .git_dir = env.git_dir,
+            .commit_sha = parent_sha,
+            .base_environ = env.base_environ,
+        };
+        const loose_parent_tree = index_fast.resolveCommitTreeShaFast(allocator, io, env.git_dir, parent_sha);
+        var tree_thread: ?std.Thread = if (loose_parent_tree == null)
+            std.Thread.spawn(.{}, resolveTreeThread, .{&parent_tree_ctx}) catch null
+        else
+            null;
+        if (loose_parent_tree == null and tree_thread == null) {
+            resolveTreeThread(&parent_tree_ctx);
+        }
+        defer if (tree_thread) |t| t.join();
+
+        var scan = try index_fast.scanWorkTree(allocator, io, env, &parsed);
+        defer scan.deinit(allocator);
+
+        if (trailer_thread) |t| {
+            t.join();
+            trailer_thread = null;
+        }
+
+        if (tree_thread) |t| {
+            t.join();
+            tree_thread = null;
+        }
+        const parent_tree_sha: [40]u8 = if (loose_parent_tree) |lt|
+            lt
+        else if (parent_tree_ctx.err) |e|
+            return e
+        else
+            parent_tree_ctx.tree_sha.?;
+
+        if (trailer_ctx.ok and !scan.needs_fallback) {
+            const pre_root_matches_parent = if (parsed.root_tree_sha) |rts| blk: {
+                const root_hex = std.fmt.bytesToHex(rts, .lower);
+                break :blk std.mem.eql(u8, &root_hex, &parent_tree_sha);
+            } else false;
+
+            const cands = try buildIgnoreCandidates(allocator, scan.untracked);
+            defer if (cands.len > 0) allocator.free(cands);
+
+            // Tier 0: clean tree with root_tree == parent_tree and all untracked ignored (0..1 spawn).
+            if (pre_root_matches_parent and scan.dirty.len == 0) {
+                var all_ignored = true;
+                var ci_ok = true;
+                if (cands.len > 0) {
+                    if (runner.checkIgnoreBatch(allocator, io, env, cands)) |ci_val| {
+                        var ci = ci_val;
+                        defer ci.deinit(allocator);
+                        all_ignored = ci.all_ignored;
+                    } else |_| {
+                        ci_ok = false;
+                    }
+                }
+                if (ci_ok and all_ignored) {
+                    return .{
+                        .commit_sha = parent_sha,
+                        .tree_sha = parent_tree_sha,
+                        .git_ref = git_ref,
+                        .unchanged = true,
+                        .files_changed = 0,
+                    };
+                }
+            }
+
+            // Build `check-ignore` once if we enter Tier 1 or Tier 2.
+            var ci_result: ?runner.CheckIgnoreBatchResult = null;
+            var ci_failed = false;
+            defer if (ci_result) |*r| r.deinit(allocator);
+
+            // Tier 1: in-place DIRC v2 + TREE patch for modified regular / mode-only files.
+            if (index_fast.isTier1Eligible(env, &parsed, scan.dirty)) {
+                var ho_stdin: std.ArrayList(u8) = .empty;
+                defer ho_stdin.deinit(allocator);
+                for (scan.dirty) |d| {
+                    try ho_stdin.appendSlice(allocator, parsed.entries[d.entry_idx].path);
+                    try ho_stdin.append(allocator, '\n');
+                }
+
+                var ho_ctx: GitStdinCtx = .{
+                    .allocator = allocator,
+                    .io = io,
+                    .env = env,
+                    .args = &.{ "hash-object", "-w", "--stdin-paths" },
+                    .stdin_data = ho_stdin.items,
+                    .optional_locks_zero = false,
+                };
+                var ci_ctx: CheckIgnoreCtx = .{
+                    .allocator = allocator,
+                    .io = io,
+                    .env = env,
+                    .candidates = cands,
+                };
+
+                const ci_thread: ?std.Thread = if (cands.len > 0)
+                    std.Thread.spawn(.{}, checkIgnoreThread, .{&ci_ctx}) catch null
+                else
+                    null;
+                const ho_thread: ?std.Thread = std.Thread.spawn(.{}, runExtGitStdinThread, .{&ho_ctx}) catch null;
+
+                if (cands.len > 0 and ci_thread == null) checkIgnoreThread(&ci_ctx);
+                if (ho_thread == null) runExtGitStdinThread(&ho_ctx);
+                if (ci_thread) |t| t.join();
+                if (ho_thread) |t| t.join();
+
+                defer if (ho_ctx.result) |*r| r.deinit(allocator);
+                if (cands.len > 0) {
+                    if (ci_ctx.err != null) {
+                        ci_failed = true;
+                    } else {
+                        ci_result = ci_ctx.result;
+                        ci_ctx.result = null;
+                    }
+                }
+
+                const all_untracked_ignored = (cands.len == 0) or
+                    (!ci_failed and ci_result != null and ci_result.?.all_ignored);
+
+                if (all_untracked_ignored and ho_ctx.err == null) {
+                    if (ho_ctx.result) |ho_res| {
+                        if (ho_res.exit_code == 0) {
+                            if (try parseHashObjectShas(allocator, ho_res.stdout, scan.dirty.len)) |blob_shas| {
+                                defer allocator.free(blob_shas);
+                                if (index_fast.applyInPlaceRegularPatch(allocator, io, env, &parsed, scan.dirty, blob_shas)) |patch| {
+                                    const known_changed: ?u64 = if (pre_root_matches_parent) patch.actual_changed else null;
+                                    return finalizeCheckpointCommit(
+                                        allocator,
+                                        io,
+                                        env,
+                                        git_ref,
+                                        parent_sha,
+                                        parent_tree_sha,
+                                        patch.tree_sha,
+                                        known_changed,
+                                        message,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tier 2: incremental `git update-index --add --remove -z --stdin` + `write-tree`.
+            if (cands.len > 0 and ci_result == null and !ci_failed) {
+                if (runner.checkIgnoreBatch(allocator, io, env, cands)) |ci_val| {
+                    ci_result = ci_val;
+                } else |_| {
+                    ci_failed = true;
+                }
+            }
+
+            if (!ci_failed) {
+                var tier2_ok = true;
+                var non_ignored_files: std.ArrayList([]const u8) = .empty;
+                defer non_ignored_files.deinit(allocator);
+
+                if (ci_result) |ci_res| {
+                    if (ci_res.non_ignored.len > 0) {
+                        var dir_set: std.StringHashMapUnmanaged(void) = .empty;
+                        defer dir_set.deinit(allocator);
+                        for (scan.untracked) |u| {
+                            if (u.is_dir) try dir_set.put(allocator, u.rel_path, {});
+                        }
+                        for (ci_res.non_ignored) |p| {
+                            if (dir_set.contains(p)) {
+                                tier2_ok = false;
+                                break;
+                            }
+                            try non_ignored_files.append(allocator, p);
+                        }
+                    }
+                }
+
+                const total_updates = scan.dirty.len + non_ignored_files.items.len;
+                if (tier2_ok and total_updates <= index_fast.max_fast_dirty) {
+                    var ui_ok = true;
+                    if (total_updates > 0) {
+                        var ui_stdin: std.ArrayList(u8) = .empty;
+                        defer ui_stdin.deinit(allocator);
+                        for (scan.dirty) |d| {
+                            try ui_stdin.appendSlice(allocator, parsed.entries[d.entry_idx].path);
+                            try ui_stdin.append(allocator, 0);
+                        }
+                        for (non_ignored_files.items) |p| {
+                            try ui_stdin.appendSlice(allocator, p);
+                            try ui_stdin.append(allocator, 0);
+                        }
+                        var ui_res = runner.runExtGitWithStdin(
+                            allocator,
+                            io,
+                            env,
+                            &.{ "update-index", "--add", "--remove", "-z", "--stdin" },
+                            ui_stdin.items,
+                            false,
+                        ) catch null;
+                        if (ui_res) |*r| {
+                            ui_ok = r.exit_code == 0;
+                            r.deinit(allocator);
+                        } else {
+                            ui_ok = false;
+                        }
+                    }
+
+                    if (ui_ok) {
+                        const tree_sha: [40]u8 = blk: {
+                            var wt_res = try runner.runExtGit(allocator, io, env, &.{"write-tree"}, false);
+                            defer wt_res.deinit(allocator);
+                            if (wt_res.exit_code != 0) return error.GitFailed;
+                            break :blk runner.parseShaHex(wt_res.stdout) orelse return error.InvalidSha;
+                        };
+                        return finalizeCheckpointCommit(
+                            allocator,
+                            io,
+                            env,
+                            git_ref,
+                            parent_sha,
+                            parent_tree_sha,
+                            tree_sha,
+                            null,
+                            message,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 3: full `git add -A` + `write-tree`.
+    return createCheckpointSlowWithRef(allocator, io, env, git_ref, parent_sha, message);
+}
+
+/// Slow reference implementation (`git add -A` + `write-tree`), exposed for equivalence tests.
+pub fn createCheckpointSlow(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    node_id: []const u8,
+    seq: u64,
+    parent_commit_sha: []const u8,
+    message: []const u8,
+) !CheckpointResult {
+    try runner.validateNodeId(node_id);
+    const parent_sha = runner.parseShaHex(parent_commit_sha) orelse return error.InvalidSha;
+    const git_ref = try runner.formatHiddenCheckpointRef(allocator, node_id, seq);
+    errdefer allocator.free(git_ref);
+    return createCheckpointSlowWithRef(allocator, io, env, git_ref, parent_sha, message);
+}
+
+fn createCheckpointSlowWithRef(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    git_ref: []u8,
+    parent_sha: [40]u8,
+    message: []const u8,
+) !CheckpointResult {
     var parent_tree_ctx: ResolveTreeCtx = .{
         .allocator = allocator,
         .io = io,
@@ -432,67 +1172,16 @@ pub fn createCheckpoint(
         tree_thread = null;
     }
     const parent_tree_sha = if (parent_tree_ctx.err) |e| return e else parent_tree_ctx.tree_sha.?;
-    if (std.mem.eql(u8, &tree_sha, &parent_tree_sha)) {
-        return .{
-            .commit_sha = parent_sha,
-            .tree_sha = tree_sha,
-            .git_ref = git_ref,
-            .unchanged = true,
-            .files_changed = 0,
-        };
-    }
 
-    var files_changed: u64 = 0;
-    {
-        var dt_res = try runner.runBareGit(
-            allocator,
-            io,
-            env.git_dir,
-            &.{ "diff-tree", "-r", "--name-only", "-z", &parent_sha, &tree_sha },
-            true,
-            env.base_environ,
-        );
-        defer dt_res.deinit(allocator);
-        if (dt_res.exit_code != 0) return error.GitFailed;
-        var it = std.mem.splitScalar(u8, dt_res.stdout, 0);
-        while (it.next()) |rec| {
-            if (rec.len > 0) files_changed += 1;
-        }
-    }
-
-    const commit_sha: [40]u8 = blk: {
-        var ct_res = try runner.runBareGit(
-            allocator,
-            io,
-            env.git_dir,
-            &.{ "commit-tree", &tree_sha, "-p", &parent_sha, "-m", message },
-            false,
-            env.base_environ,
-        );
-        defer ct_res.deinit(allocator);
-        if (ct_res.exit_code != 0) return error.GitFailed;
-        break :blk runner.parseShaHex(ct_res.stdout) orelse return error.InvalidSha;
-    };
-
-    // CAS with zero old SHA enforces monotonic, non-overwriting checkpoint refs.
-    {
-        var ur_res = try runner.runBareGit(
-            allocator,
-            io,
-            env.git_dir,
-            &.{ "update-ref", "--no-deref", git_ref, &commit_sha, &runner.zero_sha },
-            false,
-            env.base_environ,
-        );
-        defer ur_res.deinit(allocator);
-        if (ur_res.exit_code != 0) return error.CasMismatch;
-    }
-
-    return .{
-        .commit_sha = commit_sha,
-        .tree_sha = tree_sha,
-        .git_ref = git_ref,
-        .unchanged = false,
-        .files_changed = files_changed,
-    };
+    return finalizeCheckpointCommit(
+        allocator,
+        io,
+        env,
+        git_ref,
+        parent_sha,
+        parent_tree_sha,
+        tree_sha,
+        null,
+        message,
+    );
 }
