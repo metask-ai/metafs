@@ -1,0 +1,517 @@
+//! Host repository discovery, guarded Method B eligibility checks, and `freezeBase` (DESIGN.md §5.2).
+
+const std = @import("std");
+const core = @import("core");
+const runner = @import("runner.zig");
+const Io = std.Io;
+const Dir = Io.Dir;
+
+/// Guard result determining whether Method B (clone host index + checkStat=minimal) is safe
+/// or must fall back to Method A (`read-tree` + `add -A`) (Astra #1, Fable F2).
+pub const MethodBEligibility = struct {
+    eligible: bool = false,
+    has_assume_unchanged: bool = false,
+    has_skip_worktree: bool = false,
+    has_unmerged: bool = false,
+    has_split_index: bool = false,
+    has_sparse_index: bool = false,
+    host_dirty_state: core.HostDirtyState = .clean,
+    reason: []const u8 = "",
+};
+
+pub const FreezeBaseResult = struct {
+    base_commit_sha: [40]u8,
+    base_tree_sha: [40]u8,
+    host_head_sha: [40]u8,
+    public_base_sha: [40]u8,
+    host_dirty_state: core.HostDirtyState,
+    used_method_b: bool,
+};
+
+pub const RepoInfo = struct {
+    host_root: []u8,
+    git_dir: []u8,
+    head_sha: ?[40]u8,
+    head_branch_ref: ?[]u8,
+    host_dirty_state: core.HostDirtyState,
+
+    pub fn deinit(self: *RepoInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.host_root);
+        allocator.free(self.git_dir);
+        if (self.head_branch_ref) |ref| allocator.free(ref);
+        self.* = undefined;
+    }
+};
+
+pub const CopyIndexFn = *const fn (io: Io, src_index_path: []const u8, dst_index_path: []const u8) anyerror!void;
+
+const max_index_bytes: usize = 128 * 1024 * 1024;
+
+pub fn discoverRepo(allocator: std.mem.Allocator, io: Io, start_path: []const u8) !RepoInfo {
+    var top_res = try runner.runGitInCwd(allocator, io, start_path, &.{ "rev-parse", "--show-toplevel" }, true);
+    defer top_res.deinit(allocator);
+    if (top_res.exit_code != 0) return error.NotAGitRepo;
+    const host_root = try allocator.dupe(u8, runner.trimAsciiRight(top_res.stdout));
+    errdefer allocator.free(host_root);
+
+    var gd_res = try runner.runGitInCwd(allocator, io, start_path, &.{ "rev-parse", "--path-format=absolute", "--git-dir" }, true);
+    defer gd_res.deinit(allocator);
+    if (gd_res.exit_code != 0) return error.NotAGitRepo;
+    const git_dir = try allocator.dupe(u8, runner.trimAsciiRight(gd_res.stdout));
+    errdefer allocator.free(git_dir);
+
+    var head_sha: ?[40]u8 = null;
+    {
+        var head_res = try runner.runHostGit(allocator, io, host_root, git_dir, &.{ "rev-parse", "--verify", "-q", "HEAD" }, true);
+        defer head_res.deinit(allocator);
+        if (head_res.exit_code == 0) {
+            head_sha = runner.parseShaHex(head_res.stdout) orelse return error.InvalidSha;
+        } else if (head_res.exit_code != 1) {
+            return error.GitFailed;
+        }
+    }
+
+    var head_branch_ref: ?[]u8 = null;
+    errdefer if (head_branch_ref) |r| allocator.free(r);
+    {
+        var sym_res = try runner.runHostGit(allocator, io, host_root, git_dir, &.{ "symbolic-ref", "-q", "HEAD" }, true);
+        defer sym_res.deinit(allocator);
+        if (sym_res.exit_code == 0) {
+            const trimmed = runner.trimAsciiRight(sym_res.stdout);
+            if (trimmed.len > 0) {
+                head_branch_ref = try allocator.dupe(u8, trimmed);
+            }
+        } else if (sym_res.exit_code != 1) {
+            return error.GitFailed;
+        }
+    }
+
+    const host_dirty_state = try detectHostDirtyState(allocator, io, host_root, git_dir);
+
+    return .{
+        .host_root = host_root,
+        .git_dir = git_dir,
+        .head_sha = head_sha,
+        .head_branch_ref = head_branch_ref,
+        .host_dirty_state = host_dirty_state,
+    };
+}
+
+pub fn detectHostDirtyState(
+    allocator: std.mem.Allocator,
+    io: Io,
+    host_root: []const u8,
+    git_dir: []const u8,
+) !core.HostDirtyState {
+    const merge_head = try Dir.path.join(allocator, &.{ git_dir, "MERGE_HEAD" });
+    defer allocator.free(merge_head);
+    if (runner.pathExistsNoFollow(io, merge_head)) return .merging;
+
+    const rebase_merge = try Dir.path.join(allocator, &.{ git_dir, "rebase-merge" });
+    defer allocator.free(rebase_merge);
+    if (runner.pathExistsNoFollow(io, rebase_merge)) return .rebasing;
+
+    const rebase_apply = try Dir.path.join(allocator, &.{ git_dir, "rebase-apply" });
+    defer allocator.free(rebase_apply);
+    if (runner.pathExistsNoFollow(io, rebase_apply)) return .rebasing;
+
+    var status_res = try runner.runHostGit(allocator, io, host_root, git_dir, &.{ "status", "--porcelain" }, true);
+    defer status_res.deinit(allocator);
+    if (status_res.exit_code != 0) return error.GitFailed;
+
+    return if (runner.trimAsciiRight(status_res.stdout).len > 0) .dirty else .clean;
+}
+
+const IndexScan = struct {
+    exists: bool = false,
+    parsed_ok: bool = false,
+    has_split_index: bool = false,
+    has_sparse_index: bool = false,
+    has_fsmn: bool = false,
+    has_unknown_mandatory_ext: bool = false,
+    has_assume_unchanged: bool = false,
+    has_skip_worktree: bool = false,
+    has_unmerged: bool = false,
+};
+
+fn readU16Be(bytes: []const u8, offset: usize) u16 {
+    return std.mem.readInt(u16, bytes[offset..][0..2], .big);
+}
+
+fn readU32Be(bytes: []const u8, offset: usize) u32 {
+    return std.mem.readInt(u32, bytes[offset..][0..4], .big);
+}
+
+pub fn parseIndexBytes(bytes: []const u8) IndexScan {
+    var scan: IndexScan = .{ .exists = true };
+    // Header (12 bytes) + SHA-1 trailer (20 bytes)
+    if (bytes.len < 32) return scan;
+    if (!std.mem.eql(u8, bytes[0..4], "DIRC")) return scan;
+
+    const version = readU32Be(bytes, 4);
+    if (version < 2 or version > 4) return scan;
+
+    const entry_count = readU32Be(bytes, 8);
+    const body_end = bytes.len - 20;
+    var offset: usize = 12;
+
+    var i: u32 = 0;
+    while (i < entry_count) : (i += 1) {
+        if (offset + 62 > body_end) return scan;
+        const entry_start = offset;
+        const mode = readU32Be(bytes, entry_start + 24);
+        if ((mode & 0o170000) == 0o040000) {
+            scan.has_sparse_index = true;
+        }
+        const flags = readU16Be(bytes, entry_start + 60);
+        if ((flags & 0x8000) != 0) scan.has_assume_unchanged = true;
+        if (((flags >> 12) & 0x3) != 0) scan.has_unmerged = true;
+
+        var cursor = entry_start + 62;
+        if ((flags & 0x4000) != 0) {
+            if (version < 3 or cursor + 2 > body_end) return scan;
+            const ext_flags = readU16Be(bytes, cursor);
+            if ((ext_flags & 0x4000) != 0) scan.has_skip_worktree = true;
+            cursor += 2;
+        }
+
+        if (version == 4) {
+            // Prefix-compression strip length varint (MSB continuation encoding)
+            var found_end = false;
+            while (cursor < body_end) {
+                const b = bytes[cursor];
+                cursor += 1;
+                if ((b & 0x80) == 0) {
+                    found_end = true;
+                    break;
+                }
+            }
+            if (!found_end) return scan;
+            const nul_rel = std.mem.indexOfScalar(u8, bytes[cursor..body_end], 0) orelse return scan;
+            offset = cursor + nul_rel + 1;
+        } else {
+            const name_len = flags & 0x0FFF;
+            const name_end = if (name_len < 0x0FFF) blk: {
+                const candidate = cursor + name_len;
+                if (candidate >= body_end or bytes[candidate] != 0) return scan;
+                break :blk candidate;
+            } else blk: {
+                const nul_rel = std.mem.indexOfScalar(u8, bytes[cursor..body_end], 0) orelse return scan;
+                break :blk cursor + nul_rel;
+            };
+            const unpadded = name_end - entry_start;
+            offset = entry_start + ((unpadded + 8) & ~@as(usize, 7));
+            if (offset > body_end) return scan;
+        }
+    }
+
+    // Parse extension blocks up to the 20-byte SHA-1 trailer.
+    while (offset < body_end) {
+        if (offset + 8 > body_end) return scan;
+        const sig = bytes[offset .. offset + 4];
+        const ext_size: usize = readU32Be(bytes, offset + 4);
+        offset += 8;
+        if (ext_size > body_end - offset) return scan;
+
+        if (std.mem.eql(u8, sig, "link")) {
+            scan.has_split_index = true;
+        } else if (std.mem.eql(u8, sig, "sdir")) {
+            scan.has_sparse_index = true;
+        } else if (std.mem.eql(u8, sig, "FSMN")) {
+            scan.has_fsmn = true;
+        } else if (sig[0] >= 'a' and sig[0] <= 'z') {
+            scan.has_unknown_mandatory_ext = true;
+        }
+        offset += ext_size;
+    }
+
+    scan.parsed_ok = (offset == body_end);
+    return scan;
+}
+
+fn inspectHostIndex(allocator: std.mem.Allocator, io: Io, git_dir: []const u8) !IndexScan {
+    const index_path = try Dir.path.join(allocator, &.{ git_dir, "index" });
+    defer allocator.free(index_path);
+
+    const bytes = Dir.cwd().readFileAlloc(io, index_path, allocator, .limited(max_index_bytes)) catch |err| switch (err) {
+        error.FileNotFound => return .{ .exists = false },
+        else => return .{ .exists = true, .parsed_ok = false },
+    };
+    defer allocator.free(bytes);
+
+    return parseIndexBytes(bytes);
+}
+
+fn configIsTrue(
+    allocator: std.mem.Allocator,
+    io: Io,
+    host_root: []const u8,
+    git_dir: []const u8,
+    key: []const u8,
+) !bool {
+    var res = try runner.runHostGit(allocator, io, host_root, git_dir, &.{ "config", "--get", key }, true);
+    defer res.deinit(allocator);
+    if (res.exit_code == 1) return false;
+    if (res.exit_code != 0) return false;
+    return std.ascii.eqlIgnoreCase(runner.trimAsciiRight(res.stdout), "true");
+}
+
+pub fn checkMethodBEligibility(
+    allocator: std.mem.Allocator,
+    io: Io,
+    host_root: []const u8,
+    git_dir: []const u8,
+) !MethodBEligibility {
+    var result: MethodBEligibility = .{
+        .host_dirty_state = try detectHostDirtyState(allocator, io, host_root, git_dir),
+    };
+
+    // Check unmerged entries via ls-files -u -z
+    {
+        var res = try runner.runHostGit(allocator, io, host_root, git_dir, &.{ "ls-files", "-u", "-z" }, true);
+        defer res.deinit(allocator);
+        if (res.exit_code == 0 and res.stdout.len > 0) {
+            result.has_unmerged = true;
+        } else if (res.exit_code != 0) {
+            result.reason = "git ls-files -u failed";
+            return result;
+        }
+    }
+
+    // Check assume-unchanged (lowercase tags) and skip-worktree ('S' / 's') via ls-files -v -z
+    {
+        var res = try runner.runHostGit(allocator, io, host_root, git_dir, &.{ "ls-files", "-v", "-z" }, true);
+        defer res.deinit(allocator);
+        if (res.exit_code != 0) {
+            result.reason = "git ls-files -v failed";
+            return result;
+        }
+        var it = std.mem.splitScalar(u8, res.stdout, 0);
+        while (it.next()) |rec| {
+            if (rec.len < 2 or rec[1] != ' ') continue;
+            switch (rec[0]) {
+                'h', 'm', 'r', 'c', 'k' => result.has_assume_unchanged = true,
+                's' => {
+                    result.has_assume_unchanged = true;
+                    result.has_skip_worktree = true;
+                },
+                'S' => result.has_skip_worktree = true,
+                'M' => result.has_unmerged = true,
+                else => {},
+            }
+            if (rec[0] == 'm') result.has_unmerged = true;
+        }
+    }
+
+    // Inspect config flags for split-index / sparse-index.
+    if (try configIsTrue(allocator, io, host_root, git_dir, "core.splitIndex")) {
+        result.has_split_index = true;
+    }
+    if (try configIsTrue(allocator, io, host_root, git_dir, "index.sparse") or
+        try configIsTrue(allocator, io, host_root, git_dir, "extensions.sparse"))
+    {
+        result.has_sparse_index = true;
+    }
+
+    // Inspect binary index header & extensions.
+    const idx_scan = try inspectHostIndex(allocator, io, git_dir);
+    if (idx_scan.has_split_index) result.has_split_index = true;
+    if (idx_scan.has_sparse_index) result.has_sparse_index = true;
+    if (idx_scan.has_assume_unchanged) result.has_assume_unchanged = true;
+    if (idx_scan.has_skip_worktree) result.has_skip_worktree = true;
+    if (idx_scan.has_unmerged) result.has_unmerged = true;
+
+    // Empty repo (no HEAD) is ineligible per DESIGN.md §5.2.
+    var has_head = false;
+    {
+        var head_res = try runner.runHostGit(allocator, io, host_root, git_dir, &.{ "rev-parse", "--verify", "-q", "HEAD" }, true);
+        defer head_res.deinit(allocator);
+        if (head_res.exit_code == 0 and runner.parseShaHex(head_res.stdout) != null) {
+            has_head = true;
+        }
+    }
+
+    if (result.host_dirty_state == .merging) {
+        result.reason = "host repository is merging";
+        return result;
+    }
+    if (result.host_dirty_state == .rebasing) {
+        result.reason = "host repository is rebasing";
+        return result;
+    }
+    if (!has_head) {
+        result.reason = "empty repository (no HEAD)";
+        return result;
+    }
+    if (!idx_scan.exists) {
+        result.reason = "host index file missing";
+        return result;
+    }
+    if (!idx_scan.parsed_ok) {
+        result.reason = "host index format unrecognized or unreadable";
+        return result;
+    }
+    if (result.has_unmerged) {
+        result.reason = "host index has unmerged entries";
+        return result;
+    }
+    if (result.has_assume_unchanged) {
+        result.reason = "host index has assume-unchanged entries";
+        return result;
+    }
+    if (result.has_skip_worktree) {
+        result.reason = "host index has skip-worktree entries";
+        return result;
+    }
+    if (result.has_split_index) {
+        result.reason = "host index uses splitIndex";
+        return result;
+    }
+    if (result.has_sparse_index) {
+        result.reason = "host index uses sparseIndex";
+        return result;
+    }
+    if (idx_scan.has_fsmn) {
+        result.reason = "host index has fsmonitor (FSMN) extension";
+        return result;
+    }
+    if (idx_scan.has_unknown_mandatory_ext) {
+        result.reason = "host index has unknown mandatory extension";
+        return result;
+    }
+
+    result.eligible = true;
+    result.reason = "eligible";
+    return result;
+}
+
+/// Freezes the workspace baseline commit `B0` using guarded Method B (fast path)
+/// or Method A (`read-tree` + `add -A` fallback), writing `refs/metafs/nodes/<node_id>/base`.
+/// For unborn/empty repos (`head_sha_opt == null`), `host_head_sha` and `public_base_sha` are `zero_sha`.
+pub fn freezeBase(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    node_id: []const u8,
+    host_root: []const u8,
+    head_sha_opt: ?[40]u8,
+    copy_index_fn_opt: ?CopyIndexFn,
+) !FreezeBaseResult {
+    try runner.validateNodeId(node_id);
+
+    const elig = try checkMethodBEligibility(allocator, io, host_root, env.git_dir);
+    const use_method_b = elig.eligible and head_sha_opt != null;
+
+    if (Dir.path.dirname(env.index_file)) |parent| {
+        if (parent.len > 0) try Dir.cwd().createDirPath(io, parent);
+    }
+
+    if (use_method_b) {
+        const src_index = try Dir.path.join(allocator, &.{ env.git_dir, "index" });
+        defer allocator.free(src_index);
+        if (copy_index_fn_opt) |copy_fn| {
+            try copy_fn(io, src_index, env.index_file);
+        } else {
+            try runner.copyFilePreserveMtime(io, src_index, env.index_file);
+        }
+    } else {
+        // Method A: start from a clean index to avoid inheriting unsafe flags/extensions.
+        Dir.cwd().deleteFile(io, env.index_file) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        if (head_sha_opt) |head_sha| {
+            var rt_res = try runner.runExtGit(allocator, io, env, &.{ "read-tree", &head_sha }, false);
+            defer rt_res.deinit(allocator);
+            if (rt_res.exit_code != 0) return error.GitFailed;
+        }
+    }
+
+    {
+        var add_res = try runner.runExtGit(allocator, io, env, &.{ "add", "-A" }, false);
+        defer add_res.deinit(allocator);
+        if (add_res.exit_code != 0) return error.GitFailed;
+    }
+
+    const base_tree_sha: [40]u8 = blk: {
+        var wt_res = try runner.runExtGit(allocator, io, env, &.{"write-tree"}, false);
+        defer wt_res.deinit(allocator);
+        if (wt_res.exit_code != 0) return error.GitFailed;
+        break :blk runner.parseShaHex(wt_res.stdout) orelse return error.InvalidSha;
+    };
+
+    var host_dirty_state = elig.host_dirty_state;
+    var base_commit_sha: [40]u8 = undefined;
+    var host_head_sha: [40]u8 = runner.zero_sha;
+    var public_base_sha: [40]u8 = runner.zero_sha;
+
+    if (head_sha_opt) |head_sha| {
+        host_head_sha = head_sha;
+        public_base_sha = head_sha;
+        const head_tree_sha = try runner.resolveTreeSha(allocator, io, env.git_dir, head_sha, env.base_environ);
+        if (std.mem.eql(u8, &base_tree_sha, &head_tree_sha)) {
+            base_commit_sha = head_sha;
+            if (host_dirty_state != .merging and host_dirty_state != .rebasing) {
+                host_dirty_state = .clean;
+            }
+        } else {
+            const msg = try std.fmt.allocPrint(allocator, "metafs:base:{s}", .{node_id});
+            defer allocator.free(msg);
+            var ct_res = try runner.runBareGit(
+                allocator,
+                io,
+                env.git_dir,
+                &.{ "commit-tree", &base_tree_sha, "-p", &head_sha, "-m", msg },
+                false,
+                env.base_environ,
+            );
+            defer ct_res.deinit(allocator);
+            if (ct_res.exit_code != 0) return error.GitFailed;
+            base_commit_sha = runner.parseShaHex(ct_res.stdout) orelse return error.InvalidSha;
+            if (host_dirty_state != .merging and host_dirty_state != .rebasing) {
+                host_dirty_state = .dirty;
+            }
+        }
+    } else {
+        const msg = try std.fmt.allocPrint(allocator, "metafs:base:{s}", .{node_id});
+        defer allocator.free(msg);
+        var ct_res = try runner.runBareGit(
+            allocator,
+            io,
+            env.git_dir,
+            &.{ "commit-tree", &base_tree_sha, "-m", msg },
+            false,
+            env.base_environ,
+        );
+        defer ct_res.deinit(allocator);
+        if (ct_res.exit_code != 0) return error.GitFailed;
+        base_commit_sha = runner.parseShaHex(ct_res.stdout) orelse return error.InvalidSha;
+        if (host_dirty_state != .merging and host_dirty_state != .rebasing) {
+            host_dirty_state = .dirty;
+        }
+    }
+
+    const base_ref = try runner.formatHiddenBaseRef(allocator, node_id);
+    defer allocator.free(base_ref);
+    {
+        var ur_res = try runner.runBareGit(
+            allocator,
+            io,
+            env.git_dir,
+            &.{ "update-ref", base_ref, &base_commit_sha },
+            false,
+            env.base_environ,
+        );
+        defer ur_res.deinit(allocator);
+        if (ur_res.exit_code != 0) return error.GitFailed;
+    }
+
+    return .{
+        .base_commit_sha = base_commit_sha,
+        .base_tree_sha = base_tree_sha,
+        .host_head_sha = host_head_sha,
+        .public_base_sha = public_base_sha,
+        .host_dirty_state = host_dirty_state,
+        .used_method_b = use_method_b,
+    };
+}

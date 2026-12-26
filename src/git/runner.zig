@@ -1,0 +1,499 @@
+//! External Git command runner and plumbing helpers (DESIGN.md §5.1).
+//! Pure Zig 0.16.0 with zero libc dependency so `git` cross-compiles cleanly to Linux musl.
+
+const std = @import("std");
+const core = @import("core");
+const Io = std.Io;
+const Dir = Io.Dir;
+const File = Io.File;
+
+pub const zero_sha: [40]u8 = [_]u8{'0'} ** 40;
+
+pub const max_stdout_bytes: usize = 64 * 1024 * 1024;
+pub const max_stderr_bytes: usize = 4 * 1024 * 1024;
+
+pub const GitEnv = struct {
+    git_dir: []const u8,
+    work_tree: []const u8,
+    index_file: []const u8,
+    check_stat_minimal: bool = true,
+    /// Optional parent environment to clone before injecting `GIT_*` overrides.
+    /// When null, a clean minimal environment map is built with author/committer fallbacks.
+    base_environ: ?*const std.process.Environ.Map = null,
+};
+
+pub const GitError = error{
+    GitFailed,
+    GitSpawnFailed,
+    NotAGitRepo,
+    InvalidSha,
+    InvalidRef,
+    InvalidNodeId,
+    CannotOverwriteHostHead,
+    RefNotFastForward,
+    CasMismatch,
+    IndexParseError,
+};
+
+pub const RunResult = struct {
+    stdout: []u8,
+    stderr: []u8,
+    exit_code: u8,
+
+    pub fn deinit(self: *RunResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.stdout);
+        allocator.free(self.stderr);
+        self.* = undefined;
+    }
+};
+
+var temp_index_counter: std.atomic.Value(u64) = .init(0);
+
+const stripped_git_env_keys: []const []const u8 = &.{
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_OPTIONAL_LOCKS",
+};
+
+fn buildEnvironMap(
+    allocator: std.mem.Allocator,
+    base_environ: ?*const std.process.Environ.Map,
+    git_dir: ?[]const u8,
+    work_tree: ?[]const u8,
+    index_file: ?[]const u8,
+    optional_locks_zero: bool,
+) !std.process.Environ.Map {
+    var map = if (base_environ) |base|
+        try base.clone(allocator)
+    else
+        std.process.Environ.Map.init(allocator);
+    errdefer map.deinit();
+
+    for (stripped_git_env_keys) |key| {
+        _ = map.swapRemove(key);
+    }
+
+    if (git_dir) |gd| try map.put("GIT_DIR", gd);
+    if (work_tree) |wt| try map.put("GIT_WORK_TREE", wt);
+    if (index_file) |idx| try map.put("GIT_INDEX_FILE", idx);
+    if (optional_locks_zero) try map.put("GIT_OPTIONAL_LOCKS", "0");
+
+    // Ensure deterministic English diagnostics for stderr classification (e.g. CAS mismatches).
+    try map.put("LC_ALL", "C");
+
+    // Fallbacks ONLY when unset/empty so commit-tree works in CI/test environments without git user config.
+    if (isEnvUnsetOrEmpty(map, "GIT_AUTHOR_NAME")) try map.put("GIT_AUTHOR_NAME", "MetaFS");
+    if (isEnvUnsetOrEmpty(map, "GIT_AUTHOR_EMAIL")) try map.put("GIT_AUTHOR_EMAIL", "metafs@localhost");
+    if (isEnvUnsetOrEmpty(map, "GIT_COMMITTER_NAME")) try map.put("GIT_COMMITTER_NAME", "MetaFS");
+    if (isEnvUnsetOrEmpty(map, "GIT_COMMITTER_EMAIL")) try map.put("GIT_COMMITTER_EMAIL", "metafs@localhost");
+
+    return map;
+}
+
+fn isEnvUnsetOrEmpty(map: std.process.Environ.Map, key: []const u8) bool {
+    const val = map.get(key) orelse return true;
+    return val.len == 0;
+}
+
+fn execGit(
+    allocator: std.mem.Allocator,
+    io: Io,
+    argv: []const []const u8,
+    cwd: std.process.Child.Cwd,
+    env_map: *const std.process.Environ.Map,
+) !RunResult {
+    const res = std.process.run(allocator, io, .{
+        .argv = argv,
+        .cwd = cwd,
+        .environ_map = env_map,
+        .stdout_limit = .limited(max_stdout_bytes),
+        .stderr_limit = .limited(max_stderr_bytes),
+    }) catch {
+        return error.GitSpawnFailed;
+    };
+    errdefer {
+        allocator.free(res.stdout);
+        allocator.free(res.stderr);
+    }
+
+    const exit_code: u8 = switch (res.term) {
+        .exited => |code| code,
+        else => 255,
+    };
+    return .{
+        .stdout = res.stdout,
+        .stderr = res.stderr,
+        .exit_code = exit_code,
+    };
+}
+
+/// Runs `git` against an isolated external workspace (zero `.git` inside `env.work_tree`).
+/// Always passes the locked MetaFS config overrides so host `.git/config` is never mutated.
+pub fn runExtGit(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+    args: []const []const u8,
+    optional_locks_zero: bool,
+) !RunResult {
+    var env_map = try buildEnvironMap(
+        allocator,
+        env.base_environ,
+        env.git_dir,
+        env.work_tree,
+        env.index_file,
+        optional_locks_zero,
+    );
+    defer env_map.deinit();
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+
+    try argv.appendSlice(allocator, &.{
+        "git",
+        "-c",
+        if (env.check_stat_minimal) "core.checkStat=minimal" else "core.checkStat=default",
+        "-c",
+        "core.fileMode=true",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.splitIndex=false",
+    });
+    try argv.appendSlice(allocator, args);
+
+    return execGit(allocator, io, argv.items, .{ .path = env.work_tree }, &env_map);
+}
+
+/// Runs `git` against the host repository without overriding `GIT_INDEX_FILE`.
+/// Read-only callers must pass `optional_locks_zero = true` so host `.git/index` is untouched.
+pub fn runHostGit(
+    allocator: std.mem.Allocator,
+    io: Io,
+    host_root: []const u8,
+    git_dir: []const u8,
+    args: []const []const u8,
+    optional_locks_zero: bool,
+) !RunResult {
+    var env_map = try buildEnvironMap(
+        allocator,
+        null,
+        git_dir,
+        host_root,
+        null,
+        optional_locks_zero,
+    );
+    defer env_map.deinit();
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+
+    try argv.appendSlice(allocator, &.{
+        "git",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.splitIndex=false",
+    });
+    try argv.appendSlice(allocator, args);
+
+    return execGit(allocator, io, argv.items, .{ .path = host_root }, &env_map);
+}
+
+/// Runs `git` against `git_dir` without binding a working tree (refs, commit-tree, merge-base).
+pub fn runBareGit(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    args: []const []const u8,
+    optional_locks_zero: bool,
+    base_environ: ?*const std.process.Environ.Map,
+) !RunResult {
+    var env_map = try buildEnvironMap(
+        allocator,
+        base_environ,
+        git_dir,
+        null,
+        null,
+        optional_locks_zero,
+    );
+    defer env_map.deinit();
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+
+    try argv.appendSlice(allocator, &.{
+        "git",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.splitIndex=false",
+    });
+    try argv.appendSlice(allocator, args);
+
+    return execGit(allocator, io, argv.items, .inherit, &env_map);
+}
+
+/// Runs `git` in `cwd` with repo-override `GIT_*` vars cleared (used by `discoverRepo`).
+pub fn runGitInCwd(
+    allocator: std.mem.Allocator,
+    io: Io,
+    cwd_path: []const u8,
+    args: []const []const u8,
+    optional_locks_zero: bool,
+) !RunResult {
+    var env_map = try buildEnvironMap(
+        allocator,
+        null,
+        null,
+        null,
+        null,
+        optional_locks_zero,
+    );
+    defer env_map.deinit();
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+
+    try argv.appendSlice(allocator, &.{
+        "git",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.splitIndex=false",
+    });
+    try argv.appendSlice(allocator, args);
+
+    return execGit(allocator, io, argv.items, .{ .path = cwd_path }, &env_map);
+}
+
+pub fn formatHiddenCheckpointRef(
+    allocator: std.mem.Allocator,
+    node_id: []const u8,
+    seq: u64,
+) std.mem.Allocator.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/ckpt-{d}", .{ node_id, seq });
+}
+
+pub fn formatHiddenBaseRef(
+    allocator: std.mem.Allocator,
+    node_id: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/base", .{node_id});
+}
+
+/// Atomically deletes `ref_name` only if it still points to `expected_old_sha` (Astra #3).
+pub fn deleteRefCas(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    ref_name: []const u8,
+    expected_old_sha: [40]u8,
+) !void {
+    try validateRefArg(ref_name);
+    var res = try runBareGit(
+        allocator,
+        io,
+        git_dir,
+        &.{ "update-ref", "-d", ref_name, &expected_old_sha },
+        false,
+        null,
+    );
+    defer res.deinit(allocator);
+
+    if (res.exit_code != 0) {
+        if (std.mem.indexOf(u8, res.stderr, "cannot lock ref") != null or
+            std.mem.indexOf(u8, res.stderr, "expected") != null or
+            std.mem.indexOf(u8, res.stderr, "is at ") != null)
+        {
+            return error.CasMismatch;
+        }
+        return error.GitFailed;
+    }
+}
+
+pub fn resolveTreeSha(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    commit_sha: [40]u8,
+    base_environ: ?*const std.process.Environ.Map,
+) ![40]u8 {
+    var spec_buf: [47]u8 = undefined;
+    const spec = std.fmt.bufPrint(&spec_buf, "{s}^{{tree}}", .{commit_sha}) catch unreachable;
+
+    var res = try runBareGit(
+        allocator,
+        io,
+        git_dir,
+        &.{ "rev-parse", "--verify", spec },
+        true,
+        base_environ,
+    );
+    defer res.deinit(allocator);
+
+    if (res.exit_code != 0) return error.GitFailed;
+    return parseShaHex(res.stdout) orelse error.InvalidSha;
+}
+
+pub fn trimAsciiRight(bytes: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, bytes, " \t\r\n");
+}
+
+pub fn parseShaHex(raw: []const u8) ?[40]u8 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len != 40) return null;
+    var out: [40]u8 = undefined;
+    for (s, 0..) |ch, i| {
+        if (ch >= '0' and ch <= '9') {
+            out[i] = ch;
+        } else if (ch >= 'a' and ch <= 'f') {
+            out[i] = ch;
+        } else if (ch >= 'A' and ch <= 'F') {
+            out[i] = ch - 'A' + 'a';
+        } else {
+            return null;
+        }
+    }
+    return out;
+}
+
+pub fn isZeroSha(sha: [40]u8) bool {
+    return std.mem.eql(u8, &sha, &zero_sha);
+}
+
+pub fn validateRefArg(ref_name: []const u8) !void {
+    if (ref_name.len == 0 or ref_name[0] == '-') return error.InvalidRef;
+    for (ref_name) |ch| {
+        if (ch <= 0x20 or ch == 0x7f or ch == '~' or ch == '^' or ch == ':' or ch == '?' or ch == '*' or ch == '[' or ch == '\\') {
+            return error.InvalidRef;
+        }
+    }
+    if (std.mem.indexOf(u8, ref_name, "..") != null) return error.InvalidRef;
+    if (std.mem.indexOf(u8, ref_name, "@{") != null) return error.InvalidRef;
+}
+
+pub fn validateNodeId(node_id: []const u8) !void {
+    if (node_id.len == 0 or node_id[0] == '-' or node_id[0] == '.') return error.InvalidNodeId;
+    if (std.mem.indexOf(u8, node_id, "..") != null) return error.InvalidNodeId;
+    for (node_id) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or
+            (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or
+            ch == '_' or ch == '-' or ch == '.';
+        if (!ok) return error.InvalidNodeId;
+    }
+}
+
+/// Normalizes a repo-relative POSIX path by stripping leading `./` and trailing `/`.
+pub fn normalizeRelPath(raw: []const u8) []const u8 {
+    var p = raw;
+    while (std.mem.startsWith(u8, p, "./")) {
+        p = p[2..];
+    }
+    while (p.len > 0 and p[p.len - 1] == '/') {
+        p = p[0 .. p.len - 1];
+    }
+    return p;
+}
+
+/// Checks if a path exists without following symlinks (`lstat`).
+pub fn pathExistsNoFollow(io: Io, abs_path: []const u8) bool {
+    _ = Dir.cwd().statFile(io, abs_path, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
+/// Pure-Zig file copy preserving permissions and exact nanosecond modification/access timestamps.
+/// Required by Method B under `core.checkStat=minimal` to retain racy-git protection.
+pub fn copyFilePreserveMtime(io: Io, src_path: []const u8, dst_path: []const u8) !void {
+    const src_file = try Dir.cwd().openFile(io, src_path, .{ .follow_symlinks = false });
+    defer src_file.close(io);
+
+    const st = try src_file.stat(io);
+    if (st.kind != .file) return error.InvalidFileKind;
+
+    if (Dir.path.dirname(dst_path)) |parent| {
+        if (parent.len > 0) {
+            try Dir.cwd().createDirPath(io, parent);
+        }
+    }
+
+    try Dir.copyFile(Dir.cwd(), src_path, Dir.cwd(), dst_path, io, .{
+        .replace = true,
+        .permissions = st.permissions,
+    });
+
+    const dst_file = try Dir.cwd().openFile(io, dst_path, .{ .mode = .read_write, .follow_symlinks = false });
+    defer dst_file.close(io);
+
+    const atime = st.atime orelse st.mtime;
+    try dst_file.setTimestamps(io, .{
+        .access_timestamp = .{ .new = atime },
+        .modify_timestamp = .{ .new = st.mtime },
+    });
+}
+
+/// Temporary copy of `env.index_file` so read-only commands (`status`/`diff`/`currentWorkTreeSha`)
+/// never mutate the workspace's real external index.
+pub const TempIndex = struct {
+    path: []u8,
+    env: GitEnv,
+
+    pub fn deinit(self: *TempIndex, allocator: std.mem.Allocator, io: Io) void {
+        Dir.cwd().deleteFile(io, self.path) catch {};
+        allocator.free(self.path);
+        self.* = undefined;
+    }
+};
+
+pub fn createTempIndexCopy(allocator: std.mem.Allocator, io: Io, env: GitEnv) !TempIndex {
+    const seq = temp_index_counter.fetchAdd(1, .monotonic);
+    const now_ns = Io.Clock.real.now(io).toNanoseconds();
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.ro.{x}.{x}", .{
+        env.index_file,
+        @as(u128, @bitCast(@as(i128, now_ns))),
+        seq,
+    });
+    errdefer {
+        Dir.cwd().deleteFile(io, tmp_path) catch {};
+        allocator.free(tmp_path);
+    }
+
+    if (Dir.path.dirname(tmp_path)) |parent| {
+        if (parent.len > 0) {
+            try Dir.cwd().createDirPath(io, parent);
+        }
+    }
+
+    copyFilePreserveMtime(io, env.index_file, tmp_path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+
+    var tmp_env = env;
+    tmp_env.index_file = tmp_path;
+    return .{
+        .path = tmp_path,
+        .env = tmp_env,
+    };
+}
