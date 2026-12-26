@@ -1,24 +1,47 @@
-//! Language adapter vtable interface (DESIGN.md §6.1, Gate 0 v1.1).
-//! Dependency rule (DESIGN.md §2.2): depends ONLY on `core`.
+//! Phase-1 pluggable language adapters (C/C++, Rust, Zig) and composition APIs.
+//! Dependency rule (DESIGN.md §2.2): depends ONLY on `core` (pure Zig, no libc).
 
 const std = @import("std");
 const core = @import("core");
+
+pub const tool_discovery = @import("tool_discovery.zig");
+pub const env_types = @import("env_types.zig");
+pub const cpp = @import("cpp.zig");
+pub const rust = @import("rust.zig");
+pub const zig_lang = @import("zig_lang.zig");
+pub const registry = @import("registry.zig");
 
 pub const AdapterConfig = core.AdapterConfig;
 pub const PolicyRule = core.PolicyRule;
 pub const Placement = core.Placement;
 pub const SeedMode = core.SeedMode;
+pub const EnvEntry = core.EnvEntry;
 pub const AdapterEnvPlan = core.AdapterEnvPlan;
 pub const AdapterHealth = core.AdapterHealth;
 
-pub const AdapterContext = struct {
-    repo_root: []const u8,
-    work_dir: []const u8,
-    ephemeral_dir: []const u8,
-    cache_root: []const u8,
-    build_jobs: u32,
-    config: *const AdapterConfig,
-};
+pub const AdapterContext = env_types.AdapterContext;
+pub const OwnedAdapterEnv = env_types.OwnedAdapterEnv;
+pub const OwnedEnvPlan = env_types.OwnedEnvPlan;
+pub const OwnedCompiledPolicy = env_types.OwnedCompiledPolicy;
+pub const AdapterHealthReport = env_types.AdapterHealthReport;
+pub const MetafsMetaEnv = env_types.MetafsMetaEnv;
+pub const EnvFormat = env_types.EnvFormat;
+pub const deinitHealthReports = env_types.deinitHealthReports;
+pub const deinitAdapterIds = env_types.deinitAdapterIds;
+
+pub const findToolInPath = tool_discovery.findToolInPath;
+pub const computeRustWarmKey = rust.computeRustWarmKey;
+
+pub const known_adapter_ids = registry.known_adapter_ids;
+pub const isKnownAdapter = registry.isKnownAdapter;
+pub const detectAdapters = registry.detectAdapters;
+pub const resolveAdapters = registry.resolveAdapters;
+pub const composePolicyRules = registry.composePolicyRules;
+pub const composeEnvPlan = registry.composeEnvPlan;
+pub const formatEnv = registry.formatEnv;
+pub const checkAllHealth = registry.checkAllHealth;
+pub const ResolveError = registry.ResolveError;
+pub const FormatError = registry.FormatError;
 
 pub const LanguageAdapter = struct {
     ptr: *anyopaque,
@@ -56,6 +79,16 @@ pub const LanguageAdapter = struct {
         return self.vtable.healthCheck(self.ptr, allocator);
     }
 };
+
+// Ensure all submodules' unit tests are discovered by `zig build test`.
+comptime {
+    _ = tool_discovery;
+    _ = env_types;
+    _ = cpp;
+    _ = rust;
+    _ = zig_lang;
+    _ = registry;
+}
 
 test "LanguageAdapter vtable dispatch with orthogonal placement and seed_mode" {
     const Dummy = struct {
