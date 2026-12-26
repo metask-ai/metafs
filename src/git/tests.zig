@@ -2687,3 +2687,94 @@ test "index_fast eq 11: unmerged, corrupt, and missing index fallback" {
     try std.testing.expect(!(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &head_sha)));
 }
 
+test "createCheckpointAtRef linear CAS advance, stale expected_old_sha, and divergent pin creation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const head_sha = try setupBaseRepo(&repo, gpa, io);
+    try repo.copyHostToWs(gpa, io);
+
+    const node_id = "n_refconv";
+    const b0 = try git.freezeBase(gpa, io, repo.env, node_id, repo.host_path, head_sha, null);
+
+    const head_ref = try git.formatHiddenHeadRef(gpa, node_id);
+    defer gpa.free(head_ref);
+    const pin2_ref = try git.formatHiddenPinRef(gpa, node_id, 2);
+    defer gpa.free(pin2_ref);
+
+    // 1. Initial create at `head` from zero_sha.
+    try repo.writeWsFile(gpa, io, "a.txt", "v1\n");
+    var c1 = try git.createCheckpointAtRef(gpa, io, repo.env, node_id, .{
+        .git_ref = head_ref,
+        .expected_old_sha = git.zero_sha,
+    }, &b0.base_commit_sha, "ckpt-1");
+    defer c1.deinit(gpa);
+    try std.testing.expect(!c1.unchanged);
+    try std.testing.expectEqualStrings(head_ref, c1.git_ref);
+
+    // 2. Linear CAS advance from c1 -> c2.
+    try repo.writeWsFile(gpa, io, "a.txt", "v2\n");
+    var c2 = try git.createCheckpointAtRef(gpa, io, repo.env, node_id, .{
+        .git_ref = head_ref,
+        .expected_old_sha = c1.commit_sha,
+    }, &c1.commit_sha, "ckpt-2");
+    defer c2.deinit(gpa);
+    try std.testing.expect(!c2.unchanged);
+
+    // 3. Stale expected_old_sha fails immediately with CasMismatch and preserves `head` at c2.
+    try repo.writeWsFile(gpa, io, "a.txt", "v_stale\n");
+    try std.testing.expectError(error.CasMismatch, git.createCheckpointAtRef(gpa, io, repo.env, node_id, .{
+        .git_ref = head_ref,
+        .expected_old_sha = c1.commit_sha,
+    }, &c2.commit_sha, "stale"));
+
+    // 4. Divergent checkpoint creates pin-2 at c2 BEFORE advancing head to c3.
+    try repo.writeWsFile(gpa, io, "a.txt", "v3_branch\n");
+    var c3 = try git.createCheckpointAtRef(gpa, io, repo.env, node_id, .{
+        .git_ref = head_ref,
+        .expected_old_sha = c2.commit_sha,
+        .pin_ref = pin2_ref,
+        .pin_sha = c2.commit_sha,
+    }, &b0.base_commit_sha, "ckpt-3");
+    defer c3.deinit(gpa);
+    {
+        var rev_pin = try git.runBareGit(gpa, io, repo.git_dir, &.{ "rev-parse", "--verify", "-q", pin2_ref }, true, null);
+        defer rev_pin.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), rev_pin.exit_code);
+        try std.testing.expectEqual(c2.commit_sha, git.parseShaHex(rev_pin.stdout).?);
+
+        var rev_head = try git.runBareGit(gpa, io, repo.git_dir, &.{ "rev-parse", "--verify", "-q", head_ref }, true, null);
+        defer rev_head.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), rev_head.exit_code);
+        try std.testing.expectEqual(c3.commit_sha, git.parseShaHex(rev_head.stdout).?);
+    }
+
+    // 5. Idempotent retry when pin-2 already exists at exact pin_sha succeeds.
+    try repo.writeWsFile(gpa, io, "a.txt", "v4_retry\n");
+    var c4 = try git.createCheckpointAtRef(gpa, io, repo.env, node_id, .{
+        .git_ref = head_ref,
+        .expected_old_sha = c3.commit_sha,
+        .pin_ref = pin2_ref,
+        .pin_sha = c2.commit_sha,
+    }, &c3.commit_sha, "ckpt-4");
+    defer c4.deinit(gpa);
+    try std.testing.expect(!c4.unchanged);
+
+    // 6. Conflicting existing pin-2 with wrong pin_sha fails with CasMismatch without moving head.
+    try repo.writeWsFile(gpa, io, "a.txt", "v5_badpin\n");
+    try std.testing.expectError(error.CasMismatch, git.createCheckpointAtRef(gpa, io, repo.env, node_id, .{
+        .git_ref = head_ref,
+        .expected_old_sha = c4.commit_sha,
+        .pin_ref = pin2_ref,
+        .pin_sha = c1.commit_sha,
+    }, &c4.commit_sha, "ckpt-5"));
+    {
+        var rev_head = try git.runBareGit(gpa, io, repo.git_dir, &.{ "rev-parse", "--verify", "-q", head_ref }, true, null);
+        defer rev_head.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), rev_head.exit_code);
+        try std.testing.expectEqual(c4.commit_sha, git.parseShaHex(rev_head.stdout).?);
+    }
+}
+

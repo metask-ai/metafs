@@ -26,6 +26,9 @@ pub const runBareGit = runner.runBareGit;
 pub const runGitInCwd = runner.runGitInCwd;
 pub const formatHiddenCheckpointRef = runner.formatHiddenCheckpointRef;
 pub const formatHiddenBaseRef = runner.formatHiddenBaseRef;
+pub const formatHiddenHeadRef = runner.formatHiddenHeadRef;
+pub const formatHiddenPinRef = runner.formatHiddenPinRef;
+pub const updateRefCas = runner.updateRefCas;
 pub const deleteRefCas = runner.deleteRefCas;
 pub const resolveTreeSha = runner.resolveTreeSha;
 pub const parseShaHex = runner.parseShaHex;
@@ -67,11 +70,13 @@ pub const scanIgnoredSeeds = seeds.scanIgnoredSeeds;
 // Status, diff, tree SHA, and checkpoints
 pub const DiffSummary = checkpoint.DiffSummary;
 pub const DiffResult = checkpoint.DiffResult;
+pub const CheckpointRefTarget = checkpoint.CheckpointRefTarget;
 pub const CheckpointResult = checkpoint.CheckpointResult;
 pub const currentWorkTreeSha = checkpoint.currentWorkTreeSha;
 pub const isWorkTreeCleanAgainst = checkpoint.isWorkTreeCleanAgainst;
 pub const diffWorkspace = checkpoint.diffWorkspace;
 pub const createCheckpoint = checkpoint.createCheckpoint;
+pub const createCheckpointAtRef = checkpoint.createCheckpointAtRef;
 
 // Historical checkout & 4-class rollback
 pub const RollbackOptions = rollback.RollbackOptions;

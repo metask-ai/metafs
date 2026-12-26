@@ -118,7 +118,7 @@ pub fn isFts5Enabled() bool {
     return sqlite3_compileoption_used("ENABLE_FTS5") != 0;
 }
 
-/// Complete schema v1 DDL (7 tables + indexes) per DESIGN.md §3.3.
+/// Complete schema v1 DDL (8 tables + indexes) per DESIGN.md §3.3 + Track 3 `node_git_refs`.
 pub const schema_v1_sql: [:0]const u8 =
     \\CREATE TABLE IF NOT EXISTS repos (
     \\    repo_id          TEXT PRIMARY KEY,
@@ -191,7 +191,7 @@ pub const schema_v1_sql: [:0]const u8 =
     \\    seq                  INTEGER NOT NULL CHECK (seq >= 0),
     \\    kind                 TEXT NOT NULL CHECK (kind IN ('base', 'checkpoint', 'export')),
     \\    git_commit_sha       TEXT NOT NULL,
-    \\    git_ref              TEXT NOT NULL UNIQUE,
+    \\    git_ref              TEXT NOT NULL,
     \\    parent_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
     \\    message              TEXT NOT NULL DEFAULT '',
     \\    files_changed        INTEGER NOT NULL DEFAULT 0 CHECK (files_changed >= 0),
@@ -202,6 +202,22 @@ pub const schema_v1_sql: [:0]const u8 =
     \\
     \\CREATE INDEX IF NOT EXISTS idx_checkpoints_node_seq
     \\    ON checkpoints(node_id, seq DESC);
+    \\
+    \\CREATE TABLE IF NOT EXISTS node_git_refs (
+    \\    ref_name          TEXT PRIMARY KEY,
+    \\    node_id           TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
+    \\    ref_kind          TEXT NOT NULL CHECK (ref_kind IN ('base', 'head', 'pin', 'legacy_ckpt')),
+    \\    tip_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
+    \\    tip_commit_sha    TEXT NOT NULL,
+    \\    created_at_ms     INTEGER NOT NULL,
+    \\    updated_at_ms     INTEGER NOT NULL
+    \\);
+    \\
+    \\CREATE INDEX IF NOT EXISTS idx_node_git_refs_node
+    \\    ON node_git_refs(node_id);
+    \\
+    \\CREATE UNIQUE INDEX IF NOT EXISTS idx_node_git_refs_node_head
+    \\    ON node_git_refs(node_id) WHERE ref_kind = 'head';
     \\
     \\CREATE TABLE IF NOT EXISTS node_policy_map (
     \\    node_id     TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE CASCADE,
@@ -570,7 +586,120 @@ pub const Db = struct {
         return false;
     }
 
-    fn migrateSchema(self: *Db) Error!void {
+    fn hasTable(self: *Db, table_name: []const u8) Error!bool {
+        var stmt = try self.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1;");
+        defer stmt.deinit();
+        try stmt.bindText(1, table_name);
+        return try stmt.step();
+    }
+
+    fn hasUniqueGitRefIndex(self: *Db) Error!bool {
+        var idx_names: [32][128]u8 = undefined;
+        var idx_lens: [32]usize = undefined;
+        var count: usize = 0;
+
+        {
+            var stmt = try self.prepare("PRAGMA index_list(checkpoints);");
+            defer stmt.deinit();
+            while (try stmt.step()) {
+                // PRAGMA index_list columns: seq(0), name(1), unique(2), origin(3), partial(4).
+                const is_unique = stmt.columnInt64(2) != 0;
+                const is_partial = stmt.columnInt64(4) != 0;
+                if (!is_unique or is_partial) continue;
+                const name = stmt.columnText(1);
+                if (count < idx_names.len and name.len <= idx_names[count].len) {
+                    @memcpy(idx_names[count][0..name.len], name);
+                    idx_lens[count] = name.len;
+                    count += 1;
+                }
+            }
+        }
+
+        for (0..count) |i| {
+            const idx_name = idx_names[i][0..idx_lens[i]];
+            var sql_buf: [320]u8 = undefined;
+            var pos: usize = 0;
+            const prefix = "PRAGMA index_info(\"";
+            if (prefix.len + idx_name.len * 2 + 4 >= sql_buf.len) continue;
+            @memcpy(sql_buf[pos .. pos + prefix.len], prefix);
+            pos += prefix.len;
+            for (idx_name) |ch| {
+                if (ch == '"') {
+                    sql_buf[pos] = '"';
+                    pos += 1;
+                }
+                sql_buf[pos] = ch;
+                pos += 1;
+            }
+            const suffix = "\");";
+            @memcpy(sql_buf[pos .. pos + suffix.len], suffix);
+            pos += suffix.len;
+            sql_buf[pos] = 0;
+            const pragma_sql: [:0]const u8 = sql_buf[0..pos :0];
+
+            var info_stmt = try self.prepare(pragma_sql);
+            defer info_stmt.deinit();
+            var col_count: usize = 0;
+            var is_git_ref = false;
+            while (try info_stmt.step()) {
+                // PRAGMA index_info columns: seqno(0), cid(1), name(2).
+                col_count += 1;
+                if (col_count == 1 and std.mem.eql(u8, info_stmt.columnText(2), "git_ref")) {
+                    is_git_ref = true;
+                }
+            }
+            if (col_count == 1 and is_git_ref) return true;
+        }
+        return false;
+    }
+
+    fn rebuildCheckpointsDropGitRefUnique(self: *Db) Error!void {
+        // SQLite ignores PRAGMA foreign_keys inside an active transaction.
+        try self.exec("PRAGMA foreign_keys = OFF;");
+        defer _ = self.exec("PRAGMA foreign_keys = ON;") catch {};
+
+        try self.beginImmediate();
+        var committed = false;
+        defer if (!committed) self.rollback();
+
+        try self.exec(
+            \\CREATE TABLE checkpoints_new (
+            \\    checkpoint_id        TEXT PRIMARY KEY,
+            \\    node_id              TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
+            \\    seq                  INTEGER NOT NULL CHECK (seq >= 0),
+            \\    kind                 TEXT NOT NULL CHECK (kind IN ('base', 'checkpoint', 'export')),
+            \\    git_commit_sha       TEXT NOT NULL,
+            \\    git_ref              TEXT NOT NULL,
+            \\    parent_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
+            \\    message              TEXT NOT NULL DEFAULT '',
+            \\    files_changed        INTEGER NOT NULL DEFAULT 0 CHECK (files_changed >= 0),
+            \\    pinned_for_fork      INTEGER NOT NULL DEFAULT 0 CHECK (pinned_for_fork >= 0),
+            \\    created_at_ms        INTEGER NOT NULL,
+            \\    UNIQUE (node_id, seq)
+            \\);
+            \\INSERT INTO checkpoints_new (
+            \\    checkpoint_id, node_id, seq, kind, git_commit_sha, git_ref,
+            \\    parent_checkpoint_id, message, files_changed, pinned_for_fork, created_at_ms
+            \\)
+            \\SELECT
+            \\    checkpoint_id, node_id, seq, kind, git_commit_sha, git_ref,
+            \\    parent_checkpoint_id, message, files_changed, pinned_for_fork, created_at_ms
+            \\FROM checkpoints;
+            \\DROP TABLE checkpoints;
+            \\ALTER TABLE checkpoints_new RENAME TO checkpoints;
+            \\CREATE INDEX IF NOT EXISTS idx_checkpoints_node_seq
+            \\    ON checkpoints(node_id, seq DESC);
+        );
+        try self.commit();
+        committed = true;
+
+        try self.exec("PRAGMA foreign_keys = ON;");
+        var fk_stmt = try self.prepare("PRAGMA foreign_key_check;");
+        defer fk_stmt.deinit();
+        if (try fk_stmt.step()) return error.ConstraintViolation;
+    }
+
+    fn migrateSchema(self: *Db, backfill_node_git_refs: bool) Error!void {
         if (!try self.hasColumn("PRAGMA table_info(repos);", "default_excludes")) {
             try self.exec("ALTER TABLE repos ADD COLUMN default_excludes TEXT NOT NULL DEFAULT '[]';");
         }
@@ -586,10 +715,68 @@ pub const Db = struct {
                     "CHECK (lease_mode IN ('pooled', 'unpooled'));",
             );
         }
+
+        if (try self.hasUniqueGitRefIndex()) {
+            try self.rebuildCheckpointsDropGitRefUnique();
+        }
+
+        try self.exec(
+            \\CREATE TABLE IF NOT EXISTS node_git_refs (
+            \\    ref_name          TEXT PRIMARY KEY,
+            \\    node_id           TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
+            \\    ref_kind          TEXT NOT NULL CHECK (ref_kind IN ('base', 'head', 'pin', 'legacy_ckpt')),
+            \\    tip_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
+            \\    tip_commit_sha    TEXT NOT NULL,
+            \\    created_at_ms     INTEGER NOT NULL,
+            \\    updated_at_ms     INTEGER NOT NULL
+            \\);
+            \\CREATE INDEX IF NOT EXISTS idx_node_git_refs_node
+            \\    ON node_git_refs(node_id);
+            \\CREATE UNIQUE INDEX IF NOT EXISTS idx_node_git_refs_node_head
+            \\    ON node_git_refs(node_id) WHERE ref_kind = 'head';
+        );
+
+        // One-time backfill ONLY when upgrading a legacy schema lacking `node_git_refs`
+        // (or still carrying legacy UNIQUE(git_ref)). Never re-run on live DB opens, or it
+        // would resurrect a deleted `.../head` row while GC removes a pruned node's pins.
+        if (backfill_node_git_refs) {
+            try self.exec(
+                \\INSERT OR IGNORE INTO node_git_refs (
+                \\    ref_name, node_id, ref_kind, tip_checkpoint_id, tip_commit_sha, created_at_ms, updated_at_ms
+                \\)
+                \\SELECT
+                \\    c.git_ref,
+                \\    c.node_id,
+                \\    CASE
+                \\        WHEN c.kind = 'base' OR c.git_ref LIKE '%/base' THEN 'base'
+                \\        WHEN c.git_ref LIKE '%/head' THEN 'head'
+                \\        WHEN c.git_ref LIKE '%/pin-%' THEN 'pin'
+                \\        ELSE 'legacy_ckpt'
+                \\    END,
+                \\    c.checkpoint_id,
+                \\    c.git_commit_sha,
+                \\    c.created_at_ms,
+                \\    c.created_at_ms
+                \\FROM checkpoints c
+                \\WHERE c.kind IN ('base', 'checkpoint')
+                \\  AND c.git_ref LIKE 'refs/metafs/nodes/%'
+                \\  AND c.git_ref NOT IN (SELECT ref_name FROM node_git_refs)
+                \\  AND NOT EXISTS (
+                \\      SELECT 1 FROM checkpoints c2
+                \\      WHERE c2.node_id = c.node_id
+                \\        AND c2.kind IN ('base', 'checkpoint')
+                \\        AND c2.git_ref = c.git_ref
+                \\        AND c2.seq > c.seq
+                \\  )
+                \\ORDER BY c.seq DESC;
+            );
+        }
     }
 
     pub fn initSchemaV1(self: *Db) Error!void {
+        const had_node_git_refs = try self.hasTable("node_git_refs");
+        const had_legacy_unique = (try self.hasTable("checkpoints")) and (try self.hasUniqueGitRefIndex());
         try self.exec(schema_v1_sql);
-        try self.migrateSchema();
+        try self.migrateSchema(!had_node_git_refs or had_legacy_unique);
     }
 };

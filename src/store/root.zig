@@ -45,6 +45,8 @@ pub const isFts5Enabled = sqlite.isFts5Enabled;
 pub const FsType = types.FsType;
 pub const NodeKind = types.NodeKind;
 pub const CheckpointKind = types.CheckpointKind;
+pub const NodeGitRefKind = types.NodeGitRefKind;
+pub const GcRefActionKind = types.GcRefActionKind;
 pub const PolicyEntryKind = types.PolicyEntryKind;
 pub const SeedOrigin = types.SeedOrigin;
 pub const ResolvedSeedOrigin = types.ResolvedSeedOrigin;
@@ -67,6 +69,9 @@ pub const SeedSourceResolution = types.SeedSourceResolution;
 pub const OpJournalRecord = types.OpJournalRecord;
 pub const GcCheckpointCandidate = types.GcCheckpointCandidate;
 pub const PurgeableTombstone = types.PurgeableTombstone;
+pub const NodeGitRefInsert = types.NodeGitRefInsert;
+pub const NodeGitRefRecord = types.NodeGitRefRecord;
+pub const GcRefAction = types.GcRefAction;
 
 // ID & layout helpers
 pub const computeRepoId = layout.computeRepoId;
@@ -116,6 +121,11 @@ pub const getCheckpointBySeq = checkpoint.getCheckpointBySeq;
 pub const getLatestCheckpoint = checkpoint.getLatestCheckpoint;
 pub const nextCheckpointSeq = checkpoint.nextCheckpointSeq;
 pub const listCheckpoints = checkpoint.listCheckpoints;
+pub const upsertNodeGitRef = checkpoint.upsertNodeGitRef;
+pub const getNodeHeadRef = checkpoint.getNodeHeadRef;
+pub const listNodeGitRefs = checkpoint.listNodeGitRefs;
+pub const deleteNodeGitRef = checkpoint.deleteNodeGitRef;
+pub const findCoveringRefForCheckpoint = checkpoint.findCoveringRefForCheckpoint;
 
 // Locking, op_journal, build leases
 pub const NodeLock = lock.NodeLock;
@@ -135,8 +145,10 @@ pub const hasRecoverableOpForNode = lock.hasRecoverableOpForNode;
 
 // Crash-safe GC
 pub const findGcEligibleCheckpoints = gc.findGcEligibleCheckpoints;
+pub const findGcRefActions = gc.findGcRefActions;
 pub const findPurgeableTombstones = gc.findPurgeableTombstones;
 pub const deleteCheckpointRow = gc.deleteCheckpointRow;
+pub const finalizeGcRefAction = gc.finalizeGcRefAction;
 pub const deleteTombstoneNodeRow = gc.deleteTombstoneNodeRow;
 
 // Global build concurrency slot pool (M2)

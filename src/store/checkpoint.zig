@@ -145,3 +145,155 @@ pub fn listCheckpoints(
     }
     return try out.toOwnedSlice(allocator);
 }
+
+const node_git_ref_select_cols =
+    "ref_name, node_id, ref_kind, tip_checkpoint_id, tip_commit_sha, created_at_ms, updated_at_ms";
+
+fn readNodeGitRefRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!types.NodeGitRefRecord {
+    const ref_name = try stmt.columnTextDupe(allocator, 0);
+    errdefer allocator.free(ref_name);
+    const node_id = try stmt.columnTextDupe(allocator, 1);
+    errdefer allocator.free(node_id);
+    const ref_kind = try types.NodeGitRefKind.fromDbName(stmt.columnText(2));
+    const tip_checkpoint_id = try stmt.columnOptTextDupe(allocator, 3);
+    errdefer if (tip_checkpoint_id) |s| allocator.free(s);
+    const tip_commit_sha = try stmt.columnTextDupe(allocator, 4);
+    errdefer allocator.free(tip_commit_sha);
+
+    return .{
+        .ref_name = ref_name,
+        .node_id = node_id,
+        .ref_kind = ref_kind,
+        .tip_checkpoint_id = tip_checkpoint_id,
+        .tip_commit_sha = tip_commit_sha,
+        .created_at_ms = stmt.columnInt64(5),
+        .updated_at_ms = stmt.columnInt64(6),
+    };
+}
+
+pub fn upsertNodeGitRef(db: *Db, input: types.NodeGitRefInsert) Error!void {
+    if (input.ref_name.len == 0 or input.node_id.len == 0 or input.tip_commit_sha.len == 0) {
+        return error.InvalidInput;
+    }
+    var stmt = try db.prepare(
+        \\INSERT INTO node_git_refs (
+        \\    ref_name, node_id, ref_kind, tip_checkpoint_id, tip_commit_sha, created_at_ms, updated_at_ms
+        \\) VALUES (?, ?, ?, ?, ?, ?, ?)
+        \\ON CONFLICT(ref_name) DO UPDATE SET
+        \\    ref_kind = excluded.ref_kind,
+        \\    tip_checkpoint_id = excluded.tip_checkpoint_id,
+        \\    tip_commit_sha = excluded.tip_commit_sha,
+        \\    updated_at_ms = excluded.updated_at_ms;
+    );
+    defer stmt.deinit();
+
+    try stmt.bindText(1, input.ref_name);
+    try stmt.bindText(2, input.node_id);
+    try stmt.bindText(3, input.ref_kind.dbName());
+    try stmt.bindOptText(4, input.tip_checkpoint_id);
+    try stmt.bindText(5, input.tip_commit_sha);
+    try stmt.bindInt64(6, input.created_at_ms);
+    try stmt.bindInt64(7, input.updated_at_ms);
+    try stmt.execDone();
+}
+
+pub fn getNodeHeadRef(
+    allocator: std.mem.Allocator,
+    db: *Db,
+    node_id: []const u8,
+) Error!?types.NodeGitRefRecord {
+    var stmt = try db.prepare(
+        "SELECT " ++ node_git_ref_select_cols ++
+            " FROM node_git_refs WHERE node_id = ? AND ref_kind = 'head' LIMIT 1;",
+    );
+    defer stmt.deinit();
+    try stmt.bindText(1, node_id);
+    if (!try stmt.step()) return null;
+    return try readNodeGitRefRow(allocator, &stmt);
+}
+
+pub fn listNodeGitRefs(
+    allocator: std.mem.Allocator,
+    db: *Db,
+    node_id: []const u8,
+) Error![]types.NodeGitRefRecord {
+    var stmt = try db.prepare(
+        "SELECT " ++ node_git_ref_select_cols ++
+            " FROM node_git_refs WHERE node_id = ? ORDER BY ref_kind ASC, ref_name ASC;",
+    );
+    defer stmt.deinit();
+    try stmt.bindText(1, node_id);
+
+    var out: std.ArrayList(types.NodeGitRefRecord) = .empty;
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit(allocator);
+    }
+    while (try stmt.step()) {
+        var rec = try readNodeGitRefRow(allocator, &stmt);
+        errdefer rec.deinit(allocator);
+        try out.append(allocator, rec);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn deleteNodeGitRef(db: *Db, ref_name: []const u8) Error!void {
+    var stmt = try db.prepare("DELETE FROM node_git_refs WHERE ref_name = ?;");
+    defer stmt.deinit();
+    try stmt.bindText(1, ref_name);
+    try stmt.execDone();
+    if (db.changes() != 1) return error.NotFound;
+}
+
+/// Returns an owned hidden Git ref name on `node_id` whose `AncestorsOrSelf(tip)` covers
+/// `checkpoint_id`. When `node_git_refs` has NO rows for `node_id`, falls back to matching
+/// `ckpt.git_ref` for legacy/synthetic tests.
+pub fn findCoveringRefForCheckpoint(
+    allocator: std.mem.Allocator,
+    db: *Db,
+    node_id: []const u8,
+    checkpoint_id: []const u8,
+) Error!?[]u8 {
+    const ckpts = try listCheckpoints(allocator, db, node_id);
+    defer types.freeRecords(types.CheckpointRecord, allocator, ckpts);
+
+    const refs = try listNodeGitRefs(allocator, db, node_id);
+    defer types.freeRecords(types.NodeGitRefRecord, allocator, refs);
+
+    var ckpt_map: std.StringHashMapUnmanaged(*const types.CheckpointRecord) = .empty;
+    defer ckpt_map.deinit(allocator);
+    for (ckpts) |*c| {
+        try ckpt_map.put(allocator, c.checkpoint_id, c);
+    }
+
+    if (refs.len == 0) {
+        if (ckpt_map.get(checkpoint_id)) |c| {
+            return try allocator.dupe(u8, c.git_ref);
+        }
+        return null;
+    }
+
+    // Prefer exact tip matches first.
+    for (refs) |r| {
+        const tip = r.tip_checkpoint_id orelse continue;
+        if (std.mem.eql(u8, tip, checkpoint_id)) {
+            return try allocator.dupe(u8, r.ref_name);
+        }
+    }
+
+    const max_steps = ckpts.len + 1;
+    for (refs) |r| {
+        var cur_opt: ?[]const u8 = r.tip_checkpoint_id;
+        var steps: usize = 0;
+        while (cur_opt) |cur| : (steps += 1) {
+            if (steps > max_steps) break;
+            if (std.mem.eql(u8, cur, checkpoint_id)) {
+                return try allocator.dupe(u8, r.ref_name);
+            }
+            const c = ckpt_map.get(cur) orelse break;
+            cur_opt = c.parent_checkpoint_id;
+        }
+    }
+
+    return null;
+}
