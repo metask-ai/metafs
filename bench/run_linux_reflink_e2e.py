@@ -498,7 +498,7 @@ def test_1_full_lifecycle(
         pre_hello = read_text(os.path.join(repo, "hello.txt"))
 
         _, _, init_j = run_metafs_timed(
-            bin_path, home, repo, ["init", "--ws-root", ws_root, "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["init", "--ws-root", ws_root, "--adapters", "cpp", "--json"], aug_path, expect_rc=0
         )
         expected_fs = EXPECTED_FS_TYPE[fs_name]
         assert init_j is not None
@@ -1460,6 +1460,102 @@ def _run_seq_10k(
     }
 
 
+def parse_btrfs_space_output(raw: str) -> Dict[str, Any]:
+    """Parse `btrfs filesystem usage -b` or `btrfs filesystem df -b` output."""
+    data_used: Optional[int] = None
+    meta_used: Optional[int] = None
+    data_profile: Optional[str] = None
+    meta_profile: Optional[str] = None
+    pat = re.compile(r"^\s*(Data|Metadata),\s*([^:\s]+):.*?(?:Used:|used=)(\d+)", re.IGNORECASE | re.MULTILINE)
+    for m in pat.finditer(raw):
+        kind = m.group(1).lower()
+        profile = m.group(2).strip()
+        used = int(m.group(3))
+        if kind == "data":
+            data_used = used
+            data_profile = profile
+        elif kind == "metadata":
+            meta_used = used
+            meta_profile = profile
+    return {
+        "data_used_bytes": data_used,
+        "data_profile": data_profile,
+        "metadata_used_bytes": meta_used,
+        "metadata_profile": meta_profile,
+    }
+
+
+def read_btrfs_space(mount_point: str, aug_path: str) -> Dict[str, Any]:
+    """Read btrfs Data/Metadata used bytes via `usage -b` (fallback `df -b`)."""
+    btrfs_exe = which_aug("btrfs", aug_path)
+    if not btrfs_exe:
+        raise RuntimeError("btrfs tool not found in augmented PATH")
+    p_usage = run_cmd([btrfs_exe, "filesystem", "usage", "-b", mount_point], env=make_env(aug_path), check=False)
+    if p_usage.returncode == 0:
+        parsed = parse_btrfs_space_output(p_usage.stdout)
+        if parsed["data_used_bytes"] is not None and parsed["metadata_used_bytes"] is not None:
+            parsed["source"] = "btrfs_filesystem_usage"
+            parsed["raw"] = p_usage.stdout.strip()
+            return parsed
+    p_df = run_cmd([btrfs_exe, "filesystem", "df", "-b", mount_point], env=make_env(aug_path), check=False)
+    if p_df.returncode == 0:
+        parsed = parse_btrfs_space_output(p_df.stdout)
+        if parsed["data_used_bytes"] is not None and parsed["metadata_used_bytes"] is not None:
+            parsed["source"] = "btrfs_filesystem_df"
+            parsed["raw"] = p_df.stdout.strip()
+            return parsed
+    raise RuntimeError(
+        f"failed to read btrfs space for {mount_point}: "
+        f"usage_rc={p_usage.returncode} df_rc={p_df.returncode} "
+        f"usage_err={p_usage.stderr.strip()} df_err={p_df.stderr.strip()}"
+    )
+
+
+def filefrag_shared_spot_check(work_path: str, aug_path: str, limit: int = 20) -> Dict[str, Any]:
+    """Check up to `limit` cloned files under src/dir_00 for shared extent flags."""
+    filefrag_exe = which_aug("filefrag", aug_path)
+    if not filefrag_exe:
+        return {"available": False, "checked_files": 0, "shared_files": 0, "inline_files": 0, "non_shared_count": 0, "non_shared_samples": []}
+    sample_dir = os.path.join(work_path, "src", "dir_00")
+    if not os.path.isdir(sample_dir):
+        return {"available": True, "checked_files": 0, "shared_files": 0, "inline_files": 0, "non_shared_count": 0, "non_shared_samples": [], "error": "missing src/dir_00"}
+    files = sorted(
+        os.path.join(sample_dir, fn)
+        for fn in os.listdir(sample_dir)
+        if os.path.isfile(os.path.join(sample_dir, fn))
+    )[:limit]
+    ext_re = re.compile(r"^\s*\d+:\s+\d+\.\.\s*\d+:")
+    shared_files = 0
+    inline_files = 0
+    non_shared_samples: List[Dict[str, Any]] = []
+    for fp in files:
+        p = run_cmd([filefrag_exe, "-v", fp], env=make_env(aug_path), check=False)
+        if p.returncode != 0:
+            non_shared_samples.append({"file": os.path.relpath(fp, work_path), "rc": p.returncode, "stderr": p.stderr.strip()})
+            continue
+        ext_lines = [ln.strip() for ln in p.stdout.splitlines() if ext_re.match(ln)]
+        if not ext_lines:
+            non_shared_samples.append({"file": os.path.relpath(fp, work_path), "reason": "no_extent_lines"})
+            continue
+        flags_list = [ln.split(":")[-1].strip().split(",") for ln in ext_lines]
+        all_shared = all("shared" in fl for fl in flags_list)
+        all_inline = all("inline" in fl for fl in flags_list)
+        if all_shared:
+            shared_files += 1
+        elif all_inline:
+            inline_files += 1
+        else:
+            non_shared_samples.append({"file": os.path.relpath(fp, work_path), "extents": ext_lines[:5]})
+    return {
+        "available": True,
+        "checked_files": len(files),
+        "shared_files": shared_files,
+        "inline_files": inline_files,
+        "non_shared_count": len(non_shared_samples),
+        "non_shared_samples": non_shared_samples,
+    }
+
+
 def test_6_bench_10k(
     bin_path: str,
     baseline_bin: Optional[str],
@@ -1478,7 +1574,7 @@ def test_6_bench_10k(
         print(f"[{fs_name}] generating 10k synthetic repo (100x100) ...", flush=True)
         repo_info = create_synthetic_10k_repo(repo, aug_path, seed=42)
         _, _, init_j = run_metafs_timed(
-            bin_path, home, repo, ["init", "--ws-root", ws_root, "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["init", "--ws-root", ws_root, "--adapters", "cpp", "--json"], aug_path, expect_rc=0
         )
         assert init_j is not None and init_j["data"]["cow_capability"] == "ficlone", init_j
 
@@ -1507,6 +1603,7 @@ def test_6_bench_10k(
         n_conc = 10
         conc_names = [f"ws-c-{i}" for i in range(n_conc)]
         before = fs_used_bytes(mnt)
+        btrfs_before = read_btrfs_space(mnt, aug_path) if fs_name == "btrfs" else None
 
         def _create_one(name: str) -> Dict[str, Any]:
             wms, proc, j = run_metafs_timed(
@@ -1533,6 +1630,7 @@ def test_6_bench_10k(
             conc_items = list(ex.map(_create_one, conc_names))
         conc_total_wall_ms = (time.perf_counter() - t0) * 1000.0
         after = fs_used_bytes(mnt)
+        btrfs_after = read_btrfs_space(mnt, aug_path) if fs_name == "btrfs" else None
 
         delta_bytes = after["used_bytes"] - before["used_bytes"]
         single_logical = repo_info["cloned_logical_bytes"]
@@ -1548,6 +1646,18 @@ def test_6_bench_10k(
             if r["work_path"] and os.path.isdir(r["work_path"])
         )
 
+        btrfs_data_delta: Optional[int] = None
+        btrfs_data_ratio: Optional[float] = None
+        btrfs_meta_delta: Optional[int] = None
+        filefrag_check: Optional[Dict[str, Any]] = None
+        if fs_name == "btrfs" and btrfs_before and btrfs_after:
+            btrfs_data_delta = int(btrfs_after["data_used_bytes"]) - int(btrfs_before["data_used_bytes"])
+            btrfs_data_ratio = btrfs_data_delta / float(single_logical)
+            btrfs_meta_delta = int(btrfs_after["metadata_used_bytes"]) - int(btrfs_before["metadata_used_bytes"])
+            ws0 = next((r["work_path"] for r in conc_items if r["name"] == "ws-c-0" and r["work_path"]), None)
+            if ws0 and os.path.isdir(ws0):
+                filefrag_check = filefrag_shared_spot_check(ws0, aug_path, limit=20)
+
         ok_count = sum(1 for r in conc_items if r["rc"] == 0 and r["ok"])
         ficlone_count = sum(1 for r in conc_items if r["backend_used"] == "ficlone")
         method_b_count = sum(1 for r in conc_items if r["used_method_b"] is True)
@@ -1555,7 +1665,7 @@ def test_6_bench_10k(
         ok_names = [r["name"] for r in conc_items if r["rc"] == 0 and r["ok"]]
         cleanup = rm_all_and_gc(bin_path, home, repo, ok_names, aug_path)
 
-        conc_res = {
+        conc_res: Dict[str, Any] = {
             "n": n_conc,
             "ok_count": ok_count,
             "ficlone_count": ficlone_count,
@@ -1575,11 +1685,28 @@ def test_6_bench_10k(
             "cleanup": cleanup,
             "per_workspace": conc_items,
         }
+        if fs_name == "btrfs":
+            conc_res.update({
+                "btrfs_space_before": btrfs_before,
+                "btrfs_space_after": btrfs_after,
+                "btrfs_data_used_delta_bytes": btrfs_data_delta,
+                "btrfs_data_ratio": round(btrfs_data_ratio, 4) if btrfs_data_ratio is not None else None,
+                "btrfs_metadata_used_delta_bytes": btrfs_meta_delta,
+                "btrfs_metadata_profile": btrfs_after.get("metadata_profile") if btrfs_after else None,
+                "btrfs_space_caveat": "Default mkfs.btrfs uses Metadata, DUP (2x replicated on loopback), so 100k cloned inodes add substantial physical metadata even with zero cloned data; data_used_delta isolates real data extents (including 10 external git indexes).",
+                "filefrag_spot_check": filefrag_check,
+            })
 
         assert ok_count == n_conc, conc_res
         assert ficlone_count == n_conc, conc_res
         assert sqlite_busy_count == 0, conc_res
-        assert ratio < 1.5, conc_res
+        if fs_name == "xfs":
+            assert ratio < 1.5, conc_res
+        else:
+            assert btrfs_data_ratio is not None and btrfs_data_ratio < 0.5, conc_res
+            assert ratio < 2.5, conc_res
+            assert filefrag_check is not None and filefrag_check["checked_files"] > 0, conc_res
+            assert filefrag_check["non_shared_count"] == 0, conc_res
         assert cleanup["all_rm_ok"] and cleanup["refs_clean"], cleanup
 
         return {
