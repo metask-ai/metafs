@@ -14,8 +14,8 @@ pub fn insertRepo(db: *Db, input: types.RepoInsert) Error!void {
     var stmt = try db.prepare(
         \\INSERT INTO repos (
         \\    repo_id, host_root_path, git_dir_path, ws_root_path,
-        \\    fs_type, cow_capability, default_adapters, created_at_ms, updated_at_ms
-        \\) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+        \\    fs_type, cow_capability, default_adapters, default_excludes, created_at_ms, updated_at_ms
+        \\) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
     );
     defer stmt.deinit();
 
@@ -26,8 +26,9 @@ pub fn insertRepo(db: *Db, input: types.RepoInsert) Error!void {
     try stmt.bindText(5, input.fs_type.dbName());
     try stmt.bindText(6, input.cow_capability.dbName());
     try stmt.bindText(7, input.default_adapters_json);
-    try stmt.bindInt64(8, input.created_at_ms);
-    try stmt.bindInt64(9, input.updated_at_ms);
+    try stmt.bindText(8, input.default_excludes_json);
+    try stmt.bindInt64(9, input.created_at_ms);
+    try stmt.bindInt64(10, input.updated_at_ms);
     try stmt.execDone();
 }
 
@@ -44,6 +45,8 @@ fn readRepoRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!typ
     const cow_capability = try types.parseCowCapability(stmt.columnText(5));
     const default_adapters_json = try stmt.columnTextDupe(allocator, 6);
     errdefer allocator.free(default_adapters_json);
+    const default_excludes_json = try stmt.columnTextDupe(allocator, 7);
+    errdefer allocator.free(default_excludes_json);
 
     return .{
         .repo_id = repo_id,
@@ -53,8 +56,9 @@ fn readRepoRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!typ
         .fs_type = fs_type,
         .cow_capability = cow_capability,
         .default_adapters_json = default_adapters_json,
-        .created_at_ms = stmt.columnInt64(7),
-        .updated_at_ms = stmt.columnInt64(8),
+        .default_excludes_json = default_excludes_json,
+        .created_at_ms = stmt.columnInt64(8),
+        .updated_at_ms = stmt.columnInt64(9),
     };
 }
 
@@ -65,7 +69,7 @@ pub fn getRepoByRoot(
 ) Error!?types.RepoRecord {
     var stmt = try db.prepare(
         \\SELECT repo_id, host_root_path, git_dir_path, ws_root_path,
-        \\       fs_type, cow_capability, default_adapters, created_at_ms, updated_at_ms
+        \\       fs_type, cow_capability, default_adapters, default_excludes, created_at_ms, updated_at_ms
         \\FROM repos
         \\WHERE host_root_path = ?;
     );
@@ -82,7 +86,7 @@ pub fn getRepoById(
 ) Error!?types.RepoRecord {
     var stmt = try db.prepare(
         \\SELECT repo_id, host_root_path, git_dir_path, ws_root_path,
-        \\       fs_type, cow_capability, default_adapters, created_at_ms, updated_at_ms
+        \\       fs_type, cow_capability, default_adapters, default_excludes, created_at_ms, updated_at_ms
         \\FROM repos
         \\WHERE repo_id = ?;
     );

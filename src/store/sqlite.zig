@@ -128,6 +128,7 @@ pub const schema_v1_sql: [:0]const u8 =
     \\    fs_type          TEXT NOT NULL CHECK (fs_type IN ('apfs', 'btrfs', 'xfs_reflink', 'bcachefs', 'ext4_fallback', 'loopback_btrfs', 'loopback_xfs')),
     \\    cow_capability   TEXT NOT NULL CHECK (cow_capability IN ('clonefile', 'ficlone', 'btrfs_subvol', 'copy_fallback')),
     \\    default_adapters TEXT NOT NULL DEFAULT '[]',
+    \\    default_excludes TEXT NOT NULL DEFAULT '[]',
     \\    created_at_ms    INTEGER NOT NULL,
     \\    updated_at_ms    INTEGER NOT NULL
     \\);
@@ -230,13 +231,16 @@ pub const schema_v1_sql: [:0]const u8 =
     \\    slot_id           INTEGER PRIMARY KEY AUTOINCREMENT,
     \\    holder_pid        INTEGER NOT NULL,
     \\    pid_start_time_ms INTEGER NOT NULL,
+    \\    holder_pgid       INTEGER NOT NULL DEFAULT 0,
+    \\    pgid_start_time_ms INTEGER NOT NULL DEFAULT 0,
     \\    node_id           TEXT REFERENCES clone_nodes(node_id) ON DELETE SET NULL,
     \\    adapter           TEXT NOT NULL,
     \\    jobs_granted      INTEGER NOT NULL CHECK (jobs_granted > 0),
     \\    mem_budget_mb     INTEGER NOT NULL CHECK (mem_budget_mb >= 0),
     \\    acquired_at_ms    INTEGER NOT NULL,
     \\    heartbeat_at_ms   INTEGER NOT NULL,
-    \\    command           TEXT NOT NULL DEFAULT ''
+    \\    command           TEXT NOT NULL DEFAULT '',
+    \\    lease_mode        TEXT NOT NULL DEFAULT 'pooled' CHECK (lease_mode IN ('pooled', 'unpooled'))
     \\);
     \\
     \\CREATE INDEX IF NOT EXISTS idx_build_slots_pid
@@ -556,7 +560,36 @@ pub const Db = struct {
         return try stmt.columnOptTextDupe(allocator, 0);
     }
 
+    fn hasColumn(self: *Db, pragma_sql: [:0]const u8, col_name: []const u8) Error!bool {
+        var stmt = try self.prepare(pragma_sql);
+        defer stmt.deinit();
+        while (try stmt.step()) {
+            // PRAGMA table_info columns: cid(0), name(1), type(2), notnull(3), dflt_value(4), pk(5).
+            if (std.mem.eql(u8, stmt.columnText(1), col_name)) return true;
+        }
+        return false;
+    }
+
+    fn migrateSchema(self: *Db) Error!void {
+        if (!try self.hasColumn("PRAGMA table_info(repos);", "default_excludes")) {
+            try self.exec("ALTER TABLE repos ADD COLUMN default_excludes TEXT NOT NULL DEFAULT '[]';");
+        }
+        if (!try self.hasColumn("PRAGMA table_info(build_slot_leases);", "holder_pgid")) {
+            try self.exec("ALTER TABLE build_slot_leases ADD COLUMN holder_pgid INTEGER NOT NULL DEFAULT 0;");
+        }
+        if (!try self.hasColumn("PRAGMA table_info(build_slot_leases);", "pgid_start_time_ms")) {
+            try self.exec("ALTER TABLE build_slot_leases ADD COLUMN pgid_start_time_ms INTEGER NOT NULL DEFAULT 0;");
+        }
+        if (!try self.hasColumn("PRAGMA table_info(build_slot_leases);", "lease_mode")) {
+            try self.exec(
+                "ALTER TABLE build_slot_leases ADD COLUMN lease_mode TEXT NOT NULL DEFAULT 'pooled' " ++
+                    "CHECK (lease_mode IN ('pooled', 'unpooled'));",
+            );
+        }
+    }
+
     pub fn initSchemaV1(self: *Db) Error!void {
         try self.exec(schema_v1_sql);
+        try self.migrateSchema();
     }
 };

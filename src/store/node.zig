@@ -367,6 +367,30 @@ pub fn updateNodeActiveCheckpoint(
     if (db.changes() != 1) return error.StateConflict;
 }
 
+/// Replaces `metadata_json` and `updated_at_ms` for `node_id`.
+/// Returns `error.NotFound` if no matching row exists.
+pub fn updateNodeMetadata(
+    db: *Db,
+    node_id: []const u8,
+    metadata_json: []const u8,
+    updated_at_ms: i64,
+) Error!void {
+    var stmt = try db.prepare(
+        \\UPDATE clone_nodes
+        \\SET metadata_json = ?,
+        \\    updated_at_ms = ?
+        \\WHERE node_id = ?;
+    );
+    defer stmt.deinit();
+
+    try stmt.bindText(1, metadata_json);
+    try stmt.bindInt64(2, updated_at_ms);
+    try stmt.bindText(3, node_id);
+    try stmt.execDone();
+
+    if (db.changes() != 1) return error.NotFound;
+}
+
 fn readTreeNodeRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!types.TreeNodeRecord {
     const node_id = try stmt.columnTextDupe(allocator, 0);
     errdefer allocator.free(node_id);

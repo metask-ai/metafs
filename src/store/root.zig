@@ -100,6 +100,7 @@ pub const transitionNodeState = node.transitionNodeState;
 pub const updateNodeReady = node.updateNodeReady;
 pub const updateNodeExport = node.updateNodeExport;
 pub const updateNodeActiveCheckpoint = node.updateNodeActiveCheckpoint;
+pub const updateNodeMetadata = node.updateNodeMetadata;
 pub const listTreeNodes = node.listTreeNodes;
 pub const putPolicyEntries = node.putPolicyEntries;
 pub const listPolicyEntries = node.listPolicyEntries;
@@ -118,6 +119,7 @@ pub const listCheckpoints = checkpoint.listCheckpoints;
 // Locking, op_journal, build leases
 pub const NodeLock = lock.NodeLock;
 pub const isPidAlive = lock.isPidAlive;
+pub const isProcessGroupAlive = lock.isProcessGroupAlive;
 pub const dead_holder_error_message = lock.dead_holder_error_message;
 pub const getPendingOpForNode = lock.getPendingOpForNode;
 pub const markOpStatus = lock.markOpStatus;
@@ -136,6 +138,7 @@ pub const deleteCheckpointRow = gc.deleteCheckpointRow;
 pub const deleteTombstoneNodeRow = gc.deleteTombstoneNodeRow;
 
 // Global build concurrency slot pool (M2)
+pub const LeaseMode = slots.LeaseMode;
 pub const HostResources = slots.HostResources;
 pub const BuildSlotLeaseRecord = slots.BuildSlotLeaseRecord;
 pub const SlotRequest = slots.SlotRequest;
@@ -145,10 +148,12 @@ pub const probeHostResources = slots.probeHostResources;
 pub const computeGlobalMaxJobs = slots.computeGlobalMaxJobs;
 pub const currentPid = slots.currentPid;
 pub const getProcessStartTimeMs = slots.getProcessStartTimeMs;
+pub const isLeaseRecordAlive = slots.isLeaseRecordAlive;
 pub const isLeaseHolderAlive = slots.isLeaseHolderAlive;
 pub const reclaimDeadBuildSlots = slots.reclaimDeadBuildSlots;
 pub const reclaimDeadBuildSlotsLocked = slots.reclaimDeadBuildSlotsLocked;
 pub const acquireBuildSlot = slots.acquireBuildSlot;
+pub const bindBuildSlotToChildPgid = slots.bindBuildSlotToChildPgid;
 pub const releaseBuildSlot = slots.releaseBuildSlot;
 pub const listActiveBuildSlots = slots.listActiveBuildSlots;
 
@@ -1238,4 +1243,101 @@ test "listStuckNodes and 2-step creating -> corrupted -> pruning -> pruned recov
     defer freeRecords(CloneNodeRecord, gpa, stuck_after);
     try std.testing.expectEqual(@as(usize, 1), stuck_after.len);
     try std.testing.expectEqualStrings("n_pruning", stuck_after[0].node_id);
+}
+
+test "initSchemaV1 migrates pre-W3D tables idempotently and updateNodeMetadata updates rows" {
+    const gpa = std.testing.allocator;
+    var db = try Db.openMemory();
+    defer db.close();
+
+    // Simulate a pre-W3D v1 DB lacking default_excludes, holder_pgid, pgid_start_time_ms, and lease_mode.
+    try db.exec(
+        \\CREATE TABLE repos (
+        \\    repo_id          TEXT PRIMARY KEY,
+        \\    host_root_path   TEXT NOT NULL UNIQUE,
+        \\    git_dir_path     TEXT NOT NULL,
+        \\    ws_root_path     TEXT NOT NULL,
+        \\    fs_type          TEXT NOT NULL,
+        \\    cow_capability   TEXT NOT NULL,
+        \\    default_adapters TEXT NOT NULL DEFAULT '[]',
+        \\    created_at_ms    INTEGER NOT NULL,
+        \\    updated_at_ms    INTEGER NOT NULL
+        \\);
+        \\INSERT INTO repos VALUES ('r_old', '/old', '/old/.git', '/ws', 'apfs', 'clonefile', '["zig"]', 1, 1);
+        \\CREATE TABLE build_slot_leases (
+        \\    slot_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        \\    holder_pid        INTEGER NOT NULL,
+        \\    pid_start_time_ms INTEGER NOT NULL,
+        \\    node_id           TEXT,
+        \\    adapter           TEXT NOT NULL,
+        \\    jobs_granted      INTEGER NOT NULL CHECK (jobs_granted > 0),
+        \\    mem_budget_mb     INTEGER NOT NULL CHECK (mem_budget_mb >= 0),
+        \\    acquired_at_ms    INTEGER NOT NULL,
+        \\    heartbeat_at_ms   INTEGER NOT NULL,
+        \\    command           TEXT NOT NULL DEFAULT ''
+        \\);
+        \\INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command)
+        \\VALUES (1234, 5678, NULL, 'zig', 2, 1800, 10, 10, 'legacy');
+    );
+
+    // Run twice to assert idempotency.
+    try db.initSchemaV1();
+    try db.initSchemaV1();
+
+    var old_repo = (try getRepoById(gpa, &db, "r_old")).?;
+    defer old_repo.deinit(gpa);
+    try std.testing.expectEqualStrings("[\"zig\"]", old_repo.default_adapters_json);
+    try std.testing.expectEqualStrings("[]", old_repo.default_excludes_json);
+
+    // Round-trip non-default default_excludes_json.
+    try insertRepo(&db, .{
+        .repo_id = "r_new",
+        .host_root_path = "/new",
+        .git_dir_path = "/new/.git",
+        .ws_root_path = "/ws",
+        .fs_type = .apfs,
+        .cow_capability = .apfs_clonefile,
+        .default_adapters_json = "[\"zig\"]",
+        .default_excludes_json = "[\"dist\",\"*.log\"]",
+        .created_at_ms = 2,
+        .updated_at_ms = 2,
+    });
+    var new_repo = (try getRepoByRoot(gpa, &db, "/new")).?;
+    defer new_repo.deinit(gpa);
+    try std.testing.expectEqualStrings("[\"dist\",\"*.log\"]", new_repo.default_excludes_json);
+
+    // Migrated lease row reads cleanly with default pgid/lease_mode values.
+    const leases = try listActiveBuildSlots(gpa, &db);
+    defer freeRecords(BuildSlotLeaseRecord, gpa, leases);
+    try std.testing.expectEqual(@as(usize, 1), leases.len);
+    try std.testing.expectEqual(@as(i64, 0), leases[0].holder_pgid);
+    try std.testing.expectEqual(@as(i64, 0), leases[0].pgid_start_time_ms);
+    try std.testing.expectEqual(LeaseMode.pooled, leases[0].lease_mode);
+
+    // Migrated CHECK constraint rejects invalid lease_mode values.
+    try std.testing.expectError(error.ExecFailed, db.exec(
+        "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode) " ++
+            "VALUES (1, 1, 'zig', 1, 900, 1, 1, 'invalid');",
+    ));
+
+    // updateNodeMetadata updates JSON and returns NotFound on missing node_id.
+    try insertNode(&db, .{
+        .node_id = "n_meta",
+        .repo_id = "r_new",
+        .name = "host_root",
+        .node_kind = .host_root,
+        .depth = 0,
+        .state = .ready,
+        .backend_used = .host_direct,
+        .work_path = "/new",
+        .created_at_ms = 2,
+        .updated_at_ms = 2,
+    });
+    try updateNodeMetadata(&db, "n_meta", "{\"owner\":\"w3d\"}", 99);
+    var meta_node = (try getNodeById(gpa, &db, "n_meta")).?;
+    defer meta_node.deinit(gpa);
+    try std.testing.expectEqualStrings("{\"owner\":\"w3d\"}", meta_node.metadata_json);
+    try std.testing.expectEqual(@as(i64, 99), meta_node.updated_at_ms);
+
+    try std.testing.expectError(error.NotFound, updateNodeMetadata(&db, "n_missing", "{}", 100));
 }
