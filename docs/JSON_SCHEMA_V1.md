@@ -227,20 +227,22 @@ When `dry_run == true`:
 - `adapters`: `Array<{ adapter_id, ok, summary, missing_cache_tool }>`
 - `issues`: `string[]`
 
-### `env` (`metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] --json`)
+### `env` (`metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] [--git-shim=readonly|off] --json`)
 - `node_id`: `string`
 - `name`: `string`
 - `adapters`: `string[]`
 - `build_jobs`: `integer`
 - `missing_required_tools`: `boolean`
+- `git_shim`: `"off" | "readonly"` (additive; when `"readonly"`, `env` prepends `$METAFS_HOME/shims/readonly` to `PATH` and includes `METAFS_GIT_SHIM_*` vars — `MODE`, `DIR`, `GIT_DIR`, `WORK_TREE`, `INDEX_FILE`, `REAL_GIT`, `NODE_ID`, `WS_NAME` — with zero ambient `GIT_DIR`, `GIT_WORK_TREE`, or `GIT_INDEX_FILE` leakage; `"off"` leaves `PATH` unchanged)
 - `env`: `Record<string, string>`
 
-### `exec` (`metafs exec <ws> [flags] --dry-run --json -- <cmd...>`)
+### `exec` (`metafs exec <ws> [flags] [--git-shim=readonly|off] --dry-run --json -- <cmd...>`)
 (`--dry-run --json` emits the envelope below; real executions pass child stdout/stderr and exit code directly.)
 - `node_id`: `string`
 - `dry_run`: `true`
 - `build_jobs`: `integer`
 - `no_slot`: `boolean`
+- `git_shim`: `"off" | "readonly"` (additive; reflects CLI flag or `.metafs.json` `"git_shim"`, default `"off"`)
 - `command`: `string`
 
 ### `warm` (`metafs warm <ws> [--profile dev|release] [--target triple] [--features csv] [--offline] [--jobs N] [--no-slot] [--dry-run] --json`)

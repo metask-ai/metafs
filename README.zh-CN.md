@@ -19,7 +19,7 @@
 ## MetaFS 怎么解决（无 FUSE）
 
 - **内核级 CoW 真实目录。** 在 macOS APFS 上调用 `clonefileat`，在 Linux `btrfs`/`xfs` 上调用 `FICLONE`（`ext4`/`overlay` 下显式退化为 `copy_fallback`）。没有用户态 VFS 层，编译器、链接器和调试器直接跑在原生文件系统上。
-- **外部 Git 索引与隐藏引用。** 每个工作区在 `$METAFS_HOME` 中持有独立的 Git index，所有快照和基线都落在 `refs/metafs/*` 下。在显式执行 `metafs commit` 前，宿主仓库的工作树、`HEAD`、索引和分支完全不受影响。
+- **外部 Git 索引与 O(1) 收敛隐藏引用。** 每个工作区在 `$METAFS_HOME` 中持有独立的 Git index，宿主侧引用收敛为 `refs/metafs/nodes/<node_id>/base` 加单条前进的 `head`（仅在回滚分叉时按需创建 `pin-<seq>`），并通过崩溃安全的 Fast-Delete / Fast-Rewind GC 回收（`50` 次线性快照仅需 **`2` 条 ref** 而非 `51` 条）。已通过 **`3/3` 个 TLA+ 规约**（TLC、`0` 错误 / `100%` 动作覆盖）及 **`20×20` 并发压测**（`bench/test_track3_ref_stress.py`，并发宿主 `git gc`、静默期 `git pack-refs --all && git gc --prune=now && git fsck --strict --full`、`0` 残留 ref）验证。在显式执行 `metafs commit` 前，宿主仓库的工作树、`HEAD`、索引和分支完全不受影响。
 - **策略驱动的按语言缓存隔离。** 明确区分源码、被忽略的种子文件（`.env.local`、本地配置）和构建临时目录（`build/`、`cmake-build-*`、`target/`、`.zig-cache/`、`zig-out/`），避免缓存互相污染。
 - **四分类 diff-only 防陈旧回滚。** 只还原有变化的受跟踪文件，保留种子文件与构建产物，把还原文件 mtime 抬高到产物之上，并把未来时间戳的构建产物（`> now + 1s`）钳制到 `now - 2s`，避免 Ninja/Cargo/Zig 漏编或因时钟偏移死循环。
 - **SQLite WAL 全局编译槽位池。** 通过持久化进程组（`PGID`）租约和崩溃恢复（`doctor --repair`）统一管控 CPU/内存并发预算；在 Linux 上通过 `getdents64` 扫描 `/proc` 识别未回收的 `<defunct>` 进程组首领。
@@ -70,6 +70,16 @@
 | **Rust** | `metafs warm`（外部兄弟目录洁净 B0 预热）+ `fork --copy-build-cache`（剥离 `incremental/`） | 共享同一 B0 `warm_key` 的工作区直接复用已编译依赖 | 跨分支改动 `b0_tree_sha`、`Cargo.lock`、`rustc -vV`、profile、target、features 或 `RUSTFLAGS` 会导致未命中，需重新预热 |
 | **Zig** | 共享 `ZIG_GLOBAL_CACHE_DIR` + 工作区内 `.zig-cache` | 复用全局包与对象缓存 | Zig `0.16.0` 的 `.zig-cache` 对绝对工作区路径敏感，跨路径仍会触发部分对象重编 |
 | **其他语言** | 策略排除（`--exclude`、`.metafs.json`） | CoW 隔离、快照、分叉、回滚开箱即用 | 无特定语言的编译器缓存环境封装 |
+
+## 可选只读 `git` Shim
+
+Claude Code、Codex CLI、Cursor、Aider 等工具常会执行 `git status` 或 `git diff` 了解上下文，而 `work/` 默认不包含 `.git`。可按命令显式开启（`metafs exec` / `metafs env` 加 `--git-shim=readonly`），或在 `.metafs.json` 中设置 `"git_shim": "readonly"`（默认保持 `"off"`，并可用 `--git-shim=off` 覆盖仓库配置）。
+
+- **`work/` 内零 `.git`，无环境变量泄漏。** 开启时，MetaFS 会把 `$METAFS_HOME/shims/readonly`（内含指向 `metafs` 的 multi-call `git` 符号链接）前置到 `PATH`，仅注入 `METAFS_GIT_SHIM_*` 变量，绝不向子 shell 泄漏 `GIT_DIR`、`GIT_WORK_TREE` 或 `GIT_INDEX_FILE`。在被 shim 包裹的 shell 中再次调用 `metafs` 时，内部 Git plumbing 会自动剥离 shim 目录并直连真实 `git`。
+- **白名单只读查询，零污染索引与宿主 `.git`。** 启动前清空传入的 `GIT_*` / `METAFS_GIT_SHIM_*` 变量，校验 `cwd` 位于 `work/` 内，注入 `GIT_OPTIONAL_LOCKS=0` 与只读 `-c` 覆写（`core.fsmonitor=false`、`core.hooksPath=/dev/null`、`gc.auto=0`、`maintenance.auto=false`、`diff.external=`），仅放行 `status`、`diff`、`log`、`show`、`diff-tree`、`rev-parse`、`rev-list`、`merge-base`、`describe`、`shortlog`、`ls-files`、`ls-tree`、`cat-file`、`show-ref`、`for-each-ref`、`check-ignore`、`blame`、`grep` 及只读 `branch` 形式（`--show-current`、`--list`、`-a`/`-r`/`-v` 等；位置参数必须显式带 `--list`）。
+- **Fail-closed 拒绝（退出码 `126`）。** 拦截所有写/变更命令（`commit`、`checkout`、`switch`、`reset`、`clean`、`push`、`pull`、`merge`、`rebase`、`stash`、`add`、`rm`、`tag`、`config`、`worktree` 等）、变更型 `branch` 用法、危险参数（`--output`、`--ext-diff`、`diff`/`grep --no-index`、`grep -O`/`--open-files-in-pager`）以及全局逃逸参数（`-C`、`--git-dir`、`--work-tree`、`-c`、`--config-env` 等），并在 `stderr` 提示改用 `metafs checkpoint`、`rollback`、`fork`、`commit`。
+
+*诚实说明：* 该 shim 默认关闭且仅提供只读兼容，不在 `work/` 内模拟任何 Git 写操作。
 
 ## 平台支持矩阵
 
