@@ -362,13 +362,40 @@ pub fn runGitAddAll(
 
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(allocator);
-    try args.ensureTotalCapacity(allocator, 4 + owned_specs.items.len);
-    args.appendSliceAssumeCapacity(&.{ "add", "-A", "--", "." });
+    try args.ensureTotalCapacity(allocator, 6 + owned_specs.items.len);
+    args.appendSliceAssumeCapacity(&.{ "ls-files", "--others", "--exclude-standard", "-z", "--", "." });
     for (owned_specs.items) |spec| {
         args.appendAssumeCapacity(spec);
     }
 
-    return runExtGit(allocator, io, env, args.items, false);
+    // Two-step staging avoids Git's `add -A` bug where `:(exclude)` pathspecs matching a
+    // `.gitignore`d directory trigger `advice.addIgnoredFile` and exit 1.
+    var add_u_res = try runExtGit(allocator, io, env, &.{ "add", "-u" }, false);
+    if (add_u_res.exit_code != 0) return add_u_res;
+
+    var ls_res = try runExtGit(allocator, io, env, args.items, false);
+    defer ls_res.deinit(allocator);
+    if (ls_res.exit_code != 0) {
+        add_u_res.deinit(allocator);
+        const out = try allocator.dupe(u8, ls_res.stdout);
+        errdefer allocator.free(out);
+        const err_out = try allocator.dupe(u8, ls_res.stderr);
+        return .{ .stdout = out, .stderr = err_out, .exit_code = ls_res.exit_code };
+    }
+
+    if (ls_res.stdout.len == 0) {
+        return add_u_res;
+    }
+
+    add_u_res.deinit(allocator);
+    return runExtGitWithStdin(
+        allocator,
+        io,
+        env,
+        &.{ "add", "--pathspec-from-file=-", "--pathspec-file-nul" },
+        ls_res.stdout,
+        false,
+    );
 }
 
 /// Runs `git` against the host repository without overriding `GIT_INDEX_FILE`.

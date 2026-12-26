@@ -210,14 +210,67 @@ fn resolveCheckpointSelector(
     return try store.getCheckpointBySeq(allocator, db, node_id, seq);
 }
 
-fn makeGitEnv(git_dir: []const u8, work_tree: []const u8, index_file: []const u8, base_env: *const std.process.Environ.Map) git.GitEnv {
+fn makeGitEnv(
+    git_dir: []const u8,
+    work_tree: []const u8,
+    index_file: []const u8,
+    base_env: *const std.process.Environ.Map,
+    ephemeral_excludes: []const []const u8,
+) git.GitEnv {
     return .{
         .git_dir = git_dir,
         .work_tree = work_tree,
         .index_file = index_file,
         .check_stat_minimal = true,
         .base_environ = base_env,
+        .ephemeral_excludes = ephemeral_excludes,
     };
+}
+
+pub const NodeEphemeralExcludes = struct {
+    rows: []store.PolicyEntryRecord,
+    patterns: [][]const u8,
+
+    pub fn deinit(self: *NodeEphemeralExcludes, allocator: std.mem.Allocator) void {
+        allocator.free(self.patterns);
+        store.freeRecords(store.PolicyEntryRecord, allocator, self.rows);
+    }
+};
+
+pub fn loadNodeEphemeralExcludes(
+    allocator: std.mem.Allocator,
+    db: *store.Db,
+    node_id: []const u8,
+) !NodeEphemeralExcludes {
+    const rows = try store.listPolicyEntries(allocator, db, node_id);
+    errdefer store.freeRecords(store.PolicyEntryRecord, allocator, rows);
+
+    var pats: std.ArrayList([]const u8) = .empty;
+    errdefer pats.deinit(allocator);
+    for (rows) |r| {
+        if (r.policy == .ephemeral) {
+            try pats.append(allocator, r.rel_path);
+        }
+    }
+    return .{
+        .rows = rows,
+        .patterns = try pats.toOwnedSlice(allocator),
+    };
+}
+
+fn hasActiveEphemeralRule(rules: []const core.PolicyRule, norm_target: []const u8) bool {
+    for (rules) |r| {
+        if (r.policy == .ephemeral and std.mem.eql(u8, normalizeRuleKey(r.rel_pattern), norm_target)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return std.mem.eql(u8, a.?, b.?);
 }
 
 const LoadedPolicy = struct {
@@ -1222,7 +1275,7 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to clone workspace tree", false, ""),
     };
 
-    const git_env = makeGitEnv(ctx.repo.git_dir_path, work_path, index_path, env.environ_map);
+    const git_env = makeGitEnv(ctx.repo.git_dir_path, work_path, index_path, env.environ_map, policy.ephemeral_patterns);
     const freeze = git.freezeBaseWithOptions(
         a,
         env.io,
@@ -1279,8 +1332,11 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
     var rust_warm_seeded = false;
     const cfg_val = policy.cfgValue();
     if (isAdapterEnabled(policy.enabled_adapters, "rust") and cfg_val.adapters.rust.warm_target_cow) {
-        const b0_tree_sha_opt: ?[40]u8 = git.resolveTreeSha(a, env.io, ctx.repo.git_dir_path, freeze.base_commit_sha, env.environ_map) catch null;
-        if (b0_tree_sha_opt) |b0_tree_sha| {
+        if (!hasActiveEphemeralRule(policy.rules, "target")) {
+            if (a.dupe(u8, "rust warm_target_cow skipped: target/ contains tracked files")) |w| {
+                create_warnings.append(a, w) catch a.free(w);
+            } else |_| {}
+        } else if (git.resolveTreeSha(a, env.io, ctx.repo.git_dir_path, freeze.base_commit_sha, env.environ_map) catch null) |b0_tree_sha| {
             const cargo_lock_path = Dir.path.join(a, &.{ work_path, "Cargo.lock" }) catch null;
             defer if (cargo_lock_path) |p| a.free(p);
             const cargo_lock_bytes: ?[]u8 = if (cargo_lock_path) |p|
@@ -1297,13 +1353,17 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
             defer if (effective_rustflags_owned) |rf| a.free(rf);
             const effective_rustflags: []const u8 = effective_rustflags_owned orelse "";
 
+            const warm_profile = cfg_val.adapters.rust.warm_profile;
+            const warm_target_triple = cfg_val.adapters.rust.warm_target;
+            const warm_features = cfg_val.adapters.rust.warm_features;
+
             const warm_key = adapter.computeRustWarmKeyV2(.{
                 .b0_tree_sha = &b0_tree_sha,
                 .cargo_lock_bytes = cargo_lock_bytes,
                 .rustc_vv = rustc_vv,
-                .profile = "dev",
-                .target_triple = null,
-                .features = "",
+                .profile = warm_profile,
+                .target_triple = warm_target_triple,
+                .features = warm_features,
                 .effective_rustflags = effective_rustflags,
             });
             const warm_dir = Dir.path.join(a, &.{ ctx.metafs_home, "cache", "rust-warm-target", &warm_key }) catch null;
@@ -1324,8 +1384,12 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
                 defer mparsed.deinit();
                 const m = mparsed.value;
                 break :blk m.schema_version == 2 and
+                    std.mem.eql(u8, m.provenance, exec_env.warm_provenance) and
                     std.mem.eql(u8, m.warm_key, &warm_key) and
-                    std.mem.eql(u8, m.b0_tree_sha, &b0_tree_sha);
+                    std.mem.eql(u8, m.b0_tree_sha, &b0_tree_sha) and
+                    std.mem.eql(u8, m.profile, warm_profile) and
+                    optStrEql(m.target_triple, warm_target_triple) and
+                    std.mem.eql(u8, m.features, warm_features);
             };
 
             if (warm_target) |wt| {
@@ -1577,19 +1641,22 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
                 a.free(pat);
                 return .general_error;
             };
+            // Always reset `seed_mode = .empty` on ephemeral rules so `--copy-build-cache`
+            // is never implicitly inherited by ordinary descendants (Astra #3).
+            const eff_seed_mode: core.SeedMode = if (row.policy == .ephemeral) .empty else row.seed_mode;
             inherited_rules.append(a, .{
                 .rel_pattern = pat,
                 .policy = row.policy,
                 .source_rule = row.source_rule,
                 .placement = row.placement,
-                .seed_mode = row.seed_mode,
+                .seed_mode = eff_seed_mode,
             }) catch return .general_error;
             inherited_entries.append(a, .{
                 .rel_path = row.rel_path,
                 .entry_kind = row.entry_kind,
                 .policy = row.policy,
                 .placement = row.placement,
-                .seed_mode = row.seed_mode,
+                .seed_mode = eff_seed_mode,
                 .source_rule = row.source_rule,
             }) catch return .general_error;
         }
@@ -1603,10 +1670,20 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         legacy_policy_opt = lp;
         break :blk legacy_policy_opt.?.rules;
     };
-    const child_policy_entries: []store.PolicyEntryInput = if (parsed_parent_meta != null)
+    const child_policy_entries_raw: []store.PolicyEntryInput = if (parsed_parent_meta != null)
         inherited_entries.items
     else
         legacy_policy_opt.?.policy_entries;
+
+    var parent_eph_pats: std.ArrayList([]const u8) = .empty;
+    defer parent_eph_pats.deinit(a);
+    var needs_cow_from_parent_rule = false;
+    for (active_rules) |r| {
+        if (r.policy == .ephemeral) {
+            parent_eph_pats.append(a, r.rel_pattern) catch return .general_error;
+            if (r.seed_mode == .cow_from_parent) needs_cow_from_parent_rule = true;
+        }
+    }
 
     const child_id = store.generateId(a, "n", env.io) catch return .general_error;
     defer a.free(child_id);
@@ -1643,8 +1720,8 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         if (is_historical and parent.state != .ready and parent.state != .pruned) {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "cannot fork parent in current state", false, "");
         }
-        // Live --copy-build-cache requires exclusive access against active builds on parent (NodeLock -> BuildSlotsLock -> BEGIN IMMEDIATE).
-        if (!is_historical and args.copy_build_cache) {
+        // Live build-dir cloning requires exclusive access against active builds on parent (NodeLock -> BuildSlotsLock -> BEGIN IMMEDIATE).
+        if (!is_historical and (args.copy_build_cache or needs_cow_from_parent_rule)) {
             var slock = store.BuildSlotsLock.acquire(env.io, ctx.locks_dir) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry");
             };
@@ -1687,7 +1764,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         const parent_idx = parent.index_path orelse {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "parent node lacks external index", false, "");
         };
-        const parent_env = makeGitEnv(ctx.repo.git_dir_path, parent.work_path, parent_idx, env.environ_map);
+        const parent_env = makeGitEnv(ctx.repo.git_dir_path, parent.work_path, parent_idx, env.environ_map, parent_eph_pats.items);
         const active_opt = if (parent.active_checkpoint_id) |cid|
             store.getCheckpointById(a, &ctx.db, cid) catch null
         else
@@ -1752,6 +1829,58 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         }
     }
     defer a.free(origin_ckpt_id);
+
+    // Reconcile child policy rules against `origin_commit_sha` tree files (fail closed on Git error).
+    var warnings: std.ArrayList([]u8) = .empty;
+    defer {
+        for (warnings.items) |w| a.free(w);
+        warnings.deinit(a);
+    }
+    var reconciled_rules: std.ArrayList(core.PolicyRule) = .empty;
+    defer reconciled_rules.deinit(a);
+    var reconciled_entries: std.ArrayList(store.PolicyEntryInput) = .empty;
+    defer reconciled_entries.deinit(a);
+    {
+        const origin_tree_files = git.listTreeFiles(a, env.io, ctx.repo.git_dir_path, &origin_commit_sha, env.environ_map) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to list tracked files at fork origin commit", false, "");
+        };
+        defer git.freeStringSlice(a, origin_tree_files);
+
+        for (active_rules, 0..) |r, idx| {
+            if (r.policy != .ephemeral or r.seed_mode == .cow_from_parent) {
+                reconciled_rules.append(a, r) catch return .general_error;
+                if (idx < child_policy_entries_raw.len) {
+                    reconciled_entries.append(a, child_policy_entries_raw[idx]) catch return .general_error;
+                }
+                continue;
+            }
+            const one = [_]core.PolicyRule{r};
+            const one_pol: core.CompiledPolicy = .{ .rules = &one };
+            var hit: ?[]const u8 = null;
+            for (origin_tree_files) |tp| {
+                if (cow.policy.isExcluded(tp, &one_pol)) {
+                    hit = tp;
+                    break;
+                }
+            }
+            if (hit) |tp| {
+                if (std.mem.startsWith(u8, r.source_rule, "adapter:")) {
+                    if (std.fmt.allocPrint(a, "dropped adapter ephemeral rule '{s}' ({s}) colliding with tracked file '{s}' at fork origin", .{ r.rel_pattern, r.source_rule, tp })) |w| {
+                        warnings.append(a, w) catch a.free(w);
+                    } else |_| {}
+                    continue;
+                }
+                const cmsg = std.fmt.allocPrint(a, "explicit exclude rule '{s}' ({s}) collides with tracked file '{s}' at fork origin", .{ r.rel_pattern, r.source_rule, tp }) catch null;
+                defer if (cmsg) |m| a.free(m);
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "TRACKED_PATH_EXCLUDED", cmsg orelse "explicit exclude rule collides with a git-tracked file at fork origin", false, "remove the conflicting exclude rule before forking");
+            }
+            reconciled_rules.append(a, r) catch return .general_error;
+            if (idx < child_policy_entries_raw.len) {
+                reconciled_entries.append(a, child_policy_entries_raw[idx]) catch return .general_error;
+            }
+        }
+    }
+    const child_policy_entries: []store.PolicyEntryInput = reconciled_entries.items;
 
     // Reserve child node row.
     const backend = cow.nativeBackend();
@@ -1826,16 +1955,11 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
     Dir.cwd().createDirPath(env.io, child_dir) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create child directory", false, "");
     writeMetadataNeverIndex(a, env.io, child_dir);
 
-    const child_env = makeGitEnv(ctx.repo.git_dir_path, child_work, child_index, env.environ_map);
+    const child_env = makeGitEnv(ctx.repo.git_dir_path, child_work, child_index, env.environ_map, &.{});
     var seed_origin_str: []const u8 = "parent_inherited";
     var seed_count: usize = 0;
     var seed_records_to_save: std.ArrayList(store.SeedEntryInput) = .empty;
     defer seed_records_to_save.deinit(a);
-    var warnings: std.ArrayList([]u8) = .empty;
-    defer {
-        for (warnings.items) |w| a.free(w);
-        warnings.deinit(a);
-    }
     var copied_build_dirs: std.ArrayList([]u8) = .empty;
     defer {
         for (copied_build_dirs.items) |d| a.free(d);
@@ -1847,7 +1971,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
     defer store.freeRecords(store.SeedEntryRecord, a, parent_seeds);
 
     if (!is_historical) {
-        const compiled: core.CompiledPolicy = .{ .rules = active_rules };
+        const compiled: core.CompiledPolicy = .{ .rules = reconciled_rules.items };
         _ = backend.cloneTree(a, parent.work_path, child_work, &compiled) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to clone parent workspace", false, "");
         };
@@ -1912,7 +2036,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         defer seed_src.deinit(a);
         seed_origin_str = @tagName(seed_src.seed_origin);
 
-        const compiled: core.CompiledPolicy = .{ .rules = active_rules };
+        const compiled: core.CompiledPolicy = .{ .rules = reconciled_rules.items };
         var child_work_dir = Dir.cwd().openDir(env.io, child_work, .{ .follow_symlinks = false }) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OPEN_DIR_FAILED", "failed to open child work directory", false, "");
         };
@@ -2243,7 +2367,9 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
 
     const idx_path = node.index_path orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "workspace node lacks external index_path", false, "");
     const base_sha = node.base_commit_sha orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_BASE", "workspace node lacks base_commit_sha", false, "");
-    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, idx_path, env.environ_map);
+    var status_eph = loadNodeEphemeralExcludes(a, &ctx.db, node.node_id) catch return .general_error;
+    defer status_eph.deinit(a);
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, idx_path, env.environ_map, status_eph.patterns);
 
     const cur_tree_sha = git.currentWorkTreeSha(a, env.io, g_env) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to inspect workspace tree", false, "");
@@ -2325,7 +2451,9 @@ pub fn cmdDiff(env: ExecEnv, args: args_mod.DiffArgs) core.ExitCode {
         },
     };
 
-    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map);
+    var diff_eph = loadNodeEphemeralExcludes(a, &ctx.db, node.node_id) catch return .general_error;
+    defer diff_eph.deinit(a);
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map, diff_eph.patterns);
     var res = git.diffWorkspace(a, env.io, g_env, target_sha, args.stat_only) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "DIFF_FAILED", "failed to compute diff", false, "");
     };
@@ -2417,7 +2545,9 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
         store.finishOp(&ctx.db, op_id, fail_status, fail_msg, nowMs(env.io)) catch {};
     };
 
-    const g_env = makeGitEnv(ctx.repo.git_dir_path, fresh.work_path, fresh.index_path.?, env.environ_map);
+    var ckpt_eph = loadNodeEphemeralExcludes(a, &ctx.db, fresh.node_id) catch return .general_error;
+    defer ckpt_eph.deinit(a);
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, fresh.work_path, fresh.index_path.?, env.environ_map, ckpt_eph.patterns);
     var res = git.createCheckpoint(a, env.io, g_env, fresh.node_id, @intCast(seq), parent_commit_sha, args.message) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKPOINT_FAILED", "failed to create git checkpoint", false, "");
     };
@@ -2598,7 +2728,31 @@ pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
 
     var scan_res = scanMaxArtifactMtimeNs(a, env.io, node.work_path, eph_list.items);
     defer scan_res.deinit(a);
-    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map);
+
+    var cleanable_eph_list: std.ArrayList([]const u8) = .empty;
+    defer cleanable_eph_list.deinit(a);
+    if (args.clean_build) {
+        // Fail closed BEFORE rollbackWorkspace so tracked files under ephemeral dirs are never deleted.
+        const target_tree_files = git.listTreeFiles(a, env.io, ctx.repo.git_dir_path, target.git_commit_sha, env.environ_map) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to list tracked files in rollback target checkpoint for --clean-build", false, "");
+        };
+        defer git.freeStringSlice(a, target_tree_files);
+        for (eph_list.items) |rel| {
+            if (relPathMatchesAnyTreeFile(rel, target_tree_files)) {
+                const msg = std.fmt.allocPrint(a, "clean-build skipped '{s}' because it contains tracked files in target checkpoint", .{rel}) catch continue;
+                scan_res.warnings.append(a, msg) catch a.free(msg);
+                continue;
+            }
+            cleanable_eph_list.append(a, rel) catch return .general_error;
+        }
+    } else {
+        for (eph_list.items) |rel| {
+            cleanable_eph_list.append(a, rel) catch return .general_error;
+        }
+    }
+
+    // Do NOT pass ephemeral_excludes into rollbackWorkspace; rollback classifies ephemeral paths directly.
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map, &.{});
     var rb_report = git.rollbackWorkspace(
         a,
         env.io,
@@ -2610,7 +2764,7 @@ pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
             .artifact_max_mtime_ns = scan_res.max_mtime_ns,
         },
         seed_paths,
-        eph_list.items,
+        cleanable_eph_list.items,
     ) catch |err| switch (err) {
         error.SymlinkEscape => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SYMLINK_ESCAPE", "rollback aborted due to symlink replacement inside workspace", false, "inspect workspace symlinks before retrying"),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "ROLLBACK_FAILED", "failed to rollback workspace", false, ""),
@@ -2625,16 +2779,7 @@ pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve canonical ws_root_path for --clean-build", false, "");
             };
             defer a.free(canon_ws_root);
-            const target_tree_files_opt: ?[][]u8 = git.listTreeFiles(a, env.io, ctx.repo.git_dir_path, target.git_commit_sha, env.environ_map) catch null;
-            defer if (target_tree_files_opt) |tf| git.freeStringSlice(a, tf);
-            for (eph_list.items) |rel| {
-                if (target_tree_files_opt) |tf| {
-                    if (relPathMatchesAnyTreeFile(rel, tf)) {
-                        const msg = std.fmt.allocPrint(a, "clean-build skipped '{s}' because it contains tracked files in target checkpoint", .{rel}) catch continue;
-                        scan_res.warnings.append(a, msg) catch a.free(msg);
-                        continue;
-                    }
-                }
+            for (cleanable_eph_list.items) |rel| {
                 const full_rel = std.fmt.allocPrint(a, "{s}/work/{s}", .{ node.node_id, std.mem.trimEnd(u8, rel, "/") }) catch continue;
                 defer a.free(full_rel);
                 cow.removeSubtree(canon_ws_root, full_rel) catch |err| switch (err) {
@@ -2811,7 +2956,9 @@ pub fn cmdCommit(env: ExecEnv, args: args_mod.CommitArgs) core.ExitCode {
         store.finishOp(&ctx.db, op_id, fail_status, fail_msg, nowMs(env.io)) catch {};
     };
 
-    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map);
+    var commit_eph = loadNodeEphemeralExcludes(a, &ctx.db, node.node_id) catch return .general_error;
+    defer commit_eph.deinit(a);
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map, commit_eph.patterns);
     var res = git.exportBranch(
         a,
         env.io,
@@ -3114,7 +3261,9 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
     if (!args.force and node.state == .ready) {
         if (node.index_path) |idx_path| {
             if (node.base_commit_sha) |base_sha| {
-                const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, idx_path, env.environ_map);
+                var rm_eph = loadNodeEphemeralExcludes(a, &ctx.db, node.node_id) catch return .general_error;
+                defer rm_eph.deinit(a);
+                const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, idx_path, env.environ_map, rm_eph.patterns);
                 const cur_tree = git.currentWorkTreeSha(a, env.io, g_env) catch {
                     return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to check workspace cleanliness", false, "pass --force to remove anyway");
                 };

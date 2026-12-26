@@ -1781,7 +1781,7 @@ test "E2E 15: offline cargo warm + warm_target_cow exec Fresh + RUSTFLAGS mismat
         try std.testing.expectEqualStrings("WARM_DIRTY_WORKSPACE", j.value.object.get("error").?.object.get("code").?.string);
     }
 
-    // Rollback to base, rebuild, warm succeeds.
+    // Rollback to base and warm directly via clean-B0 provenance build (--offline, no prior exec needed).
     {
         const r = try h.runCli(&.{ "metafs", "rollback", "w1", "--to", "base", "--json" });
         defer gpa.free(r.stdout);
@@ -1789,16 +1789,13 @@ test "E2E 15: offline cargo warm + warm_target_cow exec Fresh + RUSTFLAGS mismat
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
     {
-        const r = try h.runCli(&.{ "metafs", "exec", "w1", "--", "cargo", "build", "--offline" });
+        const r = try h.runCli(&.{ "metafs", "warm", "w1", "--offline", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
-    }
-    {
-        const r = try h.runCli(&.{ "metafs", "warm", "w1", "--json" });
-        defer gpa.free(r.stdout);
-        defer gpa.free(r.stderr);
-        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("metafs_warm_clean_b0_build", j.value.object.get("data").?.object.get("provenance").?.string);
     }
 
     // Create w2 with matching env -> seeded=true, cargo build --offline stays Fresh (no "Compiling warmdemo").
@@ -2045,5 +2042,556 @@ test "E2E 17: mock zig build -j injection and no-dup explicit -j5 / --help" {
         const got = try h.readFile(ws_path, "args.txt");
         defer gpa.free(got);
         try std.testing.expectEqualStrings("build --help", got);
+    }
+}
+
+test "E2E 18: pooled exec records durable holder_pgid and blocks concurrent rollback/rm" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--adapters", "zig", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var ws_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "pg-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ws_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(ws_path);
+
+    var child = try std.process.spawn(h.io, .{
+        .argv = &.{ test_bin, "exec", "pg-ws", "--jobs", "1", "--", "sh", "-c", "echo $$ > pg.pid; sleep 1.2" },
+        .cwd = .{ .path = h.repo_root },
+        .environ_map = &h.env_map,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    var waited = false;
+    defer if (!waited) {
+        _ = child.wait(h.io) catch {};
+    };
+
+    var tries: usize = 0;
+    while (tries < 150 and !h.fileExists(ws_path, "pg.pid")) : (tries += 1) {
+        try h.io.sleep(Io.Duration.fromMilliseconds(20), .awake);
+    }
+    try std.testing.expect(h.fileExists(ws_path, "pg.pid"));
+
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    {
+        var db = try store.Db.openFile(db_z);
+        defer db.close();
+        const active = try store.listActiveBuildSlots(gpa, &db);
+        defer {
+            for (active) |*s| s.deinit(gpa);
+            gpa.free(active);
+        }
+        try std.testing.expectEqual(@as(usize, 1), active.len);
+        try std.testing.expect(active[0].holder_pgid > 0);
+        try std.testing.expect(active[0].pgid_start_time_ms > 0);
+        try std.testing.expectEqual(store.LeaseMode.pooled, active[0].lease_mode);
+    }
+
+    const rb_res = try std.process.run(gpa, h.io, .{
+        .argv = &.{ test_bin, "rollback", "pg-ws", "--to", "base", "--json" },
+        .cwd = .{ .path = h.repo_root },
+        .environ_map = &h.env_map,
+    });
+    defer gpa.free(rb_res.stdout);
+    defer gpa.free(rb_res.stderr);
+    try std.testing.expectEqual(@as(u8, 3), rb_res.term.exited);
+    try std.testing.expect(std.mem.indexOf(u8, rb_res.stdout, "ACTIVE_BUILD_LEASE") != null);
+
+    const rm_res = try std.process.run(gpa, h.io, .{
+        .argv = &.{ test_bin, "rm", "pg-ws", "--force", "--json" },
+        .cwd = .{ .path = h.repo_root },
+        .environ_map = &h.env_map,
+    });
+    defer gpa.free(rm_res.stdout);
+    defer gpa.free(rm_res.stderr);
+    try std.testing.expectEqual(@as(u8, 3), rm_res.term.exited);
+    try std.testing.expect(std.mem.indexOf(u8, rm_res.stdout, "ACTIVE_BUILD_LEASE") != null);
+
+    const term = try child.wait(h.io);
+    waited = true;
+    try std.testing.expectEqual(@as(u8, 0), term.exited);
+    // After exit, rm succeeds cleanly.
+    {
+        const r = try h.runCli(&.{ "metafs", "rm", "pg-ws", "--force", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+}
+
+test "E2E 19: no-.gitignore staging isolation, fork reconcile, non-inherited --copy-build-cache, clean-build protection" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    // Remove .gitignore completely so staging isolation proves negative pathspecs work without .gitignore.
+    const gi = try Dir.path.join(gpa, &.{ h.repo_root, ".gitignore" });
+    defer gpa.free(gi);
+    Dir.cwd().deleteFile(h.io, gi) catch {};
+    try h.writeFile(h.repo_root, "CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n");
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", "-A" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "no gitignore cpp repo",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--adapters", "cpp", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var a_path: []u8 = undefined;
+    var a_id: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "A", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        a_path = try gpa.dupe(u8, data.get("work_path").?.string);
+        a_id = try gpa.dupe(u8, data.get("node_id").?.string);
+    }
+    defer gpa.free(a_path);
+    defer gpa.free(a_id);
+
+    // 1. No-.gitignore ephemeral staging isolation: build/out.o NOT staged by diff or checkpoint.
+    try h.writeFile(a_path, "build/out.o", "obj");
+    {
+        const r = try h.runCli(&.{ "metafs", "diff", "A", "--stat", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqual(@as(i64, 0), j.value.object.get("data").?.object.get("files_changed").?.integer);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "checkpoint", "A", "-m", "noop", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(j.value.object.get("data").?.object.get("unchanged").?.bool);
+    }
+
+    // 2. A -> fork --copy-build-cache B -> ordinary fork C proves C does NOT inherit B's build dir.
+    var b_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", "A", "B", "--copy-build-cache", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        b_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(b_path);
+    try std.testing.expect(h.fileExists(b_path, "build/out.o"));
+
+    var c_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", "B", "C", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        c_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(c_path);
+    try std.testing.expect(!h.fileExists(c_path, "build/out.o"));
+
+    // 3. Post-create tracked build/new_src.cpp reconciled on live fork & protected on rollback --clean-build.
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    defer repo_rec.deinit(gpa);
+    var a_node = (try store.getNodeById(gpa, &db, a_id)).?;
+    defer a_node.deinit(gpa);
+
+    try h.writeFile(a_path, "build/new_src.cpp", "int ok() { return 1; }\n");
+    {
+        var add_res = try git.runExtGit(gpa, h.io, .{
+            .git_dir = repo_rec.git_dir_path,
+            .work_tree = a_path,
+            .index_file = a_node.index_path.?,
+            .base_environ = &h.env_map,
+        }, &.{ "add", "-f", "build/new_src.cpp" }, false);
+        defer add_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), add_res.exit_code);
+    }
+    var d_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", "A", "D", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        d_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+        try std.testing.expect(j.value.object.get("warnings").?.array.items.len >= 1);
+    }
+    defer gpa.free(d_path);
+    try std.testing.expect(h.fileExists(d_path, "build/new_src.cpp"));
+
+    // Even if legacy DB policy still lists build/ as ephemeral on D, rollback --clean-build protects tracked files.
+    {
+        var d_node = (try store.getNodeByName(gpa, &db, repo_rec.repo_id, "D", false)).?;
+        defer d_node.deinit(gpa);
+        try store.putPolicyEntries(&db, d_node.node_id, &.{
+            .{ .rel_path = "build", .entry_kind = .dir, .policy = .ephemeral, .placement = .in_work_tree, .seed_mode = .empty, .source_rule = "adapter:cpp" },
+        });
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "rollback", "D", "--to", "base", "--clean-build", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    try std.testing.expect(h.fileExists(d_path, "build/new_src.cpp"));
+}
+
+test "E2E 20: anti-poisoning clean-B0 warm, pure read-only --dry-run, and warm_profile=release alignment" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+    if (std.c.getenv("PATH")) |p| {
+        try h.env_map.put("PATH", std.mem.span(p));
+    }
+    if (std.c.getenv("HOME")) |home_ptr| {
+        try h.env_map.put("HOME", std.mem.span(home_ptr));
+    }
+
+    try h.writeFile(h.repo_root, "Cargo.toml",
+        \\[package]
+        \\name = "antipoison"
+        \\version = "0.1.0"
+        \\edition = "2021"
+        \\
+    );
+    try h.writeFile(h.repo_root, "src/main.rs", "fn main() { println!(\"V1_CLEAN\"); }\n");
+    {
+        const lock_res = try std.process.run(gpa, h.io, .{
+            .argv = &.{ "cargo", "generate-lockfile", "--offline" },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+        });
+        defer gpa.free(lock_res.stdout);
+        defer gpa.free(lock_res.stderr);
+        try std.testing.expectEqual(@as(u8, 0), lock_res.term.exited);
+    }
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", "Cargo.toml", "Cargo.lock", "src/main.rs" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "v1 clean",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--adapters", "rust", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    const cfg_path = try Dir.path.join(gpa, &.{ h.metafs_home, "rust-rel.json" });
+    defer gpa.free(cfg_path);
+    try Dir.cwd().writeFile(h.io, .{
+        .sub_path = cfg_path,
+        .data = "{\"version\":1,\"adapters\":{\"enabled\":[\"rust\"],\"rust\":{\"warm_target_cow\":true,\"warm_profile\":\"release\"}}}",
+    });
+    const cfg_z = try gpa.dupeZ(u8, cfg_path);
+    defer gpa.free(cfg_z);
+
+    var w1_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w1", "--config", cfg_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        w1_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(w1_path);
+
+    // Poison w1/work/target with V2_POISON, then rollback source to base (leaving poisoned target/).
+    try h.writeFile(w1_path, "src/main.rs", "fn main() { println!(\"V2_POISON\"); }\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "w1", "--", "cargo", "build", "--offline", "--profile", "release" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "rollback", "w1", "--to", "base", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // warm --dry-run must honor persisted warm_profile=release and create ZERO cache directories.
+    {
+        const r = try h.runCli(&.{ "metafs", "warm", "w1", "--offline", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("dry_run").?.bool);
+        try std.testing.expectEqualStrings("release", data.get("profile").?.string);
+    }
+    try std.testing.expect(!h.fileExists(h.metafs_home, "cache/rust-warm-target"));
+
+    // Real warm builds clean B0 release target inside isolated snapshot (ignoring poisoned target/).
+    {
+        const r = try h.runCli(&.{ "metafs", "warm", "w1", "--offline", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("release", j.value.object.get("data").?.object.get("profile").?.string);
+    }
+
+    // Create ws2 -> seeded=true from release warm cache -> exec cargo build --offline --profile release -> V1_CLEAN!
+    var w2_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w2", "--config", cfg_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("rust_warm_seeded").?.bool);
+        w2_path = try gpa.dupe(u8, data.get("work_path").?.string);
+    }
+    defer gpa.free(w2_path);
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "w2", "--", "cargo", "build", "--offline", "--profile", "release" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    const bin_path = try Dir.path.join(gpa, &.{ w2_path, "target/release/antipoison" });
+    defer gpa.free(bin_path);
+    {
+        const run_res = try std.process.run(gpa, h.io, .{ .argv = &.{bin_path} });
+        defer gpa.free(run_res.stdout);
+        defer gpa.free(run_res.stderr);
+        try std.testing.expectEqual(@as(u8, 0), run_res.term.exited);
+        try std.testing.expectEqualStrings("V1_CLEAN\n", run_res.stdout);
+    }
+}
+
+test "E2E 21: crash-injection recovery (mid-GC, creating, pruning, needs_doctor checkpoint adoption)" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var ready_id: []u8 = undefined;
+    var ready_base_sha: []u8 = undefined;
+    var ready_base_ckpt_id: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "live-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        ready_id = try gpa.dupe(u8, data.get("node_id").?.string);
+        ready_base_sha = try gpa.dupe(u8, data.get("base_commit_sha").?.string);
+    }
+    defer gpa.free(ready_id);
+    defer gpa.free(ready_base_sha);
+
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+
+    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    defer repo_rec.deinit(gpa);
+    var host_node = (try store.getNodeByName(gpa, &db, repo_rec.repo_id, "host_root", false)).?;
+    defer host_node.deinit(gpa);
+    var base_ckpt = (try store.getCheckpointBySeq(gpa, &db, ready_id, 0)).?;
+    defer base_ckpt.deinit(gpa);
+    ready_base_ckpt_id = try gpa.dupe(u8, base_ckpt.checkpoint_id);
+    defer gpa.free(ready_base_ckpt_id);
+
+    // 1. Mid-creating crash with dead op, orphan base ref, and orphan `.work.tmp.crash`.
+    const c_id = "n_crash_create001";
+    const c_base_ref = try git.formatHiddenBaseRef(gpa, c_id);
+    defer gpa.free(c_base_ref);
+    {
+        var ur = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "update-ref", c_base_ref, ready_base_sha, &git.zero_sha }, false, &h.env_map);
+        defer ur.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ur.exit_code);
+    }
+    const c_work = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, c_id, "work" });
+    defer gpa.free(c_work);
+    try store.insertNode(&db, .{
+        .node_id = c_id, .repo_id = repo_rec.repo_id, .name = "crash-c", .node_kind = .workspace,
+        .parent_node_id = host_node.node_id, .depth = 1, .state = .creating,
+        .backend_used = .apfs_clonefile, .work_path = c_work, .created_at_ms = 1, .updated_at_ms = 1,
+    });
+    const c_pl = try std.fmt.allocPrint(gpa, "{{\"seq\":0,\"git_ref\":\"{s}\",\"expected_old_sha\":\"{s}\",\"proposed_sha\":\"{s}\"}}", .{ c_base_ref, git.zero_sha, ready_base_sha });
+    defer gpa.free(c_pl);
+    try store.beginOp(&db, "op_crash_create01", repo_rec.repo_id, c_id, .create, "base_frozen", c_pl, 999_999_999, 1);
+    const tmp_stage = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, ".work.tmp.crash" });
+    defer gpa.free(tmp_stage);
+    try Dir.cwd().createDirPath(h.io, tmp_stage);
+
+    // 2. Mid-pruning crash node.
+    const p_id = "n_crash_prune0001";
+    const p_work = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, p_id, "work" });
+    defer gpa.free(p_work);
+    try store.insertNode(&db, .{
+        .node_id = p_id, .repo_id = repo_rec.repo_id, .name = "crash-p", .node_kind = .workspace,
+        .parent_node_id = host_node.node_id, .depth = 1, .state = .pruning,
+        .backend_used = .apfs_clonefile, .work_path = p_work, .created_at_ms = 1, .updated_at_ms = 1,
+    });
+    try store.beginOp(&db, "op_crash_prune001", repo_rec.repo_id, p_id, .rm, "pruning", "{}", 999_999_999, 1);
+
+    // 3. Mid-GC crash: (a) ref still present, (b) ref already deleted.
+    const gc_node_id = "n_crash_gc0000001";
+    const gc_work = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, gc_node_id, "work" });
+    defer gpa.free(gc_work);
+    try store.insertNode(&db, .{
+        .node_id = gc_node_id, .repo_id = repo_rec.repo_id, .name = "crash-gc", .node_kind = .workspace,
+        .parent_node_id = host_node.node_id, .depth = 1, .state = .pruned, .pruned_at_ms = 2,
+        .backend_used = .apfs_clonefile, .work_path = gc_work, .created_at_ms = 1, .updated_at_ms = 2,
+    });
+    const gc_ref_present = try git.formatHiddenCheckpointRef(gpa, gc_node_id, 1);
+    defer gpa.free(gc_ref_present);
+    const gc_ref_gone = try git.formatHiddenCheckpointRef(gpa, gc_node_id, 2);
+    defer gpa.free(gc_ref_gone);
+    {
+        var ur = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "update-ref", gc_ref_present, ready_base_sha, &git.zero_sha }, false, &h.env_map);
+        defer ur.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ur.exit_code);
+    }
+    try store.insertCheckpoint(&db, .{
+        .checkpoint_id = "ckpt_gc_present01", .node_id = gc_node_id, .seq = 1, .kind = .checkpoint,
+        .git_commit_sha = ready_base_sha, .git_ref = gc_ref_present, .message = "gc1", .created_at_ms = 1,
+    });
+    try store.insertCheckpoint(&db, .{
+        .checkpoint_id = "ckpt_gc_gone00001", .node_id = gc_node_id, .seq = 2, .kind = .checkpoint,
+        .git_commit_sha = ready_base_sha, .git_ref = gc_ref_gone, .message = "gc2", .created_at_ms = 1,
+    });
+    const gc_pl1 = try std.fmt.allocPrint(gpa, "{{\"checkpoint_id\":\"ckpt_gc_present01\",\"git_ref\":\"{s}\",\"old_sha\":\"{s}\"}}", .{ gc_ref_present, ready_base_sha });
+    defer gpa.free(gc_pl1);
+    try store.beginOp(&db, "op_crash_gc000001", repo_rec.repo_id, gc_node_id, .gc, "delete_ref_pending", gc_pl1, 999_999_999, 1);
+
+    // 4. Post-publish `.needs_doctor` checkpoint op on ready node (ref written in Git, missing DB row -> adopt!).
+    const adopt_ref = try git.formatHiddenCheckpointRef(gpa, ready_id, 1);
+    defer gpa.free(adopt_ref);
+    {
+        var ur = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "update-ref", adopt_ref, ready_base_sha, &git.zero_sha }, false, &h.env_map);
+        defer ur.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ur.exit_code);
+    }
+    const adopt_pl = try std.fmt.allocPrint(gpa, "{{\"seq\":1,\"git_ref\":\"{s}\",\"expected_old_sha\":\"{s}\",\"proposed_sha\":\"{s}\",\"parent_checkpoint_id\":\"{s}\",\"message\":\"adopted-ckpt\"}}", .{ adopt_ref, git.zero_sha, ready_base_sha, ready_base_ckpt_id });
+    defer gpa.free(adopt_pl);
+    try store.beginOp(&db, "op_crash_adopt001", repo_rec.repo_id, ready_id, .checkpoint, "ref_written", adopt_pl, 999_999_999, 1);
+    try store.markOpStatus(&db, "op_crash_adopt001", .needs_doctor, "simulated crash after ref publish", 2);
+
+    // Run doctor --repair once -> reconciles everything and adopts checkpoint.
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("healthy").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), data.get("checkpoints_adopted").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), data.get("stuck_nodes_marked_corrupted").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), data.get("orphan_temp_dirs_removed").?.integer);
+    }
+    try std.testing.expect(!h.fileExists(repo_rec.ws_root_path, ".work.tmp.crash"));
+
+    // Verify GC handles second already-deleted ref row cleanly too.
+    const gc_pl2 = try std.fmt.allocPrint(gpa, "{{\"checkpoint_id\":\"ckpt_gc_gone00001\",\"git_ref\":\"{s}\",\"old_sha\":\"{s}\"}}", .{ gc_ref_gone, ready_base_sha });
+    defer gpa.free(gc_pl2);
+    try store.beginOp(&db, "op_crash_gc000002", repo_rec.repo_id, gc_node_id, .gc, "delete_ref_pending", gc_pl2, 999_999_999, 3);
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(j.value.object.get("data").?.object.get("healthy").?.bool);
+    }
+
+    // Remove corrupted nodes + live node, then single gc --purge-tombstones leaves 0 refs/metafs/*.
+    for ([_][:0]const u8{ "crash-c", "crash-p", "live-ws" }) |nm| {
+        const r = try h.runCli(&.{ "metafs", "rm", nm, "--force", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "gc", "--purge-tombstones", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        var refs = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "for-each-ref", "refs/metafs" }, true);
+        defer refs.deinit(gpa);
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, refs.stdout, " \t\r\n"));
     }
 }

@@ -384,26 +384,29 @@ fn isCargoNetOffline(env_map: *const std.process.Environ.Map) bool {
 
 fn buildWarmCargoArgv(
     allocator: std.mem.Allocator,
-    args: args_mod.WarmArgs,
+    profile: []const u8,
+    target_triple: ?[]const u8,
+    features_csv: []const u8,
+    offline: bool,
     env_map: *const std.process.Environ.Map,
 ) ![][]const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     errdefer argv.deinit(allocator);
     try argv.append(allocator, "cargo");
     try argv.append(allocator, "build");
-    if (!std.mem.eql(u8, args.profile, "dev")) {
+    if (!std.mem.eql(u8, profile, "dev")) {
         try argv.append(allocator, "--profile");
-        try argv.append(allocator, args.profile);
+        try argv.append(allocator, profile);
     }
-    if (args.target_triple) |triple| {
+    if (target_triple) |triple| {
         try argv.append(allocator, "--target");
         try argv.append(allocator, triple);
     }
-    if (args.features_csv.len > 0) {
+    if (features_csv.len > 0) {
         try argv.append(allocator, "--features");
-        try argv.append(allocator, args.features_csv);
+        try argv.append(allocator, features_csv);
     }
-    if (args.offline or isCargoNetOffline(env_map)) {
+    if (offline or isCargoNetOffline(env_map)) {
         try argv.append(allocator, "--offline");
     }
     return argv.toOwnedSlice(allocator);
@@ -1013,6 +1016,15 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     };
     defer eff.deinit(a);
 
+    const eff_profile: []const u8 = args.profile orelse eff.cfg.adapters.rust.warm_profile;
+    const eff_target: ?[]const u8 = args.target_triple orelse eff.cfg.adapters.rust.warm_target;
+    const eff_features: []const u8 = args.features_csv orelse eff.cfg.adapters.rust.warm_features;
+
+    var warm_eph = commands.loadNodeEphemeralExcludes(a, &ctx.db, node.node_id) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to load workspace policy entries", false, "");
+    };
+    defer warm_eph.deinit(a);
+
     // Step 1: Read-only validation FIRST (both normal and --dry-run).
     const base_sha_str = node.base_commit_sha orelse {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_BASE", "workspace node lacks base_commit_sha", false, "");
@@ -1032,6 +1044,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         .index_file = idx_path,
         .check_stat_minimal = true,
         .base_environ = env.environ_map,
+        .ephemeral_excludes = warm_eph.patterns,
     };
     const cur_tree_sha = git.currentWorkTreeSha(a, env.io, g_env) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to compute workspace tree SHA", false, "");
@@ -1056,16 +1069,16 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         .b0_tree_sha = &b0_tree_sha,
         .cargo_lock_bytes = cargo_lock_bytes,
         .rustc_vv = rustc_vv,
-        .profile = args.profile,
-        .target_triple = args.target_triple,
-        .features = args.features_csv,
+        .profile = eff_profile,
+        .target_triple = eff_target,
+        .features = eff_features,
         .effective_rustflags = effective_rustflags,
     });
 
     const preview_final_dir = Dir.path.join(a, &.{ ctx.metafs_home, "cache", "rust-warm-target", &warm_key }) catch return .general_error;
     defer a.free(preview_final_dir);
 
-    const cargo_argv = buildWarmCargoArgv(a, args, env.environ_map) catch return .general_error;
+    const cargo_argv = buildWarmCargoArgv(a, eff_profile, eff_target, eff_features, args.offline, env.environ_map) catch return .general_error;
     defer a.free(cargo_argv);
 
     // Step 2: Pure read-only --dry-run (no reclaim, no mkdir, no clone, no rename, no DB writes).
@@ -1083,9 +1096,9 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
                 .warm_key = &warm_key,
                 .b0_tree_sha = &b0_tree_sha,
                 .cache_dir = preview_final_dir,
-                .profile = args.profile,
-                .target_triple = args.target_triple,
-                .features = args.features_csv,
+                .profile = eff_profile,
+                .target_triple = eff_target,
+                .features = eff_features,
                 .provenance = warm_provenance,
                 .cargo_argv = cargo_argv,
             }, &.{}) catch return .general_error;
@@ -1178,6 +1191,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             .index_file = locked_idx,
             .check_stat_minimal = true,
             .base_environ = env.environ_map,
+            .ephemeral_excludes = warm_eph.patterns,
         };
         const locked_tree_sha = git.currentWorkTreeSha(a, env.io, locked_g_env) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to compute workspace tree SHA", false, "");
@@ -1196,9 +1210,9 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             .b0_tree_sha = &b0_tree_sha,
             .cargo_lock_bytes = cargo_lock_bytes,
             .rustc_vv = rustc_vv,
-            .profile = args.profile,
-            .target_triple = args.target_triple,
-            .features = args.features_csv,
+            .profile = eff_profile,
+            .target_triple = eff_target,
+            .features = eff_features,
             .effective_rustflags = effective_rustflags,
         });
 
@@ -1361,9 +1375,9 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         .warm_key = &warm_key,
         .b0_tree_sha = &b0_tree_sha,
         .rustc_vv = rustc_vv,
-        .profile = args.profile,
-        .target_triple = args.target_triple,
-        .features = args.features_csv,
+        .profile = eff_profile,
+        .target_triple = eff_target,
+        .features = eff_features,
         .effective_rustflags = effective_rustflags,
         .created_at_ms = now,
     };
@@ -1404,9 +1418,9 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             .warm_key = &warm_key,
             .b0_tree_sha = &b0_tree_sha,
             .cache_dir = final_dir,
-            .profile = args.profile,
-            .target_triple = args.target_triple,
-            .features = args.features_csv,
+            .profile = eff_profile,
+            .target_triple = eff_target,
+            .features = eff_features,
             .provenance = warm_provenance,
             .rustc_vv = rustc_vv,
             .effective_rustflags = effective_rustflags,

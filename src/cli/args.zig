@@ -118,9 +118,9 @@ pub const ExecArgs = struct {
 
 pub const WarmArgs = struct {
     ws: []const u8,
-    profile: []const u8 = "dev",
+    profile: ?[]const u8 = null,
     target_triple: ?[]const u8 = null,
-    features_csv: []const u8 = "",
+    features_csv: ?[]const u8 = null,
     offline: bool = false,
     jobs: ?u32 = null,
     no_slot: bool = false,
@@ -788,9 +788,9 @@ fn parseWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
     var json = json_in;
     var dry_run = dry_in;
     var ws: ?[]const u8 = null;
-    var profile: []const u8 = "dev";
+    var profile: ?[]const u8 = null;
     var target_triple: ?[]const u8 = null;
-    var features_csv: []const u8 = "";
+    var features_csv: ?[]const u8 = null;
     var offline = false;
     var jobs: ?u32 = null;
     var no_slot = false;
