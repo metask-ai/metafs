@@ -386,6 +386,7 @@ pub fn formatEnv(
                             '\n' => w.writeAll("\\n") catch return error.OutOfMemory,
                             '\r' => w.writeAll("\\r") catch return error.OutOfMemory,
                             '$' => w.writeAll("\\$") catch return error.OutOfMemory,
+                            '`' => w.writeAll("\\`") catch return error.OutOfMemory,
                             else => w.writeByte(ch) catch return error.OutOfMemory,
                         }
                     }
@@ -585,20 +586,20 @@ test "formatEnv handles sh single-quote escaping, dotenv quoting, and json outpu
     const gpa = std.testing.allocator;
     const entries = [_]core.EnvEntry{
         .{ .key = "PLAIN", .value = "ok_123" },
-        .{ .key = "TRICKY", .value = "it's $HOME with spaces" },
+        .{ .key = "TRICKY", .value = "it's $HOME `id` with spaces" },
     };
 
     const sh_out = try formatEnv(gpa, &entries, .sh);
     defer gpa.free(sh_out);
     try std.testing.expectEqualStrings(
-        "export PLAIN='ok_123'\nexport TRICKY='it'\\''s $HOME with spaces'\n",
+        "export PLAIN='ok_123'\nexport TRICKY='it'\\''s $HOME `id` with spaces'\n",
         sh_out,
     );
 
     const dotenv_out = try formatEnv(gpa, &entries, .dotenv);
     defer gpa.free(dotenv_out);
     try std.testing.expectEqualStrings(
-        "PLAIN=ok_123\nTRICKY=\"it's \\$HOME with spaces\"\n",
+        "PLAIN=ok_123\nTRICKY=\"it's \\$HOME \\`id\\` with spaces\"\n",
         dotenv_out,
     );
 
@@ -607,7 +608,7 @@ test "formatEnv handles sh single-quote escaping, dotenv quoting, and json outpu
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_out, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("ok_123", parsed.value.object.get("PLAIN").?.string);
-    try std.testing.expectEqualStrings("it's $HOME with spaces", parsed.value.object.get("TRICKY").?.string);
+    try std.testing.expectEqualStrings("it's $HOME `id` with spaces", parsed.value.object.get("TRICKY").?.string);
 
     const bad_entries = [_]core.EnvEntry{.{ .key = "BAD;KEY", .value = "v" }};
     try std.testing.expectError(error.InvalidEnvKey, formatEnv(gpa, &bad_entries, .sh));
