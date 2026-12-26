@@ -225,6 +225,18 @@ pub fn runExtGitWithStdin(
     stdin_data: []const u8,
     optional_locks_zero: bool,
 ) !RunResult {
+    return runExtGitWithStdinOpts(allocator, io, env, args, stdin_data, optional_locks_zero, false);
+}
+
+fn runExtGitWithStdinOpts(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+    args: []const []const u8,
+    stdin_data: []const u8,
+    optional_locks_zero: bool,
+    literal_pathspecs: bool,
+) !RunResult {
     var env_map = try buildEnvironMap(
         allocator,
         env.base_environ,
@@ -234,6 +246,9 @@ pub fn runExtGitWithStdin(
         optional_locks_zero,
     );
     defer env_map.deinit();
+    if (literal_pathspecs) {
+        try env_map.put("GIT_LITERAL_PATHSPECS", "1");
+    }
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
@@ -296,7 +311,7 @@ pub fn runExtGit(
     return execGit(allocator, io, argv.items, .{ .path = env.work_tree }, &env_map);
 }
 
-fn normalizeExcludePattern(raw: []const u8) []const u8 {
+pub fn normalizeExcludePattern(raw: []const u8) []const u8 {
     var p = raw;
     while (true) {
         if (std.mem.startsWith(u8, p, "./")) {
@@ -313,8 +328,227 @@ fn normalizeExcludePattern(raw: []const u8) []const u8 {
     return p;
 }
 
+/// Iterative glob matcher supporting `*` (any sequence of bytes) and `?` (single byte).
+pub fn matchGlob(pattern: []const u8, text: []const u8) bool {
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var star_pi: ?usize = null;
+    var star_ti: usize = 0;
+
+    while (ti < text.len) {
+        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == text[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if (pi < pattern.len and pattern[pi] == '*') {
+            star_pi = pi;
+            star_ti = ti;
+            pi += 1;
+        } else if (star_pi) |sp| {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while (pi < pattern.len and pattern[pi] == '*') {
+        pi += 1;
+    }
+    return pi == pattern.len;
+}
+
+fn hasBasicGlobChars(s: []const u8) bool {
+    return std.mem.indexOfAny(u8, s, "*?") != null;
+}
+
+fn hasAnyGitGlobChars(s: []const u8) bool {
+    return std.mem.indexOfAny(u8, s, "*?[\\") != null;
+}
+
+fn equalsOrInsidePrefix(path: []const u8, prefix: []const u8) bool {
+    if (prefix.len == 0) return false;
+    return std.mem.eql(u8, path, prefix) or
+        (path.len > prefix.len and path[prefix.len] == '/' and std.mem.startsWith(u8, path, prefix));
+}
+
+const max_inline_segs = 64;
+
+fn splitSegments(path: []const u8, buf: *[max_inline_segs][]const u8) ?[]const []const u8 {
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (count >= max_inline_segs) return null;
+        buf[count] = seg;
+        count += 1;
+    }
+    return buf[0..count];
+}
+
+fn matchesSegments(pat_segs: []const []const u8, path_segs: []const []const u8) bool {
+    var p: usize = 0;
+    var t: usize = 0;
+    var star_p: ?usize = null;
+    var star_t: usize = 0;
+
+    while (t < path_segs.len) {
+        if (p < pat_segs.len and std.mem.eql(u8, pat_segs[p], "**")) {
+            star_p = p;
+            star_t = t;
+            p += 1;
+        } else if (p < pat_segs.len and matchGlob(pat_segs[p], path_segs[t])) {
+            p += 1;
+            t += 1;
+        } else if (star_p) |sp| {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while (p < pat_segs.len and std.mem.eql(u8, pat_segs[p], "**")) {
+        p += 1;
+    }
+    return p == pat_segs.len;
+}
+
+/// Root-anchored exclude matcher consistent with `cow/policy.zig` and `runGitAddAll`:
+/// patterns without leading `**/` match from repo root; patterns with leading `**/` match
+/// at any depth. Conservatively returns `false` for Git glob syntax beyond `*`/`?`.
+pub fn matchesExcludePattern(raw_path: []const u8, raw_pattern: []const u8) bool {
+    const path = normalizeExcludePattern(raw_path);
+    const pat = normalizeExcludePattern(raw_pattern);
+    if (pat.len == 0 or path.len == 0) return false;
+    if (std.mem.indexOfAny(u8, pat, "[\\") != null) return false;
+
+    const has_slash = std.mem.indexOfScalar(u8, pat, '/') != null;
+    const is_glob = hasBasicGlobChars(pat);
+
+    if (!has_slash) {
+        if (!is_glob) return equalsOrInsidePrefix(path, pat);
+        if (std.mem.eql(u8, pat, "**")) return true;
+        if (std.mem.indexOf(u8, pat, "**") != null) return false;
+        const first_seg = if (std.mem.indexOfScalar(u8, path, '/')) |idx| path[0..idx] else path;
+        return matchGlob(pat, first_seg);
+    }
+
+    if (!is_glob) return equalsOrInsidePrefix(path, pat);
+
+    var pat_buf: [max_inline_segs][]const u8 = undefined;
+    var path_buf: [max_inline_segs][]const u8 = undefined;
+    const pat_segs = splitSegments(pat, &pat_buf) orelse return false;
+    const path_segs = splitSegments(path, &path_buf) orelse return false;
+    for (pat_segs) |seg| {
+        if (std.mem.indexOf(u8, seg, "**") != null and !std.mem.eql(u8, seg, "**")) {
+            return false;
+        }
+    }
+
+    var end: usize = 1;
+    while (end <= path_segs.len) : (end += 1) {
+        if (matchesSegments(pat_segs, path_segs[0..end])) return true;
+    }
+    return false;
+}
+
+pub fn matchesAnyExcludePattern(raw_path: []const u8, patterns: []const []const u8) bool {
+    for (patterns) |pat| {
+        if (matchesExcludePattern(raw_path, pat)) return true;
+    }
+    return false;
+}
+
+fn allCandidatesIgnored(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+    patterns: []const []const u8,
+    has_root_glob: bool,
+) !bool {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = seen.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        seen.deinit(allocator);
+    }
+
+    var stdin_buf: std.ArrayList(u8) = .empty;
+    defer stdin_buf.deinit(allocator);
+
+    for (patterns) |pat| {
+        if (hasAnyGitGlobChars(pat)) continue;
+        const abs = try Dir.path.join(allocator, &.{ env.work_tree, pat });
+        defer allocator.free(abs);
+        if (!pathExistsNoFollow(io, abs)) continue;
+        if (!seen.contains(pat)) {
+            const key = try allocator.dupe(u8, pat);
+            errdefer allocator.free(key);
+            try seen.put(allocator, key, {});
+            try stdin_buf.appendSlice(allocator, pat);
+            try stdin_buf.append(allocator, 0);
+        }
+    }
+
+    if (has_root_glob) {
+        var root_dir = Dir.cwd().openDir(io, env.work_tree, .{ .iterate = true, .follow_symlinks = false }) catch {
+            return false;
+        };
+        defer root_dir.close(io);
+
+        var it = root_dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (std.mem.eql(u8, entry.name, ".git")) continue;
+            var matched = false;
+            for (patterns) |pat| {
+                const has_slash = std.mem.indexOfScalar(u8, pat, '/') != null;
+                if (!has_slash and hasBasicGlobChars(pat) and matchGlob(pat, entry.name)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) continue;
+            if (!seen.contains(entry.name)) {
+                const key = try allocator.dupe(u8, entry.name);
+                errdefer allocator.free(key);
+                try seen.put(allocator, key, {});
+                try stdin_buf.appendSlice(allocator, entry.name);
+                try stdin_buf.append(allocator, 0);
+            }
+        }
+    }
+
+    // Zero existing candidates on disk => plain `git add -A` is exact.
+    if (seen.count() == 0) return true;
+
+    var ci_res = try runExtGitWithStdin(
+        allocator,
+        io,
+        env,
+        &.{ "check-ignore", "--stdin", "-z" },
+        stdin_buf.items,
+        true,
+    );
+    defer ci_res.deinit(allocator);
+
+    // Exit 1 means none ignored; any non-0 (incl. 128) falls back safely to two-step staging.
+    if (ci_res.exit_code != 0) return false;
+
+    var out_it = std.mem.splitScalar(u8, ci_res.stdout, 0);
+    while (out_it.next()) |rec| {
+        if (rec.len == 0) continue;
+        if (seen.fetchRemove(rec)) |kv| {
+            allocator.free(kv.key);
+        }
+    }
+    return seen.count() == 0;
+}
+
 /// Stages all workspace changes via `git add -A`, applying negative Git pathspecs for
 /// any non-empty normalized pattern in `env.ephemeral_excludes`.
+/// Fast path: when all existing matching disk candidates are already `.gitignore`d (or none exist),
+/// executes a single `git add -A`.
 pub fn runGitAddAll(
     allocator: std.mem.Allocator,
     io: Io,
@@ -324,40 +558,57 @@ pub fn runGitAddAll(
         return runExtGit(allocator, io, env, &.{ "add", "-A" }, false);
     }
 
+    var patterns: std.ArrayList([]const u8) = .empty;
+    defer patterns.deinit(allocator);
+
+    var can_fast_path = true;
+    var has_root_glob = false;
+
+    for (env.ephemeral_excludes) |raw_pat| {
+        const pat = normalizeExcludePattern(raw_pat);
+        if (pat.len == 0) continue;
+        try patterns.append(allocator, pat);
+
+        const has_slash = std.mem.indexOfScalar(u8, pat, '/') != null;
+        const has_glob = hasAnyGitGlobChars(pat);
+        const has_double_star = std.mem.indexOf(u8, pat, "**") != null;
+        if (std.mem.startsWith(u8, pat, "**/") or has_double_star or (has_slash and has_glob) or
+            std.mem.indexOfAny(u8, pat, "[\\") != null)
+        {
+            can_fast_path = false;
+        } else if (has_glob) {
+            has_root_glob = true;
+        }
+    }
+
+    if (patterns.items.len == 0) {
+        return runExtGit(allocator, io, env, &.{ "add", "-A" }, false);
+    }
+
+    if (can_fast_path and try allCandidatesIgnored(allocator, io, env, patterns.items, has_root_glob)) {
+        return runExtGit(allocator, io, env, &.{ "add", "-A" }, false);
+    }
+
     var owned_specs: std.ArrayList([]u8) = .empty;
     defer {
         for (owned_specs.items) |s| allocator.free(s);
         owned_specs.deinit(allocator);
     }
 
-    for (env.ephemeral_excludes) |raw_pat| {
-        const pat = normalizeExcludePattern(raw_pat);
-        if (pat.len == 0) continue;
-
-        const has_slash = std.mem.indexOfScalar(u8, pat, '/') != null;
-        const has_glob = std.mem.indexOfAny(u8, pat, "*?") != null;
-
-        const spec_self: []u8 = if (!has_slash and has_glob)
-            try std.fmt.allocPrint(allocator, ":(exclude,glob)**/{s}", .{pat})
-        else if (std.mem.startsWith(u8, pat, "**/"))
+    for (patterns.items) |pat| {
+        const spec_self: []u8 = if (std.mem.startsWith(u8, pat, "**/"))
             try std.fmt.allocPrint(allocator, ":(exclude,glob){s}", .{pat})
         else
             try std.fmt.allocPrint(allocator, ":(exclude,glob,top){s}", .{pat});
         errdefer allocator.free(spec_self);
         try owned_specs.append(allocator, spec_self);
 
-        const spec_tree: []u8 = if (!has_slash and has_glob)
-            try std.fmt.allocPrint(allocator, ":(exclude,glob)**/{s}/**", .{pat})
-        else if (std.mem.startsWith(u8, pat, "**/"))
+        const spec_tree: []u8 = if (std.mem.startsWith(u8, pat, "**/"))
             try std.fmt.allocPrint(allocator, ":(exclude,glob){s}/**", .{pat})
         else
             try std.fmt.allocPrint(allocator, ":(exclude,glob,top){s}/**", .{pat});
         errdefer allocator.free(spec_tree);
         try owned_specs.append(allocator, spec_tree);
-    }
-
-    if (owned_specs.items.len == 0) {
-        return runExtGit(allocator, io, env, &.{ "add", "-A" }, false);
     }
 
     var args: std.ArrayList([]const u8) = .empty;
@@ -388,13 +639,16 @@ pub fn runGitAddAll(
     }
 
     add_u_res.deinit(allocator);
-    return runExtGitWithStdin(
+    // GIT_LITERAL_PATHSPECS=1 MUST only apply to step 3 so ls-files glob pathspecs stay active
+    // while literal filenames containing `[...]` / `*` / `?` stage verbatim.
+    return runExtGitWithStdinOpts(
         allocator,
         io,
         env,
         &.{ "add", "--pathspec-from-file=-", "--pathspec-file-nul" },
         ls_res.stdout,
         false,
+        true,
     );
 }
 
