@@ -163,6 +163,9 @@ pub const CompiledPolicy = struct {
 
 pub const RustAdapterConfig = struct {
     warm_target_cow: bool = false,
+    warm_profile: []const u8 = "dev",
+    warm_target: ?[]const u8 = null,
+    warm_features: []const u8 = "",
 };
 
 pub const AdapterConfig = struct {
@@ -250,6 +253,9 @@ test "parse minimal and full MetafsConfig" {
     try std.testing.expectEqual(@as(u32, 1), defaults.value.version);
     try std.testing.expect(defaults.value.adapters.enabled == null);
     try std.testing.expect(!defaults.value.adapters.rust.warm_target_cow);
+    try std.testing.expectEqualStrings("dev", defaults.value.adapters.rust.warm_profile);
+    try std.testing.expect(defaults.value.adapters.rust.warm_target == null);
+    try std.testing.expectEqualStrings("", defaults.value.adapters.rust.warm_features);
     try std.testing.expectEqual(@as(u32, 0), defaults.value.build.max_jobs_per_ws);
 }
 
@@ -261,7 +267,12 @@ test "parseConfig allocates all string slices independently of input buffer (no 
         \\  "version": 1,
         \\  "adapters": {
         \\    "enabled": ["rust", "zig", "cpp"],
-        \\    "rust": { "warm_target_cow": true }
+        \\    "rust": {
+        \\      "warm_target_cow": true,
+        \\      "warm_profile": "release",
+        \\      "warm_target": "aarch64-unknown-linux-musl",
+        \\      "warm_features": "serde,tls"
+        \\    }
         \\  },
         \\  "paths": {
         \\    "seed_include": [".env.local", "config/secrets.toml"],
@@ -289,6 +300,10 @@ test "parseConfig allocates all string slices independently of input buffer (no 
     try std.testing.expectEqualStrings("zig", enabled[1]);
     try std.testing.expectEqualStrings("cpp", enabled[2]);
     try std.testing.expect(parsed.value.adapters.rust.warm_target_cow);
+    try std.testing.expectEqualStrings("release", parsed.value.adapters.rust.warm_profile);
+    try std.testing.expect(parsed.value.adapters.rust.warm_target != null);
+    try std.testing.expectEqualStrings("aarch64-unknown-linux-musl", parsed.value.adapters.rust.warm_target.?);
+    try std.testing.expectEqualStrings("serde,tls", parsed.value.adapters.rust.warm_features);
 
     try std.testing.expectEqual(@as(usize, 2), parsed.value.paths.seed_include.len);
     try std.testing.expectEqualStrings(".env.local", parsed.value.paths.seed_include[0]);

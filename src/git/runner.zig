@@ -20,6 +20,9 @@ pub const GitEnv = struct {
     /// Optional parent environment to clone before injecting `GIT_*` overrides.
     /// When null, a clean minimal environment map is built with author/committer fallbacks.
     base_environ: ?*const std.process.Environ.Map = null,
+    /// Optional repo-relative ephemeral patterns excluded from `runGitAddAll` via negative pathspecs.
+    /// Never applied by `rollback.zig` so rollback still sees and classifies ephemeral entries.
+    ephemeral_excludes: []const []const u8 = &.{},
 };
 
 pub const GitError = error{
@@ -291,6 +294,81 @@ pub fn runExtGit(
     try argv.appendSlice(allocator, args);
 
     return execGit(allocator, io, argv.items, .{ .path = env.work_tree }, &env_map);
+}
+
+fn normalizeExcludePattern(raw: []const u8) []const u8 {
+    var p = raw;
+    while (true) {
+        if (std.mem.startsWith(u8, p, "./")) {
+            p = p[2..];
+        } else if (std.mem.startsWith(u8, p, "/")) {
+            p = p[1..];
+        } else {
+            break;
+        }
+    }
+    while (p.len > 0 and p[p.len - 1] == '/') {
+        p = p[0 .. p.len - 1];
+    }
+    return p;
+}
+
+/// Stages all workspace changes via `git add -A`, applying negative Git pathspecs for
+/// any non-empty normalized pattern in `env.ephemeral_excludes`.
+pub fn runGitAddAll(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+) !RunResult {
+    if (env.ephemeral_excludes.len == 0) {
+        return runExtGit(allocator, io, env, &.{ "add", "-A" }, false);
+    }
+
+    var owned_specs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_specs.items) |s| allocator.free(s);
+        owned_specs.deinit(allocator);
+    }
+
+    for (env.ephemeral_excludes) |raw_pat| {
+        const pat = normalizeExcludePattern(raw_pat);
+        if (pat.len == 0) continue;
+
+        const has_slash = std.mem.indexOfScalar(u8, pat, '/') != null;
+        const has_glob = std.mem.indexOfAny(u8, pat, "*?") != null;
+
+        const spec_self: []u8 = if (!has_slash and has_glob)
+            try std.fmt.allocPrint(allocator, ":(exclude,glob)**/{s}", .{pat})
+        else if (std.mem.startsWith(u8, pat, "**/"))
+            try std.fmt.allocPrint(allocator, ":(exclude,glob){s}", .{pat})
+        else
+            try std.fmt.allocPrint(allocator, ":(exclude,glob,top){s}", .{pat});
+        errdefer allocator.free(spec_self);
+        try owned_specs.append(allocator, spec_self);
+
+        const spec_tree: []u8 = if (!has_slash and has_glob)
+            try std.fmt.allocPrint(allocator, ":(exclude,glob)**/{s}/**", .{pat})
+        else if (std.mem.startsWith(u8, pat, "**/"))
+            try std.fmt.allocPrint(allocator, ":(exclude,glob){s}/**", .{pat})
+        else
+            try std.fmt.allocPrint(allocator, ":(exclude,glob,top){s}/**", .{pat});
+        errdefer allocator.free(spec_tree);
+        try owned_specs.append(allocator, spec_tree);
+    }
+
+    if (owned_specs.items.len == 0) {
+        return runExtGit(allocator, io, env, &.{ "add", "-A" }, false);
+    }
+
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(allocator);
+    try args.ensureTotalCapacity(allocator, 4 + owned_specs.items.len);
+    args.appendSliceAssumeCapacity(&.{ "add", "-A", "--", "." });
+    for (owned_specs.items) |spec| {
+        args.appendAssumeCapacity(spec);
+    }
+
+    return runExtGit(allocator, io, env, args.items, false);
 }
 
 /// Runs `git` against the host repository without overriding `GIT_INDEX_FILE`.
