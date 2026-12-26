@@ -1072,9 +1072,14 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "WARM_DIRTY_WORKSPACE", "workspace tracked tree differs from B0; warm cache requires a clean baseline workspace", false, "create a clean workspace or revert and commit baseline before running metafs warm");
     }
 
-    const cargo_lock_path = Dir.path.join(a, &.{ node.work_path, "Cargo.lock" }) catch return .general_error;
-    defer a.free(cargo_lock_path);
-    var cargo_lock_bytes: ?[]u8 = Dir.cwd().readFileAlloc(env.io, cargo_lock_path, a, .limited(16 * 1024 * 1024)) catch null;
+    const cargo_lock_spec = std.fmt.allocPrint(a, "{s}:Cargo.lock", .{b0_tree_sha[0..]}) catch return .general_error;
+    defer a.free(cargo_lock_spec);
+    var cargo_lock_bytes: ?[]u8 = blk: {
+        var cat_res = git.runBareGit(a, env.io, ctx.repo.git_dir_path, &.{ "cat-file", "-p", cargo_lock_spec }, true, env.environ_map) catch break :blk null;
+        defer cat_res.deinit(a);
+        if (cat_res.exit_code != 0) break :blk null;
+        break :blk a.dupe(u8, cat_res.stdout) catch null;
+    };
     defer if (cargo_lock_bytes) |b| a.free(b);
 
     const rustc_vv_owned = probeRustcVerboseVersion(a, env.io, env.environ_map);
@@ -1131,33 +1136,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         return .ok;
     }
 
-    // Step 3: Snapshot clean B0 tree (excluding ALL .ephemeral dirs) under NodeLock.
-    var canon_warm_root: []u8 = &.{};
-    var canon_warm_root_owned = false;
-    defer if (canon_warm_root_owned) a.free(canon_warm_root);
-
-    var tmp_name: []u8 = &.{};
-    var tmp_name_owned = false;
-    defer if (tmp_name_owned) a.free(tmp_name);
-
-    var tmp_dir: []u8 = &.{};
-    var tmp_dir_owned = false;
-    defer if (tmp_dir_owned) a.free(tmp_dir);
-
-    var build_work: []u8 = &.{};
-    var build_work_owned = false;
-    defer if (build_work_owned) a.free(build_work);
-
-    var op_id: []u8 = &.{};
-    var op_id_owned = false;
-    defer if (op_id_owned) a.free(op_id);
-
-    var promoted = false;
-    var retain_lease = false;
-    defer if (!promoted and !retain_lease and canon_warm_root_owned and tmp_name_owned) {
-        cow.removeSubtree(canon_warm_root, tmp_name) catch {};
-    };
-
+    // Step 3: Validate under NodeLock, acquire build slot FIRST, then checkout immutable B0 into external .tmp-<op_id>.
     {
         // Lock hierarchy: NodeLock -> BuildSlotsLock -> BEGIN IMMEDIATE.
         var nlock = store.NodeLock.acquire(env.io, ctx.locks_dir, node.node_id) catch {
@@ -1200,7 +1179,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             tx_done = true;
         }
 
-        // Re-verify clean B0 under NodeLock so snapshot matches committed baseline exactly.
+        // Re-verify clean B0 under NodeLock (read-only).
         const locked_idx = node.index_path orelse {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "workspace node lacks external index_path", false, "");
         };
@@ -1218,98 +1197,9 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         if (!clean_locked) {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "WARM_DIRTY_WORKSPACE", "workspace tracked tree differs from B0; warm cache requires a clean baseline workspace", false, "create a clean workspace or revert and commit baseline before running metafs warm");
         }
+    } // NodeLock released.
 
-        // Refresh Cargo.lock and warm_key from the locked snapshot.
-        const locked_lock_path = Dir.path.join(a, &.{ node.work_path, "Cargo.lock" }) catch return .general_error;
-        defer a.free(locked_lock_path);
-        const locked_lock_bytes: ?[]u8 = Dir.cwd().readFileAlloc(env.io, locked_lock_path, a, .limited(16 * 1024 * 1024)) catch null;
-        if (cargo_lock_bytes) |b| a.free(b);
-        cargo_lock_bytes = locked_lock_bytes;
-        warm_key = adapter.computeRustWarmKeyV2(.{
-            .b0_tree_sha = &b0_tree_sha,
-            .cargo_lock_bytes = cargo_lock_bytes,
-            .rustc_vv = rustc_vv,
-            .profile = eff_profile,
-            .target_triple = eff_target,
-            .features = eff_features,
-            .effective_rustflags = effective_rustflags,
-        });
-
-        const pol_rows = store.listPolicyEntries(a, &ctx.db, node.node_id) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to load workspace policy entries", false, "");
-        };
-        defer store.freeRecords(store.PolicyEntryRecord, a, pol_rows);
-
-        var pol_patterns: std.ArrayList([]u8) = .empty;
-        defer {
-            for (pol_patterns.items) |p| a.free(p);
-            pol_patterns.deinit(a);
-        }
-        var pol_rules: std.ArrayList(core.PolicyRule) = .empty;
-        defer pol_rules.deinit(a);
-        for (pol_rows) |row| {
-            const pat = if (row.entry_kind == .dir and !std.mem.endsWith(u8, row.rel_path, "/"))
-                std.fmt.allocPrint(a, "{s}/", .{row.rel_path}) catch return .general_error
-            else
-                a.dupe(u8, row.rel_path) catch return .general_error;
-            pol_patterns.append(a, pat) catch {
-                a.free(pat);
-                return .general_error;
-            };
-            // Force seed_mode = .empty on all .ephemeral rules so target/ and all ephemeral dirs start 100% empty.
-            pol_rules.append(a, .{
-                .rel_pattern = pat,
-                .policy = row.policy,
-                .source_rule = row.source_rule,
-                .placement = row.placement,
-                .seed_mode = if (row.policy == .ephemeral) .empty else row.seed_mode,
-            }) catch return .general_error;
-        }
-        const snap_policy: core.CompiledPolicy = .{ .rules = pol_rules.items };
-
-        const cache_root = ensureCacheRoot(a, env.io, ctx.metafs_home) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CACHE_DIR_FAILED", "failed to create METAFS_HOME/cache", false, "");
-        };
-        defer a.free(cache_root);
-        const warm_root = Dir.path.join(a, &.{ cache_root, "rust-warm-target" }) catch return .general_error;
-        defer a.free(warm_root);
-        Dir.cwd().createDirPath(env.io, warm_root) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create rust-warm-target directory", false, "");
-        };
-        canon_warm_root = commands.realPathOwned(a, env.io, warm_root) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve rust-warm-target path", false, "");
-        };
-        canon_warm_root_owned = true;
-
-        op_id = store.generateId(a, "op", env.io) catch return .general_error;
-        op_id_owned = true;
-        tmp_name = std.fmt.allocPrint(a, ".tmp-{s}", .{op_id}) catch return .general_error;
-        tmp_name_owned = true;
-        tmp_dir = Dir.path.join(a, &.{ canon_warm_root, tmp_name }) catch return .general_error;
-        tmp_dir_owned = true;
-        build_work = Dir.path.join(a, &.{ tmp_dir, "build_work" }) catch return .general_error;
-        build_work_owned = true;
-
-        Dir.cwd().createDirPath(env.io, tmp_dir) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create temporary warm cache dir", false, "");
-        };
-        const backend = cow.nativeBackend();
-        _ = backend.cloneTree(a, node.work_path, build_work, &snap_policy) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to snapshot clean workspace tree for warm build", false, "");
-        };
-    } // NodeLock released; build_work is an isolated clean-B0 snapshot.
-
-    const fresh_target = Dir.path.join(a, &.{ tmp_dir, "fresh_target" }) catch return .general_error;
-    defer a.free(fresh_target);
-    Dir.cwd().createDirPath(env.io, fresh_target) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create temporary warm target directory", false, "");
-    };
-    const tmp_target = Dir.path.join(a, &.{ tmp_dir, "target" }) catch return .general_error;
-    defer a.free(tmp_target);
-    const final_dir = Dir.path.join(a, &.{ canon_warm_root, &warm_key }) catch return .general_error;
-    defer a.free(final_dir);
-
-    // Acquire a real build slot lease for the clean-B0 provenance cargo build.
+    // Acquire build slot BEFORE creating .tmp-<op_id> so gc --purge-warm-cache sees an active lease.
     const cmd_preview = joinCommandPreview(a, cargo_argv) catch return .general_error;
     defer a.free(cmd_preview);
     const lease_mode: store.LeaseMode = if (args.no_slot) .unpooled else .pooled;
@@ -1330,6 +1220,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "SLOT_ACQUIRE_FAILED", "failed to acquire build slot lease for warm build", true, "run `metafs doctor --repair`"),
     };
     var child_pgid: i64 = 0;
+    var retain_lease = false;
     defer {
         if (child_pgid > 0 and store.isProcessGroupAlive(child_pgid)) {
             env.io.sleep(Io.Duration.fromMilliseconds(50), .awake) catch {};
@@ -1342,6 +1233,86 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             store.releaseBuildSlot(env.io, &ctx.db, ctx.locks_dir, slot.slot_id) catch {};
         }
     }
+
+    const cache_root = ensureCacheRoot(a, env.io, ctx.metafs_home) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CACHE_DIR_FAILED", "failed to create METAFS_HOME/cache", false, "");
+    };
+    defer a.free(cache_root);
+    const warm_root = Dir.path.join(a, &.{ cache_root, "rust-warm-target" }) catch return .general_error;
+    defer a.free(warm_root);
+    Dir.cwd().createDirPath(env.io, warm_root) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create rust-warm-target directory", false, "");
+    };
+    const canon_warm_root = commands.realPathOwned(a, env.io, warm_root) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve rust-warm-target path", false, "");
+    };
+    defer a.free(canon_warm_root);
+
+    const op_id = store.generateId(a, "op", env.io) catch return .general_error;
+    defer a.free(op_id);
+    const tmp_name = std.fmt.allocPrint(a, ".tmp-{s}", .{op_id}) catch return .general_error;
+    defer a.free(tmp_name);
+    const tmp_dir = Dir.path.join(a, &.{ canon_warm_root, tmp_name }) catch return .general_error;
+    defer a.free(tmp_dir);
+    const build_work = Dir.path.join(a, &.{ tmp_dir, "build_work" }) catch return .general_error;
+    defer a.free(build_work);
+    const fresh_target = Dir.path.join(a, &.{ tmp_dir, "fresh_target" }) catch return .general_error;
+    defer a.free(fresh_target);
+    const warm_index = Dir.path.join(a, &.{ tmp_dir, "warm.index" }) catch return .general_error;
+    defer a.free(warm_index);
+
+    var tmp_created = false;
+    var promoted = false;
+    // LIFO: runs BEFORE build slot release defer above.
+    defer if (tmp_created and !promoted and !retain_lease) {
+        cow.removeSubtree(canon_warm_root, tmp_name) catch {};
+    };
+
+    Dir.cwd().createDirPath(env.io, tmp_dir) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create temporary warm cache dir", false, "");
+    };
+    tmp_created = true;
+    Dir.cwd().createDirPath(env.io, build_work) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create temporary warm build_work directory", false, "");
+    };
+    Dir.cwd().createDirPath(env.io, fresh_target) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create temporary warm target directory", false, "");
+    };
+
+    // Materialize build_work directly from immutable B0 commit (zero cloning of mutable node.work_path).
+    const warm_git_env: git.GitEnv = .{
+        .git_dir = ctx.repo.git_dir_path,
+        .work_tree = build_work,
+        .index_file = warm_index,
+        .check_stat_minimal = false,
+        .base_environ = env.environ_map,
+        .ephemeral_excludes = &.{},
+    };
+    git.checkoutCommitToWorkTree(a, env.io, warm_git_env, &base_sha) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKOUT_FAILED", "failed to materialize immutable B0 commit for warm build", false, "");
+    };
+    Dir.cwd().deleteFile(env.io, warm_index) catch {};
+
+    // Read Cargo.lock from the immutable B0 checkout and recompute warm_key from it.
+    const locked_lock_path = Dir.path.join(a, &.{ build_work, "Cargo.lock" }) catch return .general_error;
+    defer a.free(locked_lock_path);
+    const locked_lock_bytes: ?[]u8 = Dir.cwd().readFileAlloc(env.io, locked_lock_path, a, .limited(16 * 1024 * 1024)) catch null;
+    if (cargo_lock_bytes) |b| a.free(b);
+    cargo_lock_bytes = locked_lock_bytes;
+    warm_key = adapter.computeRustWarmKeyV2(.{
+        .b0_tree_sha = &b0_tree_sha,
+        .cargo_lock_bytes = cargo_lock_bytes,
+        .rustc_vv = rustc_vv,
+        .profile = eff_profile,
+        .target_triple = eff_target,
+        .features = eff_features,
+        .effective_rustflags = effective_rustflags,
+    });
+
+    const tmp_target = Dir.path.join(a, &.{ tmp_dir, "target" }) catch return .general_error;
+    defer a.free(tmp_target);
+    const final_dir = Dir.path.join(a, &.{ canon_warm_root, &warm_key }) catch return .general_error;
+    defer a.free(final_dir);
 
     // Clean warm env: no --remap-path-prefix, no RUSTC_WRAPPER; preserve caller CARGO_HOME & RUSTFLAGS.
     var warm_env = env.environ_map.clone(a) catch return .general_error;

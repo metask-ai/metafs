@@ -2980,7 +2980,13 @@ test "E2E 23: symlink escape defense on rollback/fork --copy-build-cache and cma
         } else |_| {}
     }
 
-    // 3. Top-level wildcard cmake-build-* artifact MUST be clamped on rollback.
+    // 3. Nested subdir symlink build/nested/escape -> outside_dir must NOT be clamped on rollback.
+    try h.writeFile(sym_work, "build/nested/placeholder.o", "ok\n");
+    const nested_link = try Dir.path.join(gpa, &.{ sym_work, "build/nested/escape" });
+    defer gpa.free(nested_link);
+    try Dir.cwd().symLink(h.io, outside_dir, nested_link, .{ .is_directory = true });
+
+    // 4. Top-level wildcard cmake-build-* artifact MUST be clamped on rollback.
     try h.writeFile(sym_work, "cmake-build-debug/future.o", "cmake-obj\n");
     const cmake_art = try Dir.path.join(gpa, &.{ sym_work, "cmake-build-debug/future.o" });
     defer gpa.free(cmake_art);
@@ -3008,6 +3014,10 @@ test "E2E 23: symlink escape defense on rollback/fork --copy-build-cache and cma
             if (std.mem.indexOf(u8, w.string, "clamped 1 future-dated ephemeral artifact(s)") != null) saw_clamp = true;
         }
         try std.testing.expect(saw_clamp);
+    }
+    for ([_][]const u8{ ext_future1, ext_future2 }) |p| {
+        const st = try Dir.cwd().statFile(h.io, p, .{ .follow_symlinks = false });
+        try std.testing.expect(@as(i128, @intCast(st.mtime.toNanoseconds())) > future_ns - 5_000_000_000);
     }
 }
 
@@ -3130,7 +3140,38 @@ test "E2E 24: read-only warm --dry-run, clean external warm build provenance, an
     defer mj.deinit();
     try std.testing.expectEqualStrings("metafs_warm_clean_b0_build", mj.value.object.get("provenance").?.string);
 
-    // 4. gc --purge-warm-cache deletes warm cache entry.
+    // 4. gc --purge-warm-cache deletes warm cache entry, but skips .tmp-* while a build lease is active.
+    const tmp_sentinel_rel = "cache/rust-warm-target/.tmp-active-test/sentinel.txt";
+    try h.writeFile(h.metafs_home, tmp_sentinel_rel, "live-warm\n");
+    const store_mod = @import("store");
+    const db_plain = try store_mod.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    const locks_dir = try store_mod.locksDir(gpa, h.metafs_home);
+    defer gpa.free(locks_dir);
+    var db = try store_mod.Db.openFile(db_z);
+    defer db.close();
+    const w_node_id = blk: {
+        const r = try h.runCli(&.{ "metafs", "status", "w-warm", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        break :blk try gpa.dupe(u8, j.value.object.get("data").?.object.get("node_id").?.string);
+    };
+    defer gpa.free(w_node_id);
+    const active_slot = try store_mod.acquireBuildSlot(gpa, h.io, &db, locks_dir, .{
+        .node_id = w_node_id,
+        .adapter = "rust",
+        .requested_jobs = 1,
+        .mem_per_job_mb = 256,
+        .max_jobs_per_ws = 4,
+        .timeout_ms = 5000,
+        .command = "cargo build",
+        .lease_mode = .unpooled,
+        .validate_node_ready = false,
+    });
     {
         const r = try h.runCli(&.{ "metafs", "gc", "--purge-warm-cache", "--json" });
         defer gpa.free(r.stdout);
@@ -3143,6 +3184,20 @@ test "E2E 24: read-only warm --dry-run, clean external warm build provenance, an
         try std.testing.expect(data.get("warm_caches_purged").?.integer >= 1);
     }
     try std.testing.expect(!h.fileExists(cache_dir, "manifest.json"));
+    try std.testing.expect(h.fileExists(h.metafs_home, tmp_sentinel_rel));
+
+    try store_mod.releaseBuildSlot(h.io, &db, locks_dir, active_slot.slot_id);
+    {
+        const r = try h.runCli(&.{ "metafs", "gc", "--purge-warm-cache", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV1OkEnvelope(j.value, "gc");
+        try std.testing.expectEqual(@as(i64, 1), data.get("warm_caches_purged").?.integer);
+    }
+    try std.testing.expect(!h.fileExists(h.metafs_home, tmp_sentinel_rel));
 }
 
 test "E2E 25: --version --json git_commit and non-Linux pool init guard" {

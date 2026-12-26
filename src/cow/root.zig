@@ -14,6 +14,7 @@ pub const linux = if (builtin.os.tag == .linux) @import("linux.zig") else struct
 pub const CowCapability = core.CowCapability;
 pub const BackendUsed = core.BackendUsed;
 pub const CompiledPolicy = core.CompiledPolicy;
+pub const Fd = posix.Fd;
 
 /// Distinct storage errors (Astra #2): `CrossDeviceExdev` (e.g. ext4 -> Btrfs loopback pool)
 /// must NEVER be conflated with `UnsupportedCapability` or symlink escape errors.
@@ -49,6 +50,16 @@ pub const CowBackend = struct {
             dst: []const u8,
             policy: *const CompiledPolicy,
         ) anyerror!CloneReport,
+        /// FD-anchored clone: clones already-opened `src_fd` into `dst_parent_fd/dst_base`
+        /// without pathname re-resolution.
+        cloneTreeAt: *const fn (
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+            src_fd: Fd,
+            dst_parent_fd: Fd,
+            dst_base: []const u8,
+            policy: *const CompiledPolicy,
+        ) anyerror!CloneReport,
         /// FD-anchored subtree deletion (Astra #2): implementations open `allowed_root_path`
         /// as a trusted directory FD and traverse `rel_subpath` component-by-component with
         /// `openat(..., O_NOFOLLOW)` + `unlinkat` — never canonicalize-then-delete-by-absolute-path.
@@ -75,6 +86,17 @@ pub const CowBackend = struct {
         compiled_policy: *const CompiledPolicy,
     ) anyerror!CloneReport {
         return self.vtable.cloneTree(self.ptr, allocator, src, dst, compiled_policy);
+    }
+
+    pub fn cloneTreeAt(
+        self: CowBackend,
+        allocator: std.mem.Allocator,
+        src_fd: Fd,
+        dst_parent_fd: Fd,
+        dst_base: []const u8,
+        compiled_policy: *const CompiledPolicy,
+    ) anyerror!CloneReport {
+        return self.vtable.cloneTreeAt(self.ptr, allocator, src_fd, dst_parent_fd, dst_base, compiled_policy);
     }
 
     pub fn removeSubtree(
@@ -149,6 +171,25 @@ pub const CopyFallbackBackend = struct {
         return cloneTreeCopyFallback(allocator, src, dst, compiled_policy);
     }
 
+    fn cloneTreeAtImpl(
+        _: *anyopaque,
+        allocator: std.mem.Allocator,
+        src_fd: Fd,
+        dst_parent_fd: Fd,
+        dst_base: []const u8,
+        compiled_policy: *const CompiledPolicy,
+    ) anyerror!CloneReport {
+        const res = try fallback.cloneTreeFallbackAt(allocator, src_fd, dst_parent_fd, dst_base, compiled_policy);
+        return .{
+            .backend = res.backend,
+            .entries_cloned = res.entries_cloned,
+            .entries_excluded = res.entries_excluded,
+            .bytes_logical = res.bytes_logical,
+            .fallback_copies = res.fallback_copies,
+            .duration_ms = res.duration_ms,
+        };
+    }
+
     fn removeSubtreeImpl(_: *anyopaque, allowed_root_path: []const u8, rel_subpath: []const u8) anyerror!void {
         return posix.removeSubtree(allowed_root_path, rel_subpath);
     }
@@ -157,6 +198,7 @@ pub const CopyFallbackBackend = struct {
         .capability = capabilityImpl,
         .probeSameFs = probeSameFsImpl,
         .cloneTree = cloneTreeImpl,
+        .cloneTreeAt = cloneTreeAtImpl,
         .removeSubtree = removeSubtreeImpl,
     };
 
@@ -200,6 +242,25 @@ pub const ApfsBackend = if (builtin.os.tag == .macos) struct {
         };
     }
 
+    fn cloneTreeAtImpl(
+        _: *anyopaque,
+        allocator: std.mem.Allocator,
+        src_fd: Fd,
+        dst_parent_fd: Fd,
+        dst_base: []const u8,
+        compiled_policy: *const CompiledPolicy,
+    ) anyerror!CloneReport {
+        const res = try macos.cloneTreeAt(allocator, src_fd, dst_parent_fd, dst_base, compiled_policy);
+        return .{
+            .backend = res.backend,
+            .entries_cloned = res.entries_cloned,
+            .entries_excluded = res.entries_excluded,
+            .bytes_logical = res.bytes_logical,
+            .fallback_copies = res.fallback_copies,
+            .duration_ms = res.duration_ms,
+        };
+    }
+
     fn removeSubtreeImpl(_: *anyopaque, allowed_root_path: []const u8, rel_subpath: []const u8) anyerror!void {
         return posix.removeSubtree(allowed_root_path, rel_subpath);
     }
@@ -208,6 +269,7 @@ pub const ApfsBackend = if (builtin.os.tag == .macos) struct {
         .capability = capabilityImpl,
         .probeSameFs = probeSameFsImpl,
         .cloneTree = cloneTreeImpl,
+        .cloneTreeAt = cloneTreeAtImpl,
         .removeSubtree = removeSubtreeImpl,
     };
 
@@ -251,6 +313,25 @@ pub const LinuxFicloneBackend = if (builtin.os.tag == .linux) struct {
         };
     }
 
+    fn cloneTreeAtImpl(
+        _: *anyopaque,
+        allocator: std.mem.Allocator,
+        src_fd: Fd,
+        dst_parent_fd: Fd,
+        dst_base: []const u8,
+        compiled_policy: *const CompiledPolicy,
+    ) anyerror!CloneReport {
+        const res = try linux.cloneTreeAt(allocator, src_fd, dst_parent_fd, dst_base, compiled_policy);
+        return .{
+            .backend = res.backend,
+            .entries_cloned = res.entries_cloned,
+            .entries_excluded = res.entries_excluded,
+            .bytes_logical = res.bytes_logical,
+            .fallback_copies = res.fallback_copies,
+            .duration_ms = res.duration_ms,
+        };
+    }
+
     fn removeSubtreeImpl(_: *anyopaque, allowed_root_path: []const u8, rel_subpath: []const u8) anyerror!void {
         return posix.removeSubtree(allowed_root_path, rel_subpath);
     }
@@ -259,6 +340,7 @@ pub const LinuxFicloneBackend = if (builtin.os.tag == .linux) struct {
         .capability = capabilityImpl,
         .probeSameFs = probeSameFsImpl,
         .cloneTree = cloneTreeImpl,
+        .cloneTreeAt = cloneTreeAtImpl,
         .removeSubtree = removeSubtreeImpl,
     };
 
@@ -313,6 +395,23 @@ test "CowBackend vtable dispatch and distinct CowError variants" {
                 .duration_ms = 1,
             };
         }
+        fn cloneAt(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: Fd,
+            _: Fd,
+            _: []const u8,
+            _: *const CompiledPolicy,
+        ) anyerror!CloneReport {
+            return .{
+                .backend = .apfs_clonefile,
+                .entries_cloned = 10,
+                .entries_excluded = 2,
+                .bytes_logical = 4096,
+                .fallback_copies = 0,
+                .duration_ms = 1,
+            };
+        }
         fn removeSub(_: *anyopaque, _: []const u8, rel_subpath: []const u8) anyerror!void {
             if (std.mem.indexOf(u8, rel_subpath, "..") != null) return CowError.SymlinkEscape;
         }
@@ -321,6 +420,7 @@ test "CowBackend vtable dispatch and distinct CowError variants" {
             .capability = capability,
             .probeSameFs = probe,
             .cloneTree = clone,
+            .cloneTreeAt = cloneAt,
             .removeSubtree = removeSub,
         };
     };
@@ -470,6 +570,17 @@ test "native APFS cloneTree and CopyFallbackBackend satisfy full invariants" {
         try std.testing.expectEqual(@as(u64, 2), report.entries_excluded);
         try std.testing.expectEqual(@as(u64, 0), report.fallback_copies);
         try assertClonedTreeInvariants(allocator, io, src_abs, native_dst_abs, outside_secret_abs, true);
+
+        // FD-anchored cloneTreeAt matches cloneTree invariants without pathname re-resolution.
+        var src_open = try tmp.dir.openDir(io, "src", .{ .follow_symlinks = false });
+        defer src_open.close(io);
+        var dst_parent_open = try tmp.dir.openDir(io, ".", .{ .follow_symlinks = false });
+        defer dst_parent_open.close(io);
+        const at_report = try nb.cloneTreeAt(allocator, src_open.handle, dst_parent_open.handle, "dst_apfs_at", &compiled_policy);
+        try std.testing.expectEqual(BackendUsed.apfs_clonefile, at_report.backend);
+        const at_dst_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "dst_apfs_at" });
+        defer allocator.free(at_dst_abs);
+        try assertClonedTreeInvariants(allocator, io, src_abs, at_dst_abs, outside_secret_abs, true);
 
         // Verify staging temp dir was cleaned up.
         var root_iter = try tmp.dir.openDir(io, ".", .{ .iterate = true });

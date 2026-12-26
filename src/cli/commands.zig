@@ -628,19 +628,130 @@ fn refreshFileMtimeNoFollow(io: Io, root_dir: Dir, rel_path: []const u8, mtime_n
     }
 }
 
+const max_walk_depth: usize = 128;
+
+const WalkFrame = struct {
+    dir: Dir,
+    owned: bool,
+    rel: []u8,
+    iter: Dir.Iterator,
+    depth: usize,
+};
+
+fn walkDirNoFollow(
+    allocator: std.mem.Allocator,
+    io: Io,
+    root_dir: Dir,
+    ctx: anytype,
+    comptime onEntry: fn (ctx: @TypeOf(ctx), parent_dir: Dir, name: []const u8, rel_path: []const u8, kind: Io.File.Kind) bool,
+    warnings: ?*std.ArrayList([]u8),
+    label: []const u8,
+) void {
+    var stack: std.ArrayList(WalkFrame) = .empty;
+    defer {
+        for (stack.items) |*f| {
+            if (f.owned) f.dir.close(io);
+            allocator.free(f.rel);
+        }
+        stack.deinit(allocator);
+    }
+
+    const root_rel = allocator.dupe(u8, "") catch return;
+    stack.append(allocator, .{
+        .dir = root_dir,
+        .owned = false,
+        .rel = root_rel,
+        .iter = root_dir.iterate(),
+        .depth = 0,
+    }) catch {
+        allocator.free(root_rel);
+        return;
+    };
+
+    while (stack.items.len > 0) {
+        const idx = stack.items.len - 1;
+        const entry_opt = stack.items[idx].iter.next(io) catch |err| {
+            if (warnings) |wl| {
+                const msg = std.fmt.allocPrint(allocator, "traversal error under '{s}': {s}", .{ label, @errorName(err) }) catch null;
+                if (msg) |m| wl.append(allocator, m) catch allocator.free(m);
+            }
+            var popped = stack.pop().?;
+            if (popped.owned) popped.dir.close(io);
+            allocator.free(popped.rel);
+            continue;
+        };
+        const entry = entry_opt orelse {
+            var popped = stack.pop().?;
+            if (popped.owned) popped.dir.close(io);
+            allocator.free(popped.rel);
+            continue;
+        };
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+
+        const parent_dir = stack.items[idx].dir;
+        const cur_depth = stack.items[idx].depth;
+        const rel = if (stack.items[idx].rel.len == 0)
+            allocator.dupe(u8, entry.name) catch continue
+        else
+            std.fmt.allocPrint(allocator, "{s}/{s}", .{ stack.items[idx].rel, entry.name }) catch continue;
+        defer allocator.free(rel);
+
+        var kind = entry.kind;
+        if (kind == .unknown) {
+            const st = parent_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            kind = st.kind;
+        }
+        if (kind == .sym_link) continue;
+
+        const descend = onEntry(ctx, parent_dir, entry.name, rel, kind);
+        if (kind != .directory or !descend) continue;
+
+        if (cur_depth >= max_walk_depth) {
+            if (warnings) |wl| {
+                const msg = std.fmt.allocPrint(allocator, "max walk depth {d} reached under '{s}/{s}'", .{ max_walk_depth, label, rel }) catch null;
+                if (msg) |m| wl.append(allocator, m) catch allocator.free(m);
+            }
+            continue;
+        }
+        const child_dir = parent_dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
+            if (warnings) |wl| {
+                if (err == error.SymLinkLoop or err == error.NotDir) {
+                    const msg = std.fmt.allocPrint(allocator, "skipped non-directory or symlink '{s}/{s}': {s}", .{ label, rel, @errorName(err) }) catch null;
+                    if (msg) |m| wl.append(allocator, m) catch allocator.free(m);
+                }
+            }
+            continue;
+        };
+        const child_rel = allocator.dupe(u8, rel) catch {
+            var cd = child_dir;
+            cd.close(io);
+            continue;
+        };
+        stack.append(allocator, .{
+            .dir = child_dir,
+            .owned = true,
+            .rel = child_rel,
+            .iter = child_dir.iterate(),
+            .depth = cur_depth + 1,
+        }) catch {
+            var cd = child_dir;
+            cd.close(io);
+            allocator.free(child_rel);
+            continue;
+        };
+    }
+}
+
 pub fn stripIncrementalDirsUnderAbsPath(
     allocator: std.mem.Allocator,
     io: Io,
     canon_root: []const u8,
     target_rel: []const u8,
 ) void {
-    const abs_target = std.fmt.allocPrint(allocator, "{s}/{s}", .{ canon_root, target_rel }) catch return;
-    defer allocator.free(abs_target);
-
-    var dir = Dir.cwd().openDir(io, abs_target, .{ .iterate = true, .follow_symlinks = false }) catch return;
+    var root_dir = Dir.cwd().openDir(io, canon_root, .{ .follow_symlinks = false }) catch return;
+    defer root_dir.close(io);
+    var dir = openSubdirNoFollow(io, root_dir, target_rel) catch return;
     defer dir.close(io);
-    var walker = dir.walk(allocator) catch return;
-    defer walker.deinit();
 
     var matches: std.ArrayList([]u8) = .empty;
     defer {
@@ -648,22 +759,20 @@ pub fn stripIncrementalDirsUnderAbsPath(
         matches.deinit(allocator);
     }
 
-    while (walker.next(io) catch null) |entry| {
-        if (entry.kind != .directory) continue;
-        if (!std.mem.eql(u8, entry.basename, "incremental")) continue;
-        var covered = false;
-        for (matches.items) |prev| {
-            if (std.mem.startsWith(u8, entry.path, prev) and
-                entry.path.len > prev.len and entry.path[prev.len] == '/')
-            {
-                covered = true;
-                break;
-            }
+    const StripCtx = struct {
+        allocator: std.mem.Allocator,
+        matches: *std.ArrayList([]u8),
+
+        fn visit(c: *@This(), _: Dir, name: []const u8, rel_path: []const u8, kind: Io.File.Kind) bool {
+            if (kind != .directory) return false;
+            if (!std.mem.eql(u8, name, "incremental")) return true;
+            const dup = c.allocator.dupe(u8, rel_path) catch return false;
+            c.matches.append(c.allocator, dup) catch c.allocator.free(dup);
+            return false; // do not descend into matched incremental/ dir
         }
-        if (covered) continue;
-        const dup = allocator.dupe(u8, entry.path) catch continue;
-        matches.append(allocator, dup) catch allocator.free(dup);
-    }
+    };
+    var sctx: StripCtx = .{ .allocator = allocator, .matches = &matches };
+    walkDirNoFollow(allocator, io, dir, &sctx, StripCtx.visit, null, target_rel);
 
     for (matches.items) |sub_rel| {
         const ws_rel = std.fmt.allocPrint(allocator, "{s}/{s}", .{ target_rel, sub_rel }) catch continue;
@@ -793,16 +902,16 @@ fn openSubdirNoFollow(io: Io, root_dir: Dir, rel_path: []const u8) !Dir {
     return cur;
 }
 
-fn ensureSafeSubdirParentNoFollow(io: Io, root_dir: Dir, rel_path: []const u8) !void {
+fn ensureSafeSubdirParentNoFollow(io: Io, root_dir: Dir, rel_path: []const u8) !struct { dir: Dir, owned: bool } {
     if (!validateSafeRelPath(rel_path)) return error.InvalidPath;
     var count: usize = 0;
     var cit = std.mem.splitScalar(u8, rel_path, '/');
     while (cit.next()) |_| count += 1;
-    if (count <= 1) return;
+    if (count <= 1) return .{ .dir = root_dir, .owned = false };
 
     var cur = root_dir;
     var owned = false;
-    defer if (owned) cur.close(io);
+    errdefer if (owned) cur.close(io);
 
     var it = std.mem.splitScalar(u8, rel_path, '/');
     var idx: usize = 0;
@@ -817,6 +926,7 @@ fn ensureSafeSubdirParentNoFollow(io: Io, root_dir: Dir, rel_path: []const u8) !
         cur = next;
         owned = true;
     }
+    return .{ .dir = cur, .owned = owned };
 }
 
 fn normalizeEphemeralPattern(raw_pat: []const u8) []const u8 {
@@ -888,6 +998,27 @@ fn scanMaxArtifactMtimeNs(
     };
     defer work_root.close(io);
 
+    const ScanCtx = struct {
+        allocator: std.mem.Allocator,
+        io: Io,
+        label: []const u8,
+        result: *ArtifactScanResult,
+
+        fn visit(c: *@This(), parent_dir: Dir, name: []const u8, rel_path: []const u8, kind: Io.File.Kind) bool {
+            if (kind == .directory) return true;
+            if (kind != .file) return false;
+            const st = parent_dir.statFile(c.io, name, .{ .follow_symlinks = false }) catch |err| {
+                const msg = std.fmt.allocPrint(c.allocator, "artifact stat failed on '{s}/{s}': {s}", .{ c.label, rel_path, @errorName(err) }) catch return false;
+                c.result.warnings.append(c.allocator, msg) catch c.allocator.free(msg);
+                return false;
+            };
+            if (st.kind != .file) return false;
+            const ns: i128 = @intCast(st.mtime.toNanoseconds());
+            if (c.result.max_mtime_ns == null or ns > c.result.max_mtime_ns.?) c.result.max_mtime_ns = ns;
+            return false;
+        }
+    };
+
     for (eph_patterns) |raw_pat| {
         const resolved = resolveEphemeralDirs(allocator, io, work_root, raw_pat, &result.warnings) catch continue;
         defer freeResolvedDirs(allocator, resolved);
@@ -902,29 +1033,8 @@ fn scanMaxArtifactMtimeNs(
                 },
             };
             defer dir.close(io);
-            var walker = dir.walk(allocator) catch |err| {
-                const msg = std.fmt.allocPrint(allocator, "artifact walk failed on '{s}': {s}", .{ clean, @errorName(err) }) catch continue;
-                result.warnings.append(allocator, msg) catch allocator.free(msg);
-                continue;
-            };
-            defer walker.deinit();
-            while (true) {
-                const entry_opt = walker.next(io) catch |err| {
-                    const msg = std.fmt.allocPrint(allocator, "artifact traversal error under '{s}': {s}", .{ clean, @errorName(err) }) catch break;
-                    result.warnings.append(allocator, msg) catch allocator.free(msg);
-                    break;
-                };
-                const entry = entry_opt orelse break;
-                if (entry.kind == .sym_link or entry.kind != .file) continue;
-                const st = entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false }) catch |err| {
-                    const msg = std.fmt.allocPrint(allocator, "artifact stat failed on '{s}/{s}': {s}", .{ clean, entry.path, @errorName(err) }) catch continue;
-                    result.warnings.append(allocator, msg) catch allocator.free(msg);
-                    continue;
-                };
-                if (st.kind != .file) continue;
-                const ns: i128 = @intCast(st.mtime.toNanoseconds());
-                if (result.max_mtime_ns == null or ns > result.max_mtime_ns.?) result.max_mtime_ns = ns;
-            }
+            var sctx: ScanCtx = .{ .allocator = allocator, .io = io, .label = clean, .result = &result };
+            walkDirNoFollow(allocator, io, dir, &sctx, ScanCtx.visit, &result.warnings, clean);
         }
     }
     return result;
@@ -953,6 +1063,50 @@ fn clampFutureArtifactMtimes(
     };
     defer work_root.close(io);
 
+    const ClampCtx = struct {
+        allocator: std.mem.Allocator,
+        io: Io,
+        label: []const u8,
+        now_ns: i128,
+        ts: Io.Timestamp,
+        warnings: *std.ArrayList([]u8),
+        result: *ClampArtifactsResult,
+
+        fn visit(c: *@This(), parent_dir: Dir, name: []const u8, rel_path: []const u8, kind: Io.File.Kind) bool {
+            if (kind == .directory) return true;
+            if (kind != .file) return false;
+            const st = parent_dir.statFile(c.io, name, .{ .follow_symlinks = false }) catch return false;
+            if (st.kind != .file) return false;
+            const ns: i128 = @intCast(st.mtime.toNanoseconds());
+            if (ns <= c.now_ns) return false;
+
+            const f = parent_dir.openFile(c.io, name, .{
+                .mode = .read_only,
+                .follow_symlinks = false,
+                .allow_directory = false,
+            }) catch |err| {
+                if (c.result.max_remaining_ns == null or ns > c.result.max_remaining_ns.?) c.result.max_remaining_ns = ns;
+                const msg = std.fmt.allocPrint(c.allocator, "artifact mtime clamp failed to open '{s}/{s}': {s}", .{ c.label, rel_path, @errorName(err) }) catch return false;
+                c.warnings.append(c.allocator, msg) catch c.allocator.free(msg);
+                return false;
+            };
+            defer f.close(c.io);
+            const fst = f.stat(c.io) catch return false;
+            if (fst.kind != .file) return false;
+            f.setTimestamps(c.io, .{
+                .access_timestamp = .unchanged,
+                .modify_timestamp = .{ .new = c.ts },
+            }) catch |err| {
+                if (c.result.max_remaining_ns == null or ns > c.result.max_remaining_ns.?) c.result.max_remaining_ns = ns;
+                const msg = std.fmt.allocPrint(c.allocator, "artifact mtime clamp failed on '{s}/{s}': {s}", .{ c.label, rel_path, @errorName(err) }) catch return false;
+                c.warnings.append(c.allocator, msg) catch c.allocator.free(msg);
+                return false;
+            };
+            c.result.clamped += 1;
+            return false;
+        }
+    };
+
     for (eph_patterns) |raw_pat| {
         const resolved = resolveEphemeralDirs(allocator, io, work_root, raw_pat, null) catch continue;
         defer freeResolvedDirs(allocator, resolved);
@@ -967,45 +1121,16 @@ fn clampFutureArtifactMtimes(
                 },
             };
             defer dir.close(io);
-            var walker = dir.walk(allocator) catch continue;
-            defer walker.deinit();
-            while (true) {
-                const entry_opt = walker.next(io) catch |err| {
-                    const msg = std.fmt.allocPrint(allocator, "artifact mtime clamp traversal error under '{s}': {s}", .{ clean, @errorName(err) }) catch break;
-                    warnings.append(allocator, msg) catch allocator.free(msg);
-                    break;
-                };
-                const entry = entry_opt orelse break;
-                if (entry.kind == .sym_link or entry.kind != .file) continue;
-                const st = entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false }) catch continue;
-                if (st.kind != .file) continue;
-                const ns: i128 = @intCast(st.mtime.toNanoseconds());
-                if (ns <= now_ns) continue;
-
-                const f = entry.dir.openFile(io, entry.basename, .{
-                    .mode = .read_only,
-                    .follow_symlinks = false,
-                    .allow_directory = false,
-                }) catch |err| {
-                    if (result.max_remaining_ns == null or ns > result.max_remaining_ns.?) result.max_remaining_ns = ns;
-                    const msg = std.fmt.allocPrint(allocator, "artifact mtime clamp failed to open '{s}/{s}': {s}", .{ clean, entry.path, @errorName(err) }) catch continue;
-                    warnings.append(allocator, msg) catch allocator.free(msg);
-                    continue;
-                };
-                defer f.close(io);
-                const fst = f.stat(io) catch continue;
-                if (fst.kind != .file) continue;
-                f.setTimestamps(io, .{
-                    .access_timestamp = .unchanged,
-                    .modify_timestamp = .{ .new = ts },
-                }) catch |err| {
-                    if (result.max_remaining_ns == null or ns > result.max_remaining_ns.?) result.max_remaining_ns = ns;
-                    const msg = std.fmt.allocPrint(allocator, "artifact mtime clamp failed on '{s}/{s}': {s}", .{ clean, entry.path, @errorName(err) }) catch continue;
-                    warnings.append(allocator, msg) catch allocator.free(msg);
-                    continue;
-                };
-                result.clamped += 1;
-            }
+            var cctx: ClampCtx = .{
+                .allocator = allocator,
+                .io = io,
+                .label = clean,
+                .now_ns = now_ns,
+                .ts = ts,
+                .warnings = warnings,
+                .result = &result,
+            };
+            walkDirNoFollow(allocator, io, dir, &cctx, ClampCtx.visit, warnings, clean);
         }
     }
     return result;
@@ -2218,7 +2343,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
                         defer freeResolvedDirs(a, resolved);
                         var cloned_any = false;
                         for (resolved) |rel| {
-                            var src_check = openSubdirNoFollow(env.io, parent_work_dir, rel) catch |err| switch (err) {
+                            var src_dir_handle = openSubdirNoFollow(env.io, parent_work_dir, rel) catch |err| switch (err) {
                                 error.FileNotFound => continue,
                                 else => {
                                     const msg = std.fmt.allocPrint(a, "copy-build-cache skipped '{s}': {s}", .{ rel, @errorName(err) }) catch continue;
@@ -2226,17 +2351,14 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
                                     continue;
                                 },
                             };
-                            src_check.close(env.io);
-                            ensureSafeSubdirParentNoFollow(env.io, child_work_dir, rel) catch |err| {
+                            defer src_dir_handle.close(env.io);
+                            var dst_parent_h = ensureSafeSubdirParentNoFollow(env.io, child_work_dir, rel) catch |err| {
                                 const msg = std.fmt.allocPrint(a, "copy-build-cache skipped '{s}': unsafe target parent ({s})", .{ rel, @errorName(err) }) catch continue;
                                 warnings.append(a, msg) catch a.free(msg);
                                 continue;
                             };
-                            const src_dir = Dir.path.join(a, &.{ parent.work_path, rel }) catch continue;
-                            defer a.free(src_dir);
-                            const dst_dir = Dir.path.join(a, &.{ child_work, rel }) catch continue;
-                            defer a.free(dst_dir);
-                            const cache_report = backend.cloneTree(a, src_dir, dst_dir, &empty_pol) catch |err| {
+                            defer if (dst_parent_h.owned) dst_parent_h.dir.close(env.io);
+                            const cache_report = backend.cloneTreeAt(a, src_dir_handle.handle, dst_parent_h.dir.handle, Dir.path.basename(rel), &empty_pol) catch |err| {
                                 const msg = std.fmt.allocPrint(a, "copy-build-cache skipped '{s}': {s}", .{ rel, @errorName(err) }) catch continue;
                                 warnings.append(a, msg) catch a.free(msg);
                                 continue;

@@ -450,31 +450,47 @@ const linux = if (builtin.os.tag == .linux) struct {
             .failed => return null,
         }
 
-        // Slow path: leader is zombie/dead/missing or moved groups; scan numeric /proc entries.
-        const dir = std.c.opendir("/proc") orelse return null;
-        defer _ = std.c.closedir(dir);
+        // Slow path: leader is zombie/dead/missing or moved groups; scan numeric /proc entries via getdents64
+        // so directory-read errors are distinguishable from EOF and fail closed (return null).
+        const open_rc = std.os.linux.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (std.os.linux.errno(open_rc) != .SUCCESS) return null;
+        const dir_fd: std.os.linux.fd_t = @intCast(open_rc);
+        defer _ = std.os.linux.close(dir_fd);
 
-        while (std.c.readdir(dir)) |entry| {
-            const name = std.mem.sliceTo(&entry.name, 0);
-            if (!isAllAsciiDigits(name)) continue;
-            const entry_path = std.fmt.bufPrintZ(&path_buf, "/proc/{s}/stat", .{name}) catch {
-                saw_indeterminate = true;
-                continue;
-            };
-            const content = switch (readStatFile(entry_path.ptr, &stat_buf)) {
-                .ok => |c| c,
-                .not_found => continue,
-                .failed => {
+        var dents_buf: [4096]u8 align(8) = undefined;
+        while (true) {
+            const rc = std.os.linux.getdents64(dir_fd, &dents_buf, dents_buf.len);
+            const err = std.os.linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS) return null;
+            if (rc == 0) break;
+
+            var pos: usize = 0;
+            while (pos < rc) {
+                const d: *const std.os.linux.dirent64 = @ptrCast(@alignCast(&dents_buf[pos]));
+                const name_ptr: [*:0]const u8 = @ptrCast(&d.name);
+                const name = std.mem.span(name_ptr);
+                pos += d.reclen;
+                if (!isAllAsciiDigits(name)) continue;
+                const entry_path = std.fmt.bufPrintZ(&path_buf, "/proc/{s}/stat", .{name}) catch {
                     saw_indeterminate = true;
                     continue;
-                },
-            };
-            const parsed = parseProcStatStateAndPgrp(content) orelse {
-                saw_indeterminate = true;
-                continue;
-            };
-            if (parsed.pgrp == pgid and parsed.state != 'Z' and parsed.state != 'X') {
-                return aggregateProcScan(true, saw_indeterminate);
+                };
+                const content = switch (readStatFile(entry_path.ptr, &stat_buf)) {
+                    .ok => |c| c,
+                    .not_found => continue,
+                    .failed => {
+                        saw_indeterminate = true;
+                        continue;
+                    },
+                };
+                const parsed = parseProcStatStateAndPgrp(content) orelse {
+                    saw_indeterminate = true;
+                    continue;
+                };
+                if (parsed.pgrp == pgid and parsed.state != 'Z' and parsed.state != 'X') {
+                    return aggregateProcScan(true, saw_indeterminate);
+                }
             }
         }
         return aggregateProcScan(false, saw_indeterminate);

@@ -130,40 +130,62 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
     defer a.free(base_z);
     const img_base_z = std.fmt.allocPrintSentinel(a, "{s}.img", .{base_name}, 0) catch return .general_error;
     defer a.free(img_base_z);
+    const rel_img_arg = std.fmt.allocPrint(a, "./{s}.img", .{base_name}) catch return .general_error;
+    defer a.free(rel_img_arg);
+    const rel_dir_arg = std.fmt.allocPrint(a, "./{s}", .{base_name}) catch return .general_error;
+    defer a.free(rel_dir_arg);
 
     const parent_fd = openOrCreateParentDirNoFollow(parent_dir) catch |err| switch (err) {
+        error.UntrustedParentDir => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNTRUSTED_PARENT_DIR", "pool parent directory is not owned by root/current user or is group/world-writable without sticky bit", false, "choose a private directory owned by you (mode 0700/0755) via --path <dir>"),
         error.SymlinkInPath, error.InvalidPath => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "pool parent path contains a symlink or invalid component", false, "pass a real non-symlink path via --path <dir>"),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create parent directory for pool image", false, "check permissions or --path"),
     };
     defer closeFd(parent_fd);
 
-    ensureEmptyMountDirAt(parent_fd, base_z) catch |err| switch (err) {
+    // Fail fast before staging if destination image already exists.
+    if (statAtNoFollowIdentity(parent_fd, img_base_z)) |_| {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_EXISTS", "pool image file already exists", false, "remove the existing image or pass a different --path");
+    } else |err| switch (err) {
+        error.NotFound => {},
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "IMAGE_CREATE_FAILED", "failed to inspect destination pool image path", false, "check parent directory permissions"),
+    }
+
+    const mount = openOrCreateEmptyMountDirAt(parent_fd, base_z) catch |err| switch (err) {
         error.DirNotEmpty => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_DIR_NOT_EMPTY", "pool mount directory already exists and is not empty", false, "choose an empty or non-existent directory via --path <dir>"),
+        error.UntrustedParentDir => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNTRUSTED_PARENT_DIR", "pool mount directory is not owned by root or current user", false, "choose a directory owned by you via --path <dir>"),
         error.SymlinkInPath, error.InvalidPath => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "pool mount path is a symlink or not a directory", false, "pass a real non-symlink directory via --path <dir>"),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create pool mount directory", false, "check permissions or --path"),
     };
+    defer closeFd(mount.fd);
 
-    const img_info = createPoolImageAt(parent_fd, img_base_z, args.size_bytes) catch |err| switch (err) {
-        error.PathAlreadyExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_EXISTS", "pool image file already exists", false, "remove the existing image or pass a different --path"),
-        error.SymlinkInPath => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "pool image path is a symlink", false, "pass a different --path"),
+    const stage = createPrivateStagingDirAt(a, env.io, parent_fd) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create private 0700 staging directory for pool image", false, "check parent directory permissions");
+    };
+    defer a.free(stage.name_z);
+    var stage_active = true;
+    defer if (stage_active) {
+        unlinkFileAt(stage.fd, "image.img");
+        closeFd(stage.fd);
+        unlinkDirAt(parent_fd, stage.name_z);
+    };
+
+    const img = createPoolImageAt(stage.fd, "image.img", args.size_bytes) catch |err| switch (err) {
+        error.PathAlreadyExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_EXISTS", "pool staging image already exists", false, "retry with a clean pool directory"),
+        error.SymlinkInPath => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "pool staging image path is a symlink", false, "pass a different --path"),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "IMAGE_CREATE_FAILED", "failed to create sparse pool image", false, "check disk permissions and free space"),
     };
-    var img_created_ok = false;
-    defer if (!img_created_ok) {
-        if (verifyImageIdentity(parent_fd, img_base_z, img_info.dev, img_info.ino)) {
-            unlinkFileAt(parent_fd, img_base_z);
-        }
-    };
-    if (img_info.truncate_failed) {
+    defer closeFd(img.fd);
+    if (img.truncate_failed) {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "TRUNCATE_FAILED", "failed to size sparse pool image", false, "check filesystem limits and free space");
     }
 
-    if (!verifyImageIdentity(parent_fd, img_base_z, img_info.dev, img_info.ino)) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_TAMPERED", "pool image file was replaced or altered before mkfs", false, "inspect the pool directory and retry with a clean path");
+    if (!verifyImageIdentity(stage.fd, "image.img", img.dev, img.ino)) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_TAMPERED", "staged pool image identity changed before mkfs", false, "inspect the pool directory and retry with a clean path");
     }
 
     const mkfs_res = std.process.run(a, env.io, .{
-        .argv = &.{ mkfs_bin, "-f", img_path },
+        .argv = &.{ mkfs_bin, "-f", "./image.img" },
+        .cwd = .{ .dir = .{ .handle = stage.fd } },
         .environ_map = env.environ_map,
         .stdout_limit = .limited(256 * 1024),
         .stderr_limit = .limited(256 * 1024),
@@ -179,19 +201,33 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
         },
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKFS_FAILED", "mkfs terminated abnormally", false, ""),
     }
-    img_created_ok = true;
 
-    if (!verifyImageIdentity(parent_fd, img_base_z, img_info.dev, img_info.ino)) {
+    if (!verifyImageIdentity(stage.fd, "image.img", img.dev, img.ino)) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_TAMPERED", "staged pool image identity changed before publish", false, "inspect the pool directory and retry with a clean path");
+    }
+
+    // Publish atomically without clobbering any existing destination file.
+    linkImageAt(stage.fd, "image.img", parent_fd, img_base_z) catch |err| switch (err) {
+        error.PathAlreadyExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_EXISTS", "pool image file appeared concurrently before publish", false, "remove the existing image or pass a different --path"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "IMAGE_PUBLISH_FAILED", "failed to publish formatted pool image", false, "check parent directory permissions"),
+    };
+    unlinkFileAt(stage.fd, "image.img");
+    closeFd(stage.fd);
+    unlinkDirAt(parent_fd, stage.name_z);
+    stage_active = false;
+
+    if (!verifyImageIdentity(parent_fd, img_base_z, img.dev, img.ino)) {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_TAMPERED", "pool image file was replaced or altered before mount", false, "inspect the pool directory and retry with a clean path");
     }
-    ensureEmptyMountDirAt(parent_fd, base_z) catch |err| switch (err) {
+    verifyMountDirIdentityAndEmpty(parent_fd, base_z, mount.dev, mount.ino) catch |err| switch (err) {
         error.DirNotEmpty => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_DIR_NOT_EMPTY", "pool mount directory is no longer empty before mount", false, "inspect the pool mount directory before mounting"),
-        error.SymlinkInPath, error.InvalidPath => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "pool mount path became a symlink or non-directory before mount", false, "pass a real non-symlink directory via --path <dir>"),
+        error.SymlinkInPath, error.InvalidPath, error.UntrustedParentDir => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "pool mount directory identity changed before mount", false, "pass a real non-symlink directory via --path <dir>"),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to re-verify pool mount directory before mount", false, "check permissions or --path"),
     };
 
     const mount_res = std.process.run(a, env.io, .{
-        .argv = &.{ "mount", "-o", "loop", img_path, pool_dir },
+        .argv = &.{ "mount", "-o", "loop", rel_img_arg, rel_dir_arg },
+        .cwd = .{ .dir = .{ .handle = parent_fd } },
         .environ_map = env.environ_map,
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
@@ -313,11 +349,36 @@ const FileIdentity = struct {
     is_reg: bool,
 };
 
+const DirTrustStat = struct {
+    dev: u64,
+    ino: u64,
+    uid: u32,
+    mode: u32,
+    is_dir: bool,
+};
+
+const MountDirHandle = struct {
+    fd: std.posix.fd_t,
+    dev: u64,
+    ino: u64,
+};
+
+const StagingDirHandle = struct {
+    fd: std.posix.fd_t,
+    name_z: [:0]u8,
+};
+
 const CreatedImage = struct {
+    fd: std.posix.fd_t,
     dev: u64,
     ino: u64,
     truncate_failed: bool,
 };
+
+fn currentEuid() u32 {
+    if (is_linux) return std.os.linux.geteuid();
+    return std.c.geteuid();
+}
 
 fn closeFd(fd: std.posix.fd_t) void {
     if (fd < 0) return;
@@ -407,6 +468,21 @@ fn mkdirAt(parent_fd: std.posix.fd_t, name_z: [:0]const u8, mode: u32) !void {
     }
 }
 
+fn mkdirAtExclusive(parent_fd: std.posix.fd_t, name_z: [:0]const u8, mode: u32) !void {
+    if (is_linux) {
+        const rc = std.os.linux.mkdirat(parent_fd, name_z.ptr, mode);
+        const err = std.os.linux.errno(rc);
+        if (err == .SUCCESS) return;
+        if (err == .EXIST) return error.PathAlreadyExists;
+        return error.IoFailed;
+    } else {
+        const rc = std.c.mkdirat(parent_fd, name_z.ptr, @intCast(mode));
+        if (rc == 0) return;
+        if (std.c.errno(rc) == .EXIST) return error.PathAlreadyExists;
+        return error.IoFailed;
+    }
+}
+
 fn unlinkFileAt(parent_fd: std.posix.fd_t, name_z: [:0]const u8) void {
     if (is_linux) {
         _ = std.os.linux.unlinkat(parent_fd, name_z.ptr, 0);
@@ -415,9 +491,33 @@ fn unlinkFileAt(parent_fd: std.posix.fd_t, name_z: [:0]const u8) void {
     }
 }
 
+fn unlinkDirAt(parent_fd: std.posix.fd_t, name_z: [:0]const u8) void {
+    if (is_linux) {
+        _ = std.os.linux.unlinkat(parent_fd, name_z.ptr, std.os.linux.AT.REMOVEDIR);
+    } else {
+        _ = std.c.unlinkat(parent_fd, name_z.ptr, std.c.AT.REMOVEDIR);
+    }
+}
+
+fn linkImageAt(stage_fd: std.posix.fd_t, old_name_z: [:0]const u8, dst_parent_fd: std.posix.fd_t, new_name_z: [:0]const u8) !void {
+    if (is_linux) {
+        const rc = std.os.linux.linkat(stage_fd, old_name_z.ptr, dst_parent_fd, new_name_z.ptr, 0);
+        const err = std.os.linux.errno(rc);
+        if (err == .SUCCESS) return;
+        if (err == .EXIST) return error.PathAlreadyExists;
+        return error.LinkFailed;
+    } else {
+        const rc = std.c.linkat(stage_fd, old_name_z.ptr, dst_parent_fd, new_name_z.ptr, 0);
+        if (rc == 0) return;
+        if (std.c.errno(rc) == .EXIST) return error.PathAlreadyExists;
+        return error.LinkFailed;
+    }
+}
+
 const linux_id_statx_mask: std.os.linux.STATX = .{
     .TYPE = true,
     .MODE = true,
+    .UID = true,
     .INO = true,
 };
 
@@ -443,11 +543,46 @@ fn statFdIdentity(fd: std.posix.fd_t) !FileIdentity {
     }
 }
 
+fn statFdTrust(fd: std.posix.fd_t) !DirTrustStat {
+    if (is_linux) {
+        var sx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, linux_id_statx_mask, &sx);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.IoFailed;
+        const dev: u64 = (@as(u64, sx.dev_major) << 32) | @as(u64, sx.dev_minor);
+        return .{
+            .dev = dev,
+            .ino = sx.ino,
+            .uid = sx.uid,
+            .mode = @intCast(sx.mode),
+            .is_dir = std.os.linux.S.ISDIR(@intCast(sx.mode)),
+        };
+    } else {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return error.IoFailed;
+        return .{
+            .dev = @as(u64, @bitCast(@as(i64, st.dev))),
+            .ino = @intCast(st.ino),
+            .uid = @intCast(st.uid),
+            .mode = @intCast(st.mode),
+            .is_dir = std.c.S.ISDIR(@intCast(st.mode)),
+        };
+    }
+}
+
+fn validateDirTrust(fd: std.posix.fd_t) !void {
+    const tr = try statFdTrust(fd);
+    if (!tr.is_dir) return error.SymlinkInPath;
+    const euid = currentEuid();
+    if (tr.uid != 0 and tr.uid != euid) return error.UntrustedParentDir;
+    if ((tr.mode & 0o022) != 0 and (tr.mode & 0o1000) == 0) return error.UntrustedParentDir;
+}
+
 fn statAtNoFollowIdentity(parent_fd: std.posix.fd_t, name_z: [:0]const u8) !FileIdentity {
     if (is_linux) {
         var sx: std.os.linux.Statx = undefined;
         const rc = std.os.linux.statx(parent_fd, name_z.ptr, std.os.linux.AT.SYMLINK_NOFOLLOW, linux_id_statx_mask, &sx);
-        if (std.os.linux.errno(rc) != .SUCCESS) return error.IoFailed;
+        const err = std.os.linux.errno(rc);
+        if (err != .SUCCESS) return if (err == .NOENT) error.NotFound else error.IoFailed;
         const dev: u64 = (@as(u64, sx.dev_major) << 32) | @as(u64, sx.dev_minor);
         return .{
             .dev = dev,
@@ -456,7 +591,9 @@ fn statAtNoFollowIdentity(parent_fd: std.posix.fd_t, name_z: [:0]const u8) !File
         };
     } else {
         var st: std.c.Stat = undefined;
-        if (std.c.fstatat(parent_fd, name_z.ptr, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.IoFailed;
+        if (std.c.fstatat(parent_fd, name_z.ptr, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) {
+            return if (std.c.errno(-1) == .NOENT) error.NotFound else error.IoFailed;
+        }
         return .{
             .dev = @as(u64, @bitCast(@as(i64, st.dev))),
             .ino = @intCast(st.ino),
@@ -509,6 +646,7 @@ fn openOrCreateParentDirNoFollow(parent_abs: []const u8) !std.posix.fd_t {
 
     var cur_fd = try openRootDirNoFollow();
     errdefer closeFd(cur_fd);
+    try validateDirTrust(cur_fd);
 
     var comp_buf: [Dir.max_path_bytes]u8 = undefined;
     var it = std.mem.splitScalar(u8, parent_abs[1..], '/');
@@ -517,13 +655,14 @@ fn openOrCreateParentDirNoFollow(parent_abs: []const u8) !std.posix.fd_t {
         const comp_z = try copyComponentZ(&comp_buf, comp);
         const next_fd = openDirNoFollowAt(cur_fd, comp_z) catch |err| switch (err) {
             error.NotFound => blk: {
-                try mkdirAt(cur_fd, comp_z, 0o755);
+                try mkdirAt(cur_fd, comp_z, 0o700);
                 break :blk try openDirNoFollowAt(cur_fd, comp_z);
             },
             else => return err,
         };
         closeFd(cur_fd);
         cur_fd = next_fd;
+        try validateDirTrust(cur_fd);
     }
     return cur_fd;
 }
@@ -532,14 +671,7 @@ fn isDotOrDotDot(name: []const u8) bool {
     return std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..");
 }
 
-fn ensureEmptyMountDirAt(parent_fd: std.posix.fd_t, base_z: [:0]const u8) !void {
-    if (base_z.len == 0 or isDotOrDotDot(base_z) or std.mem.indexOfScalar(u8, base_z, '/') != null) {
-        return error.InvalidPath;
-    }
-    try mkdirAt(parent_fd, base_z, 0o755);
-    const dir_fd = try openDirNoFollowAt(parent_fd, base_z);
-    defer closeFd(dir_fd);
-
+fn checkDirEmptyFd(dir_fd: std.posix.fd_t) !void {
     if (is_linux) {
         var buf: [4096]u8 align(8) = undefined;
         while (true) {
@@ -566,11 +698,88 @@ fn ensureEmptyMountDirAt(parent_fd: std.posix.fd_t, base_z: [:0]const u8) !void 
         };
         defer _ = std.c.closedir(dp);
 
-        while (std.c.readdir(dp)) |entry| {
+        while (true) {
+            std.c._errno().* = 0;
+            const entry = std.c.readdir(dp) orelse {
+                if (std.c._errno().* != 0) return error.IoFailed;
+                break;
+            };
             const name_len: usize = @intCast(entry.namlen);
             if (!isDotOrDotDot(entry.name[0..name_len])) return error.DirNotEmpty;
         }
     }
+}
+
+fn openOrCreateEmptyMountDirAt(parent_fd: std.posix.fd_t, base_z: [:0]const u8) !MountDirHandle {
+    if (base_z.len == 0 or isDotOrDotDot(base_z) or std.mem.indexOfScalar(u8, base_z, '/') != null) {
+        return error.InvalidPath;
+    }
+    try mkdirAt(parent_fd, base_z, 0o700);
+    const dir_fd = try openDirNoFollowAt(parent_fd, base_z);
+    errdefer closeFd(dir_fd);
+
+    const tr = try statFdTrust(dir_fd);
+    if (!tr.is_dir) return error.SymlinkInPath;
+    const euid = currentEuid();
+    if (tr.uid != 0 and tr.uid != euid) return error.UntrustedParentDir;
+    try checkDirEmptyFd(dir_fd);
+
+    return .{ .fd = dir_fd, .dev = tr.dev, .ino = tr.ino };
+}
+
+fn verifyMountDirIdentityAndEmpty(
+    parent_fd: std.posix.fd_t,
+    base_z: [:0]const u8,
+    expected_dev: u64,
+    expected_ino: u64,
+) !void {
+    const dir_fd = try openDirNoFollowAt(parent_fd, base_z);
+    defer closeFd(dir_fd);
+
+    const tr = try statFdTrust(dir_fd);
+    if (!tr.is_dir) return error.SymlinkInPath;
+    if (tr.dev != expected_dev or tr.ino != expected_ino) return error.InvalidPath;
+    const euid = currentEuid();
+    if (tr.uid != 0 and tr.uid != euid) return error.UntrustedParentDir;
+    try checkDirEmptyFd(dir_fd);
+}
+
+fn createPrivateStagingDirAt(allocator: std.mem.Allocator, io: Io, parent_fd: std.posix.fd_t) !StagingDirHandle {
+    const pid: u64 = @intCast(std.c.getpid());
+    const ts: u64 = @truncate(@as(u128, @bitCast(@as(i128, Io.Clock.real.now(io).toNanoseconds()))));
+    const euid = currentEuid();
+
+    var attempt: u64 = 0;
+    while (attempt < 16) : (attempt += 1) {
+        const name_z = try std.fmt.allocPrintSentinel(
+            allocator,
+            ".metafs-pool-stage-{x}-{x}-{x}",
+            .{ pid, ts, attempt },
+            0,
+        );
+        errdefer allocator.free(name_z);
+        mkdirAtExclusive(parent_fd, name_z, 0o700) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                allocator.free(name_z);
+                continue;
+            },
+            else => return err,
+        };
+        const stage_fd = openDirNoFollowAt(parent_fd, name_z) catch |err| {
+            unlinkDirAt(parent_fd, name_z);
+            return err;
+        };
+        errdefer {
+            closeFd(stage_fd);
+            unlinkDirAt(parent_fd, name_z);
+        }
+        const tr = try statFdTrust(stage_fd);
+        if (!tr.is_dir or tr.uid != euid or (tr.mode & 0o077) != 0) {
+            return error.UntrustedParentDir;
+        }
+        return .{ .fd = stage_fd, .name_z = name_z };
+    }
+    return error.IoFailed;
 }
 
 fn createPoolImageAt(parent_fd: std.posix.fd_t, img_base_z: [:0]const u8, size_bytes: u64) !CreatedImage {
@@ -610,7 +819,7 @@ fn createPoolImageAt(parent_fd: std.posix.fd_t, img_base_z: [:0]const u8, size_b
         }
         break :blk rc;
     };
-    defer closeFd(img_fd);
+    errdefer closeFd(img_fd);
 
     const id = try statFdIdentity(img_fd);
     var truncate_failed = false;
@@ -618,6 +827,7 @@ fn createPoolImageAt(parent_fd: std.posix.fd_t, img_base_z: [:0]const u8, size_b
         truncate_failed = true;
     };
     return .{
+        .fd = img_fd,
         .dev = id.dev,
         .ino = id.ino,
         .truncate_failed = truncate_failed,
@@ -766,7 +976,7 @@ test "verifyNoSymlinkPrefix and openOrCreateParentDirNoFollow block symlink trav
     closeFd(parent_fd);
 }
 
-test "ensureEmptyMountDirAt enforces empty non-symlink directory" {
+test "openOrCreateEmptyMountDirAt enforces empty non-symlink directory and identity" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -778,22 +988,24 @@ test "ensureEmptyMountDirAt enforces empty non-symlink directory" {
     const parent_fd = try openOrCreateParentDirNoFollow(tmp_abs);
     defer closeFd(parent_fd);
 
-    // Creates new directory safely.
-    try ensureEmptyMountDirAt(parent_fd, "fresh_mount");
-    // Accepts existing empty non-symlink directory.
-    try ensureEmptyMountDirAt(parent_fd, "fresh_mount");
+    const mh1 = try openOrCreateEmptyMountDirAt(parent_fd, "fresh_mount");
+    defer closeFd(mh1.fd);
+    try verifyMountDirIdentityAndEmpty(parent_fd, "fresh_mount", mh1.dev, mh1.ino);
 
-    // Rejects non-empty directory.
+    const mh2 = try openOrCreateEmptyMountDirAt(parent_fd, "fresh_mount");
+    defer closeFd(mh2.fd);
+    try std.testing.expectEqual(mh1.dev, mh2.dev);
+    try std.testing.expectEqual(mh1.ino, mh2.ino);
+
     try tmp.dir.createDirPath(io, "nonempty_mount");
     try tmp.dir.writeFile(io, .{ .sub_path = "nonempty_mount/file.txt", .data = "x" });
-    try std.testing.expectError(error.DirNotEmpty, ensureEmptyMountDirAt(parent_fd, "nonempty_mount"));
+    try std.testing.expectError(error.DirNotEmpty, openOrCreateEmptyMountDirAt(parent_fd, "nonempty_mount"));
 
-    // Rejects symlink at mount path.
     try tmp.dir.symLink(io, "fresh_mount", "sym_mount", .{ .is_directory = true });
-    try std.testing.expectError(error.SymlinkInPath, ensureEmptyMountDirAt(parent_fd, "sym_mount"));
+    try std.testing.expectError(error.SymlinkInPath, openOrCreateEmptyMountDirAt(parent_fd, "sym_mount"));
 }
 
-test "verifyImageIdentity pins regular file dev and ino against replacement and symlink" {
+test "validateDirTrust rejects 0777 non-sticky dir and accepts 0700" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -805,20 +1017,57 @@ test "verifyImageIdentity pins regular file dev and ino against replacement and 
     const parent_fd = try openOrCreateParentDirNoFollow(tmp_abs);
     defer closeFd(parent_fd);
 
-    const created = try createPoolImageAt(parent_fd, "pool.img", 4096);
-    try std.testing.expect(!created.truncate_failed);
-    try std.testing.expect(verifyImageIdentity(parent_fd, "pool.img", created.dev, created.ino));
+    try mkdirAtExclusive(parent_fd, "priv_dir", 0o700);
+    const priv_fd = try openDirNoFollowAt(parent_fd, "priv_dir");
+    defer closeFd(priv_fd);
+    try validateDirTrust(priv_fd);
 
-    // O_EXCL rejects creating over an existing image.
-    try std.testing.expectError(error.PathAlreadyExists, createPoolImageAt(parent_fd, "pool.img", 4096));
+    try mkdirAtExclusive(parent_fd, "open_dir", 0o700);
+    const open_fd = try openDirNoFollowAt(parent_fd, "open_dir");
+    defer closeFd(open_fd);
+    // Explicitly chmod ignoring umask.
+    if (is_linux) {
+        _ = std.os.linux.fchmod(open_fd, 0o777);
+    } else {
+        _ = std.c.fchmod(open_fd, 0o777);
+    }
+    try std.testing.expectError(error.UntrustedParentDir, validateDirTrust(open_fd));
+}
 
-    // Move original aside (keeping inode alive) and replace with a different regular file.
-    try tmp.dir.rename("pool.img", tmp.dir, "pool.img.orig", io);
-    try tmp.dir.writeFile(io, .{ .sub_path = "pool.img", .data = "replaced" });
-    try std.testing.expect(!verifyImageIdentity(parent_fd, "pool.img", created.dev, created.ino));
+test "createPrivateStagingDirAt + linkImageAt publishes atomically without overwrite" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
-    // Replace with a symlink to the original file (even matching target inode must fail).
-    try tmp.dir.deleteFile(io, "pool.img");
-    try tmp.dir.symLink(io, "pool.img.orig", "pool.img", .{});
-    try std.testing.expect(!verifyImageIdentity(parent_fd, "pool.img", created.dev, created.ino));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    const parent_fd = try openOrCreateParentDirNoFollow(tmp_abs);
+    defer closeFd(parent_fd);
+
+    const stage = try createPrivateStagingDirAt(gpa, io, parent_fd);
+    defer gpa.free(stage.name_z);
+    defer {
+        unlinkFileAt(stage.fd, "image.img");
+        closeFd(stage.fd);
+        unlinkDirAt(parent_fd, stage.name_z);
+    }
+
+    const img = try createPoolImageAt(stage.fd, "image.img", 4096);
+    defer closeFd(img.fd);
+    try std.testing.expect(!img.truncate_failed);
+    try std.testing.expect(verifyImageIdentity(stage.fd, "image.img", img.dev, img.ino));
+
+    try linkImageAt(stage.fd, "image.img", parent_fd, "pool.img");
+    try std.testing.expect(verifyImageIdentity(parent_fd, "pool.img", img.dev, img.ino));
+
+    // Publishing over an existing target must fail with PathAlreadyExists and preserve original identity.
+    try std.testing.expectError(error.PathAlreadyExists, linkImageAt(stage.fd, "image.img", parent_fd, "pool.img"));
+    try std.testing.expect(verifyImageIdentity(parent_fd, "pool.img", img.dev, img.ino));
+
+    // Replace destination with symlink -> identity mismatch.
+    unlinkFileAt(parent_fd, "pool.img");
+    try tmp.dir.symLink(io, stage.name_z, "pool.img", .{});
+    try std.testing.expect(!verifyImageIdentity(parent_fd, "pool.img", img.dev, img.ino));
 }

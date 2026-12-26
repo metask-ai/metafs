@@ -254,10 +254,11 @@ fn cloneDirRecursive(
     }
 }
 
-pub fn cloneTree(
+pub fn cloneTreeAt(
     allocator: std.mem.Allocator,
-    src: []const u8,
-    dst: []const u8,
+    src_fd: posix.Fd,
+    dst_parent_fd: posix.Fd,
+    dst_base: []const u8,
     policy: *const CompiledPolicy,
 ) CowError!struct {
     backend: BackendUsed,
@@ -268,16 +269,8 @@ pub fn cloneTree(
     duration_ms: u64,
 } {
     const start_ms = posix.nowMs();
-
-    const parts = try posix.splitParentAndBase(dst);
     var dst_base_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dst_base_z = try posix.toCStr(&dst_base_buf, parts.base);
-
-    const src_fd = try posix.openDirPathNoFollow(src);
-    defer posix.closeFd(src_fd);
-
-    const dst_parent_fd = try posix.openDirPathNoFollow(parts.parent);
-    defer posix.closeFd(dst_parent_fd);
+    const dst_base_z = try posix.toCStr(&dst_base_buf, dst_base);
 
     // Reject cross-device clones upfront rather than silently degrading to copy.
     const src_meta = try posix.statFd(src_fd);
@@ -287,7 +280,7 @@ pub fn cloneTree(
     // Do not clobber an existing destination path.
     if (try posix.existsAtNoFollow(dst_parent_fd, dst_base_z)) return CowError.IoFailed;
 
-    // Atomic staging (DESIGN.md §4.3): populate sibling temp dir, then rename into `dst`.
+    // Atomic staging (DESIGN.md §4.3): populate sibling temp dir, then rename into `dst_base`.
     const staging = try posix.createTempStagingDir(allocator, dst_parent_fd, ".work.tmp.");
     defer allocator.free(staging.name);
     var staging_active = true;
@@ -318,5 +311,34 @@ pub fn cloneTree(
         .bytes_logical = stats.bytes_logical,
         .fallback_copies = stats.fallback_copies,
         .duration_ms = end_ms -| start_ms,
+    };
+}
+
+pub fn cloneTree(
+    allocator: std.mem.Allocator,
+    src: []const u8,
+    dst: []const u8,
+    policy: *const CompiledPolicy,
+) CowError!struct {
+    backend: BackendUsed,
+    entries_cloned: u64,
+    entries_excluded: u64,
+    bytes_logical: u64,
+    fallback_copies: u64,
+    duration_ms: u64,
+} {
+    const parts = try posix.splitParentAndBase(dst);
+    const src_fd = try posix.openDirPathNoFollow(src);
+    defer posix.closeFd(src_fd);
+    const dst_parent_fd = try posix.openDirPathNoFollow(parts.parent);
+    defer posix.closeFd(dst_parent_fd);
+    const res = try cloneTreeAt(allocator, src_fd, dst_parent_fd, parts.base, policy);
+    return .{
+        .backend = res.backend,
+        .entries_cloned = res.entries_cloned,
+        .entries_excluded = res.entries_excluded,
+        .bytes_logical = res.bytes_logical,
+        .fallback_copies = res.fallback_copies,
+        .duration_ms = res.duration_ms,
     };
 }

@@ -19,5 +19,6 @@ Initial release of MetaFS (macOS `aarch64` APFS ready with honest `50k` caveats;
 - **Git performance**: Enabled `core.untrackedCache=true` with best-effort `update-index --force-untracked-cache` and overlapped `inspectIndexFile` with parallel `git diff` + `git ls-files` in `diffWorkspace`.
 
 ### Known Limitations
-- `50k diff --stat` P95 (`78.56 ms` on `9427e47`) and `50k checkpoint` P95 (`182.84 ms` on `9427e47`) exceed `DESIGN.md §9.2` targets (`< 60 ms` / `< 150 ms`).
+- `50k diff --stat` P95 (`100.48 ms` loaded on `b01dc26`, `load=4.57` / `78.56 ms` quiet on `9427e47`) and `50k checkpoint` P95 (`250.25 ms` loaded on `b01dc26`, `load=4.57` / `182.84 ms` quiet on `9427e47`) exceed `DESIGN.md §9.2` targets (`< 60 ms` / `< 150 ms`).
+- Benchmark summary at `b01dc26` (`load=4.57`) / `9427e47` (quiet): `10k create` P95 `317.55 ms` loaded / `274.60 ms` quiet; `12/12` 3-language anti-stale matrix; `metacodes` 8-agent dogfood `8/8` pass (`0 SQLITE_BUSY`, `zero_pollution_ok`).
 - Native Linux `btrfs`/`xfs` `FICLONE` and loopback `pool init` mount remain unverified on a kernel with those filesystems; Linux Docker testing covers `overlay`/`ext4` `copy_fallback` only.
