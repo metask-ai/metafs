@@ -89,8 +89,13 @@ pub const CowBackend = struct {
 /// Shared FD-anchored safe deletion (Astra #2).
 pub const removeSubtree = posix.removeSubtree;
 
-/// Fast single-file CoW clone preserving exact nanosecond `mtime` (Git Method B index copy).
+/// Fast single-file CoW clone preserving exact nanosecond `mtime` with cross-fs copy fallback
+/// (explicitly intended for single-file cross-fs index copy).
 pub const cloneFilePreserveMtime = fallback.cloneFilePreserveMtime;
+
+/// Strict single-file CoW clone preserving exact nanosecond `mtime`; preserves
+/// `CowError.CrossDeviceExdev` instead of falling back to byte copy.
+pub const cloneFileStrict = fallback.cloneFileStrict;
 
 /// Optional macOS Time Machine exclusion helper (best-effort, non-fatal).
 pub fn excludeFromTimeMachine(dst: []const u8) void {
@@ -511,6 +516,15 @@ test "cloneFilePreserveMtime preserves exact nanosecond mtime and distinct inode
 
     // Symlink source must be rejected without dereferencing.
     try std.testing.expectError(CowError.SymlinkEscape, cloneFilePreserveMtime(link_abs, dst_abs));
+
+    // Strict variant preserves exact mtime on same-fs and rejects symlink source.
+    const strict_dst_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "index.strict.dst" });
+    defer allocator.free(strict_dst_abs);
+    try cloneFileStrict(src_abs, strict_dst_abs);
+    const strict_after = try posix.statPathFollow(strict_dst_abs);
+    try std.testing.expectEqual(before.mtime_sec, strict_after.mtime_sec);
+    try std.testing.expectEqual(before.mtime_nsec, strict_after.mtime_nsec);
+    try std.testing.expectError(CowError.SymlinkEscape, cloneFileStrict(link_abs, strict_dst_abs));
 }
 
 test "removeSubtree resists traversal, absolute paths, and symlink escapes" {

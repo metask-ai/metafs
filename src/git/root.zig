@@ -18,6 +18,7 @@ pub const RunResult = runner.RunResult;
 pub const TempIndex = runner.TempIndex;
 pub const zero_sha = runner.zero_sha;
 pub const runExtGit = runner.runExtGit;
+pub const runExtGitWithStdin = runner.runExtGitWithStdin;
 pub const runHostGit = runner.runHostGit;
 pub const runBareGit = runner.runBareGit;
 pub const runGitInCwd = runner.runGitInCwd;
@@ -32,12 +33,16 @@ pub const copyFilePreserveMtime = runner.copyFilePreserveMtime;
 // Repo discovery, guarded Method B, and freezeBase
 pub const RepoInfo = base.RepoInfo;
 pub const MethodBEligibility = base.MethodBEligibility;
+pub const FreezeBaseOptions = base.FreezeBaseOptions;
 pub const FreezeBaseResult = base.FreezeBaseResult;
 pub const CopyIndexFn = base.CopyIndexFn;
 pub const discoverRepo = base.discoverRepo;
 pub const detectHostDirtyState = base.detectHostDirtyState;
 pub const checkMethodBEligibility = base.checkMethodBEligibility;
 pub const freezeBase = base.freezeBase;
+pub const freezeBaseWithOptions = base.freezeBaseWithOptions;
+pub const detectNestedGitDirs = base.detectNestedGitDirs;
+pub const freeNestedGitDirs = base.freeNestedGitDirs;
 
 // Seed discovery
 pub const max_seed_hash_bytes = seeds.max_seed_hash_bytes;

@@ -154,10 +154,23 @@ pub fn cloneTreeFallback(
 }
 
 /// Fast single-file CoW clone (`clonefile` with `CLONE_NOFOLLOW_ANY` on macOS, `FICLONE` on Linux)
-/// with automatic byte-copy fallback that explicitly preserves exact nanosecond `mtime` via
-/// `futimens` / `utimensat` (critical for Git Method B index copying per Fable F2).
-/// Atomic via sibling temp file + `renameat`; refuses symlink `src_path` (`SymlinkEscape`).
+/// with automatic byte-copy fallback when crossing filesystems or when CoW ioctl is unsupported.
+/// Explicitly preserves exact nanosecond `mtime` via `futimens` / `utimensat` (critical for Git
+/// Method B single-file index copy fallback across filesystems, e.g., host `.git/index` -> workspace
+/// index). Atomic via sibling temp file + `renameat`; refuses symlink `src_path` (`SymlinkEscape`).
+/// For callers that must reject cross-filesystem fallback, use `cloneFileStrict`.
 pub fn cloneFilePreserveMtime(src_path: []const u8, dst_path: []const u8) CowError!void {
+    return cloneFilePreserveMtimeImpl(src_path, dst_path, false);
+}
+
+/// Strict single-file CoW clone preserving exact nanosecond `mtime`: returns
+/// `CowError.CrossDeviceExdev` when source and destination reside on different filesystems
+/// instead of silently falling back to byte copy.
+pub fn cloneFileStrict(src_path: []const u8, dst_path: []const u8) CowError!void {
+    return cloneFilePreserveMtimeImpl(src_path, dst_path, true);
+}
+
+fn cloneFilePreserveMtimeImpl(src_path: []const u8, dst_path: []const u8, strict_same_fs: bool) CowError!void {
     const src_parts = try posix.splitParentAndBase(src_path);
     const dst_parts = try posix.splitParentAndBase(dst_path);
 
@@ -177,6 +190,11 @@ pub fn cloneFilePreserveMtime(src_path: []const u8, dst_path: []const u8) CowErr
     defer posix.closeFd(src_fd);
     const src_meta = try posix.statFd(src_fd);
     if (src_meta.kind != .file) return CowError.SymlinkEscape;
+
+    if (strict_same_fs) {
+        const dst_parent_meta = try posix.statFd(dst_parent_fd);
+        if (src_meta.dev != dst_parent_meta.dev) return CowError.CrossDeviceExdev;
+    }
 
     // Generate unique sibling temp name with zero heap allocation.
     var rnd: [8]u8 = undefined;
@@ -216,7 +234,8 @@ pub fn cloneFilePreserveMtime(src_path: []const u8, dst_path: []const u8) CowErr
             switch (err) {
                 .EXIST => continue,
                 .LOOP => return CowError.SymlinkEscape,
-                .OPNOTSUPP, .INVAL, .XDEV => {},
+                .XDEV => if (strict_same_fs) return CowError.CrossDeviceExdev,
+                .OPNOTSUPP, .INVAL => {},
                 else => return posix.cErrnoToCowError(err),
             }
         }
@@ -238,7 +257,8 @@ pub fn cloneFilePreserveMtime(src_path: []const u8, dst_path: []const u8) CowErr
                     try posix.setFdTimes(dst_fd, src_meta);
                     cloned = true;
                 },
-                .OPNOTSUPP, .INVAL, .XDEV => {},
+                .XDEV => if (strict_same_fs) return CowError.CrossDeviceExdev,
+                .OPNOTSUPP, .INVAL => {},
                 else => return posix.linuxErrnoToCowError(ferr),
             }
         }

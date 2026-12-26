@@ -68,6 +68,9 @@ fn isExcludedRule(rule: PolicyRule) bool {
     };
 }
 
+/// Root-anchored `.git` exclusion only: preserves O(1) directory short-circuiting for clean
+/// subtrees and keeps nested `.git` files/dirs visible to `git.detectNestedGitDirs` so submodules
+/// and nested repos are explicitly rejected/warned instead of silently flattened into plain files.
 fn isBuiltinGit(norm_path: []const u8) bool {
     return std.mem.eql(u8, norm_path, ".git") or std.mem.startsWith(u8, norm_path, ".git/");
 }

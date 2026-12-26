@@ -30,6 +30,12 @@ pub const GitError = error{
     InvalidRef,
     InvalidNodeId,
     CannotOverwriteHostHead,
+    CannotOverwriteCheckedOutBranch,
+    SymbolicRefForbidden,
+    InvalidExportNamespace,
+    ForkOntoBaseForbidden,
+    SymlinkEscape,
+    UnexpectedDirectory,
     RefNotFastForward,
     CasMismatch,
     IndexParseError,
@@ -137,6 +143,114 @@ fn execGit(
         .stderr = res.stderr,
         .exit_code = exit_code,
     };
+}
+
+fn execGitWithStdin(
+    allocator: std.mem.Allocator,
+    io: Io,
+    argv: []const []const u8,
+    cwd: std.process.Child.Cwd,
+    env_map: *const std.process.Environ.Map,
+    stdin_data: []const u8,
+) !RunResult {
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .cwd = cwd,
+        .environ_map = env_map,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch {
+        return error.GitSpawnFailed;
+    };
+    defer child.kill(io);
+
+    if (child.stdin) |stdin_file| {
+        defer {
+            stdin_file.close(io);
+            child.stdin = null;
+        }
+        stdin_file.writeStreamingAll(io, stdin_data) catch |err| switch (err) {
+            // Child may have exited early with an error diagnostic on stderr.
+            error.BrokenPipe => {},
+            else => return err,
+        };
+    }
+
+    var multi_reader_buffer: Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: Io.File.MultiReader = undefined;
+    multi_reader.init(allocator, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+
+    const stdout_reader = multi_reader.reader(0);
+    const stderr_reader = multi_reader.reader(1);
+
+    while (multi_reader.fill(64, .none)) |_| {
+        if (stdout_reader.buffered().len > max_stdout_bytes) return error.GitFailed;
+        if (stderr_reader.buffered().len > max_stderr_bytes) return error.GitFailed;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => return error.GitFailed,
+    }
+
+    multi_reader.checkAnyError() catch return error.GitFailed;
+    const term = child.wait(io) catch return error.GitSpawnFailed;
+
+    const stdout_slice = try multi_reader.toOwnedSlice(0);
+    errdefer allocator.free(stdout_slice);
+    const stderr_slice = try multi_reader.toOwnedSlice(1);
+    errdefer allocator.free(stderr_slice);
+
+    const exit_code: u8 = switch (term) {
+        .exited => |code| code,
+        else => 255,
+    };
+    return .{
+        .stdout = stdout_slice,
+        .stderr = stderr_slice,
+        .exit_code = exit_code,
+    };
+}
+
+/// Runs `git` against an isolated external workspace (zero `.git` inside `env.work_tree`),
+/// feeding `stdin_data` to standard input.
+pub fn runExtGitWithStdin(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+    args: []const []const u8,
+    stdin_data: []const u8,
+    optional_locks_zero: bool,
+) !RunResult {
+    var env_map = try buildEnvironMap(
+        allocator,
+        env.base_environ,
+        env.git_dir,
+        env.work_tree,
+        env.index_file,
+        optional_locks_zero,
+    );
+    defer env_map.deinit();
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+
+    try argv.appendSlice(allocator, &.{
+        "git",
+        "-c",
+        if (env.check_stat_minimal) "core.checkStat=minimal" else "core.checkStat=default",
+        "-c",
+        "core.fileMode=true",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.splitIndex=false",
+    });
+    try argv.appendSlice(allocator, args);
+
+    return execGitWithStdin(allocator, io, argv.items, .{ .path = env.work_tree }, &env_map, stdin_data);
 }
 
 /// Runs `git` against an isolated external workspace (zero `.git` inside `env.work_tree`).
@@ -315,7 +429,7 @@ pub fn deleteRefCas(
         allocator,
         io,
         git_dir,
-        &.{ "update-ref", "-d", ref_name, &expected_old_sha },
+        &.{ "update-ref", "--no-deref", "-d", ref_name, &expected_old_sha },
         false,
         null,
     );
