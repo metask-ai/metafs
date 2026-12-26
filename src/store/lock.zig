@@ -386,3 +386,15 @@ pub fn hasActiveBuildLeases(db: *Db, node_id: []const u8) Error!bool {
     if (!try stmt.step()) return error.StepFailed;
     return stmt.columnInt64(0) != 0;
 }
+
+/// Returns `true` if `op_journal` has any `pending` or `needs_doctor` row for `node_id`.
+pub fn hasRecoverableOpForNode(db: *Db, node_id: []const u8) Error!bool {
+    if (node_id.len == 0) return error.InvalidInput;
+    var stmt = try db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM op_journal WHERE node_id = ? AND status IN ('pending', 'needs_doctor'));",
+    );
+    defer stmt.deinit();
+    try stmt.bindText(1, node_id);
+    if (!try stmt.step()) return error.StepFailed;
+    return stmt.columnInt64(0) != 0;
+}

@@ -3341,3 +3341,561 @@ test "E2E 25: --version --json git_commit and non-Linux pool init guard" {
         try std.testing.expectEqualStrings("POOL_LINUX_ONLY", j.value.object.get("error").?.object.get("code").?.string);
     }
 }
+
+fn expectCliErrorCode(
+    gpa: std.mem.Allocator,
+    h: *Harness,
+    cwd: []const u8,
+    argv: []const [:0]const u8,
+    expected_exit: core.ExitCode,
+    expected_err_code: []const u8,
+) !void {
+    const r = try h.runCliInDir(cwd, argv);
+    defer gpa.free(r.stdout);
+    defer gpa.free(r.stderr);
+    try std.testing.expectEqual(expected_exit, r.code);
+    var j = try parseJsonTree(gpa, r.stdout);
+    defer j.deinit();
+    try std.testing.expect(!j.value.object.get("ok").?.bool);
+    try std.testing.expectEqualStrings(expected_err_code, j.value.object.get("error").?.object.get("code").?.string);
+}
+
+test "E2E 26: exhaustive CLI command x 5 NodeStates + host_root rejection matrix" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var ready_id: []u8 = undefined;
+    var pruned_id: []u8 = undefined;
+    const pruned_name: [:0]const u8 = "ws-pruned";
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "ws-ready", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ready_id = try gpa.dupe(u8, j.value.object.get("data").?.object.get("node_id").?.string);
+    }
+    defer gpa.free(ready_id);
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "ws-pruned", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        pruned_id = try gpa.dupe(u8, j.value.object.get("data").?.object.get("node_id").?.string);
+    }
+    defer gpa.free(pruned_id);
+    // Keep base checkpoint alive on pruned node by pinning a live fork? No: rm already deletes unpinned refs;
+    // re-create a valid base checkpoint ref + row after rm to verify `fork --at base` succeeds on pruned parent.
+    var head_sha_buf: [40]u8 = undefined;
+    {
+        var head_res = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "rev-parse", "HEAD" }, true);
+        defer head_res.deinit(gpa);
+        head_sha_buf = git.parseShaHex(head_res.stdout).?;
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "rm", "ws-pruned", "--force", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+
+    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    defer repo_rec.deinit(gpa);
+    var host_node = (try store.getNodeByName(gpa, &db, repo_rec.repo_id, "host_root", false)).?;
+    defer host_node.deinit(gpa);
+
+    // Restore a real base checkpoint + Git ref on ws-pruned for historical fork test.
+    const pruned_base_ref = try git.formatHiddenBaseRef(gpa, pruned_id);
+    defer gpa.free(pruned_base_ref);
+    {
+        var ur = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "update-ref", "--no-deref", pruned_base_ref, &head_sha_buf, &git.zero_sha }, false, &h.env_map);
+        defer ur.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ur.exit_code);
+    }
+    try store.insertCheckpoint(&db, .{
+        .checkpoint_id = "ckpt_pruned_base1",
+        .node_id = pruned_id,
+        .seq = 0,
+        .kind = .base,
+        .git_commit_sha = &head_sha_buf,
+        .git_ref = pruned_base_ref,
+        .message = "base",
+        .created_at_ms = 1,
+    });
+
+    // Seed creating, pruning, and corrupted nodes.
+    const SeedSpec = struct { id: []const u8, name: []const u8, state: core.NodeState };
+    for ([_]SeedSpec{
+        .{ .id = "n_mat_creating001", .name = "ws-creating", .state = .creating },
+        .{ .id = "n_mat_pruning0001", .name = "ws-pruning", .state = .pruning },
+        .{ .id = "n_mat_corrupted01", .name = "ws-corrupted", .state = .corrupted },
+    }) |s| {
+        const wp = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, s.id, "work" });
+        defer gpa.free(wp);
+        try store.insertNode(&db, .{
+            .node_id = s.id,
+            .repo_id = repo_rec.repo_id,
+            .name = s.name,
+            .node_kind = .workspace,
+            .parent_node_id = host_node.node_id,
+            .depth = 1,
+            .state = s.state,
+            .backend_used = .apfs_clonefile,
+            .work_path = wp,
+            .created_at_ms = 1,
+            .updated_at_ms = 1,
+        });
+    }
+
+    const non_ready = [_][:0]const u8{ "host_root", "ws-creating", "ws-pruning", "ws-pruned", "ws-corrupted" };
+    for (non_ready) |ws| {
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "checkpoint", ws, "-m", "x", "--json" }, .state_conflict, "INVALID_STATE");
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rollback", ws, "--to", "base", "--json" }, .state_conflict, "INVALID_STATE");
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "commit", ws, "--branch", "metafs/x", "-m", "x", "--json" }, .state_conflict, "INVALID_STATE");
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", ws, "--json", "--", "true" }, .state_conflict, "INVALID_STATE");
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "warm", ws, "--dry-run", "--json" }, .state_conflict, "INVALID_STATE");
+
+        const expected_fork_err = if (std.mem.eql(u8, ws, "host_root")) "INVALID_PARENT" else "INVALID_STATE";
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "fork", ws, "child-x", "--json" }, .state_conflict, expected_fork_err);
+        if (!std.mem.eql(u8, ws, "ws-pruned")) {
+            try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "fork", ws, "child-x", "--at", "base", "--json" }, .state_conflict, expected_fork_err);
+        }
+    }
+
+    // rm rejections without --force and with --force.
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "host_root", "--json" }, .state_conflict, "CANNOT_REMOVE_HOST_ROOT");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "host_root", "--force", "--json" }, .state_conflict, "CANNOT_REMOVE_HOST_ROOT");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "ws-pruned", "--json" }, .state_conflict, "ALREADY_PRUNED");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "ws-pruned", "--force", "--json" }, .state_conflict, "ALREADY_PRUNED");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "ws-creating", "--json" }, .state_conflict, "INVALID_STATE");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "ws-pruning", "--json" }, .state_conflict, "INVALID_STATE");
+
+    // Allowed historical fork on pruned node.
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", pruned_name, "child-from-pruned", "--at", "base", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // Allowed rm paths: corrupted without --force, creating & pruning with --force.
+    for ([_][]const [:0]const u8{
+        &.{ "metafs", "rm", "ws-corrupted", "--json" },
+        &.{ "metafs", "rm", "ws-creating", "--force", "--json" },
+        &.{ "metafs", "rm", "ws-pruning", "--force", "--json" },
+    }) |cmd| {
+        const r = try h.runCli(cmd);
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+}
+
+test "E2E 27: TLA+ bug regressions & full doctor OpType recovery matrix" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    var parent_id: []u8 = undefined;
+    var parent_work: []u8 = undefined;
+    var parent_base_sha: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "parent", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        parent_id = try gpa.dupe(u8, d.get("node_id").?.string);
+        parent_work = try gpa.dupe(u8, d.get("work_path").?.string);
+        parent_base_sha = try gpa.dupe(u8, d.get("base_commit_sha").?.string);
+    }
+    defer gpa.free(parent_id);
+    defer gpa.free(parent_work);
+    defer gpa.free(parent_base_sha);
+
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+
+    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    defer repo_rec.deinit(gpa);
+    var host_node = (try store.getNodeByName(gpa, &db, repo_rec.repo_id, "host_root", false)).?;
+    defer host_node.deinit(gpa);
+
+    // Bug #2: Live fork blocked while parent has pending op, without writing unjournaled ckpt ref.
+    try h.writeFile(parent_work, "src.txt", "dirty-before-fork\n");
+    try store.beginOp(&db, "op_parent_busy01", repo_rec.repo_id, parent_id, .checkpoint, "write_ckpt", "{}", store.currentPid(), 1);
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "fork", "parent", "kid-blocked", "--json" }, .state_conflict, "NODE_BUSY");
+    try std.testing.expect((try store.getNodeByName(gpa, &db, repo_rec.repo_id, "kid-blocked", true)) == null);
+    {
+        const ckpt1_ref = try git.formatHiddenCheckpointRef(gpa, parent_id, 1);
+        defer gpa.free(ckpt1_ref);
+        var rev = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "rev-parse", "--verify", "-q", ckpt1_ref }, true, &h.env_map);
+        defer rev.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 1), rev.exit_code);
+    }
+
+    // Clear op -> live fork auto-checkpoints parent under a committed op_journal `.checkpoint` row.
+    try store.finishOp(&db, "op_parent_busy01", .aborted, "cleared", 2);
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", "parent", "kid-ok", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    const auto_ckpt_ops = try db.queryInt(
+        "SELECT COUNT(*) FROM op_journal WHERE op_type = 'checkpoint' AND status = 'committed' AND step = 'ref_written';",
+    );
+    try std.testing.expect(auto_ckpt_ops >= 1);
+
+    // Bug #3a: Pruned parent with crashed GC op blocks `fork --at`, then doctor --repair recovers cleanly.
+    const gc_p_id = "n_tla_gc_parent01";
+    const gc_p_work = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, gc_p_id, "work" });
+    defer gpa.free(gc_p_work);
+    try store.insertNode(&db, .{
+        .node_id = gc_p_id, .repo_id = repo_rec.repo_id, .name = "gc-parent", .node_kind = .workspace,
+        .parent_node_id = host_node.node_id, .depth = 1, .state = .pruned, .pruned_at_ms = 5,
+        .backend_used = .apfs_clonefile, .work_path = gc_p_work, .created_at_ms = 1, .updated_at_ms = 5,
+    });
+    const gc_ckpt_ref = try git.formatHiddenCheckpointRef(gpa, gc_p_id, 1);
+    defer gpa.free(gc_ckpt_ref);
+    try store.insertCheckpoint(&db, .{
+        .checkpoint_id = "ckpt_gc_race0001", .node_id = gc_p_id, .seq = 1, .kind = .checkpoint,
+        .git_commit_sha = parent_base_sha, .git_ref = gc_ckpt_ref, .message = "gc", .created_at_ms = 1,
+    });
+    const gc_pl = try std.fmt.allocPrint(gpa, "{{\"checkpoint_id\":\"ckpt_gc_race0001\",\"git_ref\":\"{s}\",\"old_sha\":\"{s}\"}}", .{ gc_ckpt_ref, parent_base_sha });
+    defer gpa.free(gc_pl);
+    try store.beginOp(&db, "op_gc_race000001", repo_rec.repo_id, gc_p_id, .gc, "delete_ref_pending", gc_pl, 999_999_999, 6);
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "fork", "gc-parent", "kid-race", "--at", "ckpt-1", "--json" }, .state_conflict, "NODE_BUSY");
+    try std.testing.expect((try store.getNodeByName(gpa, &db, repo_rec.repo_id, "kid-race", true)) == null);
+
+    // Bug #3b: Pruned parent with missing Git ref (no pending op) rejects `fork --at` with CHECKPOINT_REF_MISSING.
+    const miss_p_id = "n_tla_miss_ref001";
+    const miss_p_work = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, miss_p_id, "work" });
+    defer gpa.free(miss_p_work);
+    try store.insertNode(&db, .{
+        .node_id = miss_p_id, .repo_id = repo_rec.repo_id, .name = "miss-ref-p", .node_kind = .workspace,
+        .parent_node_id = host_node.node_id, .depth = 1, .state = .pruned, .pruned_at_ms = 5,
+        .backend_used = .apfs_clonefile, .work_path = miss_p_work, .created_at_ms = 1, .updated_at_ms = 5,
+    });
+    const miss_ref = try git.formatHiddenBaseRef(gpa, miss_p_id);
+    defer gpa.free(miss_ref);
+    try store.insertCheckpoint(&db, .{
+        .checkpoint_id = "ckpt_miss_ref001", .node_id = miss_p_id, .seq = 0, .kind = .base,
+        .git_commit_sha = parent_base_sha, .git_ref = miss_ref, .message = "base", .created_at_ms = 1,
+    });
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "fork", "miss-ref-p", "kid-miss", "--at", "base", "--json" }, .state_conflict, "CHECKPOINT_REF_MISSING");
+
+    // Full doctor OpType matrix: .fork orphan ref, .checkpoint non-ready orphan ref,
+    // .checkpoint already-in-DB, .gc already-deleted row, .rollback & .commit.
+    const fork_n = "n_doc_fork000001";
+    const fork_ref = try git.formatHiddenBaseRef(gpa, fork_n);
+    defer gpa.free(fork_ref);
+    {
+        var ur = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "update-ref", "--no-deref", fork_ref, parent_base_sha, &git.zero_sha }, false, &h.env_map);
+        defer ur.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ur.exit_code);
+    }
+    const fork_pl = try std.fmt.allocPrint(gpa, "{{\"seq\":0,\"git_ref\":\"{s}\",\"expected_old_sha\":\"{s}\"}}", .{ fork_ref, git.zero_sha });
+    defer gpa.free(fork_pl);
+    try store.insertNode(&db, .{
+        .node_id = fork_n, .repo_id = repo_rec.repo_id, .name = "doc-fork", .node_kind = .workspace,
+        .parent_node_id = host_node.node_id, .depth = 1, .state = .corrupted,
+        .backend_used = .apfs_clonefile, .work_path = "/tmp/nonexistent", .created_at_ms = 1, .updated_at_ms = 1,
+    });
+    try store.beginOp(&db, "op_doc_fork00001", repo_rec.repo_id, fork_n, .fork, "ref_written", fork_pl, 999_999_999, 1);
+
+    // .checkpoint orphan on corrupted node -> ref deleted, NOT adopted.
+    const ckpt_nr_n = "n_doc_ckpt_nr001";
+    try store.insertNode(&db, .{
+        .node_id = ckpt_nr_n, .repo_id = repo_rec.repo_id, .name = "doc-ckpt-nr", .node_kind = .workspace,
+        .parent_node_id = host_node.node_id, .depth = 1, .state = .corrupted,
+        .backend_used = .apfs_clonefile, .work_path = "/tmp/nonexistent", .created_at_ms = 1, .updated_at_ms = 1,
+    });
+    const bad_ckpt_ref = try git.formatHiddenCheckpointRef(gpa, ckpt_nr_n, 1);
+    defer gpa.free(bad_ckpt_ref);
+    {
+        var ur = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "update-ref", "--no-deref", bad_ckpt_ref, parent_base_sha, &git.zero_sha }, false, &h.env_map);
+        defer ur.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ur.exit_code);
+    }
+    const bad_ckpt_pl = try std.fmt.allocPrint(gpa, "{{\"seq\":1,\"git_ref\":\"{s}\"}}", .{bad_ckpt_ref});
+    defer gpa.free(bad_ckpt_pl);
+    try store.beginOp(&db, "op_doc_ckpt_nr01", repo_rec.repo_id, ckpt_nr_n, .checkpoint, "ref_written", bad_ckpt_pl, 999_999_999, 2);
+    try store.markOpStatus(&db, "op_doc_ckpt_nr01", .needs_doctor, "non-ready", 2);
+
+    // .checkpoint already-in-DB -> committed idempotently.
+    var p_base = (try store.getCheckpointBySeq(gpa, &db, parent_id, 0)).?;
+    defer p_base.deinit(gpa);
+    const dup_ckpt_pl = try std.fmt.allocPrint(gpa, "{{\"seq\":0,\"git_ref\":\"{s}\"}}", .{p_base.git_ref});
+    defer gpa.free(dup_ckpt_pl);
+    try store.beginOp(&db, "op_doc_ckpt_dup1", repo_rec.repo_id, parent_id, .checkpoint, "ref_written", dup_ckpt_pl, 999_999_999, 3);
+
+    // .gc row already deleted -> committed idempotently.
+    const gone_gc_ref = try git.formatHiddenCheckpointRef(gpa, miss_p_id, 99);
+    defer gpa.free(gone_gc_ref);
+    const gone_gc_pl = try std.fmt.allocPrint(gpa, "{{\"checkpoint_id\":\"ckpt_already_gone\",\"git_ref\":\"{s}\",\"old_sha\":\"{s}\"}}", .{ gone_gc_ref, parent_base_sha });
+    defer gpa.free(gone_gc_pl);
+    try store.beginOp(&db, "op_doc_gc_gone01", repo_rec.repo_id, miss_p_id, .gc, "delete_ref_pending", gone_gc_pl, 999_999_999, 4);
+    try store.markOpStatus(&db, "op_doc_gc_gone01", .needs_doctor, "row already gone", 4);
+
+    // .rollback and .commit dead ops -> aborted.
+    try store.beginOp(&db, "op_doc_rb0000001", repo_rec.repo_id, null, .rollback, "restore", "{}", 999_999_999, 5);
+    try store.beginOp(&db, "op_doc_cm0000001", repo_rec.repo_id, null, .commit, "export_branch", "{}", 999_999_999, 6);
+
+    // Bug #4a: live-PID creating node + orphan temp dir -> repair skips live node and reports healthy=true!
+    try store.insertNode(&db, .{
+        .node_id = "n_live_create001", .repo_id = repo_rec.repo_id, .name = "live-creating", .node_kind = .workspace,
+        .parent_node_id = host_node.node_id, .depth = 1, .state = .creating,
+        .backend_used = .apfs_clonefile, .work_path = "/tmp/live", .created_at_ms = 1, .updated_at_ms = 1,
+    });
+    try store.beginOp(&db, "op_live_create01", repo_rec.repo_id, "n_live_create001", .create, "clone_tree", "{}", store.currentPid(), 7);
+    const tmp_live = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, ".work.tmp.live" });
+    defer gpa.free(tmp_live);
+    try Dir.cwd().createDirPath(h.io, tmp_live);
+
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("healthy").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), data.get("live_pending_ops").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), data.get("stuck_nodes_marked_corrupted").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), data.get("orphan_temp_dirs_removed").?.integer);
+    }
+
+    // Verify statuses of reconciled ops & deleted orphan refs.
+    const st_fork = (try db.queryTextAlloc(gpa, "SELECT status FROM op_journal WHERE op_id='op_doc_fork00001';")).?;
+    defer gpa.free(st_fork);
+    try std.testing.expectEqualStrings("aborted", st_fork);
+    const st_ckpt_nr = (try db.queryTextAlloc(gpa, "SELECT status FROM op_journal WHERE op_id='op_doc_ckpt_nr01';")).?;
+    defer gpa.free(st_ckpt_nr);
+    try std.testing.expectEqualStrings("aborted", st_ckpt_nr);
+    const st_ckpt_dup = (try db.queryTextAlloc(gpa, "SELECT status FROM op_journal WHERE op_id='op_doc_ckpt_dup1';")).?;
+    defer gpa.free(st_ckpt_dup);
+    try std.testing.expectEqualStrings("committed", st_ckpt_dup);
+    const st_gc_gone = (try db.queryTextAlloc(gpa, "SELECT status FROM op_journal WHERE op_id='op_doc_gc_gone01';")).?;
+    defer gpa.free(st_gc_gone);
+    try std.testing.expectEqualStrings("committed", st_gc_gone);
+    const st_rb = (try db.queryTextAlloc(gpa, "SELECT status FROM op_journal WHERE op_id='op_doc_rb0000001';")).?;
+    defer gpa.free(st_rb);
+    try std.testing.expectEqualStrings("aborted", st_rb);
+    const st_cm = (try db.queryTextAlloc(gpa, "SELECT status FROM op_journal WHERE op_id='op_doc_cm0000001';")).?;
+    defer gpa.free(st_cm);
+    try std.testing.expectEqualStrings("aborted", st_cm);
+    var live_node = (try store.getNodeById(gpa, &db, "n_live_create001")).?;
+    defer live_node.deinit(gpa);
+    try std.testing.expectEqual(core.NodeState.creating, live_node.state);
+
+    // Bug #4b: unrepairable needs_doctor `.gc` op + orphan temp dir -> removes temp dir yet reports healthy=false!
+    try store.beginOp(&db, "op_gc_bad_sha001", repo_rec.repo_id, gc_p_id, .gc, "delete_ref_pending", "{\"git_ref\":\"refs/metafs/x\",\"old_sha\":\"not-a-sha\"}", 999_999_999, 8);
+    try store.markOpStatus(&db, "op_gc_bad_sha001", .needs_doctor, "corrupt", 8);
+    const tmp_bad = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, ".work.tmp.bad" });
+    defer gpa.free(tmp_bad);
+    try Dir.cwd().createDirPath(h.io, tmp_bad);
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(!data.get("healthy").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), data.get("orphan_temp_dirs_removed").?.integer);
+    }
+}
+
+test "E2E 28: real git worktree & Git state matrix" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    const parent_dir = Dir.path.dirname(h.repo_root).?;
+    const wt_dir = try Dir.path.join(gpa, &.{ parent_dir, "linked_wt_feat" });
+    defer gpa.free(wt_dir);
+    const wt_reb_dir = try Dir.path.join(gpa, &.{ parent_dir, "linked_wt_reb" });
+    defer gpa.free(wt_reb_dir);
+
+    {
+        var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "worktree", "add", "-b", "wt-feat", wt_dir, "HEAD" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    defer {
+        if (git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "worktree", "remove", "--force", wt_dir }, false)) |res_val| {
+            var res = res_val;
+            res.deinit(gpa);
+        } else |_| {}
+    }
+
+    // Initialize and use MetaFS inside BOTH linked worktree and main repo simultaneously.
+    {
+        const r = try h.runCliInDir(wt_dir, &.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var wt_ws_work: []u8 = undefined;
+    {
+        const r = try h.runCliInDir(wt_dir, &.{ "metafs", "create", "wt-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("used_method_b").?.bool);
+        wt_ws_work = try gpa.dupe(u8, data.get("work_path").?.string);
+    }
+    defer gpa.free(wt_ws_work);
+    try std.testing.expect(!h.fileExists(wt_ws_work, ".git"));
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var main_ws_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "main-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        main_ws_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(main_ws_work);
+
+    // Edit, checkpoint, and run `git pack-refs --all && git gc --prune=now` -> commits survive!
+    try h.writeFile(wt_ws_work, "src.txt", "from-linked-wt\n");
+    {
+        const r = try h.runCliInDir(wt_dir, &.{ "metafs", "checkpoint", "wt-ws", "-m", "wt1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "pack-refs", "--all" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    {
+        var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "gc", "--prune=now" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    {
+        const r = try h.runCliInDir(wt_dir, &.{ "metafs", "commit", "wt-ws", "--branch", "metafs/wt-out", "-m", "ok", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // Export protections across linked worktree and main worktree.
+    try expectCliErrorCode(gpa, &h, wt_dir, &.{ "metafs", "commit", "wt-ws", "--branch", "main", "--allow-non-metafs-branch", "-m", "bad", "--json" }, .git_conflict, "CHECKED_OUT_BRANCH_CONFLICT");
+    try expectCliErrorCode(gpa, &h, wt_dir, &.{ "metafs", "commit", "wt-ws", "--branch", "wt-feat", "--allow-non-metafs-branch", "-m", "bad", "--json" }, .git_conflict, "CANNOT_OVERWRITE_HOST_HEAD");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "commit", "main-ws", "--branch", "wt-feat", "--allow-non-metafs-branch", "-m", "bad", "--json" }, .git_conflict, "CHECKED_OUT_BRANCH_CONFLICT");
+
+    // Linked worktree mid-rebase (detached HEAD + rebase-merge/head-name) blocks export.
+    {
+        var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "worktree", "add", "--detach", wt_reb_dir, "HEAD" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    defer {
+        if (git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "worktree", "remove", "--force", wt_reb_dir }, false)) |res_val| {
+            var res = res_val;
+            res.deinit(gpa);
+        } else |_| {}
+    }
+    const reb_dot_git = try Dir.path.join(gpa, &.{ wt_reb_dir, ".git" });
+    defer gpa.free(reb_dot_git);
+    const reb_raw = try Dir.cwd().readFileAlloc(h.io, reb_dot_git, gpa, .limited(4096));
+    defer gpa.free(reb_raw);
+    const reb_git_dir = std.mem.trim(u8, std.mem.trimStart(u8, std.mem.trim(u8, reb_raw, " \t\r\n"), "gitdir:"), " \t\r\n");
+    const reb_rm_dir = try Dir.path.join(gpa, &.{ reb_git_dir, "rebase-merge" });
+    defer gpa.free(reb_rm_dir);
+    try Dir.cwd().createDirPath(h.io, reb_rm_dir);
+    const reb_head_name = try Dir.path.join(gpa, &.{ reb_rm_dir, "head-name" });
+    defer gpa.free(reb_head_name);
+    try Dir.cwd().writeFile(h.io, .{ .sub_path = reb_head_name, .data = "refs/heads/metafs/reb-target\n" });
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "commit", "main-ws", "--branch", "metafs/reb-target", "-m", "blocked", "--json" }, .git_conflict, "CHECKED_OUT_BRANCH_CONFLICT");
+
+    // CHERRY_PICK_HEAD and REVERT_HEAD fall back to Method A and record merging host_dirty_state.
+    var main_head_sha: [40]u8 = undefined;
+    {
+        var hr = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "rev-parse", "HEAD" }, true);
+        defer hr.deinit(gpa);
+        main_head_sha = git.parseShaHex(hr.stdout).?;
+    }
+    for ([_][]const u8{ "CHERRY_PICK_HEAD", "REVERT_HEAD" }, [_][:0]const u8{ "cp-ws", "rv-ws" }) |marker, ws_name| {
+        const mpath = try Dir.path.join(gpa, &.{ h.repo_root, ".git", marker });
+        defer gpa.free(mpath);
+        try Dir.cwd().writeFile(h.io, .{ .sub_path = mpath, .data = &main_head_sha });
+        defer Dir.cwd().deleteFile(h.io, mpath) catch {};
+
+        const r = try h.runCli(&.{ "metafs", "create", ws_name, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        try std.testing.expect(!d.get("used_method_b").?.bool);
+        try std.testing.expectEqualStrings("merging", d.get("host_dirty_state").?.string);
+    }
+
+    // Non-ignored nested linked git worktree inside repo_root is rejected by NESTED_GIT_UNSUPPORTED.
+    const nested_wt = try Dir.path.join(gpa, &.{ h.repo_root, "nested_wt" });
+    defer gpa.free(nested_wt);
+    {
+        var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "worktree", "add", "--detach", nested_wt, "HEAD" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    defer {
+        if (git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "worktree", "remove", "--force", nested_wt }, false)) |res_val| {
+            var res = res_val;
+            res.deinit(gpa);
+        } else |_| {}
+    }
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "create", "nested-fail", "--json" }, .git_conflict, "NESTED_GIT_UNSUPPORTED");
+}

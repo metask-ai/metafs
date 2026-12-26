@@ -159,16 +159,19 @@ pub fn readHeadSha(
     return error.GitFailed;
 }
 
-/// Pure-Zig merge/rebase state detection via `lstat` on `MERGE_HEAD`, `rebase-merge`, and
-/// `rebase-apply` (zero `git` subprocesses).
+/// Pure-Zig merge/rebase state detection via `lstat` on `MERGE_HEAD`, `CHERRY_PICK_HEAD`,
+/// `REVERT_HEAD`, `rebase-merge`, and `rebase-apply` (zero `git` subprocesses).
 pub fn detectHostMergeRebaseState(
     allocator: std.mem.Allocator,
     io: Io,
     git_dir: []const u8,
 ) !core.HostDirtyState {
-    const merge_head = try Dir.path.join(allocator, &.{ git_dir, "MERGE_HEAD" });
-    defer allocator.free(merge_head);
-    if (runner.pathExistsNoFollow(io, merge_head)) return .merging;
+    const merge_markers = [_][]const u8{ "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD" };
+    for (merge_markers) |marker| {
+        const path = try Dir.path.join(allocator, &.{ git_dir, marker });
+        defer allocator.free(path);
+        if (runner.pathExistsNoFollow(io, path)) return .merging;
+    }
 
     const rebase_merge = try Dir.path.join(allocator, &.{ git_dir, "rebase-merge" });
     defer allocator.free(rebase_merge);
@@ -670,12 +673,20 @@ pub fn freezeBaseWithOptions(
             allocator,
             io,
             env.git_dir,
-            &.{ "update-ref", "--no-deref", base_ref, &base_commit_sha },
+            &.{ "update-ref", "--no-deref", base_ref, &base_commit_sha, &runner.zero_sha },
             false,
             env.base_environ,
         );
         defer ur_res.deinit(allocator);
-        if (ur_res.exit_code != 0) return error.GitFailed;
+        if (ur_res.exit_code != 0) {
+            if (std.mem.indexOf(u8, ur_res.stderr, "cannot lock ref") != null or
+                std.mem.indexOf(u8, ur_res.stderr, "expected") != null or
+                std.mem.indexOf(u8, ur_res.stderr, "is at ") != null)
+            {
+                return error.CasMismatch;
+            }
+            return error.GitFailed;
+        }
     }
 
     return .{

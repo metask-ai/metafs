@@ -9,6 +9,17 @@ permissions:
   contents: read
 
 jobs:
+  tla-model-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .cache/tla
+          key: tla2tools-v1.8.0-9b36e67cd0e1
+      - name: Run TLC model checker and verify 100% action coverage
+        run: ./scripts/check_tla.sh
+
   test-macos:
     runs-on: macos-15
     steps:

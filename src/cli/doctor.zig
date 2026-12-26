@@ -111,9 +111,11 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
 
     const do_repair = args.repair and !env.dry_run;
     var ops_reconciled: usize = 0;
+    var dead_ops_found: usize = 0;
     var orphan_refs_deleted: usize = 0;
     var checkpoints_adopted: usize = 0;
     var stuck_nodes_marked: usize = 0;
+    var dead_stuck_found: usize = 0;
     var live_pending_ops: usize = 0;
 
     var issues: std.ArrayList([]u8) = .empty;
@@ -133,6 +135,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             live_pending_ops += 1;
             continue;
         }
+        dead_ops_found += 1;
 
         if (issues.append(a, std.fmt.allocPrint(a, "recoverable op {s} ({s}, status={s}, pid={d})", .{
             op.op_id, op.op_type.dbName(), op.status.dbName(), op.pid,
@@ -192,8 +195,20 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                                         final_status = .committed;
                                         final_msg = null;
                                     } else |_| {
-                                        final_status = .needs_doctor;
-                                        final_msg = "gc checkpoint row delete failed; retry doctor --repair";
+                                        if (store.getCheckpointById(a, &ctx.db, cid)) |maybe_ckpt| {
+                                            if (maybe_ckpt) |existing_val| {
+                                                var existing = existing_val;
+                                                existing.deinit(a);
+                                                final_status = .needs_doctor;
+                                                final_msg = "gc checkpoint row delete failed; retry doctor --repair";
+                                            } else {
+                                                final_status = .committed;
+                                                final_msg = null;
+                                            }
+                                        } else |_| {
+                                            final_status = .needs_doctor;
+                                            final_msg = "gc checkpoint row delete failed; retry doctor --repair";
+                                        }
                                     }
                                 } else {
                                     final_status = .committed;
@@ -304,6 +319,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             defer p.deinit(a);
             if (store.isPidAlive(p.pid)) continue;
         }
+        dead_stuck_found += 1;
         if (issues.append(a, std.fmt.allocPrint(a, "stuck node {s} ({s}, state={s})", .{
             sn.name, sn.node_id, sn.state.asString(),
         }) catch continue)) |_| {} else |_| {}
@@ -438,9 +454,11 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
     }
 
     const healthy = issues.items.len == 0 or (do_repair and
-        ops_reconciled + stuck_nodes_marked + temp_removed + zombie_slots_reclaimed + spotlight_repaired > 0 and
-        stuck_nodes_marked == stuck.len and temp_removed == temp_found and
-        zombie_slots_reclaimed == zombie_slots_found and spotlight_repaired == spotlight_missing);
+        ops_reconciled == dead_ops_found and
+        stuck_nodes_marked == dead_stuck_found and
+        temp_removed == temp_found and
+        zombie_slots_reclaimed == zombie_slots_found and
+        spotlight_repaired == spotlight_missing);
 
     if (env.json) {
         json_mod.writeOk(env.stdout, t_cmd, .{

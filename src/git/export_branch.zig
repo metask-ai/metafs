@@ -6,6 +6,7 @@ const core = @import("core");
 const runner = @import("runner.zig");
 const checkpoint = @import("checkpoint.zig");
 const Io = std.Io;
+const Dir = Io.Dir;
 
 pub const ExportOptions = struct {
     onto: core.ExportOnto,
@@ -44,6 +45,121 @@ fn normalizeBranchRef(allocator: std.mem.Allocator, raw_branch: []const u8) ![]u
     return full_ref;
 }
 
+fn readTrimmedRefFile(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    rel_path: []const u8,
+) !?[]u8 {
+    const full = try Dir.path.join(allocator, &.{ git_dir, rel_path });
+    defer allocator.free(full);
+    const bytes = Dir.cwd().readFileAlloc(io, full, allocator, .limited(4096)) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    errdefer allocator.free(bytes);
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    if (trimmed.len == 0) {
+        allocator.free(bytes);
+        return null;
+    }
+    if (trimmed.ptr == bytes.ptr and trimmed.len == bytes.len) return bytes;
+    const dup = try allocator.dupe(u8, trimmed);
+    allocator.free(bytes);
+    return dup;
+}
+
+/// Detects branches actively being rebased or bisected while HEAD is detached.
+fn isBranchActiveInGitDir(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    branch_ref: []const u8,
+) !bool {
+    const rebase_files = [_][]const u8{
+        "rebase-merge/head-name",
+        "rebase-apply/head-name",
+    };
+    for (rebase_files) |rel| {
+        if (try readTrimmedRefFile(allocator, io, git_dir, rel)) |head_name| {
+            defer allocator.free(head_name);
+            if (std.mem.eql(u8, head_name, branch_ref)) return true;
+        }
+    }
+
+    if (try readTrimmedRefFile(allocator, io, git_dir, "BISECT_START")) |bisect_start| {
+        defer allocator.free(bisect_start);
+        if (std.mem.startsWith(u8, branch_ref, "refs/heads/") and
+            std.mem.eql(u8, branch_ref["refs/heads/".len..], bisect_start))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn resolveWorktreeGitDir(
+    allocator: std.mem.Allocator,
+    io: Io,
+    wt_path: []const u8,
+) !?[]u8 {
+    const dot_git = try Dir.path.join(allocator, &.{ wt_path, ".git" });
+    defer allocator.free(dot_git);
+
+    const st = Dir.cwd().statFile(io, dot_git, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    switch (st.kind) {
+        .directory => return try allocator.dupe(u8, dot_git),
+        .file => {
+            const bytes = Dir.cwd().readFileAlloc(io, dot_git, allocator, .limited(4096)) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => return null,
+                else => return err,
+            };
+            defer allocator.free(bytes);
+            const first_nl = std.mem.indexOfScalar(u8, bytes, '\n') orelse bytes.len;
+            const first_line = std.mem.trim(u8, bytes[0..first_nl], " \t\r");
+            if (!std.mem.startsWith(u8, first_line, "gitdir:")) return null;
+            const raw_dir = std.mem.trim(u8, first_line["gitdir:".len..], " \t\r");
+            if (raw_dir.len == 0) return null;
+            if (raw_dir[0] == '/') return try allocator.dupe(u8, raw_dir);
+            return try Dir.path.join(allocator, &.{ wt_path, raw_dir });
+        },
+        else => return null,
+    }
+}
+
+fn checkHostHeadNotTarget(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    branch_ref: []const u8,
+    base_environ: ?*const std.process.Environ.Map,
+) !void {
+    var sym_res = try runner.runBareGit(
+        allocator,
+        io,
+        git_dir,
+        &.{ "symbolic-ref", "-q", "HEAD" },
+        true,
+        base_environ,
+    );
+    defer sym_res.deinit(allocator);
+    if (sym_res.exit_code == 0) {
+        const head_ref = runner.trimAsciiRight(sym_res.stdout);
+        if (std.mem.eql(u8, head_ref, branch_ref)) {
+            return error.CannotOverwriteHostHead;
+        }
+    } else if (sym_res.exit_code != 1) {
+        return error.GitFailed;
+    }
+
+    if (try isBranchActiveInGitDir(allocator, io, git_dir, branch_ref)) {
+        return error.CannotOverwriteHostHead;
+    }
+}
+
 fn isBranchCheckedOutInAnyWorktree(
     allocator: std.mem.Allocator,
     io: Io,
@@ -62,10 +178,36 @@ fn isBranchCheckedOutInAnyWorktree(
     defer wt_res.deinit(allocator);
     if (wt_res.exit_code != 0) return error.GitFailed;
 
+    var cur_wt_path: ?[]const u8 = null;
+    var cur_wt_is_bare = false;
     var lines = std.mem.splitScalar(u8, wt_res.stdout, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (std.mem.startsWith(u8, line, "branch ")) {
+    while (true) {
+        const raw_line_opt = lines.next();
+        const at_eof = raw_line_opt == null;
+        const line = if (raw_line_opt) |raw_line| std.mem.trimEnd(u8, raw_line, "\r") else "";
+
+        if (at_eof or line.len == 0) {
+            if (!cur_wt_is_bare) {
+                if (cur_wt_path) |wt_path| {
+                    if (try resolveWorktreeGitDir(allocator, io, wt_path)) |wt_git_dir| {
+                        defer allocator.free(wt_git_dir);
+                        if (try isBranchActiveInGitDir(allocator, io, wt_git_dir, branch_ref)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            cur_wt_path = null;
+            cur_wt_is_bare = false;
+            if (at_eof) break;
+            continue;
+        }
+
+        if (std.mem.startsWith(u8, line, "worktree ")) {
+            cur_wt_path = line["worktree ".len..];
+        } else if (std.mem.eql(u8, line, "bare")) {
+            cur_wt_is_bare = true;
+        } else if (std.mem.startsWith(u8, line, "branch ")) {
             const checked_ref = line["branch ".len..];
             if (std.mem.eql(u8, checked_ref, branch_ref)) return true;
         }
@@ -128,28 +270,10 @@ pub fn exportBranch(
         }
     }
 
-    // Refuse overwriting the host repository's currently checked-out branch.
-    {
-        var sym_res = try runner.runBareGit(
-            allocator,
-            io,
-            env.git_dir,
-            &.{ "symbolic-ref", "-q", "HEAD" },
-            true,
-            env.base_environ,
-        );
-        defer sym_res.deinit(allocator);
-        if (sym_res.exit_code == 0) {
-            const head_ref = runner.trimAsciiRight(sym_res.stdout);
-            if (std.mem.eql(u8, head_ref, branch_ref)) {
-                return error.CannotOverwriteHostHead;
-            }
-        } else if (sym_res.exit_code != 1) {
-            return error.GitFailed;
-        }
-    }
+    // Refuse overwriting the host repository's currently checked-out, rebasing, or bisecting branch.
+    try checkHostHeadNotTarget(allocator, io, env.git_dir, branch_ref, env.base_environ);
 
-    // Refuse overwriting any branch checked out in any linked worktree.
+    // Refuse overwriting any branch checked out, rebasing, or bisecting in any linked worktree.
     if (try isBranchCheckedOutInAnyWorktree(allocator, io, env.git_dir, branch_ref, env.base_environ)) {
         return error.CannotOverwriteCheckedOutBranch;
     }
@@ -223,6 +347,12 @@ pub fn exportBranch(
         if (ct_res.exit_code != 0) return error.GitFailed;
         break :blk runner.parseShaHex(ct_res.stdout) orelse return error.InvalidSha;
     };
+
+    // Re-verify host & linked worktree protection immediately before CAS update-ref to close TOCTOU window.
+    try checkHostHeadNotTarget(allocator, io, env.git_dir, branch_ref, env.base_environ);
+    if (try isBranchCheckedOutInAnyWorktree(allocator, io, env.git_dir, branch_ref, env.base_environ)) {
+        return error.CannotOverwriteCheckedOutBranch;
+    }
 
     // Atomic CAS update-ref without dereferencing symbolic refs.
     {

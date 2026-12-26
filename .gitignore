@@ -1,5 +1,7 @@
 .zig-cache/
 zig-out/
 dist/
+.cache/
+specs/tla/states/
 .DS_Store
 *.tmp

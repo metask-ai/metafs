@@ -131,6 +131,7 @@ pub const finishOp = lock.finishOp;
 pub const listPendingOps = lock.listPendingOps;
 pub const listRecoverableOps = lock.listRecoverableOps;
 pub const hasActiveBuildLeases = lock.hasActiveBuildLeases;
+pub const hasRecoverableOpForNode = lock.hasRecoverableOpForNode;
 
 // Crash-safe GC
 pub const findGcEligibleCheckpoints = gc.findGcEligibleCheckpoints;
@@ -160,6 +161,7 @@ pub const listActiveBuildSlots = slots.listActiveBuildSlots;
 
 test {
     _ = slots;
+    _ = @import("state_matrix_tests.zig");
 }
 
 // ---------------------------------------------------------------------------

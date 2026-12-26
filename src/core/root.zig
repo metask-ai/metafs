@@ -317,16 +317,27 @@ test "parseConfig allocates all string slices independently of input buffer (no 
 }
 
 test "5-state NodeState transitions, split backend enums, and domain enums" {
-    try std.testing.expectEqual(@as(usize, 5), @typeInfo(NodeState).@"enum".fields.len);
-    try std.testing.expect(NodeState.creating.canTransitionTo(.ready));
-    try std.testing.expect(NodeState.creating.canTransitionTo(.corrupted));
-    try std.testing.expect(!NodeState.creating.canTransitionTo(.pruning));
-    try std.testing.expect(NodeState.ready.canTransitionTo(.pruning));
-    try std.testing.expect(NodeState.ready.canTransitionTo(.corrupted));
-    try std.testing.expect(NodeState.pruning.canTransitionTo(.pruned));
-    try std.testing.expect(NodeState.pruning.canTransitionTo(.corrupted));
-    try std.testing.expect(NodeState.corrupted.canTransitionTo(.pruning));
-    try std.testing.expect(!NodeState.pruned.canTransitionTo(.ready));
+    const all_states = std.meta.tags(NodeState);
+    try std.testing.expectEqual(@as(usize, 5), all_states.len);
+
+    // Exhaustively assert all 25 (from, to) pairs: exactly 7 legal, 18 illegal.
+    var legal_count: usize = 0;
+    var illegal_count: usize = 0;
+    for (all_states) |from| {
+        for (all_states) |to| {
+            const expected_legal = switch (from) {
+                .creating => to == .ready or to == .corrupted,
+                .ready => to == .pruning or to == .corrupted,
+                .pruning => to == .pruned or to == .corrupted,
+                .corrupted => to == .pruning,
+                .pruned => false,
+            };
+            try std.testing.expectEqual(expected_legal, from.canTransitionTo(to));
+            if (expected_legal) legal_count += 1 else illegal_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 7), legal_count);
+    try std.testing.expectEqual(@as(usize, 18), illegal_count);
 
     try std.testing.expectEqual(@as(u8, 0), @intFromEnum(ExitCode.ok));
     try std.testing.expectEqual(@as(u8, 2), @intFromEnum(ExitCode.usage_or_config));

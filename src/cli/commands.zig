@@ -2057,6 +2057,12 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         if (is_historical and parent.state != .ready and parent.state != .pruned) {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "cannot fork parent in current state", false, "");
         }
+        const parent_busy = store.hasRecoverableOpForNode(&ctx.db, parent.node_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to check parent op_journal", false, "");
+        };
+        if (parent_busy) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "parent workspace has a pending or unreconciled operation; run metafs doctor --repair first", true, "run `metafs doctor --repair`");
+        }
         // Live build-dir cloning requires exclusive access against active builds on parent (NodeLock -> BuildSlotsLock -> BEGIN IMMEDIATE).
         if (!is_historical and (args.copy_build_cache or needs_cow_from_parent_rule)) {
             var slock = store.BuildSlotsLock.acquire(env.io, ctx.locks_dir) catch {
@@ -2092,6 +2098,14 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         };
         var tgt = target;
         defer tgt.deinit(a);
+        // Verify external Git ref still exists so fork never pins a checkpoint whose ref GC removed.
+        var ref_check = git.runBareGit(a, env.io, ctx.repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", tgt.git_ref }, true, env.environ_map) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to verify target checkpoint Git ref", false, "");
+        };
+        defer ref_check.deinit(a);
+        if (ref_check.exit_code != 0) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "CHECKPOINT_REF_MISSING", "target checkpoint Git ref is missing; run metafs doctor --repair", false, "run `metafs doctor --repair`");
+        }
         origin_ckpt_id = a.dupe(u8, tgt.checkpoint_id) catch return .general_error;
         origin_commit_sha = git.parseShaHex(tgt.git_commit_sha) orelse {
             a.free(origin_ckpt_id);
@@ -2115,21 +2129,61 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         const auto_msg = std.fmt.allocPrint(a, "metafs:auto-fork:{s}", .{args.child}) catch return .general_error;
         defer a.free(auto_msg);
 
+        const parent_op_id = store.generateId(a, "op", env.io) catch return .general_error;
+        defer a.free(parent_op_id);
+        const planned_ref = git.formatHiddenCheckpointRef(a, parent.node_id, @intCast(next_seq)) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to format auto-checkpoint ref", false, "");
+        defer a.free(planned_ref);
+        const parent_ckpt_payload = serializeOpPayload(a, .{
+            .seq = next_seq,
+            .git_ref = planned_ref,
+            .expected_old_sha = &git.zero_sha,
+            .parent_checkpoint_id = active_ckpt.checkpoint_id,
+            .message = auto_msg,
+        }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize auto-checkpoint op payload", false, "");
+        defer a.free(parent_ckpt_payload);
+
+        store.beginOp(&ctx.db, parent_op_id, ctx.repo.repo_id, parent.node_id, .checkpoint, "write_ckpt", parent_ckpt_payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
+            error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "parent workspace has a pending operation; run metafs doctor --repair first", true, "retry shortly"),
+            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record parent auto-checkpoint op", true, "retry"),
+        };
+        var parent_op_done = false;
+        var parent_ref_published = false;
+        defer if (!parent_op_done) {
+            const fail_status: store.OpStatus = if (parent_ref_published) .needs_doctor else .aborted;
+            const fail_msg: []const u8 = if (parent_ref_published) "auto-checkpoint ref published but DB finalize failed; run doctor --repair" else "auto-checkpoint failed";
+            store.finishOp(&ctx.db, parent_op_id, fail_status, fail_msg, nowMs(env.io)) catch {};
+        };
+
         var ckpt_res = git.createCheckpoint(a, env.io, parent_env, parent.node_id, @intCast(next_seq), active_ckpt.git_commit_sha, auto_msg) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "AUTO_CHECKPOINT_FAILED", "failed to auto-checkpoint parent before fork", false, "");
         };
         defer ckpt_res.deinit(a);
 
         if (ckpt_res.unchanged) {
+            store.finishOp(&ctx.db, parent_op_id, .committed, null, nowMs(env.io)) catch {};
+            parent_op_done = true;
             origin_ckpt_id = a.dupe(u8, active_ckpt.checkpoint_id) catch return .general_error;
             origin_commit_sha = git.parseShaHex(active_ckpt.git_commit_sha) orelse {
                 a.free(origin_ckpt_id);
                 return .general_error;
             };
         } else {
+            parent_ref_published = true;
+            const now = nowMs(env.io);
+            if (serializeOpPayload(a, .{
+                .seq = next_seq,
+                .git_ref = ckpt_res.git_ref,
+                .expected_old_sha = &git.zero_sha,
+                .proposed_sha = &ckpt_res.commit_sha,
+                .parent_checkpoint_id = active_ckpt.checkpoint_id,
+                .message = auto_msg,
+            })) |ref_payload| {
+                defer a.free(ref_payload);
+                store.updateOpStep(&ctx.db, parent_op_id, "ref_written", ref_payload, now) catch {};
+            } else |_| {}
+
             const auto_id = store.generateId(a, "ckpt", env.io) catch return .general_error;
             errdefer a.free(auto_id);
-            const now = nowMs(env.io);
             ctx.db.beginImmediate() catch {
                 a.free(auto_id);
                 return .general_error;
@@ -2156,11 +2210,16 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
                 a.free(auto_id);
                 return .general_error;
             };
+            store.finishOp(&ctx.db, parent_op_id, .committed, null, now) catch {
+                a.free(auto_id);
+                return .general_error;
+            };
             ctx.db.commit() catch {
                 a.free(auto_id);
                 return .general_error;
             };
             committed = true;
+            parent_op_done = true;
             origin_ckpt_id = auto_id;
             origin_commit_sha = ckpt_res.commit_sha;
         }
@@ -2250,6 +2309,13 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             var dup = dup_val;
             dup.deinit(a);
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "an active workspace with this child name already exists", false, "");
+        }
+
+        const parent_busy_tx = store.hasRecoverableOpForNode(&ctx.db, parent.node_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to re-check parent op_journal", false, "");
+        };
+        if (parent_busy_tx) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "parent workspace became busy concurrently; run metafs doctor --repair or retry", true, "run `metafs doctor --repair`");
         }
 
         const now = nowMs(env.io);
@@ -2898,6 +2964,10 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
     var fresh = (store.getNodeById(a, &ctx.db, node.node_id) catch return .general_error) orelse return .state_conflict;
     defer fresh.deinit(a);
 
+    if (fresh.state != .ready or fresh.node_kind == .host_root) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "checkpoint requires a ready workspace node", false, "");
+    }
+
     const parent_ckpt_id_opt = fresh.active_checkpoint_id;
     var parent_ckpt_opt: ?store.CheckpointRecord = if (parent_ckpt_id_opt) |cid|
         store.getCheckpointById(a, &ctx.db, cid) catch null
@@ -3397,6 +3467,7 @@ pub fn cmdCommit(env: ExecEnv, args: args_mod.CommitArgs) core.ExitCode {
         error.CannotOverwriteCheckedOutBranch => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKED_OUT_BRANCH_CONFLICT", "target branch is checked out in a linked git worktree", false, "choose a different branch name"),
         error.CannotOverwriteHostHead => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CANNOT_OVERWRITE_HOST_HEAD", "cannot export onto the host repository's checked-out branch", false, "choose a different branch name"),
         error.RefNotFastForward => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_NOT_FAST_FORWARD", "target branch already exists with divergent history", false, "choose a new branch name or pass --force"),
+        error.CasMismatch => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_CAS_CONFLICT", "target branch moved concurrently during export; retry or pass --force", true, "retry"),
         error.InvalidRef => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_REF", "invalid branch ref name", false, ""),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "EXPORT_FAILED", "failed to export branch", false, ""),
     };

@@ -2026,3 +2026,164 @@ test "diffWorkspace parallel fast path falls back cleanly for unmerged index" {
     }
 }
 
+test "exportBranch blocks rebasing/bisecting branches in host and linked worktree (incl. relative gitdir)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, "app.txt", "v0\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "v0" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+
+    try repo.copyHostToWs(gpa, io);
+    _ = try git.freezeBase(gpa, io, repo.env, "n_reb", repo.host_path, head_sha, null);
+    try repo.writeWsFile(gpa, io, "app.txt", "v1\n");
+
+    // Create target branches so rebase/bisect guards are exercised even against existing refs.
+    for ([_][]const u8{ "metafs/reb1", "metafs/reb2", "metafs/bis1", "metafs/wt-rel" }) |br| {
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "branch", br, "HEAD" });
+    }
+
+    // Detach host HEAD so symbolic-ref -q HEAD returns 1 (only marker files protect the branch).
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "checkout", "--detach", "HEAD" });
+
+    // 1. Host rebase-merge/head-name
+    const rm_dir = try Dir.path.join(gpa, &.{ repo.git_dir, "rebase-merge" });
+    defer gpa.free(rm_dir);
+    try Dir.cwd().createDirPath(io, rm_dir);
+    const rm_head = try Dir.path.join(gpa, &.{ rm_dir, "head-name" });
+    defer gpa.free(rm_head);
+    try Dir.cwd().writeFile(io, .{ .sub_path = rm_head, .data = "refs/heads/metafs/reb1\n" });
+    try std.testing.expectError(
+        error.CannotOverwriteHostHead,
+        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/reb1", .message = "x", .force = true }, 1, head_sha, head_sha),
+    );
+    Dir.cwd().deleteFile(io, rm_head) catch {};
+    Dir.cwd().deleteDir(io, rm_dir) catch {};
+
+    // 2. Host rebase-apply/head-name
+    const ra_dir = try Dir.path.join(gpa, &.{ repo.git_dir, "rebase-apply" });
+    defer gpa.free(ra_dir);
+    try Dir.cwd().createDirPath(io, ra_dir);
+    const ra_head = try Dir.path.join(gpa, &.{ ra_dir, "head-name" });
+    defer gpa.free(ra_head);
+    try Dir.cwd().writeFile(io, .{ .sub_path = ra_head, .data = "refs/heads/metafs/reb2\n" });
+    try std.testing.expectError(
+        error.CannotOverwriteHostHead,
+        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/reb2", .message = "x", .force = true }, 1, head_sha, head_sha),
+    );
+    Dir.cwd().deleteFile(io, ra_head) catch {};
+    Dir.cwd().deleteDir(io, ra_dir) catch {};
+
+    // 3. Host BISECT_START
+    const bs_file = try Dir.path.join(gpa, &.{ repo.git_dir, "BISECT_START" });
+    defer gpa.free(bs_file);
+    try Dir.cwd().writeFile(io, .{ .sub_path = bs_file, .data = "metafs/bis1\n" });
+    try std.testing.expectError(
+        error.CannotOverwriteHostHead,
+        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/bis1", .message = "x", .force = true }, 1, head_sha, head_sha),
+    );
+    Dir.cwd().deleteFile(io, bs_file) catch {};
+
+    // 4. Linked worktree with relative `gitdir:` file and detached HEAD markers.
+    const linked_wt = try Dir.path.join(gpa, &.{ repo.root_path, "linked_wt" });
+    defer gpa.free(linked_wt);
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "worktree", "add", "--detach", linked_wt, "HEAD" });
+    defer runChecked(gpa, io, repo.host_path, &.{ "git", "worktree", "remove", "--force", linked_wt }) catch {};
+
+    const linked_dot_git = try Dir.path.join(gpa, &.{ linked_wt, ".git" });
+    defer gpa.free(linked_dot_git);
+    const dot_git_raw = try Dir.cwd().readFileAlloc(io, linked_dot_git, gpa, .limited(4096));
+    defer gpa.free(dot_git_raw);
+    const wt_git_dir_abs = std.mem.trim(u8, std.mem.trimStart(u8, std.mem.trim(u8, dot_git_raw, " \t\r\n"), "gitdir:"), " \t\r\n");
+
+    const marker_prefix = "/host/.git/";
+    const suffix_idx = std.mem.indexOf(u8, wt_git_dir_abs, marker_prefix) orelse return error.TestUnexpectedResult;
+    const rel_gitdir = try std.fmt.allocPrint(gpa, "gitdir: ../host/.git/{s}\n", .{wt_git_dir_abs[suffix_idx + marker_prefix.len ..]});
+    defer gpa.free(rel_gitdir);
+    try Dir.cwd().writeFile(io, .{ .sub_path = linked_dot_git, .data = rel_gitdir });
+
+    // 4a. rebase-merge/head-name in linked worktree
+    const wt_rm = try Dir.path.join(gpa, &.{ wt_git_dir_abs, "rebase-merge" });
+    defer gpa.free(wt_rm);
+    try Dir.cwd().createDirPath(io, wt_rm);
+    const wt_rm_head = try Dir.path.join(gpa, &.{ wt_rm, "head-name" });
+    defer gpa.free(wt_rm_head);
+    try Dir.cwd().writeFile(io, .{ .sub_path = wt_rm_head, .data = "refs/heads/metafs/wt-rel\n" });
+    try std.testing.expectError(
+        error.CannotOverwriteCheckedOutBranch,
+        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/wt-rel", .message = "x", .force = true }, 1, head_sha, head_sha),
+    );
+    Dir.cwd().deleteFile(io, wt_rm_head) catch {};
+    Dir.cwd().deleteDir(io, wt_rm) catch {};
+
+    // 4b. rebase-apply/head-name in linked worktree
+    const wt_ra = try Dir.path.join(gpa, &.{ wt_git_dir_abs, "rebase-apply" });
+    defer gpa.free(wt_ra);
+    try Dir.cwd().createDirPath(io, wt_ra);
+    const wt_ra_head = try Dir.path.join(gpa, &.{ wt_ra, "head-name" });
+    defer gpa.free(wt_ra_head);
+    try Dir.cwd().writeFile(io, .{ .sub_path = wt_ra_head, .data = "refs/heads/metafs/wt-rel\n" });
+    try std.testing.expectError(
+        error.CannotOverwriteCheckedOutBranch,
+        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/wt-rel", .message = "x", .force = true }, 1, head_sha, head_sha),
+    );
+    Dir.cwd().deleteFile(io, wt_ra_head) catch {};
+    Dir.cwd().deleteDir(io, wt_ra) catch {};
+
+    // 4c. BISECT_START in linked worktree
+    const wt_bs = try Dir.path.join(gpa, &.{ wt_git_dir_abs, "BISECT_START" });
+    defer gpa.free(wt_bs);
+    try Dir.cwd().writeFile(io, .{ .sub_path = wt_bs, .data = "metafs/wt-rel\n" });
+    try std.testing.expectError(
+        error.CannotOverwriteCheckedOutBranch,
+        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/wt-rel", .message = "x", .force = true }, 1, head_sha, head_sha),
+    );
+    Dir.cwd().deleteFile(io, wt_bs) catch {};
+
+    // Once markers clear, export succeeds.
+    var exported = try git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/wt-rel", .message = "ok", .force = true }, 1, head_sha, head_sha);
+    defer exported.deinit(gpa);
+    try std.testing.expectEqualStrings("refs/heads/metafs/wt-rel", exported.branch_ref);
+}
+
+test "detectHostMergeRebaseState treats CHERRY_PICK_HEAD/REVERT_HEAD as merging and freezeBase uses CAS" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, "f.txt", "v0\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "v0" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+
+    for ([_][]const u8{ "CHERRY_PICK_HEAD", "REVERT_HEAD" }, 0..) |marker, idx| {
+        const marker_path = try Dir.path.join(gpa, &.{ repo.git_dir, marker });
+        defer gpa.free(marker_path);
+        try Dir.cwd().writeFile(io, .{ .sub_path = marker_path, .data = &head_sha });
+        defer Dir.cwd().deleteFile(io, marker_path) catch {};
+
+        try std.testing.expectEqual(core.HostDirtyState.merging, try git.detectHostMergeRebaseState(gpa, io, repo.git_dir));
+
+        var nid_buf: [32]u8 = undefined;
+        const nid = try std.fmt.bufPrint(&nid_buf, "n_mr_{d}", .{idx});
+        const fb = try git.freezeBase(gpa, io, repo.env, nid, repo.host_path, head_sha, null);
+        try std.testing.expectEqual(core.HostDirtyState.merging, fb.host_dirty_state);
+        try std.testing.expect(!fb.used_method_b);
+    }
+
+    // Duplicate freezeBase on same node_id must fail CAS instead of overwriting existing base ref.
+    const first = try git.freezeBase(gpa, io, repo.env, "n_cas", repo.host_path, head_sha, null);
+    try std.testing.expect(first.used_method_b);
+    try std.testing.expectError(
+        error.CasMismatch,
+        git.freezeBase(gpa, io, repo.env, "n_cas", repo.host_path, head_sha, null),
+    );
+}
+
