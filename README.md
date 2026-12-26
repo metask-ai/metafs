@@ -12,8 +12,8 @@ MetaFS is a copy-on-write (CoW) multi-workspace orchestrator for AI coding agent
 
 | Platform / Filesystem | Status | Workspace Backend | Notes |
 | --- | --- | --- | --- |
-| macOS `aarch64` / APFS | **Production-ready (conditional)** | `clonefile` | Verified end-to-end (`10k create` P95 `317.55 ms` loaded [`b01dc26`, `load=4.57`] / `274.60 ms` quiet [`9427e47`]; `10x` concurrent `0 SQLITE_BUSY`; `12/12` 3-language anti-stale matrix; `metacodes` 8-agent dogfood `8/8` pass, `0 SQLITE_BUSY`, `zero_pollution_ok`) |
-| Linux `aarch64` / `x86_64` (`ext4` / `overlay`) | **Preview-only** | `copy_fallback` | Verified in `linux/arm64` Docker (`--init` and non-`--init` `10/10` pass, `/proc` zombie leader reclaim); no block-level CoW |
+| macOS `aarch64` / APFS | **Production-ready (conditional)** | `clonefile` | Verified end-to-end (`10k create` P95 `317.55 ms` [`b01dc26`, `loadavg_1m=4.57`, concurrent release build] / `274.60 ms` [`9427e47`, `loadavg_1m=9.03`, standalone run]; `10x` concurrent `0 SQLITE_BUSY`; `12/12` 3-language anti-stale matrix; `metacodes` 8-agent dogfood `8/8` pass, `0 SQLITE_BUSY`, `zero_pollution_ok`) |
+| Linux `aarch64` / `x86_64` (`ext4` / `overlay`) | **Preview-only** | `copy_fallback` | Verified in `linux/arm64` Docker (`--init` and non-`--init` `12/12` pass, `pool init` staging/trust checks, `getdents64` `/proc` zombie leader reclaim); no block-level CoW |
 | Linux `btrfs` / `xfs` (reflink) | **Preview-only (unverified on native kernel)** | `ficlone` (planned native validation) | Syscall path and `metafs pool init` hardening cross-compile and dry-run cleanly, but native `btrfs`/`xfs` `FICLONE` and loopback `mount -o loop` have **not** been tested on a kernel with those filesystems |
 
 ## Quickstart
@@ -46,7 +46,7 @@ metafs gc --purge-tombstones --purge-warm-cache
 - **No FUSE / virtual filesystem**: MetaFS uses real OS directories and CoW clones so compilers, linkers, and debuggers run at native speed without FUSE overhead.
 - **External Git plumbing**: Workspace indexes and refs live in `$METAFS_HOME` and `refs/metafs/*`. Submodules (`160000` gitlinks) and nested `.git` directories are rejected.
 - **Warm Rust cache provenance**: `metafs warm` requires a clean B0 workspace (verified read-only against `.git/objects/`) and builds `CARGO_TARGET_DIR` into an external sibling directory outside `work_path` so pre-existing artifacts cannot contaminate `metafs_warm_clean_b0_build`.
-- **Two `50k` latency targets miss `DESIGN.md §9.2`**: `50k diff --stat` P95 `100.48 ms` loaded (`b01dc26`, `load=4.57`) / `78.56 ms` quiet (`9427e47`) vs target `< 60 ms`; `50k checkpoint` P95 `250.25 ms` loaded (`b01dc26`, `load=4.57`) / `182.84 ms` quiet (`9427e47`) vs target `< 150 ms`. `core.untrackedCache` and parallel `diffWorkspace` index inspection are enabled for further optimization.
+- **Two `50k` latency targets miss `DESIGN.md §9.2`**: `50k diff --stat` P95 `100.48 ms` (`b01dc26`, `loadavg_1m=4.57`, concurrent release build) / `78.56 ms` (`9427e47`, `loadavg_1m=9.03`, standalone run) vs target `< 60 ms`; `50k checkpoint` P95 `250.25 ms` (`b01dc26`, `loadavg_1m=4.57`, concurrent release build) / `182.84 ms` (`9427e47`, `loadavg_1m=9.03`, standalone run) vs target `< 150 ms`. `core.untrackedCache` and parallel `diffWorkspace` index inspection are enabled for further optimization.
 - **Linux CoW**: Native `btrfs`/`xfs` `FICLONE` and loopback `pool init` mounting require a real Linux host/kernel with `btrfs-progs`/`xfsprogs` and `CAP_SYS_ADMIN`.
 
 ## Documentation

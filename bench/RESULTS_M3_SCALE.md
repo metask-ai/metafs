@@ -16,9 +16,9 @@
 > - **PASS — Full 3-language × 4-case Anti-Stale Matrix**: **`12/12 (100%) PASS`** — C++ `4/4`, Rust `4/4`, Zig `4/4` (all via real `metafs`; zero stale binaries; clock-skew clamping emitted **no** `'cmake-build-*'` wildcard warning on `b01dc26`!).
 > - **PASS — Final-commit `metacodes` 8-agent dogfood (`b01dc26`)**: `create 8× = 6.02 s / 198.68 MiB` (`0.122×` of 1 `ws-0` `du` `1,633.86 MiB`, `21.58×` faster than `5e7fcb2` `cp -cR`), `exec 8× = 32.31 s` (`8/8 ok`, `pooled=5/9`, RSS `5,452.02 MiB`, `0 SQLITE_BUSY`), `fork/diff/ckpt/rb/doctor` all `rc=0`, single `gc = 30.14 ms` (**`native_gc_zero_refs_without_fallback: true`**), **`zero_pollution_ok: true`**.
 > - **HONEST MISS — `50k` end-to-end CLI state ops (still above raw M0 targets)**:
->   - **`50k diff --stat` P95**: **`100.48 ms`** on `b01dc26` (med `86.30 ms`, min `74.14 ms`, max `102.44 ms`; `9427e47` quiet run: `78.56 ms` P95 / `71.63 ms` med) — **`+40.48 ms` (`+18.56 ms` on `9427e47`) over `< 60 ms`**.
->   - **`50k checkpoint` P95**: **`250.25 ms`** on `b01dc26` (med `182.36 ms`, min `173.76 ms`, max `251.06 ms`; `9427e47` quiet run: `182.84 ms` P95 / `174.10 ms` med) — **`+100.25 ms` (`+32.84 ms` on `9427e47`) over `< 150 ms`**.
->   - *Context*: `b01dc26` ran while Track 3B built 3 `ReleaseSafe` release tarballs + Docker on the same host (causing `iter 1–2` spikes); even without contention (`9427e47`), `core.untrackedCache=true` + parallel `inspectIndexFile` did not bring full CLI `50k diff` / `checkpoint` under raw M0 bare-git targets (`51.34 ms` / `128.43 ms`).
+>   - **`50k diff --stat` P95**: **`100.48 ms`** on `b01dc26` (`loadavg_1m=4.57`, concurrent release build; med `86.30 ms`, min `74.14 ms`, max `102.44 ms`; `9427e47`, `loadavg_1m=9.03`, standalone run: `78.56 ms` P95 / `71.63 ms` med) — **`+40.48 ms` (`+18.56 ms` on `9427e47`) over `< 60 ms`**.
+>   - **`50k checkpoint` P95**: **`250.25 ms`** on `b01dc26` (`loadavg_1m=4.57`, concurrent release build; med `182.36 ms`, min `173.76 ms`, max `251.06 ms`; `9427e47`, `loadavg_1m=9.03`, standalone run: `182.84 ms` P95 / `174.10 ms` med) — **`+100.25 ms` (`+32.84 ms` on `9427e47`) over `< 150 ms`**.
+>   - *Context*: `b01dc26` (`loadavg_1m=4.57`) ran concurrently with Track 3B's 3 `ReleaseSafe` tarball builds + Docker on the same host (causing `iter 1–2` spikes). In the standalone `9427e47` run (`loadavg_1m=9.03`), `core.untrackedCache=true` + parallel `inspectIndexFile` did not bring full CLI `50k diff` / `checkpoint` under raw M0 bare-git targets (`51.34 ms` / `128.43 ms`).
 
 ---
 
@@ -62,7 +62,7 @@ Repo (`seed=99`): `50,000` source files (`243.75 MiB`), `build/` (`25.00 MiB`), 
 | **`metafs checkpoint`** | **182.36** | **250.25** | 173.76 / 251.06 | `[182.357, 251.057, 247.028, 178.15, 173.764]` | `< 150 ms` | **FAIL** *(+100.25 ms; `9427e47`: +32.84 ms)* |
 | **`metafs rollback --to base`** | **1,912.31** | **3,091.23** | 1,606.12 / 3,367.00 | `[1988.184, 3366.996, 1912.308, 1606.117, 1810.005]` | `5/5` revert | **Correctness PASS** |
 
-All `5/5` iterations reported `files_changed = 10`, `reverted_ok = true`, and `post_rollback_files_changed = 0`. Note `iters 3–4` settled to `75.32 / 74.14 ms` (`diff`) and `178.15 / 173.76 ms` (`checkpoint`) once host release-build contention eased.
+All `5/5` iterations reported `files_changed = 10`, `reverted_ok = true`, and `post_rollback_files_changed = 0`. Note `iters 3–4` settled to `75.32 / 74.14 ms` (`diff`) and `178.15 / 173.76 ms` (`checkpoint`) once the concurrent Track 3B release build finished.
 
 ---
 

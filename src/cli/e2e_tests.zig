@@ -3140,7 +3140,7 @@ test "E2E 24: read-only warm --dry-run, clean external warm build provenance, an
     defer mj.deinit();
     try std.testing.expectEqualStrings("metafs_warm_clean_b0_build", mj.value.object.get("provenance").?.string);
 
-    // 4. gc --purge-warm-cache deletes warm cache entry, but skips .tmp-* while a build lease is active.
+    // 4. gc --purge-warm-cache preserves .tmp-* while wrapper PID is alive even after child PGID dies.
     const tmp_sentinel_rel = "cache/rust-warm-target/.tmp-active-test/sentinel.txt";
     try h.writeFile(h.metafs_home, tmp_sentinel_rel, "live-warm\n");
     const store_mod = @import("store");
@@ -3172,6 +3172,19 @@ test "E2E 24: read-only warm --dry-run, clean external warm build provenance, an
         .lease_mode = .unpooled,
         .validate_node_ready = false,
     });
+    // Bind a dead/reaped child PGID to simulate post-Cargo warm publication window.
+    var dead_child = try std.process.spawn(h.io, .{
+        .argv = &.{ "sleep", "0.1" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const dead_pgid: i64 = @intCast(dead_child.id orelse return error.TestUnexpectedResult);
+    const dead_start_ms = store_mod.getProcessStartTimeMs(dead_pgid) orelse 0;
+    _ = try dead_child.wait(h.io);
+    try store_mod.bindBuildSlotToChildPgid(h.io, &db, locks_dir, active_slot.slot_id, dead_pgid, dead_start_ms);
+
     {
         const r = try h.runCli(&.{ "metafs", "gc", "--purge-warm-cache", "--json" });
         defer gpa.free(r.stdout);
@@ -3183,6 +3196,13 @@ test "E2E 24: read-only warm --dry-run, clean external warm build provenance, an
         try std.testing.expect(data.get("purge_warm_cache").?.bool);
         try std.testing.expect(data.get("warm_caches_purged").?.integer >= 1);
     }
+    const still_active = try store_mod.listActiveBuildSlots(gpa, &db);
+    defer store_mod.freeRecords(store_mod.BuildSlotLeaseRecord, gpa, still_active);
+    var saw_slot = false;
+    for (still_active) |rec| {
+        if (rec.slot_id == active_slot.slot_id) saw_slot = true;
+    }
+    try std.testing.expect(saw_slot);
     try std.testing.expect(!h.fileExists(cache_dir, "manifest.json"));
     try std.testing.expect(h.fileExists(h.metafs_home, tmp_sentinel_rel));
 
@@ -3198,6 +3218,77 @@ test "E2E 24: read-only warm --dry-run, clean external warm build provenance, an
         try std.testing.expectEqual(@as(i64, 1), data.get("warm_caches_purged").?.integer);
     }
     try std.testing.expect(!h.fileExists(h.metafs_home, tmp_sentinel_rel));
+
+    // 5. Concurrent gc --purge-warm-cache loop while warm builds and promotes manifest.json.
+    var stop_gc = std.atomic.Value(bool).init(false);
+    var gc_runs = std.atomic.Value(usize).init(0);
+    var gc_purged = std.atomic.Value(usize).init(0);
+    const GcWorker = struct {
+        fn run(
+            io: Io,
+            env_map: *const std.process.Environ.Map,
+            repo_root: []const u8,
+            stop: *std.atomic.Value(bool),
+            runs: *std.atomic.Value(usize),
+            purged: *std.atomic.Value(usize),
+        ) void {
+            const alloc = std.heap.page_allocator;
+            while (!stop.load(.acquire)) {
+                var out_w: Io.Writer.Allocating = .init(alloc);
+                defer out_w.deinit();
+                var err_w: Io.Writer.Allocating = .init(alloc);
+                defer err_w.deinit();
+                const rc = cli.runWithEnv(alloc, io, env_map, repo_root, &.{ "metafs", "gc", "--purge-warm-cache", "--json" }, &out_w.writer, &err_w.writer);
+                _ = runs.fetchAdd(1, .monotonic);
+                if (rc == .ok) {
+                    const raw = std.mem.trimEnd(u8, out_w.written(), "\n");
+                    if (std.json.parseFromSlice(std.json.Value, alloc, raw, .{})) |pj_val| {
+                        var pj = pj_val;
+                        defer pj.deinit();
+                        if (pj.value.object.get("data")) |dv| {
+                            if (dv.object.get("warm_caches_purged")) |pv| {
+                                if (pv.integer > 0) _ = purged.fetchAdd(@intCast(pv.integer), .release);
+                            }
+                        }
+                    } else |_| {}
+                }
+                io.sleep(Io.Duration.fromMilliseconds(10), .awake) catch {};
+            }
+        }
+    };
+    const gc_thread = try std.Thread.spawn(.{}, GcWorker.run, .{ h.io, &h.env_map, h.repo_root, &stop_gc, &gc_runs, &gc_purged });
+    var gc_joined = false;
+    defer if (!gc_joined) {
+        stop_gc.store(true, .release);
+        gc_thread.join();
+    };
+    var race_cache_dir: []u8 = &.{};
+    defer if (race_cache_dir.len > 0) gpa.free(race_cache_dir);
+    {
+        const r = try h.runCli(&.{ "metafs", "warm", "w-warm", "--offline", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        stop_gc.store(true, .release);
+        gc_thread.join();
+        gc_joined = true;
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV1OkEnvelope(j.value, "warm");
+        try std.testing.expectEqualStrings("metafs_warm_clean_b0_build", data.get("provenance").?.string);
+        race_cache_dir = try gpa.dupe(u8, data.get("cache_dir").?.string);
+    }
+    try std.testing.expect(gc_runs.load(.acquire) >= 1);
+    if (h.readFile(race_cache_dir, "manifest.json")) |race_manifest| {
+        defer gpa.free(race_manifest);
+        var rmj = try parseJsonTree(gpa, race_manifest);
+        defer rmj.deinit();
+        try std.testing.expectEqualStrings("metafs_warm_clean_b0_build", rmj.value.object.get("provenance").?.string);
+    } else |err| {
+        try std.testing.expectEqual(error.FileNotFound, err);
+        // Published cache entries may legitimately be purged by gc_thread once rename completes.
+        try std.testing.expect(gc_purged.load(.acquire) >= 1);
+    }
 }
 
 test "E2E 25: --version --json git_commit and non-Linux pool init guard" {

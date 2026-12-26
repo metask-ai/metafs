@@ -632,29 +632,8 @@ fn startTimeMatches(actual_ms: i64, expected_ms: i64) bool {
     return abs_diff <= start_time_tolerance_ms;
 }
 
-/// Checks whether a `build_slot_leases` row is still live, accounting for optional
-/// child process-group ownership (`holder_pgid > 0`) and PID/PGID reuse protection.
-/// Transient start-time probe failures on a live PID/PGID fail safe (`true`).
-pub fn isLeaseRecordAlive(
-    holder_pid: i64,
-    expected_start_ms: i64,
-    holder_pgid: i64,
-    pgid_start_ms: i64,
-) bool {
-    if (holder_pgid > 0) {
-        if (!lock.isProcessGroupAlive(holder_pgid)) return false;
-        if (pgid_start_ms > 0 and lock.isPidAlive(holder_pgid)) {
-            if (getProcessStartTimeMs(holder_pgid)) |actual_ms| {
-                if (!startTimeMatches(actual_ms, pgid_start_ms)) return false;
-            }
-        }
-        if (builtin.os.tag == .linux) {
-            if (linux.hasLiveNonZombieInPgid(holder_pgid)) |alive| return alive;
-        }
-        return true;
-    }
-
-    if (!lock.isPidAlive(holder_pid)) return false;
+fn isHolderPidAlive(holder_pid: i64, expected_start_ms: i64) bool {
+    if (holder_pid <= 0 or !lock.isPidAlive(holder_pid)) return false;
     if (expected_start_ms > 0) {
         if (getProcessStartTimeMs(holder_pid)) |actual_ms| {
             if (!startTimeMatches(actual_ms, expected_start_ms)) return false;
@@ -664,6 +643,33 @@ pub fn isLeaseRecordAlive(
         if (linux.isPidZombie(holder_pid)) return false;
     }
     return true;
+}
+
+fn isHolderPgidAlive(holder_pgid: i64, pgid_start_ms: i64) bool {
+    if (!lock.isProcessGroupAlive(holder_pgid)) return false;
+    if (pgid_start_ms > 0 and lock.isPidAlive(holder_pgid)) {
+        if (getProcessStartTimeMs(holder_pgid)) |actual_ms| {
+            if (!startTimeMatches(actual_ms, pgid_start_ms)) return false;
+        }
+    }
+    if (builtin.os.tag == .linux) {
+        return linux.hasLiveNonZombieInPgid(holder_pgid) orelse true;
+    }
+    return true;
+}
+
+/// Checks whether a `build_slot_leases` row is still live, returning `true` while
+/// EITHER the wrapper `holder_pid` OR the child `holder_pgid` (when bound) is alive.
+/// Transient start-time probe failures on a live PID/PGID fail safe (`true`).
+pub fn isLeaseRecordAlive(
+    holder_pid: i64,
+    expected_start_ms: i64,
+    holder_pgid: i64,
+    pgid_start_ms: i64,
+) bool {
+    if (isHolderPidAlive(holder_pid, expected_start_ms)) return true;
+    if (holder_pgid > 0 and isHolderPgidAlive(holder_pgid, pgid_start_ms)) return true;
+    return false;
 }
 
 /// Verifies both OS PID existence and process start time (2s tolerance) to defeat PID reuse.
@@ -1572,4 +1578,27 @@ test "holder_pgid keeps lease alive across dead holder_pid and reclaims after ch
         gpa.free(after);
     }
     try std.testing.expectEqual(@as(usize, 0), after.len);
+}
+
+test "isLeaseRecordAlive stays alive when wrapper PID is alive even after child PGID exits" {
+    const io = std.testing.io;
+    const my_pid: i64 = @intCast(std.c.getpid());
+    const my_start_ms = getProcessStartTimeMs(my_pid) orelse 0;
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "0.1" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const child_pid: i64 = @intCast(child.id orelse return error.TestUnexpectedResult);
+    const child_start_ms = getProcessStartTimeMs(child_pid) orelse 0;
+    _ = try child.wait(io);
+    try std.testing.expect(!lock.isProcessGroupAlive(child_pid));
+
+    // Live wrapper PID keeps the lease alive during post-child promotion/cleanup.
+    try std.testing.expect(isLeaseRecordAlive(my_pid, my_start_ms, child_pid, child_start_ms));
+    // Dead wrapper PID + dead child PGID allows reclamation.
+    try std.testing.expect(!isLeaseRecordAlive(999_999, 1000, child_pid, child_start_ms));
 }
