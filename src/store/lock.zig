@@ -96,6 +96,122 @@ fn readOpRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!types
     };
 }
 
+/// Cross-platform POSIX PID liveness check via `kill(pid, 0)`.
+/// Returns `false` for invalid PIDs (`<= 0` or exceeding `pid_t`) or `ESRCH`.
+/// Returns `true` on `0` or `EPERM` (process exists, owned by another user).
+/// Fails safe (`true`) on unexpected errno so live holders are not stolen.
+pub fn isPidAlive(pid: i64) bool {
+    if (pid <= 0) return false;
+    if (pid > std.math.maxInt(std.c.pid_t)) return false;
+    const target: std.c.pid_t = @intCast(pid);
+    return switch (std.c.errno(std.c.kill(target, @enumFromInt(0)))) {
+        .SUCCESS, .PERM => true,
+        .SRCH => false,
+        else => true,
+    };
+}
+
+pub const dead_holder_error_message: []const u8 = "holder pid died before completion";
+
+/// Returns the active `pending` `op_journal` row for `node_id`, if any.
+pub fn getPendingOpForNode(
+    allocator: std.mem.Allocator,
+    db: *Db,
+    node_id: []const u8,
+) Error!?types.OpJournalRecord {
+    if (node_id.len == 0) return error.InvalidInput;
+    var stmt = try db.prepare(
+        "SELECT " ++ op_select_cols ++
+            " FROM op_journal WHERE node_id = ? AND status = 'pending' LIMIT 1;",
+    );
+    defer stmt.deinit();
+    try stmt.bindText(1, node_id);
+    if (!try stmt.step()) return null;
+    return try readOpRow(allocator, &stmt);
+}
+
+/// Updates an `op_journal` row's status, optional error message, and timestamp.
+/// Unlike `finishOp`, this also supports recovery/reconciliation transitions to any `OpStatus`.
+pub fn markOpStatus(
+    db: *Db,
+    op_id: []const u8,
+    status: types.OpStatus,
+    error_message_opt: ?[]const u8,
+    now_ms: i64,
+) Error!void {
+    if (op_id.len == 0) return error.InvalidInput;
+    var stmt = try db.prepare(
+        \\UPDATE op_journal
+        \\SET status = ?, error_message = ?, updated_at_ms = ?
+        \\WHERE op_id = ?;
+    );
+    defer stmt.deinit();
+
+    try stmt.bindText(1, status.dbName());
+    try stmt.bindOptText(2, error_message_opt);
+    try stmt.bindInt64(3, now_ms);
+    try stmt.bindText(4, op_id);
+    stmt.execDone() catch |err| {
+        if (err == error.ConstraintViolation and db.extendedErrCode() == sqlite.SQLITE_CONSTRAINT_UNIQUE) {
+            return error.PendingOpExists;
+        }
+        return err;
+    };
+
+    if (db.changes() != 1) return error.NotFound;
+}
+
+/// Inspects any `pending` `op_journal` row holding `node_id`. If `!isPidAlive(existing.pid)`,
+/// atomically marks that row `needs_doctor` (`dead_holder_error_message`) using a single
+/// conditional `UPDATE` (avoiding WAL deferred-read snapshot upgrade conflicts) and returns
+/// the updated record so callers or `doctor --repair` can reconcile external state and
+/// unblock a subsequent `beginOp`. Returns `null` when no pending op exists, the holder PID
+/// is still alive, or another caller concurrently updated the row.
+///
+/// Note: `op_journal` records `pid` only (no start time), so liveness checks POSIX existence.
+pub fn reclaimDeadPendingOp(
+    allocator: std.mem.Allocator,
+    db: *Db,
+    node_id: []const u8,
+    now_ms: i64,
+) Error!?types.OpJournalRecord {
+    var existing = (try getPendingOpForNode(allocator, db, node_id)) orelse return null;
+    errdefer existing.deinit(allocator);
+
+    if (isPidAlive(existing.pid)) {
+        existing.deinit(allocator);
+        return null;
+    }
+
+    const new_err_msg = try allocator.dupe(u8, dead_holder_error_message);
+    errdefer allocator.free(new_err_msg);
+
+    var stmt = try db.prepare(
+        \\UPDATE op_journal
+        \\SET status = 'needs_doctor', error_message = ?, updated_at_ms = ?
+        \\WHERE op_id = ? AND status = 'pending' AND pid = ?;
+    );
+    defer stmt.deinit();
+
+    try stmt.bindText(1, dead_holder_error_message);
+    try stmt.bindInt64(2, now_ms);
+    try stmt.bindText(3, existing.op_id);
+    try stmt.bindInt64(4, existing.pid);
+    try stmt.execDone();
+
+    if (db.changes() != 1) {
+        allocator.free(new_err_msg);
+        existing.deinit(allocator);
+        return null;
+    }
+
+    if (existing.error_message) |old_msg| allocator.free(old_msg);
+    existing.error_message = new_err_msg;
+    existing.status = .needs_doctor;
+    existing.updated_at_ms = now_ms;
+    return existing;
+}
+
 /// Inserts a `pending` row into `op_journal`. Enforces `idx_op_journal_node_pending`,
 /// returning `error.PendingOpExists` if another pending op already holds `node_id_opt`.
 pub fn beginOp(

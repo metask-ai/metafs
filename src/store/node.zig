@@ -211,8 +211,38 @@ pub fn listNodes(
     return try out.toOwnedSlice(allocator);
 }
 
+/// Returns nodes stuck in transient states (`'creating'` or `'pruning'`) for `doctor --repair`.
+pub fn listStuckNodes(
+    allocator: std.mem.Allocator,
+    db: *Db,
+    repo_id: []const u8,
+) Error![]types.CloneNodeRecord {
+    if (repo_id.len == 0) return error.InvalidInput;
+    var stmt = try db.prepare(
+        "SELECT " ++ node_select_cols ++
+            " FROM clone_nodes WHERE repo_id = ? AND state IN ('creating', 'pruning') " ++
+            "ORDER BY updated_at_ms ASC, node_id ASC;",
+    );
+    defer stmt.deinit();
+    try stmt.bindText(1, repo_id);
+
+    var out: std.ArrayList(types.CloneNodeRecord) = .empty;
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit(allocator);
+    }
+    while (try stmt.step()) {
+        var rec = try readNodeRow(allocator, &stmt);
+        errdefer rec.deinit(allocator);
+        try out.append(allocator, rec);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
 /// Compare-and-swap state transition guarded by `core.NodeState.canTransitionTo`
 /// and `WHERE node_id = ? AND state = ?` (`sqlite3_changes() == 1`).
+/// For `rm --force` recovery on a stuck `creating` node, perform the 2-step sequence
+/// `creating -> corrupted -> pruning` inside a single `BEGIN IMMEDIATE` transaction.
 pub fn transitionNodeState(
     db: *Db,
     node_id: []const u8,
