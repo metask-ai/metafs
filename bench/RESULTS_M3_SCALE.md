@@ -107,3 +107,18 @@ Skipped re-run via `--skip-metacodes-cpcr` (`reused_from_commit: "5e7fcb27b7b395
 - `r1`: `125,807.91 ms` / `69.36 MiB` APFS
 - `r2`: `129,886.98 ms` / `199.23 MiB` APFS
 - Summary: med **`129,886.98 ms`** / P95 `131,509.88 ms`, APFS med **`199.23 MiB`**.
+
+---
+
+## 5. Final-Commit Verification (`fb2e333646a6`, `loadavg_1m = 3.22`)
+
+Stored under `final_commit_verification` in [results_m3_scale.json](file:///Users/david/prj/Metafs/bench/results_m3_scale.json) (all `b01dc26` `10k`/`50k` sections preserved intact above).
+
+- **Binary**: ReleaseSafe `/private/tmp/metafs-final-bin/bin/metafs` (`3,254,920` B / `3.10 MiB`, `git_commit: "fb2e333646a6"`; deleted after run).
+- **12-Case Anti-Stale Matrix (real `metafs`)**: **`12/12 PASS (100%)`** (`matrix_12_all_passed: true`) — C++ `4/4` (`V1_BASE:OK`), Rust `4/4` (`RUST_V1_BASE:OK`), Zig `4/4` (`ZIG_V1_BASE:OK`).
+- **`metacodes` 8-Agent Dogfood (`init --adapters zig --exclude .claude`, zero pollution)**:
+  - **`create` 8×**: **`6,096.09 ms`** (**`21.31×`** faster than `5e7fcb2` `cp -cR` `129.89 s`), **`250.65 MiB`** APFS (`statvfs` & `diskutil`, `0.153×` of 1 `ws-0` `du` `1,633.86 MiB`), `build/eval.zig=True` (all 8), `.claude` absent (all 8), **`0 SQLITE_BUSY`**.
+  - **`exec` 8×** (`zig build sandbox:helper --jobs 2`): **`31,545.44 ms`** (`8/8 ok`, P50 `15,595.10 ms`, P95 `31,422.31 ms`), peak RSS **`4,402.16 MiB`**, `pooled=5/9`, `unpooled=0`, APFS `373.81 MiB`, `io_peak=188.76 MB/s`, **`0 SQLITE_BUSY`**.
+  - **Lifecycle (`ws-0`)**: `fork --copy-build-cache` `rc=0` (`618.35 ms`, `backend_used="clonefile"`, `seed_files_count=23`, `copied_build_dirs=[".zig-cache", "zig-out"]`); `diff` `rc=0` (`22.81 ms`); `checkpoint` `rc=0` (`38.02 ms`); `rollback --to ckpt-1` `rc=0` (`185.07 ms`); `doctor` `rc=0` (`3.82 ms`, `healthy=true`).
+  - **Single `gc --purge-tombstones`**: `rm --force` all `9` (`0` failures); single `gc`: **`24.46 ms`**, `checkpoints_deleted=2`, `tombstones_purged=9`, `refs_after_single_gc=[]`, **`native_gc_zero_refs_without_fallback: true`**.
+  - **Post-flight zero-pollution**: `HEAD=4cf1b35ffe54257104ddf70942ba73f766e48693`, `status=""`, `refs/metafs=""`, top-level unchanged (**`zero_pollution_ok: true`**).

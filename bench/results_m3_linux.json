@@ -1,13 +1,13 @@
 {
-  "metafs_git_head": "a1a9fbbfb8dbccaf0c6f735d9690ed4fdbf7e1ef",
+  "metafs_git_head": "fb2e333646a698e292105b10302fd1a0b8cb34ab",
   "docker_image": "nginx:alpine",
   "binary_source": {
     "type": "tarball",
     "path": "dist/metafs-0.1.0-aarch64-linux-musl.tar.gz",
-    "tarball_size_bytes": 4882487,
-    "tarball_sha256": "e65d013a1bdd33d90eec2a202eae495e44d7888f10c1cf706bb58a77c6ccf866",
-    "binary_size_bytes": 15709048,
-    "binary_sha256": "f6821ce75e173c6d192e8a370351b5546de6c8457362dd900c9b00225c5e3bc6"
+    "tarball_size_bytes": 4882972,
+    "tarball_sha256": "de5471bb19eaa201e9a6fccd0c0f46485d280b9510863fa357a858a5ea711959",
+    "binary_size_bytes": 15709184,
+    "binary_sha256": "6b65d3a846144e2b49d7e4a7bed6fb5410d0277abd8bc80ceb0209729eed61f2"
   },
   "all_passed": true,
   "runs": {
@@ -18,18 +18,18 @@
         "env": {
           "mode": "init",
           "pid1": "init",
-          "uname": "Linux 543bc41ab3fe 6.18.58 #3 SMP Thu Nov 19 05:52:24 UTC 2026 aarch64 Linux",
+          "uname": "Linux 714662872457 6.18.58 #3 SMP Thu Nov 19 05:52:24 UTC 2026 aarch64 Linux",
           "git": "git version 2.54.1",
-          "df": "overlay              overlay     65478188   1808724  63653080   3% /",
+          "df": "overlay              overlay     65478188   1808720  63653084   3% /",
           "mem_total_mib": 8018,
-          "mem_avail_mib": 697,
+          "mem_avail_mib": 668,
           "cpus": 2
         },
         "version_json": {
           "pass": true,
           "data": {
             "version": "0.1.0",
-            "git_commit": "a1a9fbbfb8db",
+            "git_commit": "fb2e333646a6",
             "zig_version": "0.16.0",
             "sqlite_version": "3.55.0"
           }
@@ -54,8 +54,8 @@
         "pool_init_checks": {
           "pass": true,
           "dry_run_data": {
-            "pool_dir": "/tmp/metafs_linux_46n_xh42/home/pool",
-            "image_path": "/tmp/metafs_linux_46n_xh42/home/pool.img",
+            "pool_dir": "/tmp/metafs_linux_sehdkh4g/home/pool",
+            "image_path": "/tmp/metafs_linux_sehdkh4g/home/pool.img",
             "fs_type": "btrfs",
             "size_str": "512M",
             "size_bytes": 536870912,
@@ -64,13 +64,13 @@
             "dry_run": true,
             "mounted": false,
             "commands": [
-              "truncate -s 512M /tmp/metafs_linux_46n_xh42/home/pool.img",
-              "mkfs.btrfs -f /tmp/metafs_linux_46n_xh42/home/pool.img",
-              "mount -o loop /tmp/metafs_linux_46n_xh42/home/pool.img /tmp/metafs_linux_46n_xh42/home/pool"
+              "truncate -s 512M /tmp/metafs_linux_sehdkh4g/home/pool.img",
+              "mkfs.btrfs -f /tmp/metafs_linux_sehdkh4g/home/pool.img",
+              "mount -o loop /tmp/metafs_linux_sehdkh4g/home/pool.img /tmp/metafs_linux_sehdkh4g/home/pool"
             ],
             "next_steps": [
-              "sudo mount -o loop /tmp/metafs_linux_46n_xh42/home/pool.img /tmp/metafs_linux_46n_xh42/home/pool",
-              "metafs init --ws-root /tmp/metafs_linux_46n_xh42/home/pool"
+              "sudo mount -o loop /tmp/metafs_linux_sehdkh4g/home/pool.img /tmp/metafs_linux_sehdkh4g/home/pool",
+              "metafs init --ws-root /tmp/metafs_linux_sehdkh4g/home/pool"
             ]
           },
           "root_err": "INVALID_PATH",
@@ -91,9 +91,9 @@
         "pool_private_staging_linkat": {
           "pass": true,
           "mkfs_log": {
-            "cwd": "/tmp/metafs_linux_46n_xh42/stage_parent/.metafs-pool-stage-31-18f4d6d0d0618c02-0",
+            "cwd": "/tmp/metafs_linux_sehdkh4g/stage_parent/.metafs-pool-stage-31-18f4d76315dbf576-0",
             "argv": [
-              "/tmp/metafs_linux_46n_xh42/stage_bin/mkfs.btrfs",
+              "/tmp/metafs_linux_sehdkh4g/stage_bin/mkfs.btrfs",
               "-f",
               "./image.img"
             ],
@@ -107,7 +107,7 @@
         "linux_proc_meminfo_slot_sizing": {
           "pass": true,
           "got_jobs": 1,
-          "mem_avail_mib": 697,
+          "mem_avail_mib": 668,
           "cpus": 2
         },
         "full_lifecycle": {
@@ -125,16 +125,16 @@
         "exec_barrier_and_exit_42": {
           "pass": true,
           "rc": 42,
-          "barrier_txt": "n_6671b30427ed245f|1"
+          "barrier_txt": "n_eace9702fc13d837|1"
         },
         "noslot_unpooled_exclusion": {
           "pass": true,
           "rows": [
             [
               102,
-              1798298345380,
+              1798298973560,
               103,
-              1798298345380,
+              1798298973560,
               "unpooled"
             ]
           ],
@@ -143,8 +143,8 @@
         },
         "sigkill_pgid_survival_and_proc_stat": {
           "pass": true,
-          "recorded_pgid_start": 1798298345550,
-          "expected_pgid_start": 1798298345550,
+          "recorded_pgid_start": 1798298973720,
+          "expected_pgid_start": 1798298973720,
           "diff_ms": 0,
           "leader_pid": 107,
           "leader_state_after": "gone",
@@ -181,18 +181,18 @@
         "env": {
           "mode": "no_init",
           "pid1": "python3",
-          "uname": "Linux e6495c7bbdaf 6.18.58 #3 SMP Thu Nov 19 05:52:24 UTC 2026 aarch64 Linux",
+          "uname": "Linux 9aba52566f44 6.18.58 #3 SMP Thu Nov 19 05:52:24 UTC 2026 aarch64 Linux",
           "git": "git version 2.54.1",
-          "df": "overlay              overlay     65478188   1808720  63653084   3% /",
+          "df": "overlay              overlay     65478188   1808716  63653088   3% /",
           "mem_total_mib": 8018,
-          "mem_avail_mib": 417,
+          "mem_avail_mib": 642,
           "cpus": 2
         },
         "version_json": {
           "pass": true,
           "data": {
             "version": "0.1.0",
-            "git_commit": "a1a9fbbfb8db",
+            "git_commit": "fb2e333646a6",
             "zig_version": "0.16.0",
             "sqlite_version": "3.55.0"
           }
@@ -217,8 +217,8 @@
         "pool_init_checks": {
           "pass": true,
           "dry_run_data": {
-            "pool_dir": "/tmp/metafs_linux_bdqzn8w1/home/pool",
-            "image_path": "/tmp/metafs_linux_bdqzn8w1/home/pool.img",
+            "pool_dir": "/tmp/metafs_linux_bvetqpn8/home/pool",
+            "image_path": "/tmp/metafs_linux_bvetqpn8/home/pool.img",
             "fs_type": "btrfs",
             "size_str": "512M",
             "size_bytes": 536870912,
@@ -227,13 +227,13 @@
             "dry_run": true,
             "mounted": false,
             "commands": [
-              "truncate -s 512M /tmp/metafs_linux_bdqzn8w1/home/pool.img",
-              "mkfs.btrfs -f /tmp/metafs_linux_bdqzn8w1/home/pool.img",
-              "mount -o loop /tmp/metafs_linux_bdqzn8w1/home/pool.img /tmp/metafs_linux_bdqzn8w1/home/pool"
+              "truncate -s 512M /tmp/metafs_linux_bvetqpn8/home/pool.img",
+              "mkfs.btrfs -f /tmp/metafs_linux_bvetqpn8/home/pool.img",
+              "mount -o loop /tmp/metafs_linux_bvetqpn8/home/pool.img /tmp/metafs_linux_bvetqpn8/home/pool"
             ],
             "next_steps": [
-              "sudo mount -o loop /tmp/metafs_linux_bdqzn8w1/home/pool.img /tmp/metafs_linux_bdqzn8w1/home/pool",
-              "metafs init --ws-root /tmp/metafs_linux_bdqzn8w1/home/pool"
+              "sudo mount -o loop /tmp/metafs_linux_bvetqpn8/home/pool.img /tmp/metafs_linux_bvetqpn8/home/pool",
+              "metafs init --ws-root /tmp/metafs_linux_bvetqpn8/home/pool"
             ]
           },
           "root_err": "INVALID_PATH",
@@ -254,9 +254,9 @@
         "pool_private_staging_linkat": {
           "pass": true,
           "mkfs_log": {
-            "cwd": "/tmp/metafs_linux_bdqzn8w1/stage_parent/.metafs-pool-stage-30-18f4d6d2e9adf49a-0",
+            "cwd": "/tmp/metafs_linux_bvetqpn8/stage_parent/.metafs-pool-stage-30-18f4d764e056ed40-0",
             "argv": [
-              "/tmp/metafs_linux_bdqzn8w1/stage_bin/mkfs.btrfs",
+              "/tmp/metafs_linux_bvetqpn8/stage_bin/mkfs.btrfs",
               "-f",
               "./image.img"
             ],
@@ -270,7 +270,7 @@
         "linux_proc_meminfo_slot_sizing": {
           "pass": true,
           "got_jobs": 1,
-          "mem_avail_mib": 417,
+          "mem_avail_mib": 642,
           "cpus": 2
         },
         "full_lifecycle": {
@@ -288,16 +288,16 @@
         "exec_barrier_and_exit_42": {
           "pass": true,
           "rc": 42,
-          "barrier_txt": "n_ee6b7671de8f4985|1"
+          "barrier_txt": "n_70232f635aec330f|1"
         },
         "noslot_unpooled_exclusion": {
           "pass": true,
           "rows": [
             [
               101,
-              1798298354290,
+              1798298981150,
               102,
-              1798298354290,
+              1798298981150,
               "unpooled"
             ]
           ],
@@ -306,8 +306,8 @@
         },
         "sigkill_pgid_survival_and_proc_stat": {
           "pass": true,
-          "recorded_pgid_start": 1798298354450,
-          "expected_pgid_start": 1798298354450,
+          "recorded_pgid_start": 1798298981310,
+          "expected_pgid_start": 1798298981310,
           "diff_ms": 0,
           "leader_pid": 106,
           "leader_state_after": "Z",

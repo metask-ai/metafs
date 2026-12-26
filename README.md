@@ -12,7 +12,7 @@ MetaFS is a copy-on-write (CoW) multi-workspace orchestrator for AI coding agent
 
 | Platform / Filesystem | Status | Workspace Backend | Notes |
 | --- | --- | --- | --- |
-| macOS `aarch64` / APFS | **Production-ready (conditional)** | `clonefile` | Verified end-to-end (`10k create` P95 `317.55 ms` [`b01dc26`, `loadavg_1m=4.57`, concurrent release build] / `274.60 ms` [`9427e47`, `loadavg_1m=9.03`, standalone run]; `10x` concurrent `0 SQLITE_BUSY`; `12/12` 3-language anti-stale matrix; `metacodes` 8-agent dogfood `8/8` pass, `0 SQLITE_BUSY`, `zero_pollution_ok`) |
+| macOS `aarch64` / APFS | **Production-ready (conditional)** | `clonefile` | Verified end-to-end (`10k create` P95 `317.55 ms` [`b01dc26`, `loadavg_1m=4.57`, concurrent release build] / `274.60 ms` [`9427e47`, `loadavg_1m=9.03`, standalone run]; `10x` concurrent `0 SQLITE_BUSY`; `12/12` 3-language anti-stale matrix and `metacodes` 8-agent dogfood `8/8` pass [`0 SQLITE_BUSY`, `native_gc_zero_refs_without_fallback`, `zero_pollution_ok`] re-verified on `fb2e333` [`loadavg_1m=3.22`]) |
 | Linux `aarch64` / `x86_64` (`ext4` / `overlay`) | **Preview-only** | `copy_fallback` | Verified in `linux/arm64` Docker (`--init` and non-`--init` `12/12` pass, `pool init` staging/trust checks, `getdents64` `/proc` zombie leader reclaim); no block-level CoW |
 | Linux `btrfs` / `xfs` (reflink) | **Preview-only (unverified on native kernel)** | `ficlone` (planned native validation) | Syscall path and `metafs pool init` hardening cross-compile and dry-run cleanly, but native `btrfs`/`xfs` `FICLONE` and loopback `mount -o loop` have **not** been tested on a kernel with those filesystems |
 

@@ -1622,5 +1622,781 @@
       ]
     },
     "zero_pollution_ok": true
+  },
+  "final_commit_verification": {
+    "commit": "fb2e333646a698e292105b10302fd1a0b8cb34ab",
+    "release_safe_bin": {
+      "path": "/private/tmp/metafs-final-bin/bin/metafs",
+      "size_bytes": 3254920,
+      "size_mib": 3.1,
+      "version_rc": 0,
+      "version_json": {
+        "ok": true,
+        "schema_version": 1,
+        "command": "version",
+        "data": {
+          "version": "0.1.0",
+          "git_commit": "fb2e333646a6",
+          "zig_version": "0.16.0",
+          "sqlite_version": "3.55.0"
+        },
+        "warnings": []
+      }
+    },
+    "pre_suite_uptime": {
+      "uptime_raw": "23:29  up 15 days, 23:21, 2 users, load averages: 3.22 4.43 4.69",
+      "loadavg_1m": 3.22,
+      "loadavg_5m": 4.43,
+      "loadavg_15m": 4.69
+    },
+    "exp_anti_stale_matrix": {
+      "cpp_4_case_matrix": {
+        "equal_timestamp": {
+          "v2_build": {
+            "rc": 0,
+            "wall_ms": 925.69,
+            "stdout": "V2_EDIT:OK",
+            "stderr_tail": ""
+          },
+          "aligned_eq_ts": 1798298963.0,
+          "exe_mtime_before_rb": 1798298963.0,
+          "hdr_mtime_after_rb": 1798298964.0,
+          "hdr_bumped_gt_exe": true,
+          "rollback_data": {
+            "node_id": "n_9fb75d1131124e1d",
+            "target_checkpoint_id": "ckpt_39f445f8cbcd4923",
+            "target_commit_sha": "3d0c035bf40a8bfd5c07a523bf017d361f1ad201",
+            "dry_run": false,
+            "build_generation": 1,
+            "tracked_restored": 1,
+            "tracked_deleted": 0,
+            "seeds_preserved": 0,
+            "post_clone_ignored_preserved": 0,
+            "ephemeral_preserved": 1,
+            "ephemeral_deleted": 0,
+            "untracked_deleted": 0,
+            "bumped_mtime_ns": 1798298964000000000
+          },
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 806.24,
+            "stdout": "V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "future_artifact_mtime": {
+          "v2_build": {
+            "rc": 0,
+            "wall_ms": 770.36,
+            "stdout": "V2_FUTURE:OK",
+            "stderr_tail": ""
+          },
+          "future_artifact_ts": 1798299085.0,
+          "build_files_pushed_future": 18,
+          "build_max_mtime_after_rb": 1798298963.102369,
+          "hdr_mtime_after_rb": 1798298965.103343,
+          "hdr_bumped_gt_future": false,
+          "hdr_bumped_gt_build_after_rb": true,
+          "rollback_data": {
+            "node_id": "n_c5f41ff41fa8ae3f",
+            "target_checkpoint_id": "ckpt_9497e112b1a292e6",
+            "target_commit_sha": "3d0c035bf40a8bfd5c07a523bf017d361f1ad201",
+            "dry_run": false,
+            "build_generation": 1,
+            "tracked_restored": 1,
+            "tracked_deleted": 0,
+            "seeds_preserved": 0,
+            "post_clone_ignored_preserved": 0,
+            "ephemeral_preserved": 1,
+            "ephemeral_deleted": 0,
+            "untracked_deleted": 0,
+            "bumped_mtime_ns": 1798298965103343000
+          },
+          "rollback_warnings": [
+            "clamped 18 future-dated ephemeral artifact(s) to wall clock - 2s to avoid build tool clock-skew loops"
+          ],
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 568.49,
+            "stdout": "V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "deleted_header": {
+          "initial_build": {
+            "rc": 0,
+            "wall_ms": 433.51,
+            "stdout": "V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "after_delete_build_rc": 1,
+          "after_delete_failed_as_expected": true,
+          "header_restored_after_rb": true,
+          "rollback_data": {
+            "node_id": "n_c3e9b789375a800d",
+            "target_checkpoint_id": "ckpt_448f857e11b0ec04",
+            "target_commit_sha": "3d0c035bf40a8bfd5c07a523bf017d361f1ad201",
+            "dry_run": false,
+            "build_generation": 1,
+            "tracked_restored": 1,
+            "tracked_deleted": 0,
+            "seeds_preserved": 0,
+            "post_clone_ignored_preserved": 0,
+            "ephemeral_preserved": 1,
+            "ephemeral_deleted": 0,
+            "untracked_deleted": 0,
+            "bumped_mtime_ns": 1798298967410928856
+          },
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 257.88,
+            "stdout": "V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "interrupted_build": {
+          "initial_build": {
+            "rc": 0,
+            "wall_ms": 423.0,
+            "stdout": "V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "corrupted_objects": [
+            "build/CMakeFiles/probe.dir/src/main.cpp.o"
+          ],
+          "interrupted_exec_rc": 137,
+          "default_rollback_data": {
+            "node_id": "n_2962ec962cd94c48",
+            "target_checkpoint_id": "ckpt_9aecff8186f5ba03",
+            "target_commit_sha": "3d0c035bf40a8bfd5c07a523bf017d361f1ad201",
+            "dry_run": false,
+            "build_generation": 1,
+            "tracked_restored": 1,
+            "tracked_deleted": 0,
+            "seeds_preserved": 0,
+            "post_clone_ignored_preserved": 0,
+            "ephemeral_preserved": 1,
+            "ephemeral_deleted": 0,
+            "untracked_deleted": 0,
+            "bumped_mtime_ns": 1798298968555915946
+          },
+          "default_post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 265.6,
+            "stdout": "V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "default_rollback_recovered": true,
+          "clean_build_fallback": null,
+          "passed": true
+        }
+      },
+      "cpp_passed_count": 4,
+      "cpp_total_count": 4,
+      "cpp_all_passed": true,
+      "cpp_cleanup": {
+        "rm_failures": [],
+        "gc_rc": 0,
+        "gc_wall_ms": 4.7,
+        "gc_data": {
+          "dry_run": false,
+          "purge_tombstones": true,
+          "purge_warm_cache": false,
+          "checkpoints_deleted": 0,
+          "checkpoints_skipped": 0,
+          "tombstones_purged": 4,
+          "warm_caches_purged": 0
+        },
+        "refs_after_single_gc": [],
+        "zero_refs_after_single_gc": true
+      },
+      "rust_4_case_matrix": {
+        "equal_timestamp": {
+          "v2_build": {
+            "rc": 0,
+            "wall_ms": 857.96,
+            "stdout": "RUST_V2_EDIT:OK",
+            "stderr_tail": ""
+          },
+          "aligned_eq_ts": 1798298969.0,
+          "src_mtime_after_rb": 1798298970.0,
+          "bumped_mtime_ns": 1798298970000000000,
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 347.07,
+            "stdout": "RUST_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "future_artifact_mtime": {
+          "v2_build": {
+            "rc": 0,
+            "wall_ms": 787.83,
+            "stdout": "RUST_V2_FUTURE:OK",
+            "stderr_tail": ""
+          },
+          "future_ts": 1798299090.0,
+          "target_max_mtime_after_rb": 1798298968.522114,
+          "src_mtime_after_rb": 1798298970.522843,
+          "src_bumped_gt_future": false,
+          "src_bumped_gt_artifact_after_rb": true,
+          "bumped_mtime_ns": 1798298970522843000,
+          "rollback_warnings": [
+            "clamped 12 future-dated ephemeral artifact(s) to wall clock - 2s to avoid build tool clock-skew loops"
+          ],
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 343.14,
+            "stdout": "RUST_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "deleted_module": {
+          "initial_build": {
+            "rc": 0,
+            "wall_ms": 441.97,
+            "stdout": "RUST_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "after_delete_build_rc": 101,
+          "module_restored_after_rb": true,
+          "bumped_mtime_ns": 1798298972595731884,
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 293.6,
+            "stdout": "RUST_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "interrupted_build": {
+          "initial_build": {
+            "rc": 0,
+            "wall_ms": 524.12,
+            "stdout": "RUST_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "corrupted_objects": [
+            "target/debug/deps/rust_stale_probe-70144639463ca1ce.rust_stale_probe.b43b7e58492b130-cgu.0.rcgu.o"
+          ],
+          "interrupted_exec_rc": 137,
+          "bumped_mtime_ns": 1798298973583422992,
+          "default_post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 277.61,
+            "stdout": "RUST_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "default_rollback_recovered": true,
+          "clean_build_fallback": null,
+          "passed": true
+        }
+      },
+      "rust_passed_count": 4,
+      "rust_total_count": 4,
+      "rust_cleanup": {
+        "rm_failures": [],
+        "gc_rc": 0,
+        "gc_wall_ms": 4.27,
+        "gc_data": {
+          "dry_run": false,
+          "purge_tombstones": true,
+          "purge_warm_cache": false,
+          "checkpoints_deleted": 0,
+          "checkpoints_skipped": 0,
+          "tombstones_purged": 4,
+          "warm_caches_purged": 0
+        },
+        "refs_after_single_gc": [],
+        "zero_refs_after_single_gc": true
+      },
+      "zig_4_case_matrix": {
+        "equal_timestamp": {
+          "v2_build": {
+            "rc": 0,
+            "wall_ms": 5004.73,
+            "stdout": "ZIG_V2_EDIT:OK",
+            "stderr_tail": ""
+          },
+          "aligned_eq_ts": 1798298978.0,
+          "src_mtime_after_rb": 1798298979.0,
+          "bumped_mtime_ns": 1798298979000000000,
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 1167.69,
+            "stdout": "ZIG_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "future_artifact_mtime": {
+          "v2_build": {
+            "rc": 0,
+            "wall_ms": 3944.48,
+            "stdout": "ZIG_V2_FUTURE:OK",
+            "stderr_tail": ""
+          },
+          "future_ts": 1798299103.0,
+          "artifact_max_mtime_after_rb": 1798298981.644168,
+          "src_mtime_after_rb": 1798298983.645224,
+          "src_bumped_gt_future": false,
+          "src_bumped_gt_artifact_after_rb": true,
+          "bumped_mtime_ns": 1798298983645224000,
+          "rollback_warnings": [
+            "clamped 13 future-dated ephemeral artifact(s) to wall clock - 2s to avoid build tool clock-skew loops"
+          ],
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 1192.92,
+            "stdout": "ZIG_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "deleted_module": {
+          "initial_build": {
+            "rc": 0,
+            "wall_ms": 3918.28,
+            "stdout": "ZIG_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "after_delete_build_rc": 1,
+          "module_restored_after_rb": true,
+          "bumped_mtime_ns": 1798298990077962929,
+          "post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 111.43,
+            "stdout": "ZIG_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "passed": true
+        },
+        "interrupted_build": {
+          "initial_build": {
+            "rc": 0,
+            "wall_ms": 3826.23,
+            "stdout": "ZIG_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "corrupted_objects": [
+            ".zig-cache/o/a219f7b5bef6289c5b60bdaa0f795db7/zig_stale_probe_zcu.o",
+            ".zig-cache/o/11ba29a95cf37e804e07b36257101d10/build_zcu.o"
+          ],
+          "interrupted_exec_rc": 137,
+          "bumped_mtime_ns": 1798298994210135686,
+          "default_post_rollback_build": {
+            "rc": 0,
+            "wall_ms": 495.74,
+            "stdout": "ZIG_V1_BASE:OK",
+            "stderr_tail": ""
+          },
+          "default_rollback_recovered": true,
+          "clean_build_fallback": null,
+          "passed": true
+        }
+      },
+      "zig_passed_count": 4,
+      "zig_total_count": 4,
+      "zig_cleanup": {
+        "rm_failures": [],
+        "gc_rc": 0,
+        "gc_wall_ms": 4.33,
+        "gc_data": {
+          "dry_run": false,
+          "purge_tombstones": true,
+          "purge_warm_cache": false,
+          "checkpoints_deleted": 0,
+          "checkpoints_skipped": 0,
+          "tombstones_purged": 4,
+          "warm_caches_purged": 0
+        },
+        "refs_after_single_gc": [],
+        "zero_refs_after_single_gc": true
+      },
+      "matrix_12_passed": 12,
+      "matrix_12_total": 12,
+      "matrix_12_all_passed": true
+    },
+    "exp_metacodes_v010_dogfood": {
+      "pre_flight": {
+        "head": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+        "status_short": "",
+        "refs_metafs": "",
+        "top_level_entries": [
+          ".DS_Store",
+          ".claude",
+          ".git",
+          ".gitattributes",
+          ".github",
+          ".gitignore",
+          ".home",
+          ".metacodes",
+          ".pytest_cache",
+          ".ruff_cache",
+          ".tinykg.tinykg-daemon.lock",
+          ".zig-cache",
+          "AGENTS.md",
+          "CHANGELOG.md",
+          "CLAUDE.md",
+          "CODE_OF_CONDUCT.md",
+          "CONTRIBUTING.md",
+          "GOVERNANCE.md",
+          "LICENSE",
+          "OPEN_SOURCE_READINESS.md",
+          "README.md",
+          "README.zh-CN.md",
+          "ROADMAP.md",
+          "SECURITY.md",
+          "SUPPORT.md",
+          "THIRD_PARTY_NOTICES.md",
+          "apps",
+          "bench",
+          "build",
+          "build.zig",
+          "build.zig.zon",
+          "changelog.d",
+          "control-plane",
+          "deps",
+          "doc",
+          "evals",
+          "example",
+          "examples",
+          "layer_baseline.zon",
+          "layers.zon",
+          "lean",
+          "lib",
+          "output",
+          "packages",
+          "release",
+          "requirements-dev.txt",
+          "requirements-lint.txt",
+          "ruff.toml",
+          "scripts",
+          "sdk",
+          "src",
+          "tests",
+          "vendor",
+          "zig-out"
+        ]
+      },
+      "dogfood_home": "/private/tmp/metafs-v010-dogfood-home-1798298994",
+      "dogfood_ws_root": "/private/tmp/metafs-v010-dogfood-ws-1798298994",
+      "num_agents": 8,
+      "init": {
+        "wall_ms": 59.51,
+        "data": {
+          "repo_id": "274e33412875292d",
+          "host_root_path": "/Users/david/prj/cc-t2z/metacodes",
+          "git_dir_path": "/Users/david/prj/cc-t2z/metacodes/.git",
+          "ws_root_path": "/private/tmp/metafs-v010-dogfood-ws-1798298994",
+          "fs_type": "apfs",
+          "cow_capability": "clonefile",
+          "default_adapters": [
+            "zig"
+          ],
+          "default_excludes": [
+            ".claude"
+          ],
+          "already_initialized": false
+        },
+        "warnings": []
+      },
+      "create_8x": {
+        "wall_ms": 6096.09,
+        "ok_count": 8,
+        "failed_count": 0,
+        "sqlite_busy_count": 0,
+        "build_eval_zig_all_present": true,
+        "claude_all_absent": true,
+        "apfs_delta": {
+          "statvfs_bavail_consumed_bytes": 262828032,
+          "statvfs_bavail_consumed_mib": 250.65,
+          "statvfs_used_delta_bytes": 262828032,
+          "statvfs_used_delta_mib": 250.65,
+          "diskutil_volume_used_delta_bytes": 262828032,
+          "diskutil_volume_used_delta_mib": 250.65,
+          "before": {
+            "statvfs_bavail_bytes": 276127477760,
+            "statvfs_used_bytes": 718482677760,
+            "diskutil_volume_used_bytes": 691209621504
+          },
+          "after": {
+            "statvfs_bavail_bytes": 275864649728,
+            "statvfs_used_bytes": 718745505792,
+            "diskutil_volume_used_bytes": 691472449536
+          }
+        },
+        "apfs_bavail_mib": 250.65,
+        "apfs_diskutil_mib": 250.65,
+        "single_ws_du_mib_approx": 1633.86,
+        "apfs_ratio_vs_single_ws_du": 0.153
+      },
+      "exec_8x": {
+        "wall_ms": 31545.44,
+        "ok_count": 8,
+        "failed_count": 0,
+        "sqlite_busy_count": 0,
+        "agent_stats": {
+          "count": 8,
+          "ok": 8,
+          "failed": 0,
+          "p50_ms": 15595.1,
+          "p95_ms": 31422.31,
+          "max_ms": 31534.65,
+          "min_ms": 14931.54,
+          "agents": [
+            {
+              "label": "df_0",
+              "rc": 0,
+              "elapsed_ms": 15350.99,
+              "stdout_tail": "",
+              "stderr_tail": ""
+            },
+            {
+              "label": "df_1",
+              "rc": 0,
+              "elapsed_ms": 14931.54,
+              "stdout_tail": "",
+              "stderr_tail": ""
+            },
+            {
+              "label": "df_2",
+              "rc": 0,
+              "elapsed_ms": 15312.5,
+              "stdout_tail": "",
+              "stderr_tail": ""
+            },
+            {
+              "label": "df_3",
+              "rc": 0,
+              "elapsed_ms": 15584.39,
+              "stdout_tail": "",
+              "stderr_tail": ""
+            },
+            {
+              "label": "df_4",
+              "rc": 0,
+              "elapsed_ms": 15605.81,
+              "stdout_tail": "",
+              "stderr_tail": ""
+            },
+            {
+              "label": "df_5",
+              "rc": 0,
+              "elapsed_ms": 31213.67,
+              "stdout_tail": "",
+              "stderr_tail": ""
+            },
+            {
+              "label": "df_6",
+              "rc": 0,
+              "elapsed_ms": 31204.74,
+              "stdout_tail": "",
+              "stderr_tail": ""
+            },
+            {
+              "label": "df_7",
+              "rc": 0,
+              "elapsed_ms": 31534.65,
+              "stdout_tail": "",
+              "stderr_tail": ""
+            }
+          ]
+        },
+        "peak_rss_mib": 4402.16,
+        "peak_pooled_leases": 5,
+        "peak_pooled_jobs": 9,
+        "peak_unpooled_leases": 0,
+        "iostat_disk0_peak_mb_s": 188.76,
+        "apfs_bavail_mib": 373.81,
+        "apfs_diskutil_mib": 373.81,
+        "load_pre": 3.6,
+        "load_post": 9.03
+      },
+      "lifecycle": {
+        "fork": {
+          "rc": 0,
+          "wall_ms": 618.35,
+          "data": {
+            "node_id": "n_77e78c1b5b0f3398",
+            "name": "ws-0-child",
+            "parent_node_id": "n_fc5c3118fea89fa5",
+            "origin_checkpoint_id": "ckpt_bc528f416c412c47",
+            "depth": 2,
+            "state": "ready",
+            "backend_used": "clonefile",
+            "work_path": "/private/tmp/metafs-v010-dogfood-ws-1798298994/n_77e78c1b5b0f3398/work",
+            "base_commit_sha": "4bfdae0178de8b2be5c1560ade789f831006565b",
+            "public_base_sha": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+            "seed_origin": "parent_inherited",
+            "seed_files_count": 23,
+            "copied_build_dirs": [
+              ".zig-cache",
+              "zig-out"
+            ],
+            "duration_ms": 615
+          }
+        },
+        "diff": {
+          "rc": 0,
+          "wall_ms": 22.81,
+          "data": {
+            "node_id": "n_fc5c3118fea89fa5",
+            "against_sha": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+            "files_changed": 1,
+            "additions": 2,
+            "deletions": 0,
+            "has_unmerged": false,
+            "patch": " packages/guard/src/sandbox_helper_root.zig | 2 ++\n 1 file changed, 2 insertions(+)\n"
+          }
+        },
+        "checkpoint": {
+          "rc": 0,
+          "wall_ms": 38.02,
+          "data": {
+            "node_id": "n_fc5c3118fea89fa5",
+            "checkpoint_id": "ckpt_bc528f416c412c47",
+            "seq": 1,
+            "git_commit_sha": "4bfdae0178de8b2be5c1560ade789f831006565b",
+            "git_ref": "refs/metafs/nodes/n_fc5c3118fea89fa5/ckpt-1",
+            "files_changed": 0,
+            "unchanged": true
+          }
+        },
+        "rollback": {
+          "rc": 0,
+          "wall_ms": 185.07,
+          "data": {
+            "node_id": "n_fc5c3118fea89fa5",
+            "target_checkpoint_id": "ckpt_bc528f416c412c47",
+            "target_commit_sha": "4bfdae0178de8b2be5c1560ade789f831006565b",
+            "dry_run": false,
+            "build_generation": 1,
+            "tracked_restored": 0,
+            "tracked_deleted": 0,
+            "seeds_preserved": 23,
+            "post_clone_ignored_preserved": 0,
+            "ephemeral_preserved": 2,
+            "ephemeral_deleted": 0,
+            "untracked_deleted": 0,
+            "bumped_mtime_ns": 1798299037429246000
+          }
+        },
+        "doctor": {
+          "rc": 0,
+          "wall_ms": 3.82,
+          "data": {
+            "healthy": true,
+            "repair": false,
+            "dry_run": false,
+            "live_pending_ops": 0,
+            "ops_found": 0,
+            "ops_reconciled": 0,
+            "orphan_refs_deleted": 0,
+            "checkpoints_adopted": 0,
+            "stuck_nodes_found": 0,
+            "stuck_nodes_marked_corrupted": 0,
+            "orphan_temp_dirs_found": 0,
+            "orphan_temp_dirs_removed": 0,
+            "zombie_slots_found": 0,
+            "zombie_slots_reclaimed": 0,
+            "spotlight_markers_missing": 0,
+            "spotlight_markers_repaired": 0,
+            "adapters": [
+              {
+                "adapter_id": "zig",
+                "ok": true,
+                "summary": "zig=/opt/homebrew/bin/zig",
+                "missing_cache_tool": false
+              }
+            ],
+            "issues": []
+          }
+        }
+      },
+      "single_gc_result": {
+        "rm_failures": [],
+        "gc_rc": 0,
+        "gc_wall_ms": 24.46,
+        "gc_data": {
+          "dry_run": false,
+          "purge_tombstones": true,
+          "purge_warm_cache": false,
+          "checkpoints_deleted": 2,
+          "checkpoints_skipped": 0,
+          "tombstones_purged": 9,
+          "warm_caches_purged": 0
+        },
+        "refs_after_single_gc": [],
+        "native_gc_zero_refs_without_fallback": true
+      },
+      "post_flight": {
+        "head": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+        "status_short": "",
+        "refs_metafs": "",
+        "top_level_entries": [
+          ".DS_Store",
+          ".claude",
+          ".git",
+          ".gitattributes",
+          ".github",
+          ".gitignore",
+          ".home",
+          ".metacodes",
+          ".pytest_cache",
+          ".ruff_cache",
+          ".tinykg.tinykg-daemon.lock",
+          ".zig-cache",
+          "AGENTS.md",
+          "CHANGELOG.md",
+          "CLAUDE.md",
+          "CODE_OF_CONDUCT.md",
+          "CONTRIBUTING.md",
+          "GOVERNANCE.md",
+          "LICENSE",
+          "OPEN_SOURCE_READINESS.md",
+          "README.md",
+          "README.zh-CN.md",
+          "ROADMAP.md",
+          "SECURITY.md",
+          "SUPPORT.md",
+          "THIRD_PARTY_NOTICES.md",
+          "apps",
+          "bench",
+          "build",
+          "build.zig",
+          "build.zig.zon",
+          "changelog.d",
+          "control-plane",
+          "deps",
+          "doc",
+          "evals",
+          "example",
+          "examples",
+          "layer_baseline.zon",
+          "layers.zon",
+          "lean",
+          "lib",
+          "output",
+          "packages",
+          "release",
+          "requirements-dev.txt",
+          "requirements-lint.txt",
+          "ruff.toml",
+          "scripts",
+          "sdk",
+          "src",
+          "tests",
+          "vendor",
+          "zig-out"
+        ]
+      },
+      "zero_pollution_ok": true
+    }
   }
 }
