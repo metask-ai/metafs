@@ -1,0 +1,13 @@
+.{
+    .name = .metafs,
+    .version = "0.1.0",
+    .fingerprint = 0x3993f61ece7967f, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "vendor/sqlite3",
+    },
+}

@@ -1,0 +1,142 @@
+const std = @import("std");
+const builtin = @import("builtin");
+
+comptime {
+    const required: std.SemanticVersion = .{ .major = 0, .minor = 16, .patch = 0 };
+    if (builtin.zig_version.major != required.major or
+        builtin.zig_version.minor != required.minor or
+        builtin.zig_version.patch != required.patch)
+    {
+        @compileError(std.fmt.comptimePrint(
+            "MetaFS requires Zig {d}.{d}.{d} (see .zigversion), found {d}.{d}.{d}",
+            .{
+                required.major,
+                required.minor,
+                required.patch,
+                builtin.zig_version.major,
+                builtin.zig_version.minor,
+                builtin.zig_version.patch,
+            },
+        ));
+    }
+}
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // Strict unidirectional module DAG per DESIGN.md §2.2:
+    //   core            -> std only
+    //   store/cow/git/adapter -> core (+ vendored sqlite3.c for store)
+    //   cli             -> core, store, cow, git, adapter
+    //   metafs exe      -> cli, core (links libc transitively via store)
+    const core_mod = b.addModule("core", .{
+        .root_source_file = b.path("src/core/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const store_mod = b.addModule("store", .{
+        .root_source_file = b.path("src/store/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
+        },
+    });
+    // Note: SQLite checks `#ifdef SQLITE_ENABLE_FTS5`, so `-DSQLITE_ENABLE_FTS5=0`
+    // would actually *enable* FTS5. Use `-USQLITE_ENABLE_FTS5` to keep it disabled.
+    const sqlite_cflags: []const []const u8 = &.{
+        "-DSQLITE_THREADSAFE=1",
+        "-DSQLITE_OMIT_LOAD_EXTENSION=1",
+        "-USQLITE_ENABLE_FTS5",
+        "-DSQLITE_DQS=0",
+    };
+    store_mod.addIncludePath(b.path("vendor/sqlite3"));
+    store_mod.addCSourceFile(.{
+        .file = b.path("vendor/sqlite3/sqlite3.c"),
+        .flags = sqlite_cflags,
+    });
+
+    const cow_mod = b.addModule("cow", .{
+        .root_source_file = b.path("src/cow/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
+        },
+    });
+
+    const git_mod = b.addModule("git", .{
+        .root_source_file = b.path("src/git/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
+        },
+    });
+
+    const adapter_mod = b.addModule("adapter", .{
+        .root_source_file = b.path("src/adapter/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
+        },
+    });
+
+    const cli_mod = b.addModule("cli", .{
+        .root_source_file = b.path("src/cli/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
+            .{ .name = "store", .module = store_mod },
+            .{ .name = "cow", .module = cow_mod },
+            .{ .name = "git", .module = git_mod },
+            .{ .name = "adapter", .module = adapter_mod },
+        },
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "metafs",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "cli", .module = cli_mod },
+            },
+        }),
+    });
+    b.installArtifact(exe);
+
+    const run_step = b.step("run", "Run metafs");
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    if (b.args) |args| {
+        run_cmd.addArgs(args);
+    }
+    run_step.dependOn(&run_cmd.step);
+
+    const test_step = b.step("test", "Run unit tests for all modules and entrypoint");
+    const test_modules = [_]*std.Build.Module{
+        core_mod,
+        store_mod,
+        cow_mod,
+        git_mod,
+        adapter_mod,
+        cli_mod,
+        exe.root_module,
+    };
+    for (test_modules) |mod| {
+        const unit_tests = b.addTest(.{
+            .root_module = mod,
+        });
+        const run_unit_tests = b.addRunArtifact(unit_tests);
+        test_step.dependOn(&run_unit_tests.step);
+    }
+}

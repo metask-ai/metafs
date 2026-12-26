@@ -1,0 +1,2210 @@
+{
+  "environment": {
+    "timestamp_utc": "2026-12-26T08:45:37Z",
+    "os": "ProductName: macOS | ProductVersion: 27.2.1 | BuildVersion: 26B131",
+    "kernel": "macOS-27.2.1-arm64-arm-64bit",
+    "cpu": "Apple M5",
+    "logical_cpus": 10,
+    "ram_bytes": 34359738368,
+    "ram_gib": 32.0,
+    "repo_root": "/Users/david/prj/Metafs",
+    "repo_st_dev": 16777234,
+    "bench_base_dir": "/private/tmp/metafs-m0-bench",
+    "bench_st_dev": 16777234,
+    "same_volume": true,
+    "mount_point": "/System/Volumes/Data",
+    "fs_type": "APFS",
+    "allocation_block_size": 4096,
+    "apfs_local_snapshots_count": 0,
+    "clonefile_available": true,
+    "tools": {
+      "zig": "0.16.0",
+      "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+      "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+      "sccache": "sccache 0.15.0",
+      "ccache": "ccache version 4.14.4",
+      "cmake": "cmake version 4.3.2",
+      "ninja": "1.13.2",
+      "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+      "clang++": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+      "git": "git version 2.54.0 (Apple Git-157)",
+      "python3": "3.9.6"
+    }
+  },
+  "clonefile_bench": {
+    "repos": {
+      "1000": {
+        "num_files": 1000,
+        "src_logical_mb": 5.0,
+        "excluded_build_mb": 25.0,
+        "excluded_git_mb": 1.1,
+        "sample_src_inode": 376905812,
+        "sample_dst_inode": 376911088,
+        "inode_changed": true,
+        "git_excluded": true,
+        "build_excluded": true,
+        "clonefile_dir_shortcircuit": {
+          "n": 10,
+          "min_ms": 6.785,
+          "median_ms": 7.117,
+          "p95_ms": 10.022,
+          "max_ms": 11.942,
+          "mean_ms": 7.587,
+          "samples_ms": [
+            7.013,
+            7.242,
+            7.677,
+            11.942,
+            6.913,
+            6.908,
+            7.16,
+            7.113,
+            7.12,
+            6.785
+          ]
+        },
+        "clonefile_file_by_file": {
+          "n": 10,
+          "min_ms": 79.45,
+          "median_ms": 83.314,
+          "p95_ms": 124.229,
+          "max_ms": 124.861,
+          "mean_ms": 94.679,
+          "samples_ms": [
+            83.675,
+            80.881,
+            81.357,
+            79.45,
+            81.654,
+            82.952,
+            87.607,
+            123.457,
+            124.861,
+            120.897
+          ]
+        },
+        "cp_cR": {
+          "n": 10,
+          "min_ms": 107.607,
+          "median_ms": 109.454,
+          "p95_ms": 119.001,
+          "max_ms": 121.692,
+          "mean_ms": 111.299,
+          "samples_ms": [
+            121.692,
+            115.713,
+            112.213,
+            109.064,
+            109.268,
+            109.64,
+            107.607,
+            108.675,
+            108.23,
+            110.891
+          ]
+        },
+        "cp_R": {
+          "n": 10,
+          "min_ms": 186.534,
+          "median_ms": 194.542,
+          "p95_ms": 199.443,
+          "max_ms": 202.897,
+          "mean_ms": 192.748,
+          "samples_ms": [
+            186.652,
+            195.221,
+            195.203,
+            194.278,
+            194.806,
+            194.877,
+            186.534,
+            187.929,
+            189.082,
+            202.897
+          ]
+        }
+      },
+      "10000": {
+        "num_files": 10000,
+        "src_logical_mb": 48.92,
+        "excluded_build_mb": 25.0,
+        "excluded_git_mb": 10.45,
+        "sample_src_inode": 376962629,
+        "sample_dst_inode": 377005558,
+        "inode_changed": true,
+        "git_excluded": true,
+        "build_excluded": true,
+        "clonefile_dir_shortcircuit": {
+          "n": 7,
+          "min_ms": 72.737,
+          "median_ms": 74.685,
+          "p95_ms": 133.825,
+          "max_ms": 157.211,
+          "mean_ms": 87.333,
+          "samples_ms": [
+            79.255,
+            74.685,
+            78.859,
+            157.211,
+            72.737,
+            74.039,
+            74.548
+          ]
+        },
+        "clonefile_file_by_file": {
+          "n": 7,
+          "min_ms": 742.16,
+          "median_ms": 748.3,
+          "p95_ms": 771.586,
+          "max_ms": 773.607,
+          "mean_ms": 752.89,
+          "samples_ms": [
+            773.607,
+            766.871,
+            748.3,
+            742.16,
+            746.118,
+            744.659,
+            748.515
+          ]
+        },
+        "cp_cR": {
+          "n": 7,
+          "min_ms": 832.698,
+          "median_ms": 844.756,
+          "p95_ms": 866.851,
+          "max_ms": 867.831,
+          "mean_ms": 848.986,
+          "samples_ms": [
+            838.12,
+            842.616,
+            844.756,
+            852.32,
+            867.831,
+            832.698,
+            864.564
+          ]
+        },
+        "cp_R": {
+          "n": 5,
+          "min_ms": 1614.819,
+          "median_ms": 1638.898,
+          "p95_ms": 1655.433,
+          "max_ms": 1657.643,
+          "mean_ms": 1636.366,
+          "samples_ms": [
+            1657.643,
+            1638.898,
+            1614.819,
+            1623.872,
+            1646.596
+          ]
+        }
+      },
+      "50000": {
+        "num_files": 50000,
+        "src_logical_mb": 243.7,
+        "excluded_build_mb": 25.0,
+        "excluded_git_mb": 51.95,
+        "sample_src_inode": 377290614,
+        "sample_dst_inode": 377502097,
+        "inode_changed": true,
+        "git_excluded": true,
+        "build_excluded": true,
+        "clonefile_dir_shortcircuit": {
+          "n": 3,
+          "min_ms": 586.347,
+          "median_ms": 647.01,
+          "p95_ms": 668.801,
+          "max_ms": 671.222,
+          "mean_ms": 634.86,
+          "samples_ms": [
+            586.347,
+            647.01,
+            671.222
+          ]
+        },
+        "clonefile_file_by_file": {
+          "n": 3,
+          "min_ms": 4850.439,
+          "median_ms": 5800.906,
+          "p95_ms": 6212.821,
+          "max_ms": 6258.589,
+          "mean_ms": 5636.645,
+          "samples_ms": [
+            5800.906,
+            6258.589,
+            4850.439
+          ]
+        },
+        "cp_cR": {
+          "n": 3,
+          "min_ms": 4683.774,
+          "median_ms": 5002.26,
+          "p95_ms": 5043.484,
+          "max_ms": 5048.065,
+          "mean_ms": 4911.366,
+          "samples_ms": [
+            5048.065,
+            5002.26,
+            4683.774
+          ]
+        },
+        "cp_R": {
+          "n": 1,
+          "min_ms": 13872.511,
+          "median_ms": 13872.511,
+          "p95_ms": 13872.511,
+          "max_ms": 13872.511,
+          "mean_ms": 13872.511,
+          "samples_ms": [
+            13872.511
+          ]
+        }
+      }
+    },
+    "disk_delta_10k_x10": {
+      "mount_point": "/System/Volumes/Data",
+      "num_workspaces": 10,
+      "single_ws_files": 10003,
+      "single_ws_logical_bytes": 51291858,
+      "single_ws_du_bytes": 68395008,
+      "single_ws_st_blocks_bytes": 68395008,
+      "clonefile": {
+        "batch_elapsed_ms": 847.03,
+        "du_reported_bytes": 683950080,
+        "st_blocks_sum_bytes": 683950080,
+        "logical_sum_bytes": 512918580,
+        "diskutil_volume_used_delta_bytes": 34828288,
+        "statvfs_used_delta_bytes": 34648064,
+        "ratio_diskutil_to_single_logical": 0.679,
+        "ratio_statvfs_to_single_logical": 0.676,
+        "before": {
+          "diskutil_volume_used_bytes": 626863751168,
+          "diskutil_container_free_bytes": 340474421248,
+          "statvfs_used_bytes": 654135721984,
+          "statvfs_avail_bytes": 340474433536,
+          "block_size": 4096
+        },
+        "after": {
+          "diskutil_volume_used_bytes": 626898579456,
+          "diskutil_container_free_bytes": 340439592960,
+          "statvfs_used_bytes": 654170370048,
+          "statvfs_avail_bytes": 340439785472,
+          "block_size": 4096
+        }
+      },
+      "cp_R": {
+        "batch_elapsed_ms": 28092.63,
+        "du_reported_bytes": 683950080,
+        "st_blocks_sum_bytes": 683950080,
+        "logical_sum_bytes": 512918580,
+        "diskutil_volume_used_delta_bytes": 712679424,
+        "statvfs_used_delta_bytes": 712679424,
+        "ratio_diskutil_to_single_logical": 13.895,
+        "ratio_statvfs_to_single_logical": 13.895,
+        "before": {
+          "diskutil_volume_used_bytes": 626852495360,
+          "diskutil_container_free_bytes": 340485677056,
+          "statvfs_used_bytes": 654124466176,
+          "statvfs_avail_bytes": 340485689344,
+          "block_size": 4096
+        },
+        "after": {
+          "diskutil_volume_used_bytes": 627565174784,
+          "diskutil_container_free_bytes": 339772997632,
+          "statvfs_used_bytes": 654837145600,
+          "statvfs_avail_bytes": 339773009920,
+          "block_size": 4096
+        }
+      }
+    }
+  },
+  "external_git_bench": {
+    "10000": {
+      "num_files": 10000,
+      "ws_has_ancestor_git": false,
+      "b0_method_a_read_tree": {
+        "clone_ms": {
+          "n": 7,
+          "min_ms": 70.864,
+          "median_ms": 77.668,
+          "p95_ms": 99.829,
+          "max_ms": 108.152,
+          "mean_ms": 81.332,
+          "samples_ms": [
+            108.152,
+            76.13,
+            77.19,
+            80.408,
+            77.668,
+            78.911,
+            70.864
+          ]
+        },
+        "freeze_ms": {
+          "n": 7,
+          "min_ms": 1122.214,
+          "median_ms": 1137.965,
+          "p95_ms": 1197.07,
+          "max_ms": 1215.295,
+          "mean_ms": 1145.85,
+          "samples_ms": [
+            1215.295,
+            1122.214,
+            1137.965,
+            1154.545,
+            1125.35,
+            1126.003,
+            1139.577
+          ]
+        },
+        "total_ms": {
+          "n": 7,
+          "min_ms": 1198.344,
+          "median_ms": 1210.441,
+          "p95_ms": 1296.899,
+          "max_ms": 1323.447,
+          "mean_ms": 1227.182,
+          "samples_ms": [
+            1323.447,
+            1198.344,
+            1215.154,
+            1234.953,
+            1203.018,
+            1204.914,
+            1210.441
+          ]
+        }
+      },
+      "b0_method_b_copy_index_minimal": {
+        "freeze_ms": {
+          "n": 7,
+          "min_ms": 77.105,
+          "median_ms": 84.198,
+          "p95_ms": 94.296,
+          "max_ms": 94.659,
+          "mean_ms": 84.51,
+          "samples_ms": [
+            93.448,
+            84.198,
+            94.659,
+            77.105,
+            78.921,
+            84.909,
+            78.331
+          ]
+        },
+        "total_ms": {
+          "n": 7,
+          "min_ms": 152.253,
+          "median_ms": 160.147,
+          "p95_ms": 175.435,
+          "max_ms": 176.946,
+          "mean_ms": 162.305,
+          "samples_ms": [
+            176.946,
+            161.338,
+            171.907,
+            156.227,
+            152.253,
+            160.147,
+            157.318
+          ]
+        }
+      },
+      "b0_dirty_commit_tree_ms": 95.827,
+      "inode_mismatch_ab": {
+        "minimal": {
+          "diff_stat_ms": {
+            "n": 10,
+            "min_ms": 15.811,
+            "median_ms": 16.707,
+            "p95_ms": 31.924,
+            "max_ms": 43.483,
+            "mean_ms": 19.345,
+            "samples_ms": [
+              43.483,
+              16.455,
+              15.811,
+              15.813,
+              16.458,
+              17.796,
+              17.12,
+              17.1,
+              16.882,
+              16.532
+            ]
+          },
+          "status_short_ms": {
+            "n": 10,
+            "min_ms": 22.403,
+            "median_ms": 23.202,
+            "p95_ms": 24.441,
+            "max_ms": 25.084,
+            "mean_ms": 23.319,
+            "samples_ms": [
+              22.992,
+              22.821,
+              22.743,
+              22.403,
+              23.142,
+              25.084,
+              23.654,
+              23.628,
+              23.459,
+              23.262
+            ]
+          },
+          "checkpoint_ms": {
+            "n": 10,
+            "min_ms": 50.545,
+            "median_ms": 51.947,
+            "p95_ms": 56.049,
+            "max_ms": 56.509,
+            "mean_ms": 52.611,
+            "samples_ms": [
+              55.486,
+              51.111,
+              50.545,
+              51.178,
+              56.509,
+              53.496,
+              52.001,
+              52.605,
+              51.289,
+              51.893
+            ]
+          }
+        },
+        "default": {
+          "diff_stat_ms": {
+            "n": 10,
+            "min_ms": 549.394,
+            "median_ms": 569.918,
+            "p95_ms": 1087.928,
+            "max_ms": 1390.557,
+            "mean_ms": 662.06,
+            "samples_ms": [
+              1390.557,
+              549.394,
+              549.806,
+              555.676,
+              552.857,
+              718.048,
+              568.877,
+              583.513,
+              580.912,
+              570.958
+            ]
+          },
+          "status_short_ms": {
+            "n": 10,
+            "min_ms": 230.598,
+            "median_ms": 238.479,
+            "p95_ms": 244.081,
+            "max_ms": 245.958,
+            "mean_ms": 237.867,
+            "samples_ms": [
+              230.598,
+              232.387,
+              233.959,
+              240.042,
+              237.566,
+              239.393,
+              240.38,
+              241.788,
+              236.597,
+              245.958
+            ]
+          },
+          "checkpoint_ms": {
+            "n": 10,
+            "min_ms": 286.076,
+            "median_ms": 295.457,
+            "p95_ms": 319.234,
+            "max_ms": 323.977,
+            "mean_ms": 299.749,
+            "samples_ms": [
+              286.076,
+              288.15,
+              287.927,
+              323.977,
+              296.955,
+              301.172,
+              313.438,
+              293.328,
+              293.96,
+              312.508
+            ]
+          }
+        }
+      },
+      "steady_state_post_b0": {
+        "minimal": {
+          "diff_stat_ms": {
+            "n": 10,
+            "min_ms": 17.304,
+            "median_ms": 18.438,
+            "p95_ms": 20.065,
+            "max_ms": 20.066,
+            "mean_ms": 18.712,
+            "samples_ms": [
+              18.248,
+              17.304,
+              18.022,
+              18.897,
+              18.629,
+              20.033,
+              17.954,
+              17.901,
+              20.064,
+              20.066
+            ]
+          },
+          "diff_files_ms": {
+            "n": 10,
+            "min_ms": 16.323,
+            "median_ms": 17.3,
+            "p95_ms": 18.402,
+            "max_ms": 19.01,
+            "mean_ms": 17.328,
+            "samples_ms": [
+              17.463,
+              17.137,
+              16.691,
+              16.915,
+              17.61,
+              19.01,
+              16.879,
+              16.323,
+              17.659,
+              17.589
+            ]
+          },
+          "checkpoint_ms": {
+            "n": 10,
+            "min_ms": 59.87,
+            "median_ms": 61.482,
+            "p95_ms": 66.453,
+            "max_ms": 67.399,
+            "mean_ms": 62.17,
+            "samples_ms": [
+              62.024,
+              60.275,
+              61.013,
+              60.813,
+              67.399,
+              65.298,
+              59.893,
+              63.161,
+              61.951,
+              59.87
+            ]
+          }
+        },
+        "default": {
+          "diff_stat_ms": {
+            "n": 10,
+            "min_ms": 16.935,
+            "median_ms": 17.834,
+            "p95_ms": 762.441,
+            "max_ms": 1371.132,
+            "mean_ms": 153.005,
+            "samples_ms": [
+              1371.132,
+              16.935,
+              17.275,
+              17.18,
+              17.225,
+              17.833,
+              17.834,
+              17.921,
+              18.232,
+              18.486
+            ]
+          },
+          "diff_files_ms": {
+            "n": 10,
+            "min_ms": 15.262,
+            "median_ms": 16.776,
+            "p95_ms": 17.646,
+            "max_ms": 17.776,
+            "mean_ms": 16.605,
+            "samples_ms": [
+              16.55,
+              15.678,
+              15.262,
+              16.085,
+              16.777,
+              16.877,
+              16.774,
+              16.784,
+              17.776,
+              17.488
+            ]
+          },
+          "checkpoint_ms": {
+            "n": 10,
+            "min_ms": 55.722,
+            "median_ms": 57.869,
+            "p95_ms": 59.435,
+            "max_ms": 59.564,
+            "mean_ms": 57.601,
+            "samples_ms": [
+              57.482,
+              55.809,
+              55.722,
+              56.101,
+              58.456,
+              56.669,
+              58.255,
+              59.564,
+              58.676,
+              59.276
+            ]
+          }
+        }
+      },
+      "host_head_unchanged": true,
+      "host_index_unchanged": true
+    },
+    "50000": {
+      "num_files": 50000,
+      "ws_has_ancestor_git": false,
+      "b0_method_a_read_tree": {
+        "clone_ms": {
+          "n": 3,
+          "min_ms": 493.299,
+          "median_ms": 503.575,
+          "p95_ms": 590.332,
+          "max_ms": 599.972,
+          "mean_ms": 532.282,
+          "samples_ms": [
+            503.575,
+            493.299,
+            599.972
+          ]
+        },
+        "freeze_ms": {
+          "n": 3,
+          "min_ms": 5537.362,
+          "median_ms": 6434.582,
+          "p95_ms": 7429.693,
+          "max_ms": 7540.261,
+          "mean_ms": 6504.069,
+          "samples_ms": [
+            5537.362,
+            6434.582,
+            7540.261
+          ]
+        },
+        "total_ms": {
+          "n": 3,
+          "min_ms": 6040.937,
+          "median_ms": 6927.881,
+          "p95_ms": 8018.998,
+          "max_ms": 8140.233,
+          "mean_ms": 7036.35,
+          "samples_ms": [
+            6040.937,
+            6927.881,
+            8140.233
+          ]
+        }
+      },
+      "b0_method_b_copy_index_minimal": {
+        "freeze_ms": {
+          "n": 3,
+          "min_ms": 317.005,
+          "median_ms": 328.771,
+          "p95_ms": 335.06,
+          "max_ms": 335.758,
+          "mean_ms": 327.178,
+          "samples_ms": [
+            335.758,
+            328.771,
+            317.005
+          ]
+        },
+        "total_ms": {
+          "n": 3,
+          "min_ms": 863.599,
+          "median_ms": 886.643,
+          "p95_ms": 898.512,
+          "max_ms": 899.831,
+          "mean_ms": 883.358,
+          "samples_ms": [
+            899.831,
+            886.643,
+            863.599
+          ]
+        }
+      },
+      "b0_dirty_commit_tree_ms": 329.289,
+      "inode_mismatch_ab": {
+        "minimal": {
+          "diff_stat_ms": {
+            "n": 3,
+            "min_ms": 50.463,
+            "median_ms": 53.481,
+            "p95_ms": 234.44,
+            "max_ms": 254.547,
+            "mean_ms": 119.497,
+            "samples_ms": [
+              254.547,
+              53.481,
+              50.463
+            ]
+          },
+          "status_short_ms": {
+            "n": 3,
+            "min_ms": 74.669,
+            "median_ms": 78.073,
+            "p95_ms": 78.441,
+            "max_ms": 78.481,
+            "mean_ms": 77.074,
+            "samples_ms": [
+              78.073,
+              78.481,
+              74.669
+            ]
+          },
+          "checkpoint_ms": {
+            "n": 3,
+            "min_ms": 125.034,
+            "median_ms": 126.908,
+            "p95_ms": 134.52,
+            "max_ms": 135.366,
+            "mean_ms": 129.103,
+            "samples_ms": [
+              135.366,
+              125.034,
+              126.908
+            ]
+          }
+        },
+        "default": {
+          "diff_stat_ms": {
+            "n": 3,
+            "min_ms": 3096.195,
+            "median_ms": 3289.168,
+            "p95_ms": 7256.519,
+            "max_ms": 7697.336,
+            "mean_ms": 4694.233,
+            "samples_ms": [
+              7697.336,
+              3289.168,
+              3096.195
+            ]
+          },
+          "status_short_ms": {
+            "n": 3,
+            "min_ms": 1373.278,
+            "median_ms": 1380.085,
+            "p95_ms": 1429.011,
+            "max_ms": 1434.448,
+            "mean_ms": 1395.937,
+            "samples_ms": [
+              1434.448,
+              1373.278,
+              1380.085
+            ]
+          },
+          "checkpoint_ms": {
+            "n": 3,
+            "min_ms": 1537.157,
+            "median_ms": 1560.918,
+            "p95_ms": 1690.868,
+            "max_ms": 1705.307,
+            "mean_ms": 1601.127,
+            "samples_ms": [
+              1705.307,
+              1537.157,
+              1560.918
+            ]
+          }
+        }
+      },
+      "steady_state_post_b0": {
+        "minimal": {
+          "diff_stat_ms": {
+            "n": 3,
+            "min_ms": 48.573,
+            "median_ms": 50.545,
+            "p95_ms": 51.34,
+            "max_ms": 51.428,
+            "mean_ms": 50.182,
+            "samples_ms": [
+              51.428,
+              50.545,
+              48.573
+            ]
+          },
+          "diff_files_ms": {
+            "n": 3,
+            "min_ms": 47.934,
+            "median_ms": 48.746,
+            "p95_ms": 49.58,
+            "max_ms": 49.673,
+            "mean_ms": 48.784,
+            "samples_ms": [
+              47.934,
+              48.746,
+              49.673
+            ]
+          },
+          "checkpoint_ms": {
+            "n": 3,
+            "min_ms": 121.218,
+            "median_ms": 123.91,
+            "p95_ms": 128.427,
+            "max_ms": 128.929,
+            "mean_ms": 124.686,
+            "samples_ms": [
+              123.91,
+              121.218,
+              128.929
+            ]
+          }
+        },
+        "default": {
+          "diff_stat_ms": {
+            "n": 3,
+            "min_ms": 57.567,
+            "median_ms": 59.399,
+            "p95_ms": 6897.35,
+            "max_ms": 7657.122,
+            "mean_ms": 2591.363,
+            "samples_ms": [
+              7657.122,
+              59.399,
+              57.567
+            ]
+          },
+          "diff_files_ms": {
+            "n": 3,
+            "min_ms": 53.99,
+            "median_ms": 54.564,
+            "p95_ms": 59.705,
+            "max_ms": 60.276,
+            "mean_ms": 56.276,
+            "samples_ms": [
+              60.276,
+              54.564,
+              53.99
+            ]
+          },
+          "checkpoint_ms": {
+            "n": 3,
+            "min_ms": 139.138,
+            "median_ms": 140.49,
+            "p95_ms": 154.449,
+            "max_ms": 156.0,
+            "mean_ms": 145.209,
+            "samples_ms": [
+              156.0,
+              140.49,
+              139.138
+            ]
+          }
+        }
+      },
+      "host_head_unchanged": true,
+      "host_index_unchanged": true
+    }
+  },
+  "zig_cache_bench": {
+    "Debug": {
+      "ws1_cold_ms": 6008.2,
+      "ws2_warm_isolated_local_ms": 4299.48,
+      "ws2_reusing_ws1_local_ms": 1051.46,
+      "ws2_1file_edit_ms": 912.29,
+      "speedup_isolated_local_x": 1.4,
+      "speedup_shared_local_x": 5.71,
+      "global_cache_bytes_after_ws1": 43438588,
+      "global_cache_bytes_after_ws2": 43444616,
+      "global_cache_delta_bytes_on_ws2": 6028,
+      "global_cache_o_entries_ws1": 1,
+      "global_cache_o_entries_ws2": 1,
+      "global_cache_new_o_entries_ws2": 0,
+      "local_cache_ws1_bytes": 22130959,
+      "local_cache_ws1_o_entries": 4,
+      "local_cache_ws2_bytes": 22130959,
+      "local_cache_ws2_o_entries": 4,
+      "ws2_has_dot_zig_cache": false,
+      "outputs_match": true
+    },
+    "ReleaseSafe": {
+      "ws1_cold_ms": 9258.27,
+      "ws2_warm_isolated_local_ms": 7768.23,
+      "ws2_reusing_ws1_local_ms": 4235.57,
+      "ws2_1file_edit_ms": 4389.44,
+      "speedup_isolated_local_x": 1.19,
+      "speedup_shared_local_x": 2.19,
+      "global_cache_bytes_after_ws1": 43438611,
+      "global_cache_bytes_after_ws2": 43444646,
+      "global_cache_delta_bytes_on_ws2": 6035,
+      "global_cache_o_entries_ws1": 1,
+      "global_cache_o_entries_ws2": 1,
+      "global_cache_new_o_entries_ws2": 0,
+      "local_cache_ws1_bytes": 19817934,
+      "local_cache_ws1_o_entries": 4,
+      "local_cache_ws2_bytes": 19817934,
+      "local_cache_ws2_o_entries": 4,
+      "ws2_has_dot_zig_cache": false,
+      "outputs_match": true
+    }
+  },
+  "cpp_cache_bench": {
+    "ccache_status": "ccache version 4.14.4",
+    "compiler_launcher_tested": "sccache",
+    "num_translation_units": 26,
+    "design_ffile_prefix_map_direct_true": {
+      "use_ffile_prefix_map": true,
+      "sccache_direct": "true",
+      "has_file_macro": true,
+      "same_workspace_control": false,
+      "ws1_cold": {
+        "configure_ms": 626.16,
+        "build_wall_ms": 3739.03,
+        "total_ms": 4365.19,
+        "build_dir_bytes": 23093248,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 38237,
+          "compile_wall_span_ms": 3641,
+          "archive_link_cpu_sum_ms": 89,
+          "archive_link_wall_span_ms": 89,
+          "total_ninja_span_ms": 3730
+        },
+        "sccache_stats": {
+          "compile_requests": 26,
+          "requests_not_compile": 0,
+          "requests_not_cacheable": 0,
+          "requests_executed": 26,
+          "cache_hits": 0,
+          "cache_hits_by_lang": {},
+          "cache_misses": 26,
+          "cache_misses_by_lang": {
+            "C/C++": 26
+          },
+          "cache_writes": 26,
+          "cache_write_errors": 0,
+          "cache_read_errors": 0,
+          "non_cacheable_compilations": 0,
+          "not_cached": {},
+          "cache_hit_rate_pct": 0.0,
+          "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_cpp/sccache_design_ffile_prefix_map_direct_true\"",
+          "cache_size_bytes": 3718274
+        }
+      },
+      "ws2_warm": {
+        "configure_ms": 253.65,
+        "build_wall_ms": 3642.49,
+        "total_ms": 3896.13,
+        "build_dir_bytes": 23093248,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 36758,
+          "compile_wall_span_ms": 3542,
+          "archive_link_cpu_sum_ms": 89,
+          "archive_link_wall_span_ms": 89,
+          "total_ninja_span_ms": 3632
+        },
+        "sccache_stats": {
+          "compile_requests": 26,
+          "requests_not_compile": 0,
+          "requests_not_cacheable": 0,
+          "requests_executed": 26,
+          "cache_hits": 0,
+          "cache_hits_by_lang": {},
+          "cache_misses": 26,
+          "cache_misses_by_lang": {
+            "C/C++": 26
+          },
+          "cache_writes": 26,
+          "cache_write_errors": 0,
+          "cache_read_errors": 0,
+          "non_cacheable_compilations": 0,
+          "not_cached": {},
+          "cache_hit_rate_pct": 0.0,
+          "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_cpp/sccache_design_ffile_prefix_map_direct_true\"",
+          "cache_size_bytes": 7228417
+        }
+      },
+      "build_speedup_x": 1.03
+    },
+    "ffile_prefix_map_direct_false": {
+      "use_ffile_prefix_map": true,
+      "sccache_direct": "false",
+      "has_file_macro": true,
+      "same_workspace_control": false,
+      "ws1_cold": {
+        "configure_ms": 241.06,
+        "build_wall_ms": 3165.64,
+        "total_ms": 3406.71,
+        "build_dir_bytes": 23101440,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 32403,
+          "compile_wall_span_ms": 3079,
+          "archive_link_cpu_sum_ms": 76,
+          "archive_link_wall_span_ms": 76,
+          "total_ninja_span_ms": 3156
+        },
+        "sccache_stats": {
+          "compile_requests": 26,
+          "requests_not_compile": 0,
+          "requests_not_cacheable": 0,
+          "requests_executed": 26,
+          "cache_hits": 0,
+          "cache_hits_by_lang": {},
+          "cache_misses": 26,
+          "cache_misses_by_lang": {
+            "C/C++": 26
+          },
+          "cache_writes": 26,
+          "cache_write_errors": 0,
+          "cache_read_errors": 0,
+          "non_cacheable_compilations": 0,
+          "not_cached": {},
+          "cache_hit_rate_pct": 0.0,
+          "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_cpp/sccache_ffile_prefix_map_direct_false\"",
+          "cache_size_bytes": 3497004
+        }
+      },
+      "ws2_warm": {
+        "configure_ms": 227.24,
+        "build_wall_ms": 2999.29,
+        "total_ms": 3226.53,
+        "build_dir_bytes": 23097344,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 30238,
+          "compile_wall_span_ms": 2914,
+          "archive_link_cpu_sum_ms": 76,
+          "archive_link_wall_span_ms": 76,
+          "total_ninja_span_ms": 2991
+        },
+        "sccache_stats": {
+          "compile_requests": 26,
+          "requests_not_compile": 0,
+          "requests_not_cacheable": 0,
+          "requests_executed": 26,
+          "cache_hits": 0,
+          "cache_hits_by_lang": {},
+          "cache_misses": 26,
+          "cache_misses_by_lang": {
+            "C/C++": 26
+          },
+          "cache_writes": 26,
+          "cache_write_errors": 0,
+          "cache_read_errors": 0,
+          "non_cacheable_compilations": 0,
+          "not_cached": {},
+          "cache_hit_rate_pct": 0.0,
+          "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_cpp/sccache_ffile_prefix_map_direct_false\"",
+          "cache_size_bytes": 6994040
+        }
+      },
+      "build_speedup_x": 1.06
+    },
+    "no_prefix_map_with_FILE_direct_false": {
+      "use_ffile_prefix_map": false,
+      "sccache_direct": "false",
+      "has_file_macro": true,
+      "same_workspace_control": false,
+      "ws1_cold": {
+        "configure_ms": 205.34,
+        "build_wall_ms": 3126.05,
+        "total_ms": 3331.4,
+        "build_dir_bytes": 23097344,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 31543,
+          "compile_wall_span_ms": 3042,
+          "archive_link_cpu_sum_ms": 75,
+          "archive_link_wall_span_ms": 75,
+          "total_ninja_span_ms": 3117
+        },
+        "sccache_stats": {
+          "compile_requests": 26,
+          "requests_not_compile": 0,
+          "requests_not_cacheable": 0,
+          "requests_executed": 26,
+          "cache_hits": 0,
+          "cache_hits_by_lang": {},
+          "cache_misses": 26,
+          "cache_misses_by_lang": {
+            "C/C++": 26
+          },
+          "cache_writes": 26,
+          "cache_write_errors": 0,
+          "cache_read_errors": 0,
+          "non_cacheable_compilations": 0,
+          "not_cached": {},
+          "cache_hit_rate_pct": 0.0,
+          "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_cpp/sccache_no_prefix_map_with_FILE_direct_false\"",
+          "cache_size_bytes": 3498326
+        }
+      },
+      "ws2_warm": {
+        "configure_ms": 201.43,
+        "build_wall_ms": 3127.08,
+        "total_ms": 3328.51,
+        "build_dir_bytes": 23093248,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 31794,
+          "compile_wall_span_ms": 3039,
+          "archive_link_cpu_sum_ms": 79,
+          "archive_link_wall_span_ms": 79,
+          "total_ninja_span_ms": 3119
+        },
+        "sccache_stats": {
+          "compile_requests": 26,
+          "requests_not_compile": 0,
+          "requests_not_cacheable": 0,
+          "requests_executed": 26,
+          "cache_hits": 1,
+          "cache_hits_by_lang": {
+            "C/C++": 1
+          },
+          "cache_misses": 25,
+          "cache_misses_by_lang": {
+            "C/C++": 25
+          },
+          "cache_writes": 25,
+          "cache_write_errors": 0,
+          "cache_read_errors": 0,
+          "non_cacheable_compilations": 0,
+          "not_cached": {},
+          "cache_hit_rate_pct": 3.85,
+          "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_cpp/sccache_no_prefix_map_with_FILE_direct_false\"",
+          "cache_size_bytes": 6946732
+        }
+      },
+      "build_speedup_x": 1.0
+    },
+    "no_prefix_map_no_FILE_direct_false": {
+      "use_ffile_prefix_map": false,
+      "sccache_direct": "false",
+      "has_file_macro": false,
+      "same_workspace_control": false,
+      "ws1_cold": {
+        "configure_ms": 206.48,
+        "build_wall_ms": 3163.17,
+        "total_ms": 3369.65,
+        "build_dir_bytes": 23093248,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 31969,
+          "compile_wall_span_ms": 3076,
+          "archive_link_cpu_sum_ms": 79,
+          "archive_link_wall_span_ms": 79,
+          "total_ninja_span_ms": 3155
+        },
+        "sccache_stats": {
+          "compile_requests": 26,
+          "requests_not_compile": 0,
+          "requests_not_cacheable": 0,
+          "requests_executed": 26,
+          "cache_hits": 0,
+          "cache_hits_by_lang": {},
+          "cache_misses": 26,
+          "cache_misses_by_lang": {
+            "C/C++": 26
+          },
+          "cache_writes": 26,
+          "cache_write_errors": 0,
+          "cache_read_errors": 0,
+          "non_cacheable_compilations": 0,
+          "not_cached": {},
+          "cache_hit_rate_pct": 0.0,
+          "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_cpp/sccache_no_prefix_map_no_FILE_direct_false\"",
+          "cache_size_bytes": 3523258
+        }
+      },
+      "ws2_warm": {
+        "configure_ms": 207.64,
+        "build_wall_ms": 564.07,
+        "total_ms": 771.71,
+        "build_dir_bytes": 23085056,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 4991,
+          "compile_wall_span_ms": 484,
+          "archive_link_cpu_sum_ms": 77,
+          "archive_link_wall_span_ms": 78,
+          "total_ninja_span_ms": 555
+        },
+        "sccache_stats": {
+          "compile_requests": 26,
+          "requests_not_compile": 0,
+          "requests_not_cacheable": 0,
+          "requests_executed": 26,
+          "cache_hits": 26,
+          "cache_hits_by_lang": {
+            "C/C++": 26
+          },
+          "cache_misses": 0,
+          "cache_misses_by_lang": {},
+          "cache_writes": 0,
+          "cache_write_errors": 0,
+          "cache_read_errors": 0,
+          "non_cacheable_compilations": 0,
+          "not_cached": {},
+          "cache_hit_rate_pct": 100.0,
+          "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_cpp/sccache_no_prefix_map_no_FILE_direct_false\"",
+          "cache_size_bytes": 3523258
+        }
+      },
+      "build_speedup_x": 5.61
+    },
+    "no_prefix_map_no_FILE_direct_true": {
+      "use_ffile_prefix_map": false,
+      "sccache_direct": "true",
+      "has_file_macro": false,
+      "same_workspace_control": false,
+      "ws1_cold": {
+        "configure_ms": 218.4,
+        "build_wall_ms": 3223.88,
+        "total_ms": 3442.28,
+        "build_dir_bytes": 23097344,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 32627,
+          "compile_wall_span_ms": 3137,
+          "archive_link_cpu_sum_ms": 78,
+          "archive_link_wall_span_ms": 78,
+          "total_ninja_span_ms": 3216
+        },
+        "sccache_stats": {
+          "compile_requests": 26,
+          "requests_not_compile": 0,
+          "requests_not_cacheable": 0,
+          "requests_executed": 26,
+          "cache_hits": 0,
+          "cache_hits_by_lang": {},
+          "cache_misses": 26,
+          "cache_misses_by_lang": {
+            "C/C++": 26
+          },
+          "cache_writes": 26,
+          "cache_write_errors": 0,
+          "cache_read_errors": 0,
+          "non_cacheable_compilations": 0,
+          "not_cached": {},
+          "cache_hit_rate_pct": 0.0,
+          "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_cpp/sccache_no_prefix_map_no_FILE_direct_true\"",
+          "cache_size_bytes": 3721947
+        }
+      },
+      "ws2_warm": {
+        "configure_ms": 204.13,
+        "build_wall_ms": 3153.9,
+        "total_ms": 3358.04,
+        "build_dir_bytes": 23097344,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 31616,
+          "compile_wall_span_ms": 3069,
+          "archive_link_cpu_sum_ms": 77,
+          "archive_link_wall_span_ms": 77,
+          "total_ninja_span_ms": 3146
+        },
+        "sccache_stats": {
+          "compile_requests": 26,
+          "requests_not_compile": 0,
+          "requests_not_cacheable": 0,
+          "requests_executed": 26,
+          "cache_hits": 0,
+          "cache_hits_by_lang": {},
+          "cache_misses": 26,
+          "cache_misses_by_lang": {
+            "C/C++": 26
+          },
+          "cache_writes": 26,
+          "cache_write_errors": 0,
+          "cache_read_errors": 0,
+          "non_cacheable_compilations": 0,
+          "not_cached": {},
+          "cache_hit_rate_pct": 0.0,
+          "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_cpp/sccache_no_prefix_map_no_FILE_direct_true\"",
+          "cache_size_bytes": 7236335
+        }
+      },
+      "build_speedup_x": 1.02
+    },
+    "same_ws_sanity_direct_true": {
+      "use_ffile_prefix_map": false,
+      "sccache_direct": "true",
+      "has_file_macro": true,
+      "same_workspace_control": true,
+      "ws1_cold": {
+        "configure_ms": 202.42,
+        "build_wall_ms": 3320.49,
+        "total_ms": 3522.91,
+        "build_dir_bytes": 23093248,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 33576,
+          "compile_wall_span_ms": 3235,
+          "archive_link_cpu_sum_ms": 77,
+          "archive_link_wall_span_ms": 77,
+          "total_ninja_span_ms": 3312
+        },
+        "sccache_stats": {
+          "compile_requests": 26,
+          "requests_not_compile": 0,
+          "requests_not_cacheable": 0,
+          "requests_executed": 26,
+          "cache_hits": 0,
+          "cache_hits_by_lang": {},
+          "cache_misses": 26,
+          "cache_misses_by_lang": {
+            "C/C++": 26
+          },
+          "cache_writes": 26,
+          "cache_write_errors": 0,
+          "cache_read_errors": 0,
+          "non_cacheable_compilations": 0,
+          "not_cached": {},
+          "cache_hit_rate_pct": 0.0,
+          "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_cpp/sccache_same_ws_sanity_direct_true\"",
+          "cache_size_bytes": 3706636
+        }
+      },
+      "ws2_warm": {
+        "configure_ms": 196.86,
+        "build_wall_ms": 309.53,
+        "total_ms": 506.39,
+        "build_dir_bytes": 23085056,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 2513,
+          "compile_wall_span_ms": 232,
+          "archive_link_cpu_sum_ms": 76,
+          "archive_link_wall_span_ms": 76,
+          "total_ninja_span_ms": 301
+        },
+        "sccache_stats": {
+          "compile_requests": 26,
+          "requests_not_compile": 0,
+          "requests_not_cacheable": 0,
+          "requests_executed": 26,
+          "cache_hits": 26,
+          "cache_hits_by_lang": {
+            "C/C++": 26
+          },
+          "cache_misses": 0,
+          "cache_misses_by_lang": {},
+          "cache_writes": 0,
+          "cache_write_errors": 0,
+          "cache_read_errors": 0,
+          "non_cacheable_compilations": 0,
+          "not_cached": {},
+          "cache_hit_rate_pct": 100.0,
+          "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_cpp/sccache_same_ws_sanity_direct_true\"",
+          "cache_size_bytes": 3706636
+        }
+      },
+      "build_speedup_x": 10.73
+    },
+    "ccache_status_initial_run": "ccache version 4.14.4"
+  },
+  "rust_cache_bench": {
+    "workspace_crates": {
+      "proc_macro": 1,
+      "lib_crates": 9,
+      "lib_with_build_rs": "lib_core",
+      "bin_crates": 1
+    },
+    "remap_debug": {
+      "ws1_cold_ms": 2395.58,
+      "ws1_meta": {
+        "artifact_counts": {
+          "build_script_compile": 1,
+          "proc_macro": 1,
+          "build_script": 1,
+          "lib": 9,
+          "bin_link": 1
+        },
+        "phase_finish_ms": {
+          "build_script_compile": 895.58,
+          "proc_macro": 912.42,
+          "build_script": 1148.52,
+          "lib": 2308.13,
+          "bin_link": 2393.17
+        },
+        "bin_tail_after_last_lib_ms": 85.04,
+        "target_dir_bytes": 8941568
+      },
+      "ws1_sccache": {
+        "compile_requests": 15,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 6,
+        "requests_executed": 9,
+        "cache_hits": 0,
+        "cache_hits_by_lang": {},
+        "cache_misses": 9,
+        "cache_misses_by_lang": {
+          "Rust": 9
+        },
+        "cache_writes": 9,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "missing input": 2,
+          "crate-type": 3,
+          "-": 1
+        },
+        "cache_hit_rate_pct": 0.0,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_remap_debug\"",
+        "cache_size_bytes": 587238
+      },
+      "ws2_warm_ms": 1630.76,
+      "ws2_meta": {
+        "artifact_counts": {
+          "build_script_compile": 1,
+          "proc_macro": 1,
+          "build_script": 1,
+          "lib": 9,
+          "bin_link": 1
+        },
+        "phase_finish_ms": {
+          "build_script_compile": 222.99,
+          "proc_macro": 244.54,
+          "build_script": 414.51,
+          "lib": 1543.71,
+          "bin_link": 1628.35
+        },
+        "bin_tail_after_last_lib_ms": 84.64,
+        "target_dir_bytes": 8941568
+      },
+      "ws2_sccache": {
+        "compile_requests": 15,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 6,
+        "requests_executed": 9,
+        "cache_hits": 0,
+        "cache_hits_by_lang": {},
+        "cache_misses": 9,
+        "cache_misses_by_lang": {
+          "Rust": 9
+        },
+        "cache_writes": 9,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "missing input": 2,
+          "-": 1,
+          "crate-type": 3
+        },
+        "cache_hit_rate_pct": 0.0,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_remap_debug\"",
+        "cache_size_bytes": 1174457
+      },
+      "speedup_x": 1.47,
+      "ws2_bottom_crate_edit_ms": 884.48,
+      "ws2_bottom_crate_edit_meta": {
+        "artifact_counts": {
+          "build_script_compile": 1,
+          "build_script": 1,
+          "proc_macro": 1,
+          "lib": 9,
+          "bin_link": 1
+        },
+        "phase_finish_ms": {
+          "build_script_compile": 21.05,
+          "build_script": 21.13,
+          "proc_macro": 21.16,
+          "lib": 798.1,
+          "bin_link": 882.17
+        },
+        "bin_tail_after_last_lib_ms": 84.07,
+        "target_dir_bytes": 8941568
+      },
+      "ws2_bottom_crate_edit_sccache": {
+        "compile_requests": 10,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 1,
+        "requests_executed": 9,
+        "cache_hits": 1,
+        "cache_hits_by_lang": {
+          "Rust": 1
+        },
+        "cache_misses": 8,
+        "cache_misses_by_lang": {
+          "Rust": 8
+        },
+        "cache_writes": 8,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "crate-type": 1
+        },
+        "cache_hit_rate_pct": 11.11,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_remap_debug\"",
+        "cache_size_bytes": 1710438
+      }
+    },
+    "remap_release": {
+      "ws1_cold_ms": 2923.13,
+      "ws1_meta": {
+        "artifact_counts": {
+          "build_script_compile": 1,
+          "proc_macro": 2,
+          "build_script": 1,
+          "lib": 9,
+          "bin_link": 1
+        },
+        "phase_finish_ms": {
+          "build_script_compile": 708.3,
+          "proc_macro": 757.92,
+          "build_script": 975.71,
+          "lib": 2826.79,
+          "bin_link": 2920.9
+        },
+        "bin_tail_after_last_lib_ms": 94.11,
+        "target_dir_bytes": 5197824
+      },
+      "ws1_sccache": {
+        "compile_requests": 16,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 7,
+        "requests_executed": 9,
+        "cache_hits": 0,
+        "cache_hits_by_lang": {},
+        "cache_misses": 9,
+        "cache_misses_by_lang": {
+          "Rust": 9
+        },
+        "cache_writes": 9,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "missing input": 2,
+          "crate-type": 4,
+          "-": 1
+        },
+        "cache_hit_rate_pct": 0.0,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_remap_release\"",
+        "cache_size_bytes": 352203
+      },
+      "ws2_warm_ms": 2389.62,
+      "ws2_meta": {
+        "artifact_counts": {
+          "build_script_compile": 1,
+          "proc_macro": 2,
+          "build_script": 1,
+          "lib": 9,
+          "bin_link": 1
+        },
+        "phase_finish_ms": {
+          "build_script_compile": 242.76,
+          "proc_macro": 299.1,
+          "build_script": 445.08,
+          "lib": 2292.49,
+          "bin_link": 2386.82
+        },
+        "bin_tail_after_last_lib_ms": 94.33,
+        "target_dir_bytes": 5197824
+      },
+      "ws2_sccache": {
+        "compile_requests": 16,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 7,
+        "requests_executed": 9,
+        "cache_hits": 0,
+        "cache_hits_by_lang": {},
+        "cache_misses": 9,
+        "cache_misses_by_lang": {
+          "Rust": 9
+        },
+        "cache_writes": 9,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "-": 1,
+          "crate-type": 4,
+          "missing input": 2
+        },
+        "cache_hit_rate_pct": 0.0,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_remap_release\"",
+        "cache_size_bytes": 704406
+      },
+      "speedup_x": 1.22,
+      "ws2_bottom_crate_edit_ms": 1586.28,
+      "ws2_bottom_crate_edit_meta": {
+        "artifact_counts": {
+          "build_script_compile": 1,
+          "build_script": 1,
+          "proc_macro": 2,
+          "lib": 9,
+          "bin_link": 1
+        },
+        "phase_finish_ms": {
+          "build_script_compile": 26.15,
+          "build_script": 26.25,
+          "proc_macro": 26.28,
+          "lib": 1491.15,
+          "bin_link": 1583.96
+        },
+        "bin_tail_after_last_lib_ms": 92.81,
+        "target_dir_bytes": 5197824
+      },
+      "ws2_bottom_crate_edit_sccache": {
+        "compile_requests": 10,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 1,
+        "requests_executed": 9,
+        "cache_hits": 1,
+        "cache_hits_by_lang": {
+          "Rust": 1
+        },
+        "cache_misses": 8,
+        "cache_misses_by_lang": {
+          "Rust": 8
+        },
+        "cache_writes": 8,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "crate-type": 1
+        },
+        "cache_hit_rate_pct": 11.11,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_remap_release\"",
+        "cache_size_bytes": 1017882
+      }
+    },
+    "noremap_debug_control": {
+      "ws1_cold_ms": 2112.04,
+      "ws1_sccache": {
+        "compile_requests": 15,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 6,
+        "requests_executed": 9,
+        "cache_hits": 0,
+        "cache_hits_by_lang": {},
+        "cache_misses": 9,
+        "cache_misses_by_lang": {
+          "Rust": 9
+        },
+        "cache_writes": 9,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "missing input": 2,
+          "crate-type": 3,
+          "-": 1
+        },
+        "cache_hit_rate_pct": 0.0,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_noremap_debug\"",
+        "cache_size_bytes": 587559
+      },
+      "ws2_warm_ms": 1651.94,
+      "ws2_sccache": {
+        "compile_requests": 15,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 6,
+        "requests_executed": 9,
+        "cache_hits": 0,
+        "cache_hits_by_lang": {},
+        "cache_misses": 9,
+        "cache_misses_by_lang": {
+          "Rust": 9
+        },
+        "cache_writes": 9,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "crate-type": 3,
+          "missing input": 2,
+          "-": 1
+        },
+        "cache_hit_rate_pct": 0.0,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_noremap_debug\"",
+        "cache_size_bytes": 1175176
+      },
+      "speedup_x": 1.28
+    },
+    "target_dir_isolation_controls": {
+      "ws1_cold_td1_ms": 2034.33,
+      "ws1_cold_td1_sccache": {
+        "compile_requests": 15,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 6,
+        "requests_executed": 9,
+        "cache_hits": 0,
+        "cache_hits_by_lang": {},
+        "cache_misses": 9,
+        "cache_misses_by_lang": {
+          "Rust": 9
+        },
+        "cache_writes": 9,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "crate-type": 3,
+          "missing input": 2,
+          "-": 1
+        },
+        "cache_hit_rate_pct": 0.0,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_controls\"",
+        "cache_size_bytes": 587554
+      },
+      "ws1_clean_same_td1_ms": 1179.58,
+      "ws1_clean_same_td1_sccache": {
+        "compile_requests": 15,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 6,
+        "requests_executed": 9,
+        "cache_hits": 9,
+        "cache_hits_by_lang": {
+          "Rust": 9
+        },
+        "cache_misses": 0,
+        "cache_misses_by_lang": {},
+        "cache_writes": 0,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "missing input": 2,
+          "-": 1,
+          "crate-type": 3
+        },
+        "cache_hit_rate_pct": 100.0,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_controls\"",
+        "cache_size_bytes": 587554
+      },
+      "ws1_clean_diff_td2_ms": 1971.44,
+      "ws1_clean_diff_td2_sccache": {
+        "compile_requests": 15,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 6,
+        "requests_executed": 9,
+        "cache_hits": 0,
+        "cache_hits_by_lang": {},
+        "cache_misses": 9,
+        "cache_misses_by_lang": {
+          "Rust": 9
+        },
+        "cache_writes": 9,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "crate-type": 3,
+          "-": 1,
+          "missing input": 2
+        },
+        "cache_hit_rate_pct": 0.0,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_controls\"",
+        "cache_size_bytes": 1175093
+      }
+    },
+    "external_dep_cross_path_control": {
+      "ws1_same_td_ms": 1558.58,
+      "ws1_same_td_sccache": {
+        "compile_requests": 11,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 7,
+        "requests_executed": 4,
+        "cache_hits": 0,
+        "cache_hits_by_lang": {},
+        "cache_misses": 4,
+        "cache_misses_by_lang": {
+          "Rust": 4
+        },
+        "cache_writes": 4,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "crate-type": 3,
+          "missing input": 3,
+          "-": 1
+        },
+        "cache_hit_rate_pct": 0.0,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_ext_dep\"",
+        "cache_size_bytes": 283089
+      },
+      "ws2_same_td_ms": 1144.87,
+      "ws2_same_td_sccache": {
+        "compile_requests": 11,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 7,
+        "requests_executed": 4,
+        "cache_hits": 1,
+        "cache_hits_by_lang": {
+          "Rust": 1
+        },
+        "cache_misses": 3,
+        "cache_misses_by_lang": {
+          "Rust": 3
+        },
+        "cache_writes": 3,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "missing input": 3,
+          "crate-type": 3,
+          "-": 1
+        },
+        "cache_hit_rate_pct": 25.0,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_ext_dep\"",
+        "cache_size_bytes": 561098
+      },
+      "ws2_diff_td_ms": 1118.99,
+      "ws2_diff_td_sccache": {
+        "compile_requests": 10,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 6,
+        "requests_executed": 4,
+        "cache_hits": 0,
+        "cache_hits_by_lang": {},
+        "cache_misses": 4,
+        "cache_misses_by_lang": {
+          "Rust": 4
+        },
+        "cache_writes": 4,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "-": 1,
+          "missing input": 2,
+          "crate-type": 3
+        },
+        "cache_hit_rate_pct": 0.0,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_ext_dep\"",
+        "cache_size_bytes": 844158
+      }
+    },
+    "incremental_1_control": {
+      "exit_code": 101,
+      "prohibited_error_seen": true,
+      "stderr_excerpt": "error: process didn't exit successfully: `sccache rustc -vV` (exit status: 1)\n--- stdout\nsccache: incremental compilation is prohibited: Unset CARGO_INCREMENTAL to continue.",
+      "sccache": {
+        "compile_requests": 0,
+        "requests_not_compile": 0,
+        "requests_not_cacheable": 0,
+        "requests_executed": 0,
+        "cache_hits": 0,
+        "cache_hits_by_lang": {},
+        "cache_misses": 0,
+        "cache_misses_by_lang": {},
+        "cache_writes": 0,
+        "cache_write_errors": 0,
+        "cache_read_errors": 0,
+        "non_cacheable_compilations": 0,
+        "not_cached": {},
+        "cache_hit_rate_pct": null,
+        "cache_location": "Local disk: \"/private/tmp/metafs-m0-bench/cache_rust/sccache_inc1_control\"",
+        "cache_size_bytes": null
+      }
+    }
+  },
+  "cpp_ccache_bench": {
+    "ccache_status": "ccache version 4.14.4",
+    "compiler_launcher_tested": "ccache",
+    "num_translation_units": 26,
+    "sloppiness": "pch_defines,time_macros,locale",
+    "nohashdir": true,
+    "basedir_mode": "realpath(ws)",
+    "inws_design_ffile_prefix_map_with_FILE": {
+      "use_ffile_prefix_map": true,
+      "has_file_macro": true,
+      "build_dir_inside_ws": true,
+      "ws1_cold": {
+        "configure_ms": 422.51,
+        "build_wall_ms": 6554.66,
+        "total_ms": 6977.17,
+        "build_dir_bytes": 23097344,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 65751,
+          "compile_wall_span_ms": 6388,
+          "archive_link_cpu_sum_ms": 148,
+          "archive_link_wall_span_ms": 148,
+          "total_ninja_span_ms": 6537
+        },
+        "ccache_stats": {
+          "direct_cache_hit": 0,
+          "direct_cache_miss": 26,
+          "preprocessed_cache_hit": 0,
+          "preprocessed_cache_miss": 26,
+          "cache_hits": 0,
+          "cache_misses": 26,
+          "total_cacheable": 26,
+          "cache_hit_rate_pct": 0.0,
+          "direct_hit_rate_pct": 0.0,
+          "local_storage_hit": 0,
+          "local_storage_miss": 26,
+          "local_storage_write": 52,
+          "cache_size_kibibyte": 4632,
+          "files_in_cache": 52,
+          "unsupported_compiler_option": 0,
+          "compile_failed": 0
+        }
+      },
+      "ws2_warm": {
+        "configure_ms": 410.82,
+        "build_wall_ms": 267.88,
+        "total_ms": 678.71,
+        "build_dir_bytes": 23080960,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 1139,
+          "compile_wall_span_ms": 115,
+          "archive_link_cpu_sum_ms": 137,
+          "archive_link_wall_span_ms": 137,
+          "total_ninja_span_ms": 253
+        },
+        "ccache_stats": {
+          "direct_cache_hit": 26,
+          "direct_cache_miss": 0,
+          "preprocessed_cache_hit": 0,
+          "preprocessed_cache_miss": 0,
+          "cache_hits": 26,
+          "cache_misses": 0,
+          "total_cacheable": 26,
+          "cache_hit_rate_pct": 100.0,
+          "direct_hit_rate_pct": 100.0,
+          "local_storage_hit": 26,
+          "local_storage_miss": 0,
+          "local_storage_write": 0,
+          "cache_size_kibibyte": 4632,
+          "files_in_cache": 52,
+          "unsupported_compiler_option": 0,
+          "compile_failed": 0
+        }
+      },
+      "build_speedup_x": 24.47
+    },
+    "inws_no_prefix_map_with_FILE": {
+      "use_ffile_prefix_map": false,
+      "has_file_macro": true,
+      "build_dir_inside_ws": true,
+      "ws1_cold": {
+        "configure_ms": 394.96,
+        "build_wall_ms": 5333.72,
+        "total_ms": 5728.68,
+        "build_dir_bytes": 23097344,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 51801,
+          "compile_wall_span_ms": 5164,
+          "archive_link_cpu_sum_ms": 153,
+          "archive_link_wall_span_ms": 153,
+          "total_ninja_span_ms": 5318
+        },
+        "ccache_stats": {
+          "direct_cache_hit": 0,
+          "direct_cache_miss": 26,
+          "preprocessed_cache_hit": 0,
+          "preprocessed_cache_miss": 26,
+          "cache_hits": 0,
+          "cache_misses": 26,
+          "total_cacheable": 26,
+          "cache_hit_rate_pct": 0.0,
+          "direct_hit_rate_pct": 0.0,
+          "local_storage_hit": 0,
+          "local_storage_miss": 26,
+          "local_storage_write": 52,
+          "cache_size_kibibyte": 4612,
+          "files_in_cache": 52,
+          "unsupported_compiler_option": 0,
+          "compile_failed": 0
+        }
+      },
+      "ws2_warm": {
+        "configure_ms": 397.97,
+        "build_wall_ms": 273.31,
+        "total_ms": 671.28,
+        "build_dir_bytes": 23080960,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 1141,
+          "compile_wall_span_ms": 116,
+          "archive_link_cpu_sum_ms": 141,
+          "archive_link_wall_span_ms": 141,
+          "total_ninja_span_ms": 257
+        },
+        "ccache_stats": {
+          "direct_cache_hit": 26,
+          "direct_cache_miss": 0,
+          "preprocessed_cache_hit": 0,
+          "preprocessed_cache_miss": 0,
+          "cache_hits": 26,
+          "cache_misses": 0,
+          "total_cacheable": 26,
+          "cache_hit_rate_pct": 100.0,
+          "direct_hit_rate_pct": 100.0,
+          "local_storage_hit": 26,
+          "local_storage_miss": 0,
+          "local_storage_write": 0,
+          "cache_size_kibibyte": 4612,
+          "files_in_cache": 52,
+          "unsupported_compiler_option": 0,
+          "compile_failed": 0
+        }
+      },
+      "build_speedup_x": 19.52
+    },
+    "inws_no_prefix_map_no_FILE": {
+      "use_ffile_prefix_map": false,
+      "has_file_macro": false,
+      "build_dir_inside_ws": true,
+      "ws1_cold": {
+        "configure_ms": 426.0,
+        "build_wall_ms": 6028.75,
+        "total_ms": 6454.75,
+        "build_dir_bytes": 23097344,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 59746,
+          "compile_wall_span_ms": 5871,
+          "archive_link_cpu_sum_ms": 141,
+          "archive_link_wall_span_ms": 141,
+          "total_ninja_span_ms": 6013
+        },
+        "ccache_stats": {
+          "direct_cache_hit": 0,
+          "direct_cache_miss": 26,
+          "preprocessed_cache_hit": 0,
+          "preprocessed_cache_miss": 26,
+          "cache_hits": 0,
+          "cache_misses": 26,
+          "total_cacheable": 26,
+          "cache_hit_rate_pct": 0.0,
+          "direct_hit_rate_pct": 0.0,
+          "local_storage_hit": 0,
+          "local_storage_miss": 26,
+          "local_storage_write": 52,
+          "cache_size_kibibyte": 4668,
+          "files_in_cache": 52,
+          "unsupported_compiler_option": 0,
+          "compile_failed": 0
+        }
+      },
+      "ws2_warm": {
+        "configure_ms": 387.23,
+        "build_wall_ms": 252.26,
+        "total_ms": 639.49,
+        "build_dir_bytes": 23080960,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 1095,
+          "compile_wall_span_ms": 108,
+          "archive_link_cpu_sum_ms": 129,
+          "archive_link_wall_span_ms": 129,
+          "total_ninja_span_ms": 237
+        },
+        "ccache_stats": {
+          "direct_cache_hit": 26,
+          "direct_cache_miss": 0,
+          "preprocessed_cache_hit": 0,
+          "preprocessed_cache_miss": 0,
+          "cache_hits": 26,
+          "cache_misses": 0,
+          "total_cacheable": 26,
+          "cache_hit_rate_pct": 100.0,
+          "direct_hit_rate_pct": 100.0,
+          "local_storage_hit": 26,
+          "local_storage_miss": 0,
+          "local_storage_write": 0,
+          "cache_size_kibibyte": 4668,
+          "files_in_cache": 52,
+          "unsupported_compiler_option": 0,
+          "compile_failed": 0
+        }
+      },
+      "build_speedup_x": 23.9
+    },
+    "outws_ephemeral_trap_no_prefix_no_FILE": {
+      "use_ffile_prefix_map": false,
+      "has_file_macro": false,
+      "build_dir_inside_ws": false,
+      "ws1_cold": {
+        "configure_ms": 375.88,
+        "build_wall_ms": 5898.89,
+        "total_ms": 6274.77,
+        "build_dir_bytes": 23101440,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 58689,
+          "compile_wall_span_ms": 5714,
+          "archive_link_cpu_sum_ms": 167,
+          "archive_link_wall_span_ms": 167,
+          "total_ninja_span_ms": 5882
+        },
+        "ccache_stats": {
+          "direct_cache_hit": 0,
+          "direct_cache_miss": 26,
+          "preprocessed_cache_hit": 0,
+          "preprocessed_cache_miss": 26,
+          "cache_hits": 0,
+          "cache_misses": 26,
+          "total_cacheable": 26,
+          "cache_hit_rate_pct": 0.0,
+          "direct_hit_rate_pct": 0.0,
+          "local_storage_hit": 0,
+          "local_storage_miss": 26,
+          "local_storage_write": 52,
+          "cache_size_kibibyte": 4644,
+          "files_in_cache": 52,
+          "unsupported_compiler_option": 0,
+          "compile_failed": 0
+        }
+      },
+      "ws2_warm": {
+        "configure_ms": 421.19,
+        "build_wall_ms": 6367.34,
+        "total_ms": 6788.53,
+        "build_dir_bytes": 23101440,
+        "ninja_breakdown": {
+          "object_targets": 26,
+          "compile_cpu_sum_ms": 62487,
+          "compile_wall_span_ms": 6182,
+          "archive_link_cpu_sum_ms": 168,
+          "archive_link_wall_span_ms": 168,
+          "total_ninja_span_ms": 6351
+        },
+        "ccache_stats": {
+          "direct_cache_hit": 0,
+          "direct_cache_miss": 26,
+          "preprocessed_cache_hit": 0,
+          "preprocessed_cache_miss": 26,
+          "cache_hits": 0,
+          "cache_misses": 26,
+          "total_cacheable": 26,
+          "cache_hit_rate_pct": 0.0,
+          "direct_hit_rate_pct": 0.0,
+          "local_storage_hit": 0,
+          "local_storage_miss": 26,
+          "local_storage_write": 52,
+          "cache_size_kibibyte": 9264,
+          "files_in_cache": 104,
+          "unsupported_compiler_option": 0,
+          "compile_failed": 0
+        }
+      },
+      "build_speedup_x": 0.93
+    }
+  },
+  "ccache_supplement_timestamp_utc": "2026-12-26T09:35:25Z"
+}
