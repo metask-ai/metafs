@@ -69,6 +69,7 @@ pub const BarrierSpawnError = error{
     InvalidArgument,
     PipeFailed,
     ForkFailed,
+    SetpgidFailed,
     SlotBindFailed,
     ExecFailed,
     WaitFailed,
@@ -249,7 +250,13 @@ pub fn spawnWithLaunchBarrier(
         // Child: strictly zero heap allocations and only async-signal-safe C/POSIX calls.
         _ = std.c.close(go_pipe[1]);
         _ = std.c.close(exec_err_pipe[0]);
-        _ = std.c.setpgid(0, 0);
+        const sp_rc = std.c.setpgid(0, 0);
+        if (sp_rc != 0) {
+            writeExecErrno(exec_err_pipe[1], @intFromEnum(std.c.errno(sp_rc)));
+            _ = std.c.close(go_pipe[0]);
+            _ = std.c.close(exec_err_pipe[1]);
+            std.c._exit(127);
+        }
 
         var go_byte: [1]u8 = undefined;
         while (true) {
@@ -284,11 +291,23 @@ pub fn spawnWithLaunchBarrier(
     // Parent: close child ends and race-eliminating setpgid(pid, pid).
     closeFd(&go_pipe[0]);
     closeFd(&exec_err_pipe[1]);
-    _ = std.c.setpgid(pid, pid);
+    const p_sp_rc = std.c.setpgid(pid, pid);
+    if (p_sp_rc != 0) {
+        const p_sp_err = std.c.errno(p_sp_rc);
+        if (p_sp_err != .ACCES and p_sp_err != .SRCH) {
+            closeFd(&go_pipe[1]);
+            closeFd(&exec_err_pipe[0]);
+            if (std.c.kill(-pid, std.posix.SIG.KILL) != 0) {
+                _ = std.c.kill(pid, std.posix.SIG.KILL);
+            }
+            _ = waitpidRetry(pid);
+            return error.SetpgidFailed;
+        }
+    }
 
     const pgid: i64 = @intCast(pid);
     if (opts.bind_cb) |cb| {
-        const pgid_start_ms = store.getProcessStartTimeMs(pgid) orelse commands.nowMs(io);
+        const pgid_start_ms = store.getProcessStartTimeMs(pgid) orelse 0;
         cb(opts.bind_ctx, pgid, pgid_start_ms) catch {
             closeFd(&go_pipe[1]);
             closeFd(&exec_err_pipe[0]);
@@ -1280,8 +1299,11 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         };
     } // NodeLock released; build_work is an isolated clean-B0 snapshot.
 
-    const build_target = Dir.path.join(a, &.{ build_work, "target" }) catch return .general_error;
-    defer a.free(build_target);
+    const fresh_target = Dir.path.join(a, &.{ tmp_dir, "fresh_target" }) catch return .general_error;
+    defer a.free(fresh_target);
+    Dir.cwd().createDirPath(env.io, fresh_target) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create temporary warm target directory", false, "");
+    };
     const tmp_target = Dir.path.join(a, &.{ tmp_dir, "target" }) catch return .general_error;
     defer a.free(tmp_target);
     const final_dir = Dir.path.join(a, &.{ canon_warm_root, &warm_key }) catch return .general_error;
@@ -1327,7 +1349,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     const jobs_str = std.fmt.allocPrint(a, "{d}", .{@max(@as(u32, 1), slot.jobs_granted)}) catch return .general_error;
     defer a.free(jobs_str);
     warm_env.put("CARGO_INCREMENTAL", "0") catch return .general_error;
-    warm_env.put("CARGO_TARGET_DIR", build_target) catch return .general_error;
+    warm_env.put("CARGO_TARGET_DIR", fresh_target) catch return .general_error;
     warm_env.put("CARGO_BUILD_JOBS", jobs_str) catch return .general_error;
     _ = warm_env.swapRemove("RUSTC_WRAPPER");
 
@@ -1360,7 +1382,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "WARM_BUILD_FAILED", msg, false, "fix build errors or pass --offline when offline");
     }
 
-    Dir.renameAbsolute(build_target, tmp_target, env.io) catch {
+    Dir.renameAbsolute(fresh_target, tmp_target, env.io) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "WARM_BUILD_FAILED", "warm cargo build did not produce a target/ directory", false, "");
     };
     cow.removeSubtree(tmp_dir, "build_work") catch {
