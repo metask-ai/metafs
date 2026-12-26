@@ -1,0 +1,2502 @@
+{
+  "environment": {
+    "timestamp_utc": "2026-12-26T11:37:33Z",
+    "os": "ProductName: macOS | ProductVersion: 27.2.1 | BuildVersion: 26B131",
+    "kernel": "macOS-27.2.1-arm64-arm-64bit",
+    "cpu": "Apple M5",
+    "logical_cpus": 10,
+    "ram_bytes": 34359738368,
+    "ram_gib": 32.0,
+    "repo_root": "/Users/david/prj/Metafs",
+    "repo_st_dev": 16777234,
+    "bench_base_dir": "/private/tmp/metafs-m2-bench",
+    "bench_st_dev": 16777234,
+    "same_volume": true,
+    "mount_point": "/System/Volumes/Data",
+    "fs_type": "APFS",
+    "allocation_block_size": 4096,
+    "apfs_local_snapshots_count": 0,
+    "clonefile_available": true,
+    "tools": {
+      "zig": "0.16.0",
+      "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+      "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+      "sccache": "sccache 0.15.0",
+      "ccache": "ccache version 4.14.4",
+      "cmake": "cmake version 4.3.2",
+      "ninja": "1.13.2",
+      "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+      "clang++": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+      "git": "git version 2.54.0 (Apple Git-157)",
+      "python3": "3.9.6"
+    }
+  },
+  "metafs_git_head": "7f20c73d6665742a0c13af1c9b0e9346fb43593f",
+  "binaries": {
+    "debug": {
+      "path": "/Users/david/prj/Metafs/zig-out/bin/metafs",
+      "size_bytes": 13871256,
+      "size_mib": 13.23,
+      "version_rc": 0,
+      "version_json": {
+        "ok": true,
+        "schema_version": 1,
+        "command": "version",
+        "data": {
+          "version": "0.1.0",
+          "zig_version": "0.16.0",
+          "sqlite_version": "3.55.0"
+        },
+        "warnings": []
+      }
+    },
+    "release_safe": {
+      "path": "/private/tmp/metafs-m2-bench/rel-out/bin/metafs",
+      "size_bytes": 2952408,
+      "size_mib": 2.82,
+      "version_rc": 0,
+      "version_json": {
+        "ok": true,
+        "schema_version": 1,
+        "command": "version",
+        "data": {
+          "version": "0.1.0",
+          "zig_version": "0.16.0",
+          "sqlite_version": "3.55.0"
+        },
+        "warnings": []
+      }
+    }
+  },
+  "pre_suite_uptime": {
+    "uptime_raw": "19:37  up 15 days, 19:29, 2 users, load averages: 31.17 15.97 14.21",
+    "loadavg_1m": 31.17,
+    "loadavg_5m": 15.97,
+    "loadavg_15m": 14.21
+  },
+  "exp1_cpp_parallel": {
+    "num_agents": 8,
+    "num_tus": 26,
+    "arm_a_naive": {
+      "prep_cp_r_ms": 306.31,
+      "build_wall_ms": 27668.23,
+      "total_wall_ms": 27974.54,
+      "agents": {
+        "count": 8,
+        "ok": 8,
+        "failed": 0,
+        "p50_ms": 27600.95,
+        "p95_ms": 27659.02,
+        "max_ms": 27662.95,
+        "min_ms": 27488.17,
+        "agents": [
+          {
+            "label": "agent_0",
+            "rc": 0,
+            "elapsed_ms": 27662.95,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_1",
+            "rc": 0,
+            "elapsed_ms": 27572.06,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_2",
+            "rc": 0,
+            "elapsed_ms": 27488.17,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_3",
+            "rc": 0,
+            "elapsed_ms": 27602.17,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_4",
+            "rc": 0,
+            "elapsed_ms": 27651.73,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_5",
+            "rc": 0,
+            "elapsed_ms": 27599.73,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_6",
+            "rc": 0,
+            "elapsed_ms": 27503.75,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_7",
+            "rc": 0,
+            "elapsed_ms": 27646.72,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "telemetry": {
+        "pre_uptime": {
+          "uptime_raw": "19:37  up 15 days, 19:29, 2 users, load averages: 28.99 15.77 14.15",
+          "loadavg_1m": 28.99,
+          "loadavg_5m": 15.77,
+          "loadavg_15m": 14.15
+        },
+        "post_uptime": {
+          "uptime_raw": "19:38  up 15 days, 19:29, 2 users, load averages: 51.85 22.26 16.54",
+          "loadavg_1m": 51.85,
+          "loadavg_5m": 22.26,
+          "loadavg_15m": 16.54
+        },
+        "loadavg_1m_peak": 51.85,
+        "loadavg_1m_samples_count": 42,
+        "peak_aggregate_rss_mib": 10491.42,
+        "rss_samples_count": 83,
+        "iostat_header": [
+          "disk0               disk4               disk5",
+          "KB/t  tps  MB/s     KB/t  tps  MB/s     KB/t  tps  MB/s",
+          "KB/t  tps  MB/s     KB/t  tps  MB/s     KB/t  tps  MB/s"
+        ],
+        "iostat_disk0_mb_s_samples": [
+          4.24,
+          1.76,
+          0.0,
+          4.73,
+          2.17,
+          0.67,
+          24.36,
+          25.27,
+          0.15,
+          0.15,
+          61.96,
+          81.16,
+          1.01,
+          1.12,
+          3.84,
+          3.59,
+          2.17,
+          1.61,
+          0.27,
+          0.09,
+          1.17,
+          27.06,
+          15.12,
+          0.34,
+          1.6,
+          1.43,
+          6.78
+        ],
+        "iostat_disk0_peak_mb_s": 81.16,
+        "iostat_disk0_mean_mb_s": 10.14,
+        "iostat_disk0_total_mb_approx": 273.82,
+        "iostat_caveat": "macOS iostat -d reports disk-wide combined read+write MB/s for disk0 (not per-process write-only).",
+        "peak_active_leases": 0,
+        "peak_sum_jobs_granted": 0,
+        "lease_samples_count": 0,
+        "lease_samples_excerpt": []
+      },
+      "apfs_delta": {
+        "statvfs_bavail_consumed_bytes": 216559616,
+        "statvfs_bavail_consumed_mib": 206.53,
+        "statvfs_used_delta_bytes": 216559616,
+        "statvfs_used_delta_mib": 206.53,
+        "diskutil_volume_used_delta_bytes": 216584192,
+        "diskutil_volume_used_delta_mib": 206.55,
+        "before": {
+          "statvfs_bavail_bytes": 323143614464,
+          "statvfs_used_bytes": 671466541056,
+          "diskutil_volume_used_bytes": 644194566144
+        },
+        "after": {
+          "statvfs_bavail_bytes": 322927054848,
+          "statvfs_used_bytes": 671683100672,
+          "diskutil_volume_used_bytes": 644411150336
+        }
+      }
+    },
+    "arm_b_cow_ccache_no_slot": {
+      "cold_populate_wall_ms": 5132.45,
+      "cold_populate_ccache": {
+        "direct_cache_hit": 0,
+        "preprocessed_cache_hit": 0,
+        "cache_hits": 0,
+        "cache_misses": 27,
+        "total_cacheable": 27,
+        "hit_rate_pct": 0.0,
+        "cache_size_kib": 4640,
+        "files_in_cache": 54
+      },
+      "prep_8x_create_ms": 2998.81,
+      "build_wall_ms": 3018.28,
+      "total_wall_ms": 6017.08,
+      "ccache_warm_8x": {
+        "direct_cache_hit": 208,
+        "preprocessed_cache_hit": 0,
+        "cache_hits": 208,
+        "cache_misses": 8,
+        "total_cacheable": 216,
+        "hit_rate_pct": 96.3,
+        "cache_size_kib": 6084,
+        "files_in_cache": 70
+      },
+      "leaked_leases_after": 0,
+      "agents": {
+        "count": 8,
+        "ok": 8,
+        "failed": 0,
+        "p50_ms": 2992.56,
+        "p95_ms": 3013.62,
+        "max_ms": 3016.0,
+        "min_ms": 2940.62,
+        "agents": [
+          {
+            "label": "agent_0",
+            "rc": 0,
+            "elapsed_ms": 2981.52,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_1",
+            "rc": 0,
+            "elapsed_ms": 3016.0,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_2",
+            "rc": 0,
+            "elapsed_ms": 3003.6,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_3",
+            "rc": 0,
+            "elapsed_ms": 2940.62,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_4",
+            "rc": 0,
+            "elapsed_ms": 2953.03,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_5",
+            "rc": 0,
+            "elapsed_ms": 3009.2,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_6",
+            "rc": 0,
+            "elapsed_ms": 3008.97,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_7",
+            "rc": 0,
+            "elapsed_ms": 2972.78,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "telemetry": {
+        "pre_uptime": {
+          "uptime_raw": "19:38  up 15 days, 19:30, 2 users, load averages: 41.90 21.52 16.37",
+          "loadavg_1m": 41.9,
+          "loadavg_5m": 21.52,
+          "loadavg_15m": 16.37
+        },
+        "post_uptime": {
+          "uptime_raw": "19:38  up 15 days, 19:30, 2 users, load averages: 41.90 21.52 16.37",
+          "loadavg_1m": 41.9,
+          "loadavg_5m": 21.52,
+          "loadavg_15m": 16.37
+        },
+        "loadavg_1m_peak": 41.9,
+        "loadavg_1m_samples_count": 5,
+        "peak_aggregate_rss_mib": 1320.56,
+        "rss_samples_count": 9,
+        "iostat_header": [
+          "disk0               disk4               disk5",
+          "KB/t  tps  MB/s     KB/t  tps  MB/s     KB/t  tps  MB/s"
+        ],
+        "iostat_disk0_mb_s_samples": [
+          81.28,
+          110.72
+        ],
+        "iostat_disk0_peak_mb_s": 110.72,
+        "iostat_disk0_mean_mb_s": 96.0,
+        "iostat_disk0_total_mb_approx": 192.0,
+        "iostat_caveat": "macOS iostat -d reports disk-wide combined read+write MB/s for disk0 (not per-process write-only).",
+        "peak_active_leases": 0,
+        "peak_sum_jobs_granted": 0,
+        "lease_samples_count": 0,
+        "lease_samples_excerpt": []
+      },
+      "apfs_delta": {
+        "statvfs_bavail_consumed_bytes": 219201536,
+        "statvfs_bavail_consumed_mib": 209.05,
+        "statvfs_used_delta_bytes": 219201536,
+        "statvfs_used_delta_mib": 209.05,
+        "diskutil_volume_used_delta_bytes": 219226112,
+        "diskutil_volume_used_delta_mib": 209.07,
+        "before": {
+          "statvfs_bavail_bytes": 323104313344,
+          "statvfs_used_bytes": 671505842176,
+          "diskutil_volume_used_bytes": 644233867264
+        },
+        "after": {
+          "statvfs_bavail_bytes": 322885111808,
+          "statvfs_used_bytes": 671725043712,
+          "diskutil_volume_used_bytes": 644453093376
+        }
+      }
+    },
+    "arm_c_cow_ccache_slots": {
+      "cold_populate_wall_ms": 5066.33,
+      "cold_populate_ccache": {
+        "direct_cache_hit": 0,
+        "preprocessed_cache_hit": 0,
+        "cache_hits": 0,
+        "cache_misses": 27,
+        "total_cacheable": 27,
+        "hit_rate_pct": 0.0,
+        "cache_size_kib": 4640,
+        "files_in_cache": 54
+      },
+      "prep_8x_create_ms": 3058.16,
+      "build_wall_ms": 3789.31,
+      "total_wall_ms": 6847.47,
+      "ccache_warm_8x": {
+        "direct_cache_hit": 208,
+        "preprocessed_cache_hit": 0,
+        "cache_hits": 208,
+        "cache_misses": 8,
+        "total_cacheable": 216,
+        "hit_rate_pct": 96.3,
+        "cache_size_kib": 6084,
+        "files_in_cache": 70
+      },
+      "leaked_leases_after": 0,
+      "agents": {
+        "count": 8,
+        "ok": 8,
+        "failed": 0,
+        "p50_ms": 2235.11,
+        "p95_ms": 3752.94,
+        "max_ms": 3773.76,
+        "min_ms": 1919.59,
+        "agents": [
+          {
+            "label": "agent_0",
+            "rc": 0,
+            "elapsed_ms": 1919.59,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_1",
+            "rc": 0,
+            "elapsed_ms": 1920.95,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_2",
+            "rc": 0,
+            "elapsed_ms": 1940.36,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_3",
+            "rc": 0,
+            "elapsed_ms": 1945.01,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_4",
+            "rc": 0,
+            "elapsed_ms": 2525.22,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_5",
+            "rc": 0,
+            "elapsed_ms": 3705.53,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_6",
+            "rc": 0,
+            "elapsed_ms": 3773.76,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_7",
+            "rc": 0,
+            "elapsed_ms": 3714.28,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "telemetry": {
+        "pre_uptime": {
+          "uptime_raw": "19:38  up 15 days, 19:30, 2 users, load averages: 35.83 20.89 16.21",
+          "loadavg_1m": 35.83,
+          "loadavg_5m": 20.89,
+          "loadavg_15m": 16.21
+        },
+        "post_uptime": {
+          "uptime_raw": "19:38  up 15 days, 19:30, 2 users, load averages: 33.37 20.62 16.14",
+          "loadavg_1m": 33.37,
+          "loadavg_5m": 20.62,
+          "loadavg_15m": 16.14
+        },
+        "loadavg_1m_peak": 35.83,
+        "loadavg_1m_samples_count": 7,
+        "peak_aggregate_rss_mib": 869.27,
+        "rss_samples_count": 13,
+        "iostat_header": [
+          "disk0               disk4               disk5",
+          "KB/t  tps  MB/s     KB/t  tps  MB/s     KB/t  tps  MB/s"
+        ],
+        "iostat_disk0_mb_s_samples": [
+          50.51,
+          156.31,
+          89.1
+        ],
+        "iostat_disk0_peak_mb_s": 156.31,
+        "iostat_disk0_mean_mb_s": 98.64,
+        "iostat_disk0_total_mb_approx": 295.92,
+        "iostat_caveat": "macOS iostat -d reports disk-wide combined read+write MB/s for disk0 (not per-process write-only).",
+        "peak_active_leases": 5,
+        "peak_sum_jobs_granted": 9,
+        "lease_samples_count": 24,
+        "lease_samples_excerpt": [
+          {
+            "t": 1798285108.63,
+            "active": 5,
+            "sum_jobs_granted": 9,
+            "rows": [
+              {
+                "slot_id": 1,
+                "pid": 40826,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 2,
+                "pid": 40825,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 3,
+                "pid": 40827,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 4,
+                "pid": 40829,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 5,
+                "pid": 40831,
+                "adapter": "cpp",
+                "jobs": 1,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              }
+            ]
+          },
+          {
+            "t": 1798285108.8,
+            "active": 5,
+            "sum_jobs_granted": 9,
+            "rows": [
+              {
+                "slot_id": 1,
+                "pid": 40826,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 2,
+                "pid": 40825,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 3,
+                "pid": 40827,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 4,
+                "pid": 40829,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 5,
+                "pid": 40831,
+                "adapter": "cpp",
+                "jobs": 1,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              }
+            ]
+          },
+          {
+            "t": 1798285108.96,
+            "active": 5,
+            "sum_jobs_granted": 9,
+            "rows": [
+              {
+                "slot_id": 1,
+                "pid": 40826,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 2,
+                "pid": 40825,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 3,
+                "pid": 40827,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 4,
+                "pid": 40829,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 5,
+                "pid": 40831,
+                "adapter": "cpp",
+                "jobs": 1,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              }
+            ]
+          },
+          {
+            "t": 1798285109.11,
+            "active": 5,
+            "sum_jobs_granted": 9,
+            "rows": [
+              {
+                "slot_id": 1,
+                "pid": 40826,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 2,
+                "pid": 40825,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 3,
+                "pid": 40827,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 4,
+                "pid": 40829,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 5,
+                "pid": 40831,
+                "adapter": "cpp",
+                "jobs": 1,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              }
+            ]
+          },
+          {
+            "t": 1798285109.27,
+            "active": 5,
+            "sum_jobs_granted": 9,
+            "rows": [
+              {
+                "slot_id": 1,
+                "pid": 40826,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 2,
+                "pid": 40825,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 3,
+                "pid": 40827,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 4,
+                "pid": 40829,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 5,
+                "pid": 40831,
+                "adapter": "cpp",
+                "jobs": 1,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              }
+            ]
+          },
+          {
+            "t": 1798285109.42,
+            "active": 5,
+            "sum_jobs_granted": 9,
+            "rows": [
+              {
+                "slot_id": 1,
+                "pid": 40826,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 2,
+                "pid": 40825,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 3,
+                "pid": 40827,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 4,
+                "pid": 40829,
+                "adapter": "cpp",
+                "jobs": 2,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              },
+              {
+                "slot_id": 5,
+                "pid": 40831,
+                "adapter": "cpp",
+                "jobs": 1,
+                "cmd": "sh -c cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clan"
+              }
+            ]
+          }
+        ]
+      },
+      "apfs_delta": {
+        "statvfs_bavail_consumed_bytes": 188596224,
+        "statvfs_bavail_consumed_mib": 179.86,
+        "statvfs_used_delta_bytes": 188596224,
+        "statvfs_used_delta_mib": 179.86,
+        "diskutil_volume_used_delta_bytes": 188596224,
+        "diskutil_volume_used_delta_mib": 179.86,
+        "before": {
+          "statvfs_bavail_bytes": 323075796992,
+          "statvfs_used_bytes": 671534358528,
+          "diskutil_volume_used_bytes": 644262383616
+        },
+        "after": {
+          "statvfs_bavail_bytes": 322887200768,
+          "statvfs_used_bytes": 671722954752,
+          "diskutil_volume_used_bytes": 644450979840
+        }
+      }
+    }
+  },
+  "exp2a_rust_parallel": {
+    "fixture": "serde=1.0.228(derive)+serde_json=1.0.151",
+    "rustc_version": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "b0_tree_sha": "9cba501cb5114c22a5219e8ee03fe6360dc4e572",
+    "warm_key": "d2bebdafc453dd41bc1193c6200e7d86df291f34daccd813e3a47d2af3d0bc14",
+    "arm_cold_naive": {
+      "prep_cp_r_ms": 140.63,
+      "build_wall_ms": 12383.87,
+      "total_wall_ms": 12524.5,
+      "agents": {
+        "count": 8,
+        "ok": 8,
+        "failed": 0,
+        "p50_ms": 12285.97,
+        "p95_ms": 12378.29,
+        "max_ms": 12378.43,
+        "min_ms": 11982.37,
+        "agents": [
+          {
+            "label": "agent_0",
+            "rc": 0,
+            "elapsed_ms": 12141.44,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_1",
+            "rc": 0,
+            "elapsed_ms": 11982.37,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_2",
+            "rc": 0,
+            "elapsed_ms": 12378.43,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_3",
+            "rc": 0,
+            "elapsed_ms": 12378.04,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_4",
+            "rc": 0,
+            "elapsed_ms": 12178.13,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_5",
+            "rc": 0,
+            "elapsed_ms": 12370.78,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_6",
+            "rc": 0,
+            "elapsed_ms": 12277.64,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_7",
+            "rc": 0,
+            "elapsed_ms": 12294.31,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "telemetry": {
+        "pre_uptime": {
+          "uptime_raw": "19:38  up 15 days, 19:30, 2 users, load averages: 30.85 20.31 16.06",
+          "loadavg_1m": 30.85,
+          "loadavg_5m": 20.31,
+          "loadavg_15m": 16.06
+        },
+        "post_uptime": {
+          "uptime_raw": "19:38  up 15 days, 19:30, 2 users, load averages: 33.71 21.27 16.45",
+          "loadavg_1m": 33.71,
+          "loadavg_5m": 21.27,
+          "loadavg_15m": 16.45
+        },
+        "loadavg_1m_peak": 33.71,
+        "loadavg_1m_samples_count": 21,
+        "peak_aggregate_rss_mib": 6511.09,
+        "rss_samples_count": 38,
+        "iostat_header": [
+          "disk0               disk4               disk5",
+          "KB/t  tps  MB/s     KB/t  tps  MB/s     KB/t  tps  MB/s"
+        ],
+        "iostat_disk0_mb_s_samples": [
+          95.44,
+          38.77,
+          70.41,
+          38.43,
+          27.26,
+          0.76,
+          27.47,
+          140.53,
+          42.14,
+          125.39,
+          28.71,
+          45.53
+        ],
+        "iostat_disk0_peak_mb_s": 140.53,
+        "iostat_disk0_mean_mb_s": 56.74,
+        "iostat_disk0_total_mb_approx": 680.84,
+        "iostat_caveat": "macOS iostat -d reports disk-wide combined read+write MB/s for disk0 (not per-process write-only).",
+        "peak_active_leases": 0,
+        "peak_sum_jobs_granted": 0,
+        "lease_samples_count": 0,
+        "lease_samples_excerpt": []
+      },
+      "apfs_delta": {
+        "statvfs_bavail_consumed_bytes": 316841984,
+        "statvfs_bavail_consumed_mib": 302.16,
+        "statvfs_used_delta_bytes": 316841984,
+        "statvfs_used_delta_mib": 302.16,
+        "diskutil_volume_used_delta_bytes": 316841984,
+        "diskutil_volume_used_delta_mib": 302.16,
+        "before": {
+          "statvfs_bavail_bytes": 323086884864,
+          "statvfs_used_bytes": 671523270656,
+          "diskutil_volume_used_bytes": 644251295744
+        },
+        "after": {
+          "statvfs_bavail_bytes": 322770042880,
+          "statvfs_used_bytes": 671840112640,
+          "diskutil_volume_used_bytes": 644568137728
+        }
+      }
+    },
+    "warm_seed": {
+      "build_ms": 4187.31,
+      "incremental_stripped": {
+        "removed_dirs": 1,
+        "removed_bytes": 0
+      },
+      "logical_bytes": 44068222,
+      "du_bytes": 44650496,
+      "du_mib": 42.58,
+      "target_seeded_count": 8,
+      "create_warnings": [],
+      "create_latency_ms": {
+        "n": 8,
+        "min_ms": 409.472,
+        "median_ms": 423.82,
+        "p95_ms": 437.345,
+        "max_ms": 437.852,
+        "mean_ms": 424.723,
+        "samples_ms": [
+          433.684,
+          426.844,
+          436.403,
+          437.852,
+          412.922,
+          409.472,
+          420.797,
+          419.809
+        ]
+      },
+      "apfs_delta_8x_create_only": {
+        "statvfs_bavail_consumed_bytes": 2867200,
+        "statvfs_bavail_consumed_mib": 2.73,
+        "statvfs_used_delta_bytes": 2867200,
+        "statvfs_used_delta_mib": 2.73,
+        "diskutil_volume_used_delta_bytes": 2867200,
+        "diskutil_volume_used_delta_mib": 2.73,
+        "before": {
+          "statvfs_bavail_bytes": 323052879872,
+          "statvfs_used_bytes": 671557275648,
+          "diskutil_volume_used_bytes": 644285300736
+        },
+        "after": {
+          "statvfs_bavail_bytes": 323050012672,
+          "statvfs_used_bytes": 671560142848,
+          "diskutil_volume_used_bytes": 644288167936
+        }
+      }
+    },
+    "metafs_bugs_observed": {
+      "exec_env_external_config_ignored": {
+        "detail": "src/cli/exec_env.zig:285 calls loadMetafsConfig(..., null), ignoring --config passed to create; cmdEnv/cmdExec ran with warm_target_cow=false",
+        "env_warnings": [
+          "rust warm_target_cow=false: per-workspace CARGO_TARGET_DIR yields low/0% cross-path sccache reuse"
+        ],
+        "injected_rustc_wrapper": "sccache",
+        "injected_remap_flag": "--remap-path-prefix=/private/tmp/metafs-m2-bench/exp2a_rust/ws_warm/n_9a58cbe3f0f03bb6/work=/metafs/ws",
+        "unedited_ws0_exec_fresh": {
+          "total": 18,
+          "fresh": 0,
+          "recompiled": 18,
+          "fresh_pct": 0.0,
+          "registry_total": 17,
+          "registry_fresh": 0
+        }
+      },
+      "rust_adapter_remap_invalidates_warm_target": {
+        "detail": "src/adapter/rust.zig:68-71 unconditionally appends --remap-path-prefix=<work_dir>=/metafs/ws even when warm_target_cow=true",
+        "unedited_ws1_with_remap_ms": 4062.07,
+        "unedited_ws1_with_remap_fresh": {
+          "total": 18,
+          "fresh": 0,
+          "recompiled": 18,
+          "fresh_pct": 0.0,
+          "registry_total": 17,
+          "registry_fresh": 0
+        }
+      }
+    },
+    "arm_warm_target_cow_no_remap": {
+      "single_clean_unedited_ms": 52.8,
+      "single_clean_unedited_fresh": {
+        "total": 18,
+        "fresh": 18,
+        "recompiled": 0,
+        "fresh_pct": 100.0,
+        "registry_total": 17,
+        "registry_fresh": 17
+      },
+      "prep_8x_create_ms": 3397.78,
+      "build_wall_ms": 551.07,
+      "total_wall_ms": 3948.86,
+      "speedup_vs_cold_naive_build_x": 22.47,
+      "agents": {
+        "count": 8,
+        "ok": 8,
+        "failed": 0,
+        "p50_ms": 523.09,
+        "p95_ms": 536.03,
+        "max_ms": 540.34,
+        "min_ms": 516.73,
+        "agents": [
+          {
+            "label": "agent_0",
+            "rc": 0,
+            "elapsed_ms": 528.04,
+            "fresh_info": {
+              "total": 18,
+              "fresh": 17,
+              "recompiled": 1,
+              "fresh_pct": 94.44,
+              "registry_total": 17,
+              "registry_fresh": 17
+            },
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_1",
+            "rc": 0,
+            "elapsed_ms": 526.35,
+            "fresh_info": {
+              "total": 18,
+              "fresh": 17,
+              "recompiled": 1,
+              "fresh_pct": 94.44,
+              "registry_total": 17,
+              "registry_fresh": 17
+            },
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_2",
+            "rc": 0,
+            "elapsed_ms": 525.24,
+            "fresh_info": {
+              "total": 18,
+              "fresh": 17,
+              "recompiled": 1,
+              "fresh_pct": 94.44,
+              "registry_total": 17,
+              "registry_fresh": 17
+            },
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_3",
+            "rc": 0,
+            "elapsed_ms": 519.18,
+            "fresh_info": {
+              "total": 18,
+              "fresh": 17,
+              "recompiled": 1,
+              "fresh_pct": 94.44,
+              "registry_total": 17,
+              "registry_fresh": 17
+            },
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_4",
+            "rc": 0,
+            "elapsed_ms": 520.93,
+            "fresh_info": {
+              "total": 18,
+              "fresh": 17,
+              "recompiled": 1,
+              "fresh_pct": 94.44,
+              "registry_total": 17,
+              "registry_fresh": 17
+            },
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_5",
+            "rc": 0,
+            "elapsed_ms": 540.34,
+            "fresh_info": {
+              "total": 18,
+              "fresh": 17,
+              "recompiled": 1,
+              "fresh_pct": 94.44,
+              "registry_total": 17,
+              "registry_fresh": 17
+            },
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_6",
+            "rc": 0,
+            "elapsed_ms": 516.73,
+            "fresh_info": {
+              "total": 18,
+              "fresh": 17,
+              "recompiled": 1,
+              "fresh_pct": 94.44,
+              "registry_total": 17,
+              "registry_fresh": 17
+            },
+            "stderr_tail": ""
+          },
+          {
+            "label": "agent_7",
+            "rc": 0,
+            "elapsed_ms": 520.12,
+            "fresh_info": {
+              "total": 18,
+              "fresh": 17,
+              "recompiled": 1,
+              "fresh_pct": 94.44,
+              "registry_total": 17,
+              "registry_fresh": 17
+            },
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "telemetry": {
+        "pre_uptime": {
+          "uptime_raw": "19:39  up 15 days, 19:31, 2 users, load averages: 21.99 19.61 16.01",
+          "loadavg_1m": 21.99,
+          "loadavg_5m": 19.61,
+          "loadavg_15m": 16.01
+        },
+        "post_uptime": {
+          "uptime_raw": "19:39  up 15 days, 19:31, 2 users, load averages: 21.99 19.61 16.01",
+          "loadavg_1m": 21.99,
+          "loadavg_5m": 19.61,
+          "loadavg_15m": 16.01
+        },
+        "loadavg_1m_peak": 21.99,
+        "loadavg_1m_samples_count": 1,
+        "peak_aggregate_rss_mib": 647.78,
+        "rss_samples_count": 1,
+        "iostat_header": [
+          "disk0               disk4               disk5",
+          "KB/t  tps  MB/s     KB/t  tps  MB/s     KB/t  tps  MB/s"
+        ],
+        "iostat_disk0_mb_s_samples": [],
+        "iostat_disk0_peak_mb_s": null,
+        "iostat_disk0_mean_mb_s": null,
+        "iostat_disk0_total_mb_approx": null,
+        "iostat_caveat": "macOS iostat -d reports disk-wide combined read+write MB/s for disk0 (not per-process write-only).",
+        "peak_active_leases": 0,
+        "peak_sum_jobs_granted": 0,
+        "lease_samples_count": 0,
+        "lease_samples_excerpt": []
+      },
+      "apfs_delta": {
+        "statvfs_bavail_consumed_bytes": 10776576,
+        "statvfs_bavail_consumed_mib": 10.28,
+        "statvfs_used_delta_bytes": 10776576,
+        "statvfs_used_delta_mib": 10.28,
+        "diskutil_volume_used_delta_bytes": 10776576,
+        "diskutil_volume_used_delta_mib": 10.28,
+        "before": {
+          "statvfs_bavail_bytes": 323064762368,
+          "statvfs_used_bytes": 671545393152,
+          "diskutil_volume_used_bytes": 644273418240
+        },
+        "after": {
+          "statvfs_bavail_bytes": 323053985792,
+          "statvfs_used_bytes": 671556169728,
+          "diskutil_volume_used_bytes": 644284194816
+        }
+      }
+    }
+  },
+  "exp2b_anti_stale": {
+    "t1_epoch_s": 1798285161.764,
+    "tree_y_main_rs_mtime_s": 1798285041.764,
+    "ws_y_cloned_main_rs_mtime_s": 1798285041.764,
+    "tree_x_stdout": "TREE_X_OLD {\"id\":7,\"tag\":\"TREE_X_OLD\",\"vals\":[1,2,3]}",
+    "key_x": "59a646746a604bf49ed76409c42a77ae9b1f4d8f0371fc921041d765c612e29b",
+    "key_y": "cb90f82d66dc0e1f4d35937e9b71d5f71f05b5cd12ae9b2311cfd0b04c16942c",
+    "keys_differ": true,
+    "raw_unguarded_clonefile": {
+      "fresh_info": {
+        "total": 18,
+        "fresh": 18,
+        "recompiled": 0,
+        "fresh_pct": 100.0,
+        "registry_total": 17,
+        "registry_fresh": 17
+      },
+      "binary_stdout": "TREE_X_OLD {\"id\":7,\"tag\":\"TREE_X_OLD\",\"vals\":[1,2,3]}",
+      "stale_hazard_reproduced": true
+    },
+    "guarded_metafs": {
+      "create_warnings": [
+        "rust warm_target_cow cache miss for key cb90f82d66dc"
+      ],
+      "target_seeded_after_create": false,
+      "binary_stdout": "TREE_Y_NEW {\"id\":7,\"tag\":\"TREE_Y_NEW\",\"vals\":[1,2,3]}",
+      "is_fresh_tree_y": true
+    }
+  },
+  "exp3_metacodes_dogfood": {
+    "pre_flight": {
+      "head": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+      "status_short": "",
+      "refs_metafs": "",
+      "top_level_entries": [
+        ".DS_Store",
+        ".claude",
+        ".git",
+        ".gitattributes",
+        ".github",
+        ".gitignore",
+        ".home",
+        ".metacodes",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tinykg.tinykg-daemon.lock",
+        ".zig-cache",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "CLAUDE.md",
+        "CODE_OF_CONDUCT.md",
+        "CONTRIBUTING.md",
+        "GOVERNANCE.md",
+        "LICENSE",
+        "OPEN_SOURCE_READINESS.md",
+        "README.md",
+        "README.zh-CN.md",
+        "ROADMAP.md",
+        "SECURITY.md",
+        "SUPPORT.md",
+        "THIRD_PARTY_NOTICES.md",
+        "apps",
+        "bench",
+        "build",
+        "build.zig",
+        "build.zig.zon",
+        "changelog.d",
+        "control-plane",
+        "deps",
+        "doc",
+        "evals",
+        "example",
+        "examples",
+        "layer_baseline.zon",
+        "layers.zon",
+        "lean",
+        "lib",
+        "output",
+        "packages",
+        "release",
+        "requirements-dev.txt",
+        "requirements-lint.txt",
+        "ruff.toml",
+        "scripts",
+        "sdk",
+        "src",
+        "tests",
+        "vendor",
+        "zig-out"
+      ]
+    },
+    "excludes": [
+      ".claude",
+      "evals/runs",
+      "tests/e2e/runs"
+    ],
+    "config_workaround": "paths.seed_include=['build/'] works around src/cli/commands.zig:287-297 unconditionally applying git.default_ephemeral_patterns ('build/') even when enabled_adapters=['zig']",
+    "step_probed": "sandbox:helper",
+    "init": {
+      "elapsed_ms": 362.56,
+      "json": {
+        "ok": true,
+        "schema_version": 1,
+        "command": "init",
+        "data": {
+          "repo_id": "274e33412875292d",
+          "host_root_path": "/Users/david/prj/cc-t2z/metacodes",
+          "git_dir_path": "/Users/david/prj/cc-t2z/metacodes/.git",
+          "ws_root_path": "/private/tmp/metafs-dogfood-metacodes",
+          "fs_type": "apfs",
+          "cow_capability": "clonefile",
+          "default_adapters": [
+            "zig"
+          ],
+          "already_initialized": false
+        },
+        "warnings": [
+          "init --exclude is not persisted in schema v1 (no files written into repo); pass --exclude or --config to `metafs create`"
+        ]
+      },
+      "metacodes_top_level_unchanged": true
+    },
+    "create_8x": {
+      "wall_ms": 1685.26,
+      "ok_count": 8,
+      "failed_count": 0,
+      "p50_ms": 1635.67,
+      "p95_ms": 1669.48,
+      "max_ms": 1669.73,
+      "all_excluded_ok": true,
+      "apfs_delta": {
+        "statvfs_bavail_consumed_bytes": 163479552,
+        "statvfs_bavail_consumed_mib": 155.91,
+        "statvfs_used_delta_bytes": 163479552,
+        "statvfs_used_delta_mib": 155.91,
+        "diskutil_volume_used_delta_bytes": 152956928,
+        "diskutil_volume_used_delta_mib": 145.87,
+        "before": {
+          "statvfs_bavail_bytes": 319570509824,
+          "statvfs_used_bytes": 675039645696,
+          "diskutil_volume_used_bytes": 647778344960
+        },
+        "after": {
+          "statvfs_bavail_bytes": 319407030272,
+          "statvfs_used_bytes": 675203125248,
+          "diskutil_volume_used_bytes": 647931301888
+        }
+      },
+      "agents": [
+        {
+          "name": "ws-0",
+          "rc": 0,
+          "elapsed_ms": 1531.22,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_1b20b288da9c58a1/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-1",
+          "rc": 0,
+          "elapsed_ms": 1664.05,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_7c7de9ce4cca6e57/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-2",
+          "rc": 0,
+          "elapsed_ms": 1366.03,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_7008f5c28c453127/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-3",
+          "rc": 0,
+          "elapsed_ms": 1348.24,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_ec4631e38e0eee8c/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-4",
+          "rc": 0,
+          "elapsed_ms": 1669.73,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_c86f75ee534fbe5a/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-5",
+          "rc": 0,
+          "elapsed_ms": 1669.01,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_2eea3202f3b835db/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-6",
+          "rc": 0,
+          "elapsed_ms": 1648.64,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_221530ebaf4b372b/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-7",
+          "rc": 0,
+          "elapsed_ms": 1622.7,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_9c9e081d5eb0f00b/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        }
+      ]
+    },
+    "solo_probes": [
+      {
+        "step": "sandbox:helper",
+        "rc": 0,
+        "elapsed_ms": 29882.61,
+        "output_bin_exists": true,
+        "output_bin_bytes": 223888,
+        "ws0_zig_cache_du_bytes": 42704896,
+        "stderr_tail": ""
+      }
+    ],
+    "parallel_8x_exec": {
+      "step": "sandbox:helper",
+      "solo_baseline_ms": 29882.61,
+      "wall_ms": 46708.9,
+      "speedup_vs_8x_solo_linear_x": 5.12,
+      "leaked_leases_after": 0,
+      "agents": {
+        "count": 8,
+        "ok": 8,
+        "failed": 0,
+        "p50_ms": 25905.45,
+        "p95_ms": 46685.53,
+        "max_ms": 46697.92,
+        "min_ms": 3143.33,
+        "agents": [
+          {
+            "label": "ws-0",
+            "rc": 0,
+            "elapsed_ms": 3143.33,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "ws-1",
+            "rc": 0,
+            "elapsed_ms": 24773.88,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "ws-2",
+            "rc": 0,
+            "elapsed_ms": 24813.46,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "ws-3",
+            "rc": 0,
+            "elapsed_ms": 46697.92,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "ws-4",
+            "rc": 0,
+            "elapsed_ms": 26997.44,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "ws-5",
+            "rc": 0,
+            "elapsed_ms": 46662.53,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "ws-6",
+            "rc": 0,
+            "elapsed_ms": 46131.49,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          },
+          {
+            "label": "ws-7",
+            "rc": 0,
+            "elapsed_ms": 24657.02,
+            "stdout_tail": "",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "telemetry": {
+        "pre_uptime": {
+          "uptime_raw": "19:42  up 15 days, 19:34, 2 users, load averages: 9.50 13.99 14.36",
+          "loadavg_1m": 9.5,
+          "loadavg_5m": 13.99,
+          "loadavg_15m": 14.36
+        },
+        "post_uptime": {
+          "uptime_raw": "19:43  up 15 days, 19:35, 2 users, load averages: 7.76 12.93 13.95",
+          "loadavg_1m": 7.76,
+          "loadavg_5m": 12.93,
+          "loadavg_15m": 13.95
+        },
+        "loadavg_1m_peak": 9.5,
+        "loadavg_1m_samples_count": 82,
+        "peak_aggregate_rss_mib": 4121.73,
+        "rss_samples_count": 163,
+        "iostat_header": [
+          "disk0               disk4               disk5",
+          "KB/t  tps  MB/s     KB/t  tps  MB/s     KB/t  tps  MB/s",
+          "KB/t  tps  MB/s     KB/t  tps  MB/s     KB/t  tps  MB/s",
+          "KB/t  tps  MB/s     KB/t  tps  MB/s     KB/t  tps  MB/s"
+        ],
+        "iostat_disk0_mb_s_samples": [
+          77.8,
+          50.49,
+          25.62,
+          30.6,
+          67.59,
+          24.75,
+          16.07,
+          29.63,
+          96.8,
+          110.55,
+          134.84,
+          69.07,
+          36.31,
+          4.88,
+          13.64,
+          61.21,
+          25.5,
+          27.59,
+          32.24,
+          26.21,
+          8.13,
+          6.4,
+          3.13,
+          0.9,
+          14.54,
+          6.34,
+          26.17,
+          26.11,
+          16.13,
+          1.17,
+          80.12,
+          77.38,
+          0.24,
+          0.02,
+          1.75,
+          1.98,
+          0.05,
+          4.52,
+          1.69,
+          0.02,
+          0.12,
+          0.02,
+          1.26,
+          4.03,
+          23.69,
+          5.59
+        ],
+        "iostat_disk0_peak_mb_s": 134.84,
+        "iostat_disk0_mean_mb_s": 27.67,
+        "iostat_disk0_total_mb_approx": 1272.89,
+        "iostat_caveat": "macOS iostat -d reports disk-wide combined read+write MB/s for disk0 (not per-process write-only).",
+        "peak_active_leases": 4,
+        "peak_sum_jobs_granted": 8,
+        "lease_samples_count": 40,
+        "lease_samples_excerpt": [
+          {
+            "t": 1798285367.48,
+            "active": 4,
+            "sum_jobs_granted": 8,
+            "rows": [
+              {
+                "slot_id": 2,
+                "pid": 48577,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 3,
+                "pid": 48578,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 4,
+                "pid": 48590,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 5,
+                "pid": 48580,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              }
+            ]
+          },
+          {
+            "t": 1798285367.64,
+            "active": 4,
+            "sum_jobs_granted": 8,
+            "rows": [
+              {
+                "slot_id": 2,
+                "pid": 48577,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 3,
+                "pid": 48578,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 4,
+                "pid": 48590,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 5,
+                "pid": 48580,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              }
+            ]
+          },
+          {
+            "t": 1798285367.79,
+            "active": 4,
+            "sum_jobs_granted": 8,
+            "rows": [
+              {
+                "slot_id": 2,
+                "pid": 48577,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 3,
+                "pid": 48578,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 4,
+                "pid": 48590,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 5,
+                "pid": 48580,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              }
+            ]
+          },
+          {
+            "t": 1798285367.95,
+            "active": 4,
+            "sum_jobs_granted": 8,
+            "rows": [
+              {
+                "slot_id": 2,
+                "pid": 48577,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 3,
+                "pid": 48578,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 4,
+                "pid": 48590,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 5,
+                "pid": 48580,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              }
+            ]
+          },
+          {
+            "t": 1798285368.11,
+            "active": 4,
+            "sum_jobs_granted": 8,
+            "rows": [
+              {
+                "slot_id": 2,
+                "pid": 48577,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 3,
+                "pid": 48578,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 4,
+                "pid": 48590,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 5,
+                "pid": 48580,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              }
+            ]
+          },
+          {
+            "t": 1798285368.27,
+            "active": 4,
+            "sum_jobs_granted": 8,
+            "rows": [
+              {
+                "slot_id": 2,
+                "pid": 48577,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 3,
+                "pid": 48578,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 4,
+                "pid": 48590,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              },
+              {
+                "slot_id": 5,
+                "pid": 48580,
+                "adapter": "zig",
+                "jobs": 2,
+                "cmd": "zig build sandbox:helper"
+              }
+            ]
+          }
+        ]
+      },
+      "apfs_delta": {
+        "statvfs_bavail_consumed_bytes": 425738240,
+        "statvfs_bavail_consumed_mib": 406.02,
+        "statvfs_used_delta_bytes": 425738240,
+        "statvfs_used_delta_mib": 406.02,
+        "diskutil_volume_used_delta_bytes": 406441984,
+        "diskutil_volume_used_delta_mib": 387.61,
+        "before": {
+          "statvfs_bavail_bytes": 318432493568,
+          "statvfs_used_bytes": 676177661952,
+          "diskutil_volume_used_bytes": 648924983296
+        },
+        "after": {
+          "statvfs_bavail_bytes": 318006755328,
+          "statvfs_used_bytes": 676603400192,
+          "diskutil_volume_used_bytes": 649331425280
+        }
+      }
+    },
+    "lifecycle_ws0": {
+      "fork_copy_build_cache": {
+        "rc": 0,
+        "elapsed_ms": 349.26,
+        "apfs_delta": {
+          "statvfs_bavail_consumed_bytes": 23511040,
+          "statvfs_bavail_consumed_mib": 22.42,
+          "statvfs_used_delta_bytes": 23511040,
+          "statvfs_used_delta_mib": 22.42,
+          "diskutil_volume_used_delta_bytes": 28995584,
+          "diskutil_volume_used_delta_mib": 27.65,
+          "before": {
+            "statvfs_bavail_bytes": 318006648832,
+            "statvfs_used_bytes": 676603506688,
+            "diskutil_volume_used_bytes": 649331531776
+          },
+          "after": {
+            "statvfs_bavail_bytes": 317983137792,
+            "statvfs_used_bytes": 676627017728,
+            "diskutil_volume_used_bytes": 649360527360
+          }
+        },
+        "child_has_zig_cache": true,
+        "child_has_zig_out": true,
+        "child_rebuild_rc": 0,
+        "child_rebuild_ms": 38415.44,
+        "json_data": {
+          "node_id": "n_d952e74a2e7c907f",
+          "name": "ws-0-child",
+          "parent_node_id": "n_1b20b288da9c58a1",
+          "origin_checkpoint_id": "ckpt_1dbe84f3730619e8",
+          "depth": 2,
+          "state": "ready",
+          "backend_used": "clonefile",
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_d952e74a2e7c907f/work",
+          "base_commit_sha": "b637cdc4d704535b556468c226d0a61ddfc7cb5c",
+          "public_base_sha": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+          "seed_origin": "parent_inherited",
+          "seed_files_count": 22,
+          "copied_build_dirs": [
+            ".zig-cache",
+            "zig-out",
+            "build"
+          ],
+          "duration_ms": 342
+        }
+      },
+      "diff": {
+        "rc": 0,
+        "json": {
+          "ok": true,
+          "schema_version": 1,
+          "command": "diff",
+          "data": {
+            "node_id": "n_1b20b288da9c58a1",
+            "against_sha": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+            "files_changed": 1,
+            "additions": 2,
+            "deletions": 0,
+            "has_unmerged": false,
+            "patch": " packages/guard/src/sandbox_helper_root.zig | 2 ++\n 1 file changed, 2 insertions(+)\n"
+          },
+          "warnings": []
+        }
+      },
+      "checkpoint": {
+        "rc": 0,
+        "json": {
+          "ok": true,
+          "schema_version": 1,
+          "command": "checkpoint",
+          "data": {
+            "node_id": "n_1b20b288da9c58a1",
+            "checkpoint_id": "ckpt_1dbe84f3730619e8",
+            "seq": 1,
+            "git_commit_sha": "b637cdc4d704535b556468c226d0a61ddfc7cb5c",
+            "git_ref": "refs/metafs/nodes/n_1b20b288da9c58a1/ckpt-1",
+            "files_changed": 0,
+            "unchanged": true
+          },
+          "warnings": []
+        }
+      },
+      "rollback": {
+        "target": "ckpt-1",
+        "rc": 0,
+        "inode_before": 379972293,
+        "inode_after": 380006195,
+        "inode_preserved": false,
+        "content_reverted": true,
+        "post_rollback_rebuild_rc": 0,
+        "json": {
+          "ok": true,
+          "schema_version": 1,
+          "command": "rollback",
+          "data": {
+            "node_id": "n_1b20b288da9c58a1",
+            "target_checkpoint_id": "ckpt_1dbe84f3730619e8",
+            "target_commit_sha": "b637cdc4d704535b556468c226d0a61ddfc7cb5c",
+            "dry_run": false,
+            "build_generation": 1,
+            "tracked_restored": 1,
+            "tracked_deleted": 0,
+            "seeds_preserved": 21,
+            "post_clone_ignored_preserved": 0,
+            "ephemeral_preserved": 2,
+            "ephemeral_deleted": 0,
+            "untracked_deleted": 0,
+            "bumped_mtime_ns": 1798285462602397518
+          },
+          "warnings": []
+        }
+      },
+      "commit_dry_run": {
+        "rc": 0,
+        "note": "Real branch export skipped on metacodes to guarantee zero branch mutations; covered by E2E tests in src/cli/e2e_tests.zig.",
+        "json": {
+          "ok": true,
+          "schema_version": 1,
+          "command": "commit",
+          "data": {
+            "node_id": "n_1b20b288da9c58a1",
+            "branch_ref": "refs/heads/metafs/dogfood-probe",
+            "dry_run": true,
+            "onto": "head",
+            "flattened_fork": false,
+            "includes_host_dirty": false
+          },
+          "warnings": []
+        }
+      },
+      "doctor": {
+        "rc": 0,
+        "json": {
+          "ok": true,
+          "schema_version": 1,
+          "command": "doctor",
+          "data": {
+            "healthy": true,
+            "repair": false,
+            "dry_run": false,
+            "live_pending_ops": 0,
+            "ops_found": 0,
+            "ops_reconciled": 0,
+            "orphan_refs_deleted": 0,
+            "checkpoints_adopted": 0,
+            "stuck_nodes_found": 0,
+            "stuck_nodes_marked_corrupted": 0,
+            "orphan_temp_dirs_found": 0,
+            "orphan_temp_dirs_removed": 0,
+            "zombie_slots_found": 0,
+            "zombie_slots_reclaimed": 0,
+            "spotlight_markers_missing": 0,
+            "spotlight_markers_repaired": 0,
+            "adapters": [
+              {
+                "adapter_id": "zig",
+                "ok": true,
+                "summary": "zig=/opt/homebrew/bin/zig",
+                "missing_cache_tool": false
+              }
+            ],
+            "issues": []
+          },
+          "warnings": []
+        }
+      }
+    },
+    "leftover_refs_after_metafs_gc": [
+      "refs/metafs/nodes/n_1b20b288da9c58a1/base",
+      "refs/metafs/nodes/n_1b20b288da9c58a1/ckpt-1"
+    ],
+    "post_flight": {
+      "head": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+      "status_short": "",
+      "refs_metafs": "",
+      "top_level_entries": [
+        ".DS_Store",
+        ".claude",
+        ".git",
+        ".gitattributes",
+        ".github",
+        ".gitignore",
+        ".home",
+        ".metacodes",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tinykg.tinykg-daemon.lock",
+        ".zig-cache",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "CLAUDE.md",
+        "CODE_OF_CONDUCT.md",
+        "CONTRIBUTING.md",
+        "GOVERNANCE.md",
+        "LICENSE",
+        "OPEN_SOURCE_READINESS.md",
+        "README.md",
+        "README.zh-CN.md",
+        "ROADMAP.md",
+        "SECURITY.md",
+        "SUPPORT.md",
+        "THIRD_PARTY_NOTICES.md",
+        "apps",
+        "bench",
+        "build",
+        "build.zig",
+        "build.zig.zon",
+        "changelog.d",
+        "control-plane",
+        "deps",
+        "doc",
+        "evals",
+        "example",
+        "examples",
+        "layer_baseline.zon",
+        "layers.zon",
+        "lean",
+        "lib",
+        "output",
+        "packages",
+        "release",
+        "requirements-dev.txt",
+        "requirements-lint.txt",
+        "ruff.toml",
+        "scripts",
+        "sdk",
+        "src",
+        "tests",
+        "vendor",
+        "zig-out"
+      ]
+    },
+    "zero_pollution_ok": true
+  },
+  "exp3_attempt1_nested_git_rejected": {
+    "pre_flight": {
+      "head": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+      "status_short": "",
+      "refs_metafs": "",
+      "top_level_entries": [
+        ".DS_Store",
+        ".claude",
+        ".git",
+        ".gitattributes",
+        ".github",
+        ".gitignore",
+        ".home",
+        ".metacodes",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tinykg.tinykg-daemon.lock",
+        ".zig-cache",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "CLAUDE.md",
+        "CODE_OF_CONDUCT.md",
+        "CONTRIBUTING.md",
+        "GOVERNANCE.md",
+        "LICENSE",
+        "OPEN_SOURCE_READINESS.md",
+        "README.md",
+        "README.zh-CN.md",
+        "ROADMAP.md",
+        "SECURITY.md",
+        "SUPPORT.md",
+        "THIRD_PARTY_NOTICES.md",
+        "apps",
+        "bench",
+        "build",
+        "build.zig",
+        "build.zig.zon",
+        "changelog.d",
+        "control-plane",
+        "deps",
+        "doc",
+        "evals",
+        "example",
+        "examples",
+        "layer_baseline.zon",
+        "layers.zon",
+        "lean",
+        "lib",
+        "output",
+        "packages",
+        "release",
+        "requirements-dev.txt",
+        "requirements-lint.txt",
+        "ruff.toml",
+        "scripts",
+        "sdk",
+        "src",
+        "tests",
+        "vendor",
+        "zig-out"
+      ]
+    },
+    "step_probed": null,
+    "init": {
+      "elapsed_ms": 116.15,
+      "json": {
+        "ok": true,
+        "schema_version": 1,
+        "command": "init",
+        "data": {
+          "repo_id": "274e33412875292d",
+          "host_root_path": "/Users/david/prj/cc-t2z/metacodes",
+          "git_dir_path": "/Users/david/prj/cc-t2z/metacodes/.git",
+          "ws_root_path": "/private/tmp/metafs-dogfood-metacodes",
+          "fs_type": "apfs",
+          "cow_capability": "clonefile",
+          "default_adapters": [
+            "zig"
+          ],
+          "already_initialized": false
+        },
+        "warnings": [
+          "init --exclude is not persisted in schema v1 (no files written into repo); pass --exclude or --config to `metafs create`"
+        ]
+      },
+      "metacodes_top_level_unchanged": true
+    },
+    "create_8x": {
+      "wall_ms": 35373.81,
+      "ok_count": 0,
+      "failed_count": 8,
+      "p50_ms": 35301.17,
+      "p95_ms": 35369.92,
+      "max_ms": 35373.27,
+      "all_excluded_ok": false,
+      "apfs_delta": {
+        "statvfs_bavail_consumed_bytes": 307200,
+        "statvfs_bavail_consumed_mib": 0.29,
+        "statvfs_used_delta_bytes": 307200,
+        "statvfs_used_delta_mib": 0.29,
+        "diskutil_volume_used_delta_bytes": 1363968,
+        "diskutil_volume_used_delta_mib": 1.3,
+        "before": {
+          "statvfs_bavail_bytes": 323110866944,
+          "statvfs_used_bytes": 671499288576,
+          "diskutil_volume_used_bytes": 644227313664
+        },
+        "after": {
+          "statvfs_bavail_bytes": 323110559744,
+          "statvfs_used_bytes": 671499595776,
+          "diskutil_volume_used_bytes": 644228677632
+        }
+      },
+      "agents": [
+        {
+          "name": "ws-0",
+          "rc": 4,
+          "elapsed_ms": 35373.27,
+          "work_path": null,
+          "excluded_ok": false,
+          "stderr_tail": "",
+          "stdout_tail": ":false,\"schema_version\":1,\"command\":\"create\",\"error\":{\"code\":\"NESTED_GIT_UNSUPPORTED\",\"message\":\"nested .git directory detected inside workspace (submodules or embedded repos are unsupported in M1)\",\"retryable\":false,\"hint\":\"remove or exclude the nested .git directory before creating a workspace\"}}\n"
+        },
+        {
+          "name": "ws-1",
+          "rc": 4,
+          "elapsed_ms": 34864.34,
+          "work_path": null,
+          "excluded_ok": false,
+          "stderr_tail": "",
+          "stdout_tail": ":false,\"schema_version\":1,\"command\":\"create\",\"error\":{\"code\":\"NESTED_GIT_UNSUPPORTED\",\"message\":\"nested .git directory detected inside workspace (submodules or embedded repos are unsupported in M1)\",\"retryable\":false,\"hint\":\"remove or exclude the nested .git directory before creating a workspace\"}}\n"
+        },
+        {
+          "name": "ws-2",
+          "rc": 4,
+          "elapsed_ms": 35363.71,
+          "work_path": null,
+          "excluded_ok": false,
+          "stderr_tail": "",
+          "stdout_tail": ":false,\"schema_version\":1,\"command\":\"create\",\"error\":{\"code\":\"NESTED_GIT_UNSUPPORTED\",\"message\":\"nested .git directory detected inside workspace (submodules or embedded repos are unsupported in M1)\",\"retryable\":false,\"hint\":\"remove or exclude the nested .git directory before creating a workspace\"}}\n"
+        },
+        {
+          "name": "ws-3",
+          "rc": 4,
+          "elapsed_ms": 35361.65,
+          "work_path": null,
+          "excluded_ok": false,
+          "stderr_tail": "",
+          "stdout_tail": ":false,\"schema_version\":1,\"command\":\"create\",\"error\":{\"code\":\"NESTED_GIT_UNSUPPORTED\",\"message\":\"nested .git directory detected inside workspace (submodules or embedded repos are unsupported in M1)\",\"retryable\":false,\"hint\":\"remove or exclude the nested .git directory before creating a workspace\"}}\n"
+        },
+        {
+          "name": "ws-4",
+          "rc": 4,
+          "elapsed_ms": 35087.67,
+          "work_path": null,
+          "excluded_ok": false,
+          "stderr_tail": "",
+          "stdout_tail": ":false,\"schema_version\":1,\"command\":\"create\",\"error\":{\"code\":\"NESTED_GIT_UNSUPPORTED\",\"message\":\"nested .git directory detected inside workspace (submodules or embedded repos are unsupported in M1)\",\"retryable\":false,\"hint\":\"remove or exclude the nested .git directory before creating a workspace\"}}\n"
+        },
+        {
+          "name": "ws-5",
+          "rc": 4,
+          "elapsed_ms": 35302.3,
+          "work_path": null,
+          "excluded_ok": false,
+          "stderr_tail": "",
+          "stdout_tail": ":false,\"schema_version\":1,\"command\":\"create\",\"error\":{\"code\":\"NESTED_GIT_UNSUPPORTED\",\"message\":\"nested .git directory detected inside workspace (submodules or embedded repos are unsupported in M1)\",\"retryable\":false,\"hint\":\"remove or exclude the nested .git directory before creating a workspace\"}}\n"
+        },
+        {
+          "name": "ws-6",
+          "rc": 4,
+          "elapsed_ms": 35300.03,
+          "work_path": null,
+          "excluded_ok": false,
+          "stderr_tail": "",
+          "stdout_tail": ":false,\"schema_version\":1,\"command\":\"create\",\"error\":{\"code\":\"NESTED_GIT_UNSUPPORTED\",\"message\":\"nested .git directory detected inside workspace (submodules or embedded repos are unsupported in M1)\",\"retryable\":false,\"hint\":\"remove or exclude the nested .git directory before creating a workspace\"}}\n"
+        },
+        {
+          "name": "ws-7",
+          "rc": 4,
+          "elapsed_ms": 35259.15,
+          "work_path": null,
+          "excluded_ok": false,
+          "stderr_tail": "",
+          "stdout_tail": ":false,\"schema_version\":1,\"command\":\"create\",\"error\":{\"code\":\"NESTED_GIT_UNSUPPORTED\",\"message\":\"nested .git directory detected inside workspace (submodules or embedded repos are unsupported in M1)\",\"retryable\":false,\"hint\":\"remove or exclude the nested .git directory before creating a workspace\"}}\n"
+        }
+      ]
+    },
+    "probe_skipped": "ws-0 creation failed",
+    "leftover_refs_after_metafs_gc": []
+  },
+  "exp3_attempt2_build_dir_excluded": {
+    "pre_flight": {
+      "head": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+      "status_short": "",
+      "refs_metafs": "",
+      "top_level_entries": [
+        ".DS_Store",
+        ".claude",
+        ".git",
+        ".gitattributes",
+        ".github",
+        ".gitignore",
+        ".home",
+        ".metacodes",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tinykg.tinykg-daemon.lock",
+        ".zig-cache",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "CLAUDE.md",
+        "CODE_OF_CONDUCT.md",
+        "CONTRIBUTING.md",
+        "GOVERNANCE.md",
+        "LICENSE",
+        "OPEN_SOURCE_READINESS.md",
+        "README.md",
+        "README.zh-CN.md",
+        "ROADMAP.md",
+        "SECURITY.md",
+        "SUPPORT.md",
+        "THIRD_PARTY_NOTICES.md",
+        "apps",
+        "bench",
+        "build",
+        "build.zig",
+        "build.zig.zon",
+        "changelog.d",
+        "control-plane",
+        "deps",
+        "doc",
+        "evals",
+        "example",
+        "examples",
+        "layer_baseline.zon",
+        "layers.zon",
+        "lean",
+        "lib",
+        "output",
+        "packages",
+        "release",
+        "requirements-dev.txt",
+        "requirements-lint.txt",
+        "ruff.toml",
+        "scripts",
+        "sdk",
+        "src",
+        "tests",
+        "vendor",
+        "zig-out"
+      ]
+    },
+    "excludes": [
+      ".claude",
+      "evals/runs",
+      "tests/e2e/runs"
+    ],
+    "step_probed": null,
+    "init": {
+      "elapsed_ms": 484.3,
+      "json": {
+        "ok": true,
+        "schema_version": 1,
+        "command": "init",
+        "data": {
+          "repo_id": "274e33412875292d",
+          "host_root_path": "/Users/david/prj/cc-t2z/metacodes",
+          "git_dir_path": "/Users/david/prj/cc-t2z/metacodes/.git",
+          "ws_root_path": "/private/tmp/metafs-dogfood-metacodes",
+          "fs_type": "apfs",
+          "cow_capability": "clonefile",
+          "default_adapters": [
+            "zig"
+          ],
+          "already_initialized": false
+        },
+        "warnings": [
+          "init --exclude is not persisted in schema v1 (no files written into repo); pass --exclude or --config to `metafs create`"
+        ]
+      },
+      "metacodes_top_level_unchanged": true
+    },
+    "create_8x": {
+      "wall_ms": 1594.8,
+      "ok_count": 8,
+      "failed_count": 0,
+      "p50_ms": 1548.88,
+      "p95_ms": 1576.64,
+      "max_ms": 1577.89,
+      "all_excluded_ok": true,
+      "apfs_delta": {
+        "statvfs_bavail_consumed_bytes": 167211008,
+        "statvfs_bavail_consumed_mib": 159.46,
+        "statvfs_used_delta_bytes": 167211008,
+        "statvfs_used_delta_mib": 159.46,
+        "diskutil_volume_used_delta_bytes": 163483648,
+        "diskutil_volume_used_delta_mib": 155.91,
+        "before": {
+          "statvfs_bavail_bytes": 321906327552,
+          "statvfs_used_bytes": 672703827968,
+          "diskutil_volume_used_bytes": 645435584512
+        },
+        "after": {
+          "statvfs_bavail_bytes": 321739116544,
+          "statvfs_used_bytes": 672871038976,
+          "diskutil_volume_used_bytes": 645599068160
+        }
+      },
+      "agents": [
+        {
+          "name": "ws-0",
+          "rc": 0,
+          "elapsed_ms": 1562.09,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_a66dcad267b5548e/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-1",
+          "rc": 0,
+          "elapsed_ms": 1537.68,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_ebe742c123575cb0/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-2",
+          "rc": 0,
+          "elapsed_ms": 1481.85,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_680d4b64ae9f751e/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-3",
+          "rc": 0,
+          "elapsed_ms": 1481.7,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_f681a59db6090f99/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-4",
+          "rc": 0,
+          "elapsed_ms": 1577.89,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_19a4bf4da86a9718/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-5",
+          "rc": 0,
+          "elapsed_ms": 1553.62,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_bc85c3d08b64ea52/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-6",
+          "rc": 0,
+          "elapsed_ms": 1544.13,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_9b1fa2f3e6003e0d/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        },
+        {
+          "name": "ws-7",
+          "rc": 0,
+          "elapsed_ms": 1574.33,
+          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_142eaa864c1da101/work",
+          "excluded_ok": true,
+          "stderr_tail": "",
+          "stdout_tail": ""
+        }
+      ]
+    },
+    "solo_probes": [
+      {
+        "step": "sandbox:helper",
+        "rc": 2,
+        "elapsed_ms": 2397.43,
+        "output_bin_exists": false,
+        "output_bin_bytes": 0,
+        "ws0_zig_cache_du_bytes": 888832,
+        "stderr_tail": "to load 'eval.zig': FileNotFound\nbuild.zig:12:26: note: file imported here\npub const eval = @import(\"build/eval.zig\");\n                         ^~~~~~~~~~~~~~~~\nbuild/release.zig:1:1: error: unable to load 'release.zig': FileNotFound\nbuild.zig:7:25: note: file imported here\nconst release = @import(\"build/release.zig\");\n                        ^~~~~~~~~~~~~~~~~~~\nbuild/spawn_serial.zig:1:1: error: unable to load 'spawn_serial.zig': FileNotFound\nbuild.zig:10:30: note: file imported here\nconst spawn_serial = @import(\"build/spawn_serial.zig\");\n                             ^~~~~~~~~~~~~~~~~~~~~~~~\n"
+      },
+      {
+        "step": "session-peer",
+        "rc": 2,
+        "elapsed_ms": 323.97,
+        "output_bin_exists": false,
+        "output_bin_bytes": 0,
+        "ws0_zig_cache_du_bytes": 888832,
+        "stderr_tail": "to load 'eval.zig': FileNotFound\nbuild.zig:12:26: note: file imported here\npub const eval = @import(\"build/eval.zig\");\n                         ^~~~~~~~~~~~~~~~\nbuild/release.zig:1:1: error: unable to load 'release.zig': FileNotFound\nbuild.zig:7:25: note: file imported here\nconst release = @import(\"build/release.zig\");\n                        ^~~~~~~~~~~~~~~~~~~\nbuild/spawn_serial.zig:1:1: error: unable to load 'spawn_serial.zig': FileNotFound\nbuild.zig:10:30: note: file imported here\nconst spawn_serial = @import(\"build/spawn_serial.zig\");\n                             ^~~~~~~~~~~~~~~~~~~~~~~~\n"
+      }
+    ],
+    "leftover_refs_after_metafs_gc": [],
+    "post_flight": {
+      "head": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+      "status_short": "",
+      "refs_metafs": "",
+      "top_level_entries": [
+        ".DS_Store",
+        ".claude",
+        ".git",
+        ".gitattributes",
+        ".github",
+        ".gitignore",
+        ".home",
+        ".metacodes",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tinykg.tinykg-daemon.lock",
+        ".zig-cache",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "CLAUDE.md",
+        "CODE_OF_CONDUCT.md",
+        "CONTRIBUTING.md",
+        "GOVERNANCE.md",
+        "LICENSE",
+        "OPEN_SOURCE_READINESS.md",
+        "README.md",
+        "README.zh-CN.md",
+        "ROADMAP.md",
+        "SECURITY.md",
+        "SUPPORT.md",
+        "THIRD_PARTY_NOTICES.md",
+        "apps",
+        "bench",
+        "build",
+        "build.zig",
+        "build.zig.zon",
+        "changelog.d",
+        "control-plane",
+        "deps",
+        "doc",
+        "evals",
+        "example",
+        "examples",
+        "layer_baseline.zon",
+        "layers.zon",
+        "lean",
+        "lib",
+        "output",
+        "packages",
+        "release",
+        "requirements-dev.txt",
+        "requirements-lint.txt",
+        "ruff.toml",
+        "scripts",
+        "sdk",
+        "src",
+        "tests",
+        "vendor",
+        "zig-out"
+      ]
+    },
+    "zero_pollution_ok": true
+  }
+}
