@@ -61,6 +61,7 @@ for target in "${TARGETS[@]}"; do
   cp "$REPO_ROOT/LICENSE" "$stage_dir/$pkg_name/LICENSE"
   cp "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$stage_dir/$pkg_name/THIRD_PARTY_NOTICES.md"
   cp "$REPO_ROOT/README.md" "$stage_dir/$pkg_name/README.md"
+  cp "$REPO_ROOT/README.zh-CN.md" "$stage_dir/$pkg_name/README.zh-CN.md"
   cp "$REPO_ROOT/CHANGELOG.md" "$stage_dir/$pkg_name/CHANGELOG.md"
   cp "$REPO_ROOT/DESIGN.md" "$stage_dir/$pkg_name/DESIGN.md"
   cp "$REPO_ROOT/docs/JSON_SCHEMA_V1.md" "$stage_dir/$pkg_name/docs/JSON_SCHEMA_V1.md"
