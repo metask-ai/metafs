@@ -19,6 +19,7 @@ pub const TempIndex = runner.TempIndex;
 pub const zero_sha = runner.zero_sha;
 pub const runExtGit = runner.runExtGit;
 pub const runExtGitWithStdin = runner.runExtGitWithStdin;
+pub const runGitAddAll = runner.runGitAddAll;
 pub const runHostGit = runner.runHostGit;
 pub const runBareGit = runner.runBareGit;
 pub const runGitInCwd = runner.runGitInCwd;

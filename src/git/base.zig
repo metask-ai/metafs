@@ -519,7 +519,7 @@ pub fn freezeBaseWithOptions(
     }
 
     {
-        var add_res = try runner.runExtGit(allocator, io, env, &.{ "add", "-A" }, false);
+        var add_res = try runner.runGitAddAll(allocator, io, env);
         defer add_res.deinit(allocator);
         if (add_res.exit_code != 0) return error.GitFailed;
     }

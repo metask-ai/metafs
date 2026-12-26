@@ -1442,3 +1442,167 @@ test "detectNestedGitDirsFiltered skips ignored and exact dirs on segment bounda
     try std.testing.expect(!containsStr(nested, "vendor/cached"));
 }
 
+test "ephemeral_excludes filters staging without .gitignore while keeping deletions and spaces" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    // Explicitly verify NO .gitignore file exists in host or workspace.
+    try repo.writeHostFile(gpa, io, "keep.txt", "keep\n");
+    try repo.writeHostFile(gpa, io, "tracked_del.txt", "delete me\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "keep.txt", "tracked_del.txt" });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "init without gitignore" });
+
+    var head_res = try git.runHostGit(gpa, io, repo.host_path, repo.git_dir, &.{ "rev-parse", "HEAD" }, true);
+    defer head_res.deinit(gpa);
+    const head_sha = git.parseShaHex(head_res.stdout).?;
+    const head_tree_sha = try git.resolveTreeSha(gpa, io, repo.git_dir, head_sha, null);
+
+    try repo.copyHostToWs(gpa, io);
+
+    // Write normal files (including spaces & lookalike prefixes) and ephemeral files.
+    try repo.writeWsFile(gpa, io, "src.txt", "source\n");
+    try repo.writeWsFile(gpa, io, "build_keep.txt", "not excluded\n");
+    try repo.writeWsFile(gpa, io, "my dir/space file.txt", "spaced source\n");
+    try repo.writeWsFile(gpa, io, "build/app.o", "obj\n");
+    try repo.writeWsFile(gpa, io, "build/nested dir/x.o", "obj2\n");
+    try repo.writeWsFile(gpa, io, "target/debug/bin", "bin\n");
+    try repo.writeWsFile(gpa, io, "sub/cmake-build-rel/a.o", "cmake-obj\n");
+    try repo.writeWsFile(gpa, io, "cmake-build-root/r.o", "cmake-root-obj\n");
+    try repo.writeWsFile(gpa, io, "sub/node_modules/pkg/index.js", "nm\n");
+    try repo.writeWsFile(gpa, io, "packages/app/target/release/bin", "pkg-bin\n");
+    try repo.writeWsFile(gpa, io, "out/build/out.o", "out-build\n");
+    try repo.writeWsFile(gpa, io, "dist/bundle.js", "dist-js\n");
+
+    // Delete a tracked file in the workspace.
+    const del_path = try Dir.path.join(gpa, &.{ repo.ws_path, "tracked_del.txt" });
+    defer gpa.free(del_path);
+    try Dir.cwd().deleteFile(io, del_path);
+
+    const excludes = [_][]const u8{
+        "build/",
+        "target/",
+        "cmake-build-*",
+        "**/node_modules",
+        "packages/*/target/",
+        "./out/build/",
+        "/dist/",
+        "",
+        "./",
+        "/",
+    };
+    var env = repo.env;
+    env.ephemeral_excludes = &excludes;
+
+    // Seed external index with HEAD so deletions of tracked files are reflected accurately.
+    {
+        var rt = try git.runExtGit(gpa, io, env, &.{ "read-tree", &head_sha }, false);
+        defer rt.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), rt.exit_code);
+    }
+
+    // 1. currentWorkTreeSha excludes all ephemeral patterns and includes src + spaces + deletion.
+    const wt_tree_sha = try git.currentWorkTreeSha(gpa, io, env);
+    const wt_files = try git.listTreeFiles(gpa, io, repo.git_dir, &wt_tree_sha, null);
+    defer git.freeStringSlice(gpa, wt_files);
+
+    try std.testing.expectEqual(@as(usize, 4), wt_files.len);
+    try std.testing.expect(containsStr(wt_files, "keep.txt"));
+    try std.testing.expect(containsStr(wt_files, "src.txt"));
+    try std.testing.expect(containsStr(wt_files, "build_keep.txt"));
+    try std.testing.expect(containsStr(wt_files, "my dir/space file.txt"));
+    try std.testing.expect(!containsStr(wt_files, "tracked_del.txt"));
+    try std.testing.expect(!containsStr(wt_files, "build/app.o"));
+    try std.testing.expect(!containsStr(wt_files, "build/nested dir/x.o"));
+    try std.testing.expect(!containsStr(wt_files, "target/debug/bin"));
+    try std.testing.expect(!containsStr(wt_files, "sub/cmake-build-rel/a.o"));
+    try std.testing.expect(!containsStr(wt_files, "cmake-build-root/r.o"));
+    try std.testing.expect(!containsStr(wt_files, "sub/node_modules/pkg/index.js"));
+    try std.testing.expect(!containsStr(wt_files, "packages/app/target/release/bin"));
+    try std.testing.expect(!containsStr(wt_files, "out/build/out.o"));
+    try std.testing.expect(!containsStr(wt_files, "dist/bundle.js"));
+
+    // 2. diffWorkspace reports only tracked_del.txt deletion + 3 added non-ephemeral files.
+    var diff_res = try git.diffWorkspace(gpa, io, env, &head_sha, true);
+    defer diff_res.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 4), diff_res.summary.files_changed);
+    try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "tracked_del.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "src.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "build/app.o") == null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "target/debug/bin") == null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "cmake-build-rel") == null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_res.patch, "cmake-build-root") == null);
+
+    // 3. createCheckpoint commits the exact same non-ephemeral tree and keeps deletion staged.
+    var ckpt = try git.createCheckpoint(gpa, io, env, "n_eph", 1, &head_sha, "eph checkpoint");
+    defer ckpt.deinit(gpa);
+    try std.testing.expect(!ckpt.unchanged);
+    try std.testing.expectEqual(@as(u64, 4), ckpt.files_changed);
+    try std.testing.expectEqualSlices(u8, &wt_tree_sha, &ckpt.tree_sha);
+
+    const ckpt_files = try git.listTreeFiles(gpa, io, repo.git_dir, &ckpt.commit_sha, null);
+    defer git.freeStringSlice(gpa, ckpt_files);
+    try std.testing.expectEqual(@as(usize, 4), ckpt_files.len);
+    try std.testing.expect(containsStr(ckpt_files, "src.txt"));
+    try std.testing.expect(!containsStr(ckpt_files, "tracked_del.txt"));
+    try std.testing.expect(!containsStr(ckpt_files, "build/app.o"));
+    try std.testing.expect(!containsStr(ckpt_files, "target/debug/bin"));
+    try std.testing.expect(!containsStr(ckpt_files, "sub/cmake-build-rel/a.o"));
+
+    // 4. freezeBaseWithOptions (Method B and Method A) excludes ephemeral dirs without .gitignore.
+    try repo.writeHostFile(gpa, io, "build/host.o", "host-obj\n");
+    try repo.writeHostFile(gpa, io, "target/host.bin", "host-bin\n");
+    try repo.writeHostFile(gpa, io, "sub/cmake-build-rel/host.o", "host-cmake\n");
+    try repo.writeWsFile(gpa, io, "tracked_del.txt", "delete me\n");
+    const del_files = [_][]const u8{ "src.txt", "build_keep.txt", "my dir/space file.txt" };
+    for (del_files) |rel| {
+        const p = try Dir.path.join(gpa, &.{ repo.ws_path, rel });
+        defer gpa.free(p);
+        try Dir.cwd().deleteFile(io, p);
+    }
+
+    const fb_mb = try git.freezeBaseWithOptions(gpa, io, env, "n_eph_mb", repo.host_path, head_sha, null, .{ .allow_method_b = true });
+    try std.testing.expect(fb_mb.used_method_b);
+    try std.testing.expectEqualSlices(u8, &head_tree_sha, &fb_mb.base_tree_sha);
+
+    const fb_ma = try git.freezeBaseWithOptions(gpa, io, env, "n_eph_ma", repo.host_path, head_sha, null, .{ .allow_method_b = false });
+    try std.testing.expect(!fb_ma.used_method_b);
+    try std.testing.expectEqualSlices(u8, &head_tree_sha, &fb_ma.base_tree_sha);
+}
+
+test "ephemeral_excludes handles empty workspace and all-empty normalized patterns" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    const empty_tree_sha = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+    // Empty workspace with ephemeral excludes exits 0 and hashes to the empty tree.
+    {
+        var env = repo.env;
+        env.ephemeral_excludes = &.{ "build/", "target/", "cmake-build-*" };
+        var add_res = try git.runGitAddAll(gpa, io, env);
+        defer add_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), add_res.exit_code);
+
+        const tree_sha = try git.currentWorkTreeSha(gpa, io, env);
+        try std.testing.expectEqualStrings(empty_tree_sha, &tree_sha);
+    }
+
+    // All-empty normalized patterns fall back cleanly to `git add -A`.
+    {
+        try repo.writeWsFile(gpa, io, "hello.txt", "world\n");
+        var env = repo.env;
+        env.ephemeral_excludes = &.{ "", "./", "/" };
+        const tree_sha = try git.currentWorkTreeSha(gpa, io, env);
+        const files = try git.listTreeFiles(gpa, io, repo.git_dir, &tree_sha, null);
+        defer git.freeStringSlice(gpa, files);
+        try std.testing.expectEqual(@as(usize, 1), files.len);
+        try std.testing.expect(containsStr(files, "hello.txt"));
+    }
+}
+
