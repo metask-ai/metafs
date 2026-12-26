@@ -121,6 +121,9 @@ pub const WarmArgs = struct {
     profile: []const u8 = "dev",
     target_triple: ?[]const u8 = null,
     features_csv: []const u8 = "",
+    offline: bool = false,
+    jobs: ?u32 = null,
+    no_slot: bool = false,
 };
 
 pub const Command = union(enum) {
@@ -788,6 +791,11 @@ fn parseWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
     var profile: []const u8 = "dev";
     var target_triple: ?[]const u8 = null;
     var features_csv: []const u8 = "";
+    var offline = false;
+    var jobs: ?u32 = null;
+    var no_slot = false;
+
+    const usage = "usage: metafs warm <ws> [--profile <dev|release>] [--target <triple>] [--features <csv>] [--offline] [--jobs N] [--no-slot] [--dry-run] [--json]";
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
@@ -796,6 +804,18 @@ fn parseWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
+        } else if (std.mem.eql(u8, a, "--offline")) {
+            offline = true;
+        } else if (std.mem.eql(u8, a, "--no-slot")) {
+            no_slot = true;
+        } else if (std.mem.eql(u8, a, "--jobs")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("warm", "missing value for --jobs", "pass --jobs <N>");
+            }
+            i += 1;
+            const n = std.fmt.parseInt(u32, rest[i], 10) catch return fail("warm", rest[i], "expected positive integer for --jobs");
+            if (n == 0) return fail("warm", rest[i], "--jobs must be >= 1");
+            jobs = n;
         } else if (std.mem.eql(u8, a, "--profile")) {
             if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
                 return fail("warm", "missing value for --profile", "pass --profile dev|release");
@@ -818,18 +838,21 @@ fn parseWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             i += 1;
             features_csv = rest[i];
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("warm", a, "usage: metafs warm <ws> [--profile <dev|release>] [--target <triple>] [--features <csv>] [--json]");
+            return fail("warm", a, usage);
         } else if (ws == null) {
             ws = a;
         } else {
             return fail("warm", a, "unexpected extra positional argument");
         }
     }
-    const target_ws = ws orelse return fail("warm", "missing <ws> argument", "usage: metafs warm <ws> [--profile <dev|release>] [--target <triple>] [--features <csv>] [--json]");
+    const target_ws = ws orelse return fail("warm", "missing <ws> argument", usage);
     return .{ .ok = .{ .command = .{ .warm = .{
         .ws = target_ws,
         .profile = profile,
         .target_triple = target_triple,
         .features_csv = features_csv,
+        .offline = offline,
+        .jobs = jobs,
+        .no_slot = no_slot,
     } }, .json = json, .dry_run = dry_run } };
 }

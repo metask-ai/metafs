@@ -40,7 +40,7 @@ const usage_text =
     \\  metafs diff <ws> [--against base|head|ckpt-N] [--stat] [--json]
     \\  metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache]
     \\  metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] -- <cmd...>
-    \\  metafs warm <ws> [--profile <dev|release>] [--target <triple>] [--features <csv>] [--json]
+    \\  metafs warm <ws> [--profile <dev|release>] [--target <triple>] [--features <csv>] [--offline] [--jobs N] [--no-slot] [--dry-run] [--json]
     \\  metafs checkpoint <ws> -m <message> [--json]
     \\  metafs rollback <ws> --to <base|ckpt-N> [--clean-build] [--dry-run] [--json]
     \\  metafs commit <ws> --branch <name> -m <msg> [--onto head|base] [--force] [--allow-non-metafs-branch] [--dry-run] [--json]
