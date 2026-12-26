@@ -60,6 +60,7 @@ pub const CommitArgs = struct {
     message: []const u8,
     onto: ?core.ExportOnto = null,
     force: bool = false,
+    allow_non_metafs_branch: bool = false,
 };
 
 pub const RmArgs = struct {
@@ -69,6 +70,10 @@ pub const RmArgs = struct {
 
 pub const GcArgs = struct {
     purge_tombstones: bool = false,
+};
+
+pub const DoctorArgs = struct {
+    repair: bool = false,
 };
 
 pub const Command = union(enum) {
@@ -86,6 +91,7 @@ pub const Command = union(enum) {
     commit: CommitArgs,
     rm: RmArgs,
     gc: GcArgs,
+    doctor: DoctorArgs,
 };
 
 pub const ParsedCli = struct {
@@ -135,7 +141,6 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     var dry_run = false;
     var cmd_idx: ?usize = null;
 
-    // Scan leading global flags until command token or --version/--help.
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -171,6 +176,7 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     if (std.mem.eql(u8, cmd_name, "commit")) return parseCommit(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "rm")) return parseRm(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "gc")) return parseGc(rest, json, dry_run);
+    if (std.mem.eql(u8, cmd_name, "doctor")) return parseDoctor(rest, json, dry_run);
 
     return fail("cli", cmd_name, "run `metafs --help` for supported commands");
 }
@@ -448,6 +454,7 @@ fn parseCommit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
     var msg: ?[]const u8 = null;
     var onto: ?core.ExportOnto = null;
     var force = false;
+    var allow_non_metafs = false;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
@@ -457,6 +464,8 @@ fn parseCommit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
             dry_run = true;
         } else if (std.mem.eql(u8, a, "--force")) {
             force = true;
+        } else if (std.mem.eql(u8, a, "--allow-non-metafs-branch")) {
+            allow_non_metafs = true;
         } else if (std.mem.eql(u8, a, "--branch")) {
             if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
                 return fail("commit", "missing value for --branch", "pass --branch <name>");
@@ -482,7 +491,7 @@ fn parseCommit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
                 return fail("commit", rest[i], "expected --onto head or --onto base");
             }
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("commit", a, "usage: metafs commit <ws> --branch <name> -m <msg> [--onto head|base] [--force] [--dry-run] [--json]");
+            return fail("commit", a, "usage: metafs commit <ws> --branch <name> -m <msg> [--onto head|base] [--force] [--allow-non-metafs-branch] [--dry-run] [--json]");
         } else if (ws == null) {
             ws = a;
         } else {
@@ -499,6 +508,7 @@ fn parseCommit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
         .message = message,
         .onto = onto,
         .force = force,
+        .allow_non_metafs_branch = allow_non_metafs,
     } }, .json = json, .dry_run = dry_run } };
 }
 
@@ -542,4 +552,22 @@ fn parseGc(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult 
         }
     }
     return .{ .ok = .{ .command = .{ .gc = .{ .purge_tombstones = purge } }, .json = json, .dry_run = dry_run } };
+}
+
+fn parseDoctor(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
+    var json = json_in;
+    var dry_run = dry_in;
+    var repair = false;
+    for (rest) |a| {
+        if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, a, "--dry-run")) {
+            dry_run = true;
+        } else if (std.mem.eql(u8, a, "--repair")) {
+            repair = true;
+        } else {
+            return fail("doctor", a, "usage: metafs doctor [--repair] [--dry-run] [--json]");
+        }
+    }
+    return .{ .ok = .{ .command = .{ .doctor = .{ .repair = repair } }, .json = json, .dry_run = dry_run } };
 }

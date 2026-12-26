@@ -641,3 +641,304 @@ test "E2E 5: rollback refuses active build lease and gc records recovery payload
         try std.testing.expect(j.value.object.get("old_sha") != null);
     }
 }
+
+test "E2E 6: doctor --repair recovers dead-PID pending op, stuck creating node, orphan ref, and .work.tmp.*" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // Grab repo_id, host_root id, ws_root, git_dir.
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+
+    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    defer repo_rec.deinit(gpa);
+    var host_node = (try store.getNodeByName(gpa, &db, repo_rec.repo_id, "host_root", false)).?;
+    defer host_node.deinit(gpa);
+
+    // Resolve HEAD sha to create a real orphan hidden ref.
+    var head_res = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "rev-parse", "HEAD" }, true);
+    defer head_res.deinit(gpa);
+    const head_sha = git.parseShaHex(head_res.stdout).?;
+
+    const stuck_id = "n_dead000000000001";
+    const orphan_ref = try git.formatHiddenBaseRef(gpa, stuck_id);
+    defer gpa.free(orphan_ref);
+    {
+        var ur = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "update-ref", orphan_ref, &head_sha, &git.zero_sha }, false, &h.env_map);
+        defer ur.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ur.exit_code);
+    }
+
+    // Insert stuck `creating` node + dead-PID pending op_journal row with payload.
+    const work_p = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, stuck_id, "work" });
+    defer gpa.free(work_p);
+    try store.insertNode(&db, .{
+        .node_id = stuck_id,
+        .repo_id = repo_rec.repo_id,
+        .name = "stuck-ws",
+        .node_kind = .workspace,
+        .parent_node_id = host_node.node_id,
+        .depth = 1,
+        .state = .creating,
+        .backend_used = .apfs_clonefile,
+        .work_path = work_p,
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+    const dead_payload = try std.fmt.allocPrint(gpa, "{{\"seq\":0,\"git_ref\":\"{s}\",\"expected_old_sha\":\"{s}\",\"proposed_sha\":\"{s}\"}}", .{ orphan_ref, git.zero_sha, head_sha });
+    defer gpa.free(dead_payload);
+    try store.beginOp(&db, "op_dead00000000001", repo_rec.repo_id, stuck_id, .create, "base_frozen", dead_payload, 999_999_999, 1);
+
+    // Create orphan `.work.tmp.dead` staging directory.
+    const tmp_stage = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, ".work.tmp.dead" });
+    defer gpa.free(tmp_stage);
+    try Dir.cwd().createDirPath(h.io, tmp_stage);
+
+    // Diagnostic doctor reports unhealthy without mutating.
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(!data.get("healthy").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), data.get("stuck_nodes_found").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), data.get("orphan_temp_dirs_found").?.integer);
+    }
+
+    // doctor --repair cleans everything.
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("healthy").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), data.get("ops_reconciled").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), data.get("orphan_refs_deleted").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), data.get("stuck_nodes_marked_corrupted").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), data.get("orphan_temp_dirs_removed").?.integer);
+    }
+    try std.testing.expect(!h.fileExists(repo_rec.ws_root_path, ".work.tmp.dead"));
+
+    // Orphan ref must be gone in Git.
+    {
+        var rev = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "rev-parse", "--verify", "-q", orphan_ref }, true, &h.env_map);
+        defer rev.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 1), rev.exit_code);
+    }
+
+    // Now rm --force succeeds on the repaired node.
+    {
+        const r = try h.runCli(&.{ "metafs", "rm", "stuck-ws", "--force", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // Also test rm --force directly on a fresh stuck `creating` node with dead pending op.
+    try store.insertNode(&db, .{
+        .node_id = "n_dead000000000002",
+        .repo_id = repo_rec.repo_id,
+        .name = "stuck-direct",
+        .node_kind = .workspace,
+        .parent_node_id = host_node.node_id,
+        .depth = 1,
+        .state = .creating,
+        .backend_used = .apfs_clonefile,
+        .work_path = work_p,
+        .created_at_ms = 2,
+        .updated_at_ms = 2,
+    });
+    try store.beginOp(&db, "op_dead00000000002", repo_rec.repo_id, "n_dead000000000002", .create, "clone_tree", "{}", 999_999_999, 2);
+    {
+        const r = try h.runCli(&.{ "metafs", "rm", "stuck-direct", "--force", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+}
+
+test "E2E 7: re-export without --force, namespace guard, depth>=2 --onto base reject, rollback inode+mtime" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    try h.writeFile(h.repo_root, "keep.txt", "unchanged\n");
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", "keep.txt" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "add keep",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    var ws_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "exp-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ws_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(ws_path);
+
+    // 2nd commit without --force succeeds via expected_last_export_sha.
+    try h.writeFile(ws_path, "src.txt", "exp1\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "commit", "exp-ws", "--branch", "metafs/reexport", "-m", "first", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    try h.writeFile(ws_path, "src.txt", "exp2\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "commit", "exp-ws", "--branch", "metafs/reexport", "-m", "second", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // Namespace guard rejects feature/custom by default, allows with flag.
+    {
+        const r = try h.runCli(&.{ "metafs", "commit", "exp-ws", "--branch", "feature/custom", "-m", "ns-nope", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("INVALID_EXPORT_NAMESPACE", j.value.object.get("error").?.object.get("code").?.string);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "commit", "exp-ws", "--branch", "feature/custom", "-m", "ns-ok", "--allow-non-metafs-branch", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // depth >= 2 --onto base forbidden.
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", "exp-ws", "exp-child", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "commit", "exp-child", "--branch", "metafs/bad-onto", "-m", "nope", "--onto", "base", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("FORK_ONTO_BASE_FORBIDDEN", j.value.object.get("error").?.object.get("code").?.string);
+    }
+
+    // Rollback preserves unchanged keep.txt inode and mtime.
+    const keep_abs = try Dir.path.join(gpa, &.{ ws_path, "keep.txt" });
+    defer gpa.free(keep_abs);
+    const st_before = try Dir.cwd().statFile(h.io, keep_abs, .{ .follow_symlinks = false });
+    try h.writeFile(ws_path, "src.txt", "changed-after-base\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "rollback", "exp-ws", "--to", "base", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    const st_after = try Dir.cwd().statFile(h.io, keep_abs, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(st_before.inode, st_after.inode);
+    try std.testing.expectEqual(st_before.mtime.toNanoseconds(), st_after.mtime.toNanoseconds());
+}
+
+test "E2E 8: non-git --json error envelope, --from disables Method B, and nested .git guard" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    // Create a non-git directory truly outside `/Users/david/prj/Metafs` so `git rev-parse` fails.
+    const base_dir = Dir.path.dirname(h.repo_root).?;
+    const nongit = try std.fmt.allocPrint(gpa, "/tmp/metafs-nongit-{s}", .{&h.tmp.sub_path});
+    defer gpa.free(nongit);
+    Dir.cwd().deleteTree(h.io, nongit) catch {};
+    try Dir.cwd().createDirPath(h.io, nongit);
+    defer Dir.cwd().deleteTree(h.io, nongit) catch {};
+
+    {
+        var out_w: Io.Writer.Allocating = .init(gpa);
+        defer out_w.deinit();
+        var err_w: Io.Writer.Allocating = .init(gpa);
+        defer err_w.deinit();
+        const code = cli.runWithEnv(gpa, h.io, &h.env_map, nongit, &.{ "metafs", "status", "foo", "--json" }, &out_w.writer, &err_w.writer);
+        try std.testing.expectEqual(core.ExitCode.git_conflict, code);
+        var j = try parseJsonTree(gpa, out_w.writer.buffered());
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("NOT_A_GIT_REPO", j.value.object.get("error").?.object.get("code").?.string);
+    }
+
+    // init repo, then create --from <alt_src> disables Method B.
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    const alt_src = try Dir.path.join(gpa, &.{ base_dir, "alt_src" });
+    defer gpa.free(alt_src);
+    try Dir.cwd().createDirPath(h.io, alt_src);
+    try h.writeFile(alt_src, "src.txt", "alt\n");
+    try h.writeFile(alt_src, ".gitignore", ".env.local\n");
+    const alt_src_z = try gpa.dupeZ(u8, alt_src);
+    defer gpa.free(alt_src_z);
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "from-ws", "--from", alt_src_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("data").?.object.get("used_method_b").?.bool);
+    }
+
+    // Nested `.git` inside host repo rejects create with NESTED_GIT_UNSUPPORTED.
+    const nested_git = try Dir.path.join(gpa, &.{ h.repo_root, "sub", ".git" });
+    defer gpa.free(nested_git);
+    try Dir.cwd().createDirPath(h.io, nested_git);
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "nested-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.git_conflict, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("NESTED_GIT_UNSUPPORTED", j.value.object.get("error").?.object.get("code").?.string);
+    }
+}

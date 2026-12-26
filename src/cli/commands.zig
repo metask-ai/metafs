@@ -25,7 +25,7 @@ pub const ExecEnv = struct {
     dry_run: bool,
 };
 
-fn nowMs(io: Io) i64 {
+pub fn nowMs(io: Io) i64 {
     return @intCast(@divTrunc(Io.Clock.real.now(io).toNanoseconds(), 1_000_000));
 }
 
@@ -54,20 +54,20 @@ fn validateWorkspaceName(name: []const u8) bool {
     return true;
 }
 
-fn realPathOwned(allocator: std.mem.Allocator, io: Io, path: []const u8) ![]u8 {
+pub fn realPathOwned(allocator: std.mem.Allocator, io: Io, path: []const u8) ![]u8 {
     const z = try Dir.cwd().realPathFileAlloc(io, path, allocator);
     defer allocator.free(z);
     return try allocator.dupe(u8, z);
 }
 
-const RepoCtx = struct {
+pub const RepoCtx = struct {
     metafs_home: []u8,
     locks_dir: []u8,
     db_path: [:0]u8,
     db: store.Db,
     repo: store.RepoRecord,
 
-    fn deinit(self: *RepoCtx, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *RepoCtx, allocator: std.mem.Allocator) void {
         self.db.close();
         self.repo.deinit(allocator);
         allocator.free(self.db_path);
@@ -75,6 +75,25 @@ const RepoCtx = struct {
         allocator.free(self.metafs_home);
     }
 };
+
+pub const RepoCtxResult = union(enum) {
+    ok: RepoCtx,
+    exit_code: core.ExitCode,
+};
+
+const MutationOpPayload = struct {
+    seq: ?i64 = null,
+    git_ref: ?[]const u8 = null,
+    expected_old_sha: ?[]const u8 = null,
+    proposed_sha: ?[]const u8 = null,
+    parent_checkpoint_id: ?[]const u8 = null,
+    checkpoint_id: ?[]const u8 = null,
+    message: ?[]const u8 = null,
+};
+
+fn serializeOpPayload(allocator: std.mem.Allocator, payload: MutationOpPayload) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, payload, .{ .emit_null_optional_fields = false });
+}
 
 fn openMetafsHomeAndDb(allocator: std.mem.Allocator, io: Io, environ_map: *const std.process.Environ.Map) !struct {
     home: []u8,
@@ -105,55 +124,44 @@ fn openMetafsHomeAndDb(allocator: std.mem.Allocator, io: Io, environ_map: *const
     return .{ .home = home, .locks = locks, .db_path = db_path, .db = db };
 }
 
-fn openRepoContext(env: ExecEnv, cmd: []const u8) ?RepoCtx {
+pub fn openRepoContextOrErr(env: ExecEnv, cmd: []const u8) RepoCtxResult {
     const a = env.allocator;
     var info = git.discoverRepo(a, env.io, env.cwd) catch {
-        _ = json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, cmd, "NOT_A_GIT_REPO", "current directory is not inside a git repository", false, "cd into a git repository and retry");
-        return null;
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, cmd, "NOT_A_GIT_REPO", "current directory is not inside a git repository", false, "cd into a git repository and retry") };
     };
     defer info.deinit(a);
 
     const canonical_root = realPathOwned(a, env.io, info.host_root) catch {
-        _ = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "REALPATH_FAILED", "failed to resolve repository root path", false, "");
-        return null;
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "REALPATH_FAILED", "failed to resolve repository root path", false, "") };
     };
     defer a.free(canonical_root);
 
     var h = openMetafsHomeAndDb(a, env.io, env.environ_map) catch {
-        _ = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_OPEN_FAILED", "failed to open METAFS_HOME/state.db", false, "check METAFS_HOME permissions");
-        return null;
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_OPEN_FAILED", "failed to open METAFS_HOME/state.db", false, "check METAFS_HOME permissions") };
     };
-    errdefer {
-        h.db.close();
-        a.free(h.db_path);
-        a.free(h.locks);
-        a.free(h.home);
-    }
 
     const repo_opt = store.getRepoByRoot(a, &h.db, canonical_root) catch {
         h.db.close();
         a.free(h.db_path);
         a.free(h.locks);
         a.free(h.home);
-        _ = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_QUERY_FAILED", "failed to query repository record", false, "");
-        return null;
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_QUERY_FAILED", "failed to query repository record", false, "") };
     };
     const repo = repo_opt orelse {
         h.db.close();
         a.free(h.db_path);
         a.free(h.locks);
         a.free(h.home);
-        _ = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd, "REPO_NOT_INITIALIZED", "repository has not been initialized with metafs", false, "run `metafs init` first");
-        return null;
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd, "REPO_NOT_INITIALIZED", "repository has not been initialized with metafs", false, "run `metafs init` first") };
     };
 
-    return .{
+    return .{ .ok = .{
         .metafs_home = h.home,
         .locks_dir = h.locks,
         .db_path = h.db_path,
         .db = h.db,
         .repo = repo,
-    };
+    } };
 }
 
 fn findNodeByRef(
@@ -394,25 +402,66 @@ fn cleanupPartialNodeDir(allocator: std.mem.Allocator, ws_root: []const u8, node
     cow.removeSubtree(ws_root, node_id) catch {};
 }
 
-fn scanMaxArtifactMtimeNs(allocator: std.mem.Allocator, io: Io, work_dir: []const u8, eph_patterns: []const []const u8) ?i128 {
-    var max_ns: ?i128 = null;
+const ArtifactScanResult = struct {
+    max_mtime_ns: ?i128 = null,
+    warnings: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *ArtifactScanResult, allocator: std.mem.Allocator) void {
+        for (self.warnings.items) |w| allocator.free(w);
+        self.warnings.deinit(allocator);
+    }
+};
+
+fn scanMaxArtifactMtimeNs(
+    allocator: std.mem.Allocator,
+    io: Io,
+    work_dir: []const u8,
+    eph_patterns: []const []const u8,
+) ArtifactScanResult {
+    var result: ArtifactScanResult = .{};
     for (eph_patterns) |raw_pat| {
         const clean = std.mem.trimEnd(u8, raw_pat, "/");
-        if (clean.len == 0 or std.mem.indexOfAny(u8, clean, "*?") != null) continue;
+        if (clean.len == 0) continue;
+        if (std.mem.indexOfAny(u8, clean, "*?") != null) {
+            const msg = std.fmt.allocPrint(allocator, "artifact mtime scan skipped wildcard ephemeral pattern '{s}'", .{raw_pat}) catch continue;
+            result.warnings.append(allocator, msg) catch allocator.free(msg);
+            continue;
+        }
         const abs = Dir.path.join(allocator, &.{ work_dir, clean }) catch continue;
         defer allocator.free(abs);
-        var dir = Dir.cwd().openDir(io, abs, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+        var dir = Dir.cwd().openDir(io, abs, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => {
+                const msg = std.fmt.allocPrint(allocator, "artifact mtime scan failed on '{s}': {s}", .{ clean, @errorName(err) }) catch continue;
+                result.warnings.append(allocator, msg) catch allocator.free(msg);
+                continue;
+            },
+        };
         defer dir.close(io);
-        var walker = dir.walk(allocator) catch continue;
+        var walker = dir.walk(allocator) catch |err| {
+            const msg = std.fmt.allocPrint(allocator, "artifact walk failed on '{s}': {s}", .{ clean, @errorName(err) }) catch continue;
+            result.warnings.append(allocator, msg) catch allocator.free(msg);
+            continue;
+        };
         defer walker.deinit();
-        while (walker.next(io) catch null) |entry| {
+        while (true) {
+            const entry_opt = walker.next(io) catch |err| {
+                const msg = std.fmt.allocPrint(allocator, "artifact traversal error under '{s}': {s}", .{ clean, @errorName(err) }) catch break;
+                result.warnings.append(allocator, msg) catch allocator.free(msg);
+                break;
+            };
+            const entry = entry_opt orelse break;
             if (entry.kind != .file) continue;
-            const st = dir.statFile(io, entry.path, .{ .follow_symlinks = false }) catch continue;
+            const st = dir.statFile(io, entry.path, .{ .follow_symlinks = false }) catch |err| {
+                const msg = std.fmt.allocPrint(allocator, "artifact stat failed on '{s}/{s}': {s}", .{ clean, entry.path, @errorName(err) }) catch continue;
+                result.warnings.append(allocator, msg) catch allocator.free(msg);
+                continue;
+            };
             const ns: i128 = @intCast(st.mtime.toNanoseconds());
-            if (max_ns == null or ns > max_ns.?) max_ns = ns;
+            if (result.max_mtime_ns == null or ns > result.max_mtime_ns.?) result.max_mtime_ns = ns;
         }
     }
-    return max_ns;
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -613,7 +662,10 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_NAME", "workspace name must be 1-128 chars with no path separators", false, "choose a simple name like agent-1");
     }
 
-    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
     defer ctx.deinit(a);
 
     // Determine source directory.
@@ -666,7 +718,10 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
     };
     defer nlock.release();
 
-    // Reserve node name + pending journal entry in a short BEGIN IMMEDIATE transaction.
+    const base_ref = git.formatHiddenBaseRef(a, node_id) catch return .general_error;
+    defer a.free(base_ref);
+
+    // Reserve node name + pending journal entry (with full recovery payload) in a short BEGIN IMMEDIATE tx.
     {
         ctx.db.beginImmediate() catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin transaction", true, "retry");
@@ -704,7 +759,14 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "failed to reserve workspace node", false, "retry with a unique name");
         };
 
-        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, node_id, .create, "clone_tree", "{}", currentPid(), now) catch {
+        const op_payload = serializeOpPayload(a, .{
+            .seq = 0,
+            .git_ref = base_ref,
+            .expected_old_sha = &git.zero_sha,
+        }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize op payload", false, "");
+        defer a.free(op_payload);
+
+        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, node_id, .create, "clone_tree", op_payload, currentPid(), now) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record op_journal", true, "retry");
         };
 
@@ -714,9 +776,13 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         committed = true;
     }
 
-    // Track failure cleanup outside SQLite write lock.
+    // Track failure cleanup outside SQLite write lock (including orphan base ref deletion).
     var finalized = false;
+    var base_ref_sha_written: ?[40]u8 = null;
     defer if (!finalized) {
+        if (base_ref_sha_written) |bsha| {
+            git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, base_ref, bsha) catch {};
+        }
         const fail_ts = nowMs(env.io);
         store.transitionNodeState(&ctx.db, node_id, .creating, .corrupted, null, fail_ts) catch {};
         store.finishOp(&ctx.db, op_id, .aborted, "create failed", fail_ts) catch {};
@@ -734,13 +800,23 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to clone workspace tree", false, ""),
     };
 
+    // Guard against nested `.git` directories (submodules / embedded repos).
+    const nested_git = git.detectNestedGitDirs(a, env.io, work_path) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "NESTED_GIT_SCAN_FAILED", "failed to scan workspace for nested .git entries", false, "");
+    };
+    defer git.freeNestedGitDirs(a, nested_git);
+    if (nested_git.len > 0) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "NESTED_GIT_UNSUPPORTED", "nested .git directory detected inside workspace (submodules or embedded repos are unsupported in M1)", false, "remove or exclude the nested .git directory before creating a workspace");
+    }
+
     var host_info = git.discoverRepo(a, env.io, ctx.repo.host_root_path) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_DISCOVER_FAILED", "failed to inspect host git repo", false, "");
     };
     defer host_info.deinit(a);
 
     const git_env = makeGitEnv(ctx.repo.git_dir_path, work_path, index_path, env.environ_map);
-    const freeze = git.freezeBase(
+    const use_custom_from = args.from != null and !std.mem.eql(u8, src_path, ctx.repo.host_root_path);
+    const freeze = git.freezeBaseWithOptions(
         a,
         env.io,
         git_env,
@@ -748,20 +824,33 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         src_path,
         host_info.head_sha,
         copyIndexViaCow,
+        .{ .allow_method_b = !use_custom_from },
     ) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "FREEZE_BASE_FAILED", "failed to freeze baseline commit B0", false, "");
     };
+    base_ref_sha_written = freeze.base_commit_sha;
+
+    if (serializeOpPayload(a, .{
+        .seq = 0,
+        .git_ref = base_ref,
+        .expected_old_sha = &git.zero_sha,
+        .proposed_sha = &freeze.base_commit_sha,
+    })) |frozen_payload| {
+        defer a.free(frozen_payload);
+        store.updateOpStep(&ctx.db, op_id, "base_frozen", frozen_payload, nowMs(env.io)) catch {};
+    } else |_| {}
+
+    if (freeze.has_gitlink) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "SUBMODULE_GITLINK_UNSUPPORTED", "gitlink (160000 submodule) detected in index; unsupported in M1", false, "use a repository without submodules in M1");
+    }
 
     const seed_entries = git.scanIgnoredSeeds(a, env.io, git_env, policy.seed_include, policy.ephemeral_patterns) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "SEED_SCAN_FAILED", "failed to scan ignored seed entries", false, "");
     };
     defer git.freeSeedEntries(a, seed_entries);
 
-    const seed_inputs = convertSeedInputs(a, seed_entries, .host_ignored) catch return .general_error;
+    const seed_inputs = convertSeedInputs(a, seed_entries, .host_ignored) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to convert seed entries", false, "");
     defer a.free(seed_inputs);
-
-    const base_ref = git.formatHiddenBaseRef(a, node_id) catch return .general_error;
-    defer a.free(base_ref);
 
     // Map zero_sha (unborn empty repo) to SQL NULL (#44 note 2).
     const host_head_opt: ?[]const u8 = if (git.isZeroSha(freeze.host_head_sha)) null else freeze.host_head_sha[0..];
@@ -878,7 +967,10 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_NAME", "child workspace name is invalid", false, "");
     }
 
-    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
     defer ctx.deinit(a);
 
     var parent = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.parent, true) catch {
@@ -1041,8 +1133,11 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
     var child_lock = store.NodeLock.acquire(env.io, ctx.locks_dir, child_id) catch return .general_error;
     defer child_lock.release();
 
+    const child_base_ref = git.formatHiddenBaseRef(a, child_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to format child base ref", false, "");
+    defer a.free(child_base_ref);
+
     {
-        ctx.db.beginImmediate() catch return .general_error;
+        ctx.db.beginImmediate() catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin fork reservation", true, "retry");
         var committed = false;
         defer if (!committed) ctx.db.rollback();
 
@@ -1070,20 +1165,32 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         }) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "failed to reserve child node", false, "");
         };
-        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, child_id, .fork, "materialize", "{}", currentPid(), now) catch return .general_error;
-        ctx.db.commit() catch return .general_error;
+        const op_payload = serializeOpPayload(a, .{
+            .seq = 0,
+            .git_ref = child_base_ref,
+            .expected_old_sha = &git.zero_sha,
+            .proposed_sha = &origin_commit_sha,
+            .parent_checkpoint_id = origin_ckpt_id,
+        }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize fork op payload", false, "");
+        defer a.free(op_payload);
+        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, child_id, .fork, "materialize", op_payload, currentPid(), now) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record op_journal", true, "retry");
+        ctx.db.commit() catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit fork reservation", true, "retry");
         committed = true;
     }
 
     var finalized = false;
+    var child_base_ref_written = false;
     defer if (!finalized) {
+        if (child_base_ref_written) {
+            git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, child_base_ref, origin_commit_sha) catch {};
+        }
         const fail_ts = nowMs(env.io);
         store.transitionNodeState(&ctx.db, child_id, .creating, .corrupted, null, fail_ts) catch {};
         store.finishOp(&ctx.db, op_id, .aborted, "fork failed", fail_ts) catch {};
         cleanupPartialNodeDir(a, ctx.repo.ws_root_path, child_id);
     };
 
-    Dir.cwd().createDirPath(env.io, child_dir) catch return .general_error;
+    Dir.cwd().createDirPath(env.io, child_dir) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create child directory", false, "");
     writeMetadataNeverIndex(a, env.io, child_dir);
 
     const child_env = makeGitEnv(ctx.repo.git_dir_path, child_work, child_index, env.environ_map);
@@ -1091,6 +1198,11 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
     var seed_count: usize = 0;
     var seed_records_to_save: std.ArrayList(store.SeedEntryInput) = .empty;
     defer seed_records_to_save.deinit(a);
+    var warnings: std.ArrayList([]u8) = .empty;
+    defer {
+        for (warnings.items) |w| a.free(w);
+        warnings.deinit(a);
+    }
     const parent_seeds = store.listSeedEntries(a, &ctx.db, parent.node_id) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to load parent seed entries", false, "");
     };
@@ -1106,21 +1218,21 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INDEX_COPY_FAILED", "failed to copy parent index", false, "");
         };
         for (parent_seeds) |ps| {
-            try_append_seed: {
-                seed_records_to_save.append(a, .{
-                    .rel_path = ps.rel_path,
-                    .origin = .parent_inherited,
-                    .entry_kind = ps.entry_kind,
-                    .size_bytes = ps.size_bytes,
-                    .mtime_ns = ps.mtime_ns,
-                    .mode = ps.mode,
-                    .sha256 = ps.sha256,
-                }) catch break :try_append_seed;
-            }
+            seed_records_to_save.append(a, .{
+                .rel_path = ps.rel_path,
+                .origin = .parent_inherited,
+                .entry_kind = ps.entry_kind,
+                .size_bytes = ps.size_bytes,
+                .mtime_ns = ps.mtime_ns,
+                .mode = ps.mode,
+                .sha256 = ps.sha256,
+            }) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to record inherited seed entry", false, "");
+            };
         }
         seed_count = seed_records_to_save.items.len;
     } else {
-        Dir.cwd().createDirPath(env.io, child_work) catch return .general_error;
+        Dir.cwd().createDirPath(env.io, child_work) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create child work directory", false, "");
 
         git.checkoutCommitToWorkTree(a, env.io, child_env, &origin_commit_sha) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKOUT_FAILED", "failed to checkout target checkpoint into child", false, "");
@@ -1135,21 +1247,45 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
 
         const compiled: core.CompiledPolicy = .{ .rules = policy.rules };
         for (parent_seeds) |ps| {
-            const src_item = Dir.path.join(a, &.{ seed_src.work_path, ps.rel_path }) catch continue;
+            const src_item = Dir.path.join(a, &.{ seed_src.work_path, ps.rel_path }) catch {
+                const msg = std.fmt.allocPrint(a, "seed copy skipped '{s}': OOM", .{ps.rel_path}) catch continue;
+                warnings.append(a, msg) catch a.free(msg);
+                continue;
+            };
             defer a.free(src_item);
-            const dst_item = Dir.path.join(a, &.{ child_work, ps.rel_path }) catch continue;
+            const dst_item = Dir.path.join(a, &.{ child_work, ps.rel_path }) catch {
+                const msg = std.fmt.allocPrint(a, "seed copy skipped '{s}': OOM", .{ps.rel_path}) catch continue;
+                warnings.append(a, msg) catch a.free(msg);
+                continue;
+            };
             defer a.free(dst_item);
 
-            const st = Dir.cwd().statFile(env.io, src_item, .{ .follow_symlinks = false }) catch continue;
+            const st = Dir.cwd().statFile(env.io, src_item, .{ .follow_symlinks = false }) catch |err| {
+                const msg = std.fmt.allocPrint(a, "seed '{s}' unavailable in {s}: {s}", .{ ps.rel_path, seed_origin_str, @errorName(err) }) catch continue;
+                warnings.append(a, msg) catch a.free(msg);
+                continue;
+            };
             if (Dir.path.dirname(dst_item)) |dparent| {
-                Dir.cwd().createDirPath(env.io, dparent) catch continue;
+                Dir.cwd().createDirPath(env.io, dparent) catch |err| {
+                    const msg = std.fmt.allocPrint(a, "seed dir create failed for '{s}': {s}", .{ ps.rel_path, @errorName(err) }) catch continue;
+                    warnings.append(a, msg) catch a.free(msg);
+                    continue;
+                };
             }
-            switch (st.kind) {
-                .file => cow.cloneFilePreserveMtime(src_item, dst_item) catch continue,
-                .sym_link => copySymlinkNoFollow(a, env.io, src_item, dst_item) catch continue,
-                .directory => _ = backend.cloneTree(a, src_item, dst_item, &compiled) catch continue,
-                else => continue,
-            }
+            const copy_res: anyerror!void = switch (st.kind) {
+                .file => cow.cloneFilePreserveMtime(src_item, dst_item),
+                .sym_link => copySymlinkNoFollow(a, env.io, src_item, dst_item),
+                .directory => blk: {
+                    _ = backend.cloneTree(a, src_item, dst_item, &compiled) catch |e| break :blk e;
+                    break :blk {};
+                },
+                else => error.UnsupportedSeedKind,
+            };
+            copy_res catch |err| {
+                const msg = std.fmt.allocPrint(a, "seed copy failed for '{s}': {s}", .{ ps.rel_path, @errorName(err) }) catch continue;
+                warnings.append(a, msg) catch a.free(msg);
+                continue;
+            };
             seed_records_to_save.append(a, .{
                 .rel_path = ps.rel_path,
                 .origin = .parent_inherited,
@@ -1158,20 +1294,23 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
                 .mtime_ns = ps.mtime_ns,
                 .mode = ps.mode,
                 .sha256 = ps.sha256,
-            }) catch continue;
+            }) catch {
+                const msg = std.fmt.allocPrint(a, "seed metadata record failed for '{s}': OOM", .{ps.rel_path}) catch continue;
+                warnings.append(a, msg) catch a.free(msg);
+                continue;
+            };
         }
         seed_count = seed_records_to_save.items.len;
     }
 
-    const child_base_ref = git.formatHiddenBaseRef(a, child_id) catch return .general_error;
-    defer a.free(child_base_ref);
     ensureZeroRefCas(a, env.io, ctx.repo.git_dir_path, child_base_ref, &origin_commit_sha, env.environ_map) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_UPDATE_FAILED", "failed to create child base ref", false, "");
     };
+    child_base_ref_written = true;
 
     {
         const now = nowMs(env.io);
-        ctx.db.beginImmediate() catch return .general_error;
+        ctx.db.beginImmediate() catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin child ready tx", true, "retry");
         var committed = false;
         defer if (!committed) ctx.db.rollback();
 
@@ -1187,9 +1326,9 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             .files_changed = 0,
             .pinned_for_fork = 0,
             .created_at_ms = now,
-        }) catch return .general_error;
-        store.putPolicyEntries(&ctx.db, child_id, policy.policy_entries) catch return .general_error;
-        store.putSeedEntries(&ctx.db, child_id, seed_records_to_save.items) catch return .general_error;
+        }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert child base checkpoint", false, "");
+        store.putPolicyEntries(&ctx.db, child_id, policy.policy_entries) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to persist child policy", false, "");
+        store.putSeedEntries(&ctx.db, child_id, seed_records_to_save.items) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to persist child seeds", false, "");
         store.updateNodeReady(
             &ctx.db,
             child_id,
@@ -1199,9 +1338,9 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             parent.host_dirty_state,
             child_ckpt_id,
             now,
-        ) catch return .general_error;
-        store.finishOp(&ctx.db, op_id, .committed, null, now) catch return .general_error;
-        ctx.db.commit() catch return .general_error;
+        ) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "STATE_CONFLICT", "failed to mark child ready", false, "");
+        store.finishOp(&ctx.db, op_id, .committed, null, now) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to finalize fork op", false, "");
+        ctx.db.commit() catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit fork tx", true, "retry");
         committed = true;
     }
     finalized = true;
@@ -1223,11 +1362,14 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         .duration_ms = dur,
     };
     if (env.json) {
-        json_mod.writeOk(env.stdout, t_cmd, data, &.{}) catch return .general_error;
+        json_mod.writeOk(env.stdout, t_cmd, data, warnings.items) catch return .general_error;
     } else {
         env.stdout.print("forked {s} -> {s} ({s}) [depth={d}, seed_origin={s}, {d}ms]\n", .{
             parent.name, data.name, data.node_id, data.depth, data.seed_origin, data.duration_ms,
         }) catch return .general_error;
+        for (warnings.items) |w| {
+            env.stderr.print("warning: {s}\n", .{w}) catch {};
+        }
     }
     return .ok;
 }
@@ -1307,7 +1449,10 @@ fn renderTreeBranch(
 pub fn cmdTree(env: ExecEnv, args: args_mod.TreeArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "tree";
-    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
     defer ctx.deinit(a);
 
     const nodes = store.listTreeNodes(a, &ctx.db, ctx.repo.repo_id, args.all) catch {
@@ -1359,7 +1504,10 @@ const ListItemJson = struct {
 pub fn cmdList(env: ExecEnv, args: args_mod.ListArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "list";
-    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
     defer ctx.deinit(a);
 
     const nodes = store.listNodes(a, &ctx.db, ctx.repo.repo_id, args.all) catch {
@@ -1401,7 +1549,10 @@ pub fn cmdList(env: ExecEnv, args: args_mod.ListArgs) core.ExitCode {
 pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "status";
-    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
     defer ctx.deinit(a);
 
     var node = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.ws, true) catch return .general_error) orelse {
@@ -1413,8 +1564,8 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "status requires a ready workspace node", false, "");
     }
 
-    const idx_path = node.index_path orelse return .general_error;
-    const base_sha = node.base_commit_sha orelse return .general_error;
+    const idx_path = node.index_path orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "workspace node lacks external index_path", false, "");
+    const base_sha = node.base_commit_sha orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_BASE", "workspace node lacks base_commit_sha", false, "");
     const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, idx_path, env.environ_map);
 
     const cur_tree_sha = git.currentWorkTreeSha(a, env.io, g_env) catch {
@@ -1464,7 +1615,10 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
 pub fn cmdDiff(env: ExecEnv, args: args_mod.DiffArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "diff";
-    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
     defer ctx.deinit(a);
 
     var node = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.ws, true) catch return .general_error) orelse {
@@ -1479,7 +1633,7 @@ pub fn cmdDiff(env: ExecEnv, args: args_mod.DiffArgs) core.ExitCode {
     var target_sha_owned: ?[]u8 = null;
     defer if (target_sha_owned) |s| a.free(s);
     const target_sha: []const u8 = switch (args.against) {
-        .base => node.base_commit_sha orelse return .git_conflict,
+        .base => node.base_commit_sha orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_BASE", "workspace node lacks base_commit_sha", false, ""),
         .head => node.host_head_sha orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "NO_HOST_HEAD", "repository has no HEAD commit", false, ""),
         .ckpt => |seq| blk: {
             var ck = (store.getCheckpointBySeq(a, &ctx.db, node.node_id, @intCast(seq)) catch return .general_error) orelse {
@@ -1523,7 +1677,10 @@ pub fn cmdDiff(env: ExecEnv, args: args_mod.DiffArgs) core.ExitCode {
 pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "checkpoint";
-    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
     defer ctx.deinit(a);
 
     var node = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.ws, true) catch return .general_error) orelse {
@@ -1557,13 +1714,23 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
     const parent_commit_sha: []const u8 = if (parent_ckpt_opt) |c|
         c.git_commit_sha
     else
-        fresh.base_commit_sha orelse return .state_conflict;
+        fresh.base_commit_sha orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_BASE", "workspace node lacks base_commit_sha", false, "");
 
-    const seq = store.nextCheckpointSeq(&ctx.db, fresh.node_id) catch return .general_error;
+    const seq = store.nextCheckpointSeq(&ctx.db, fresh.node_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to allocate checkpoint seq", false, "");
+    const planned_ref = git.formatHiddenCheckpointRef(a, fresh.node_id, @intCast(seq)) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to format checkpoint ref", false, "");
+    defer a.free(planned_ref);
+    const ckpt_payload = serializeOpPayload(a, .{
+        .seq = seq,
+        .git_ref = planned_ref,
+        .expected_old_sha = &git.zero_sha,
+        .parent_checkpoint_id = parent_ckpt_id_opt,
+        .message = args.message,
+    }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize checkpoint op payload", false, "");
+    defer a.free(ckpt_payload);
 
-    store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, fresh.node_id, .checkpoint, "write_ckpt", "{}", currentPid(), nowMs(env.io)) catch |err| switch (err) {
+    store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, fresh.node_id, .checkpoint, "write_ckpt", ckpt_payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
         error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry shortly"),
-        else => return .general_error,
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record op_journal", true, "retry"),
     };
     var op_done = false;
     defer if (!op_done) {
@@ -1595,6 +1762,18 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
         }
         return .ok;
     }
+
+    if (serializeOpPayload(a, .{
+        .seq = seq,
+        .git_ref = res.git_ref,
+        .expected_old_sha = &git.zero_sha,
+        .proposed_sha = &res.commit_sha,
+        .parent_checkpoint_id = parent_ckpt_id_opt,
+        .message = args.message,
+    })) |ref_payload| {
+        defer a.free(ref_payload);
+        store.updateOpStep(&ctx.db, op_id, "ref_written", ref_payload, now) catch {};
+    } else |_| {}
 
     const ckpt_id = store.generateId(a, "ckpt", env.io) catch return .general_error;
     defer a.free(ckpt_id);
@@ -1644,7 +1823,10 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
 pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "rollback";
-    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
     defer ctx.deinit(a);
 
     var node = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.ws, true) catch return .general_error) orelse {
@@ -1685,11 +1867,16 @@ pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
         if (store.hasActiveBuildLeases(&ctx.db, node.node_id) catch return .general_error) {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_BUILD_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before rolling back");
         }
-        const oid = store.generateId(a, "op", env.io) catch return .general_error;
+        const oid = store.generateId(a, "op", env.io) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to generate op id", false, "");
         op_id_opt = oid;
-        store.beginOp(&ctx.db, oid, ctx.repo.repo_id, node.node_id, .rollback, "restore", "{}", currentPid(), nowMs(env.io)) catch |err| switch (err) {
+        const rb_payload = serializeOpPayload(a, .{
+            .checkpoint_id = target.checkpoint_id,
+            .proposed_sha = target.git_commit_sha,
+        }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize rollback payload", false, "");
+        defer a.free(rb_payload);
+        store.beginOp(&ctx.db, oid, ctx.repo.repo_id, node.node_id, .rollback, "restore", rb_payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
             error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry"),
-            else => return .general_error,
+            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record rollback op", true, "retry"),
         };
     } else if (store.hasActiveBuildLeases(&ctx.db, node.node_id) catch return .general_error) {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_BUILD_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before rolling back");
@@ -1711,7 +1898,8 @@ pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
         if (p.policy == .ephemeral) eph_list.append(a, p.rel_path) catch return .general_error;
     }
 
-    const max_artifact_ns = scanMaxArtifactMtimeNs(a, env.io, node.work_path, eph_list.items);
+    var scan_res = scanMaxArtifactMtimeNs(a, env.io, node.work_path, eph_list.items);
+    defer scan_res.deinit(a);
     const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map);
     var rb_report = git.rollbackWorkspace(
         a,
@@ -1721,34 +1909,44 @@ pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
             .target_commit_sha = target.git_commit_sha,
             .clean_build = args.clean_build,
             .dry_run = dry_run,
-            .artifact_max_mtime_ns = max_artifact_ns,
+            .artifact_max_mtime_ns = scan_res.max_mtime_ns,
         },
         seed_paths,
         eph_list.items,
-    ) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "ROLLBACK_FAILED", "failed to rollback workspace", false, "");
+    ) catch |err| switch (err) {
+        error.SymlinkEscape => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SYMLINK_ESCAPE", "rollback aborted due to symlink replacement inside workspace", false, "inspect workspace symlinks before retrying"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "ROLLBACK_FAILED", "failed to rollback workspace", false, ""),
     };
     defer rb_report.deinit(a);
 
     var new_gen = node.build_generation;
     if (!dry_run) {
         if (args.clean_build) {
-            const canon_work = realPathOwned(a, env.io, node.work_path) catch null;
-            if (canon_work) |cw| {
-                defer a.free(cw);
-                for (eph_list.items) |rel| {
-                    cow.removeSubtree(cw, rel) catch {};
-                }
+            // Anchor --clean-build strictly on canonical repo.ws_root_path, never replaced work_dir.
+            const canon_ws_root = realPathOwned(a, env.io, ctx.repo.ws_root_path) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve canonical ws_root_path for --clean-build", false, "");
+            };
+            defer a.free(canon_ws_root);
+            for (eph_list.items) |rel| {
+                const full_rel = std.fmt.allocPrint(a, "{s}/work/{s}", .{ node.node_id, std.mem.trimEnd(u8, rel, "/") }) catch continue;
+                defer a.free(full_rel);
+                cow.removeSubtree(canon_ws_root, full_rel) catch |err| switch (err) {
+                    error.NotFound => {},
+                    else => {
+                        const msg = std.fmt.allocPrint(a, "clean-build failed for '{s}': {s}", .{ rel, @errorName(err) }) catch continue;
+                        scan_res.warnings.append(a, msg) catch a.free(msg);
+                    },
+                };
             }
         }
         const now = nowMs(env.io);
-        ctx.db.beginImmediate() catch return .general_error;
+        ctx.db.beginImmediate() catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to commit rollback state", true, "retry");
         var committed = false;
         defer if (!committed) ctx.db.rollback();
 
-        store.updateNodeActiveCheckpoint(&ctx.db, node.node_id, target.checkpoint_id, true, now) catch return .general_error;
-        store.finishOp(&ctx.db, op_id_opt.?, .committed, null, now) catch return .general_error;
-        ctx.db.commit() catch return .general_error;
+        store.updateNodeActiveCheckpoint(&ctx.db, node.node_id, target.checkpoint_id, true, now) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "STATE_CONFLICT", "failed to update active checkpoint", false, "");
+        store.finishOp(&ctx.db, op_id_opt.?, .committed, null, now) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to finalize rollback op", false, "");
+        ctx.db.commit() catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit rollback tx", true, "retry");
         committed = true;
         op_done = true;
         new_gen += 1;
@@ -1769,11 +1967,14 @@ pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
             .ephemeral_deleted = rb_report.ephemeral_deleted,
             .untracked_deleted = rb_report.untracked_deleted,
             .bumped_mtime_ns = rb_report.bumped_mtime_ns,
-        }, &.{}) catch return .general_error;
+        }, scan_res.warnings.items) catch return .general_error;
     } else {
         env.stdout.print("rollback {s} -> seq={d} (dry_run={}, gen={d}, restored={d}, deleted={d}, seeds_kept={d})\n", .{
             node.name, target.seq, dry_run, new_gen, rb_report.tracked_restored, rb_report.untracked_deleted, rb_report.seeds_preserved,
         }) catch return .general_error;
+        for (scan_res.warnings.items) |w| {
+            env.stderr.print("warning: {s}\n", .{w}) catch {};
+        }
     }
     return .ok;
 }
@@ -1785,7 +1986,10 @@ pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
 pub fn cmdCommit(env: ExecEnv, args: args_mod.CommitArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "commit";
-    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
     defer ctx.deinit(a);
 
     var node = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.ws, true) catch return .general_error) orelse {
@@ -1828,30 +2032,45 @@ pub fn cmdCommit(env: ExecEnv, args: args_mod.CommitArgs) core.ExitCode {
         );
     }
 
+    // Reject forked child --onto base explicitly before dry-run or export.
+    if (node.depth >= 2 and args.onto == .base) {
+        return json_mod.emitError(
+            env.stdout,
+            env.stderr,
+            env.json,
+            .usage_or_config,
+            t_cmd,
+            "FORK_ONTO_BASE_FORBIDDEN",
+            "forked workspaces (depth >= 2) must flatten onto public_base_sha; --onto base is forbidden",
+            false,
+            "pass --onto head instead",
+        );
+    }
+
     const effective_onto: core.ExportOnto = args.onto orelse .head;
     const flattened_fork = node.depth >= 2;
     const includes_host_dirty = node.host_dirty_state != .clean and (flattened_fork or effective_onto == .head);
 
     const public_base_sha: [40]u8 = if (node.public_base_sha) |s|
-        git.parseShaHex(s) orelse return .git_conflict
+        git.parseShaHex(s) orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "INVALID_SHA", "invalid public_base_sha", false, "")
     else
         git.zero_sha;
     const base_commit_sha: [40]u8 = if (node.base_commit_sha) |s|
-        git.parseShaHex(s) orelse return .git_conflict
+        git.parseShaHex(s) orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "INVALID_SHA", "invalid base_commit_sha", false, "")
     else
         git.zero_sha;
 
-    if (env.dry_run) {
-        const branch_ref = if (std.mem.startsWith(u8, args.branch, "refs/heads/"))
-            a.dupe(u8, args.branch) catch return .general_error
-        else
-            std.fmt.allocPrint(a, "refs/heads/{s}", .{args.branch}) catch return .general_error;
-        defer a.free(branch_ref);
+    const norm_branch_ref = if (std.mem.startsWith(u8, args.branch, "refs/heads/"))
+        a.dupe(u8, args.branch) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "out of memory", false, "")
+    else
+        std.fmt.allocPrint(a, "refs/heads/{s}", .{args.branch}) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "out of memory", false, "");
+    defer a.free(norm_branch_ref);
 
+    if (env.dry_run) {
         if (env.json) {
             json_mod.writeOk(env.stdout, t_cmd, .{
                 .node_id = node.node_id,
-                .branch_ref = branch_ref,
+                .branch_ref = norm_branch_ref,
                 .dry_run = true,
                 .onto = effective_onto.asString(),
                 .flattened_fork = flattened_fork,
@@ -1859,11 +2078,28 @@ pub fn cmdCommit(env: ExecEnv, args: args_mod.CommitArgs) core.ExitCode {
             }, &.{}) catch return .general_error;
         } else {
             env.stdout.print("dry-run commit {s} -> {s} (onto={s}, flattened_fork={}, includes_host_dirty={})\n", .{
-                node.name, branch_ref, effective_onto.asString(), flattened_fork, includes_host_dirty,
+                node.name, norm_branch_ref, effective_onto.asString(), flattened_fork, includes_host_dirty,
             }) catch return .general_error;
         }
         return .ok;
     }
+
+    const op_id = store.generateId(a, "op", env.io) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "out of memory", false, "");
+    defer a.free(op_id);
+    const commit_payload = serializeOpPayload(a, .{
+        .git_ref = norm_branch_ref,
+        .expected_old_sha = node.last_export_sha orelse &git.zero_sha,
+        .message = args.message,
+    }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize commit op payload", false, "");
+    defer a.free(commit_payload);
+    store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, node.node_id, .commit, "export_branch", commit_payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
+        error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record commit op", true, "retry"),
+    };
+    var op_done = false;
+    defer if (!op_done) {
+        store.finishOp(&ctx.db, op_id, .aborted, "commit failed", nowMs(env.io)) catch {};
+    };
 
     const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map);
     var res = git.exportBranch(
@@ -1875,11 +2111,17 @@ pub fn cmdCommit(env: ExecEnv, args: args_mod.CommitArgs) core.ExitCode {
             .branch = args.branch,
             .message = args.message,
             .force = args.force,
+            .allow_non_metafs_branch = args.allow_non_metafs_branch,
+            .expected_last_export_sha = node.last_export_sha,
         },
         @intCast(node.depth),
         public_base_sha,
         base_commit_sha,
     ) catch |err| switch (err) {
+        error.ForkOntoBaseForbidden => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "FORK_ONTO_BASE_FORBIDDEN", "forked workspaces must flatten onto public_base_sha", false, "pass --onto head"),
+        error.InvalidExportNamespace => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_EXPORT_NAMESPACE", "export branch must be under refs/heads/metafs/*", false, "use metafs/<task> or pass --allow-non-metafs-branch"),
+        error.SymbolicRefForbidden => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "SYMBOLIC_REF_FORBIDDEN", "target ref is a symbolic ref and cannot be overwritten", false, "choose a regular branch name"),
+        error.CannotOverwriteCheckedOutBranch => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKED_OUT_BRANCH_CONFLICT", "target branch is checked out in a linked git worktree", false, "choose a different branch name"),
         error.CannotOverwriteHostHead => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CANNOT_OVERWRITE_HOST_HEAD", "cannot export onto the host repository's checked-out branch", false, "choose a different branch name"),
         error.RefNotFastForward => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_NOT_FAST_FORWARD", "target branch already exists with divergent history", false, "choose a new branch name or pass --force"),
         error.InvalidRef => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_REF", "invalid branch ref name", false, ""),
@@ -1887,7 +2129,10 @@ pub fn cmdCommit(env: ExecEnv, args: args_mod.CommitArgs) core.ExitCode {
     };
     defer res.deinit(a);
 
-    store.updateNodeExport(&ctx.db, node.node_id, res.branch_ref, &res.commit_sha, &res.tree_sha, nowMs(env.io)) catch return .general_error;
+    const now = nowMs(env.io);
+    store.updateNodeExport(&ctx.db, node.node_id, res.branch_ref, &res.commit_sha, &res.tree_sha, now) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_UPDATE_FAILED", "failed to update export metadata", false, "");
+    store.finishOp(&ctx.db, op_id, .committed, null, now) catch {};
+    op_done = true;
 
     if (env.json) {
         json_mod.writeOk(env.stdout, t_cmd, .{
@@ -2103,7 +2348,10 @@ fn runGcPass(
 pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "rm";
-    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
     defer ctx.deinit(a);
 
     var node = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.ws, true) catch return .general_error) orelse {
@@ -2169,29 +2417,81 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         return .ok;
     }
 
-    const op_id = store.generateId(a, "op", env.io) catch return .general_error;
+    const op_id = store.generateId(a, "op", env.io) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "out of memory", false, "");
     defer a.free(op_id);
 
     const start_state = node.state;
-    if (start_state != .ready and start_state != .corrupted) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "cannot remove node in current state", false, "");
+    const allowed_stuck = args.force and (start_state == .creating or start_state == .pruning);
+    if (start_state != .ready and start_state != .corrupted and !allowed_stuck) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "cannot remove node in current state without --force", false, "run `metafs doctor --repair` or pass --force");
     }
+
+    // Reclaim any dead-PID pending op when forcibly cleaning a stuck `creating`/`pruning` node.
+    if (allowed_stuck) {
+        if (store.reclaimDeadPendingOp(a, &ctx.db, node.node_id, nowMs(env.io)) catch null) |rec_val| {
+            var rec = rec_val;
+            rec.deinit(a);
+        }
+    }
+
+    const base_ref_rm = git.formatHiddenBaseRef(a, node.node_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "out of memory", false, "");
+    defer a.free(base_ref_rm);
+    const rm_payload = serializeOpPayload(a, .{
+        .git_ref = base_ref_rm,
+    }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize rm payload", false, "");
+    defer a.free(rm_payload);
 
     {
         const now = nowMs(env.io);
-        ctx.db.beginImmediate() catch return .general_error;
+        ctx.db.beginImmediate() catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin rm tx", true, "retry");
         var committed = false;
         defer if (!committed) ctx.db.rollback();
 
-        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, node.node_id, .rm, "pruning", "{}", currentPid(), now) catch |err| switch (err) {
-            error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry"),
-            else => return .general_error,
+        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, node.node_id, .rm, "pruning", rm_payload, currentPid(), now) catch |err| switch (err) {
+            error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry or run `metafs doctor --repair`"),
+            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record rm op", true, "retry"),
         };
-        store.transitionNodeState(&ctx.db, node.node_id, start_state, .pruning, null, now) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "STATE_CONFLICT", "node state changed concurrently", true, "retry");
-        };
-        ctx.db.commit() catch return .general_error;
+        if (start_state == .creating) {
+            // 2-step CAS transition: creating -> corrupted -> pruning (strict state machine).
+            store.transitionNodeState(&ctx.db, node.node_id, .creating, .corrupted, null, now) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "STATE_CONFLICT", "node state changed concurrently", true, "retry");
+            };
+            store.transitionNodeState(&ctx.db, node.node_id, .corrupted, .pruning, null, now) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "STATE_CONFLICT", "node state changed concurrently", true, "retry");
+            };
+        } else if (start_state != .pruning) {
+            store.transitionNodeState(&ctx.db, node.node_id, start_state, .pruning, null, now) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "STATE_CONFLICT", "node state changed concurrently", true, "retry");
+            };
+        }
+        ctx.db.commit() catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit rm transition", true, "retry");
         committed = true;
+    }
+
+    // If forcibly removing a stuck `creating` node, clean any orphaned base ref not registered in checkpoints.
+    if (allowed_stuck) {
+        const ckpts = store.listCheckpoints(a, &ctx.db, node.node_id) catch null;
+        defer if (ckpts) |list| store.freeRecords(store.CheckpointRecord, a, list);
+        var has_base_row = false;
+        if (ckpts) |list| {
+            for (list) |c| {
+                if (std.mem.eql(u8, c.git_ref, base_ref_rm)) {
+                    has_base_row = true;
+                    break;
+                }
+            }
+        }
+        if (!has_base_row) {
+            var rev = git.runBareGit(a, env.io, ctx.repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", base_ref_rm }, true, env.environ_map) catch null;
+            if (rev) |*r| {
+                defer r.deinit(a);
+                if (r.exit_code == 0) {
+                    if (git.parseShaHex(r.stdout)) |sha| {
+                        git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, base_ref_rm, sha) catch {};
+                    }
+                }
+            }
+        }
     }
 
     // FD-anchored subtree deletion on canonical ws_root (#44 note 4).
@@ -2262,7 +2562,10 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
 pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "gc";
-    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
     defer ctx.deinit(a);
 
     const stats = runGcPass(a, env.io, &ctx.db, &ctx.repo, ctx.locks_dir, null, true, args.purge_tombstones, env.dry_run) catch {

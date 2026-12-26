@@ -12,6 +12,7 @@ const adapter = @import("adapter");
 pub const args_mod = @import("args.zig");
 pub const json_mod = @import("json.zig");
 pub const commands = @import("commands.zig");
+pub const doctor = @import("doctor.zig");
 
 pub const VersionData = struct {
     version: []const u8,
@@ -38,12 +39,13 @@ const usage_text =
     \\  metafs diff <ws> [--against base|head|ckpt-N] [--stat] [--json]
     \\  metafs checkpoint <ws> -m <message> [--json]
     \\  metafs rollback <ws> --to <base|ckpt-N> [--clean-build] [--dry-run] [--json]
-    \\  metafs commit <ws> --branch <name> -m <msg> [--onto head|base] [--force] [--dry-run] [--json]
+    \\  metafs commit <ws> --branch <name> -m <msg> [--onto head|base] [--force] [--allow-non-metafs-branch] [--dry-run] [--json]
     \\  metafs rm <ws> [--force] [--dry-run] [--json]
     \\  metafs gc [--purge-tombstones] [--dry-run] [--json]
+    \\  metafs doctor [--repair] [--dry-run] [--json]
     \\
     \\Planned commands (M2-M3):
-    \\  exec, env, doctor, pool init
+    \\  exec, env, pool init
     \\
 ;
 
@@ -136,6 +138,7 @@ pub fn runWithEnv(
                 .commit => |a| commands.cmdCommit(env, a),
                 .rm => |a| commands.cmdRm(env, a),
                 .gc => |a| commands.cmdGc(env, a),
+                .doctor => |a| doctor.cmdDoctor(env, a),
             };
         },
     }
