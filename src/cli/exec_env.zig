@@ -11,6 +11,7 @@ const adapter = @import("adapter");
 const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
 const commands = @import("commands.zig");
+const git_shim = @import("git_shim.zig");
 
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -26,6 +27,7 @@ fn forwardSignalHandler(sig: std.posix.SIG) callconv(.c) void {
 
 pub const NodeEffectiveConfig = struct {
     schema_version: u32 = 1,
+    git_shim: []const u8 = "off",
     adapters: ?[]const []const u8 = null,
     rust: core.RustAdapterConfig = .{},
     build: core.BuildConfig = .{},
@@ -516,7 +518,12 @@ pub fn loadMetafsConfig(
     if (explicit_path_opt) |cfg_path| {
         const bytes = try Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1024 * 1024));
         defer allocator.free(bytes);
-        return core.parseConfig(allocator, bytes) catch return error.InvalidConfig;
+        var parsed = core.parseConfig(allocator, bytes) catch return error.InvalidConfig;
+        if (core.GitShimMode.fromString(parsed.value.git_shim) == null) {
+            parsed.deinit();
+            return error.InvalidConfig;
+        }
+        return parsed;
     }
     const default_path = try Dir.path.join(allocator, &.{ host_root, ".metafs.json" });
     defer allocator.free(default_path);
@@ -525,7 +532,12 @@ pub fn loadMetafsConfig(
         else => return err,
     };
     defer allocator.free(bytes);
-    return core.parseConfig(allocator, bytes) catch return error.InvalidConfig;
+    var parsed = core.parseConfig(allocator, bytes) catch return error.InvalidConfig;
+    if (core.GitShimMode.fromString(parsed.value.git_shim) == null) {
+        parsed.deinit();
+        return error.InvalidConfig;
+    }
+    return parsed;
 }
 
 pub fn ensureCacheRoot(allocator: std.mem.Allocator, io: Io, metafs_home: []const u8) ![]u8 {
@@ -593,6 +605,7 @@ fn loadEffectiveNodeState(
             .parsed_host_cfg = null,
             .cfg = .{
                 .version = pn.value.schema_version,
+                .git_shim = pn.value.git_shim,
                 .adapters = .{
                     .enabled = eff_adapters,
                     .rust = pn.value.rust,
@@ -769,8 +782,41 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "CACHE_TOOL_MISSING", "required compiler cache tool is missing in PATH (--strict-cache)", false, "install ccache or sccache");
     }
 
+    const eff_git_shim: core.GitShimMode = args.git_shim orelse (core.GitShimMode.fromString(eff.cfg.git_shim) orelse .off);
+    var shim_plan_opt: ?git_shim.ReadonlyEnvPlan = null;
+    defer if (shim_plan_opt) |*sp| sp.deinit(a);
+    if (eff_git_shim == .readonly) {
+        if (node.index_path == null) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "workspace node lacks external index_path required for --git-shim=readonly", false, "");
+        }
+        shim_plan_opt = git_shim.prepareReadonlyEnv(a, env.io, ctx.metafs_home, env.environ_map, &ctx.repo, &node) catch |err| {
+            const msg = std.fmt.allocPrint(a, "failed to prepare read-only git shim: {s}", .{@errorName(err)}) catch "failed to prepare read-only git shim";
+            defer if (!std.mem.eql(u8, msg, "failed to prepare read-only git shim")) a.free(msg);
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "GIT_SHIM_FAILED", msg, false, "ensure real git is installed and present in PATH");
+        };
+    }
+
+    var merged_entries: std.ArrayList(core.EnvEntry) = .empty;
+    defer merged_entries.deinit(a);
+    const out_entries: []const core.EnvEntry = if (shim_plan_opt) |sp| blk: {
+        for (plan.entries) |entry| {
+            var overridden = false;
+            for (sp.entries) |se| {
+                if (std.mem.eql(u8, entry.key, se.key)) {
+                    overridden = true;
+                    break;
+                }
+            }
+            if (!overridden) {
+                merged_entries.append(a, entry) catch return .general_error;
+            }
+        }
+        merged_entries.appendSlice(a, sp.entries) catch return .general_error;
+        break :blk merged_entries.items;
+    } else plan.entries;
+
     const eff_fmt: adapter.EnvFormat = if (env.json) .json else args.format;
-    const formatted = adapter.formatEnv(a, plan.entries, eff_fmt) catch {
+    const formatted = adapter.formatEnv(a, out_entries, eff_fmt) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "ENV_FORMAT_FAILED", "failed to format environment entries", false, "");
     };
     defer a.free(formatted);
@@ -786,6 +832,7 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
             .adapters = eff.enabled,
             .build_jobs = eff_jobs,
             .missing_required_tools = plan.missing_required_tools,
+            .git_shim = eff_git_shim.asString(),
             .env = parsed_map.value,
         }, plan.warnings) catch return .general_error;
     } else {
@@ -862,6 +909,22 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
         defer probe_plan.deinit(a);
         if (probe_plan.missing_required_tools) {
             return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "CACHE_TOOL_MISSING", "required compiler cache tool is missing in PATH (--strict-cache)", false, "install ccache or sccache"));
+        }
+    }
+
+    const eff_git_shim: core.GitShimMode = args.git_shim orelse (core.GitShimMode.fromString(eff.cfg.git_shim) orelse .off);
+    var shim_plan_opt: ?git_shim.ReadonlyEnvPlan = null;
+    defer if (shim_plan_opt) |*sp| sp.deinit(a);
+    if (eff_git_shim == .readonly) {
+        if (node.index_path == null) {
+            return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "workspace node lacks external index_path required for --git-shim=readonly", false, ""));
+        }
+        if (!env.dry_run) {
+            shim_plan_opt = git_shim.prepareReadonlyEnv(a, env.io, ctx.metafs_home, env.environ_map, &ctx.repo, &node) catch |err| {
+                const msg = std.fmt.allocPrint(a, "failed to prepare read-only git shim: {s}", .{@errorName(err)}) catch "failed to prepare read-only git shim";
+                defer if (!std.mem.eql(u8, msg, "failed to prepare read-only git shim")) a.free(msg);
+                return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "GIT_SHIM_FAILED", msg, false, "ensure real git is installed and present in PATH"));
+            };
         }
     }
 
@@ -952,6 +1015,7 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
                 .dry_run = true,
                 .build_jobs = granted_jobs,
                 .no_slot = args.no_slot,
+                .git_shim = eff_git_shim.asString(),
                 .command = cmd_preview,
             }, plan.warnings) catch return @intFromEnum(core.ExitCode.general_error);
         } else {
@@ -970,6 +1034,11 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
     defer child_env.deinit();
     for (plan.entries) |entry| {
         child_env.put(entry.key, entry.value) catch return @intFromEnum(core.ExitCode.general_error);
+    }
+    if (shim_plan_opt) |sp| {
+        for (sp.entries) |entry| {
+            child_env.put(entry.key, entry.value) catch return @intFromEnum(core.ExitCode.general_error);
+        }
     }
 
     const install_signals = !builtin.is_test;

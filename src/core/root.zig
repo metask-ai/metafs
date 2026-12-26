@@ -140,6 +140,21 @@ pub const PolicyKind = enum {
     }
 };
 
+pub const GitShimMode = enum {
+    off,
+    readonly,
+
+    pub fn asString(self: GitShimMode) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromString(raw: []const u8) ?GitShimMode {
+        if (std.mem.eql(u8, raw, "off")) return .off;
+        if (std.mem.eql(u8, raw, "readonly")) return .readonly;
+        return null;
+    }
+};
+
 /// Standard CLI exit codes per DESIGN.md §7.2.
 pub const ExitCode = enum(u8) {
     ok = 0,
@@ -188,6 +203,7 @@ pub const BuildConfig = struct {
 /// Declarative `.metafs.json` repository override schema (DESIGN.md §6.1).
 pub const MetafsConfig = struct {
     version: u32 = 1,
+    git_shim: []const u8 = "off",
     adapters: AdapterConfig = .{},
     paths: PathsConfig = .{},
     build: BuildConfig = .{},
@@ -351,4 +367,24 @@ test "5-state NodeState transitions, split backend enums, and domain enums" {
     try std.testing.expectEqualStrings("dir", SeedEntryKind.dir.asString());
     try std.testing.expectEqualStrings("head", ExportOnto.head.asString());
     try std.testing.expectEqualStrings("post_clone_ignored", RollbackFileClass.post_clone_ignored.asString());
+}
+
+test "GitShimMode enum and MetafsConfig git_shim default and explicit readonly" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expectEqualStrings("off", GitShimMode.off.asString());
+    try std.testing.expectEqualStrings("readonly", GitShimMode.readonly.asString());
+    try std.testing.expectEqual(GitShimMode.off, GitShimMode.fromString("off").?);
+    try std.testing.expectEqual(GitShimMode.readonly, GitShimMode.fromString("readonly").?);
+    try std.testing.expect(GitShimMode.fromString("rw") == null);
+    try std.testing.expect(GitShimMode.fromString("") == null);
+    try std.testing.expect(GitShimMode.fromString("READONLY") == null);
+
+    var defaults = try parseConfig(gpa, "{}");
+    defer defaults.deinit();
+    try std.testing.expectEqualStrings("off", defaults.value.git_shim);
+
+    var explicit = try parseConfig(gpa, "{\"git_shim\":\"readonly\"}");
+    defer explicit.deinit();
+    try std.testing.expectEqualStrings("readonly", explicit.value.git_shim);
 }

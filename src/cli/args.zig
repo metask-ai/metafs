@@ -108,6 +108,7 @@ pub const EnvArgs = struct {
     format: adapter.EnvFormat = .dotenv,
     jobs: ?u32 = null,
     strict_cache: bool = false,
+    git_shim: ?core.GitShimMode = null,
 };
 
 pub const ExecArgs = struct {
@@ -116,6 +117,7 @@ pub const ExecArgs = struct {
     no_slot: bool = false,
     strict_cache: bool = false,
     slot_wait_timeout_s: u64 = 300,
+    git_shim: ?core.GitShimMode = null,
     cmd: []const [:0]const u8,
 };
 
@@ -718,6 +720,7 @@ fn parseEnv(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
     var format: adapter.EnvFormat = .dotenv;
     var jobs: ?u32 = null;
     var strict_cache = false;
+    var git_shim_mode: ?core.GitShimMode = null;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
@@ -727,6 +730,19 @@ fn parseEnv(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
             dry_run = true;
         } else if (std.mem.eql(u8, a, "--strict-cache")) {
             strict_cache = true;
+        } else if (std.mem.startsWith(u8, a, "--git-shim=")) {
+            const raw = a["--git-shim=".len..];
+            git_shim_mode = core.GitShimMode.fromString(raw) orelse {
+                return fail("env", raw, "expected --git-shim=readonly or --git-shim=off");
+            };
+        } else if (std.mem.eql(u8, a, "--git-shim")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("env", "missing value for --git-shim", "pass --git-shim=readonly|off");
+            }
+            i += 1;
+            git_shim_mode = core.GitShimMode.fromString(rest[i]) orelse {
+                return fail("env", rest[i], "expected --git-shim=readonly or --git-shim=off");
+            };
         } else if (std.mem.eql(u8, a, "--format")) {
             if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
                 return fail("env", "missing value for --format", "pass --format dotenv|sh|json");
@@ -750,19 +766,20 @@ fn parseEnv(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
             if (n == 0) return fail("env", rest[i], "--jobs must be >= 1");
             jobs = n;
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("env", a, "usage: metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache]");
+            return fail("env", a, "usage: metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] [--git-shim=readonly|off]");
         } else if (ws == null) {
             ws = a;
         } else {
             return fail("env", a, "unexpected extra positional argument");
         }
     }
-    const target = ws orelse return fail("env", "missing <ws> argument", "usage: metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache]");
+    const target = ws orelse return fail("env", "missing <ws> argument", "usage: metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] [--git-shim=readonly|off]");
     return .{ .ok = .{ .command = .{ .env = .{
         .ws = target,
         .format = format,
         .jobs = jobs,
         .strict_cache = strict_cache,
+        .git_shim = git_shim_mode,
     } }, .json = json, .dry_run = dry_run } };
 }
 
@@ -773,6 +790,7 @@ fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
     var jobs: ?u32 = null;
     var no_slot = false;
     var strict_cache = false;
+    var git_shim_mode: ?core.GitShimMode = null;
     var timeout_s: u64 = 300;
     var cmd_slice: []const [:0]const u8 = &.{};
 
@@ -790,6 +808,19 @@ fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             no_slot = true;
         } else if (std.mem.eql(u8, a, "--strict-cache")) {
             strict_cache = true;
+        } else if (std.mem.startsWith(u8, a, "--git-shim=")) {
+            const raw = a["--git-shim=".len..];
+            git_shim_mode = core.GitShimMode.fromString(raw) orelse {
+                return fail("exec", raw, "expected --git-shim=readonly or --git-shim=off");
+            };
+        } else if (std.mem.eql(u8, a, "--git-shim")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("exec", "missing value for --git-shim", "pass --git-shim=readonly|off");
+            }
+            i += 1;
+            git_shim_mode = core.GitShimMode.fromString(rest[i]) orelse {
+                return fail("exec", rest[i], "expected --git-shim=readonly or --git-shim=off");
+            };
         } else if (std.mem.eql(u8, a, "--jobs")) {
             if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
                 return fail("exec", "missing value for --jobs", "pass --jobs <N>");
@@ -805,7 +836,7 @@ fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             i += 1;
             timeout_s = std.fmt.parseInt(u64, rest[i], 10) catch return fail("exec", rest[i], "expected non-negative integer seconds");
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("exec", a, "usage: metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] -- <cmd...>");
+            return fail("exec", a, "usage: metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] -- <cmd...>");
         } else if (ws == null) {
             ws = a;
         } else {
@@ -820,6 +851,7 @@ fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
         .no_slot = no_slot,
         .strict_cache = strict_cache,
         .slot_wait_timeout_s = timeout_s,
+        .git_shim = git_shim_mode,
         .cmd = cmd_slice,
     } }, .json = json, .dry_run = dry_run } };
 }

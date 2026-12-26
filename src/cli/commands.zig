@@ -1861,6 +1861,7 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
 
     const node_eff_cfg_json = exec_env.encodeNodeEffectiveConfig(a, .{
         .schema_version = 1,
+        .git_shim = cfg_val.git_shim,
         .adapters = policy.enabled_adapters,
         .rust = cfg_val.adapters.rust,
         .build = cfg_val.build,
