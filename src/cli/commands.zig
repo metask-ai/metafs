@@ -1977,12 +1977,18 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
     // Reserve child node row.
     const backend = cow.nativeBackend();
     const child_depth = parent.depth + 1;
-    const child_backend_used: core.BackendUsed = switch (backend.capability()) {
+    const probe_src = if (is_historical) ctx.repo.ws_root_path else parent.work_path;
+    const probe_cap: core.CowCapability = if (backend.probeSameFs(probe_src, ctx.repo.ws_root_path)) |p|
+        p.cow_capability
+    else |_|
+        backend.capability();
+    const child_backend_used: core.BackendUsed = switch (probe_cap) {
         .apfs_clonefile => .apfs_clonefile,
         .linux_ficlone => .linux_ficlone,
         .linux_btrfs_subvol => .linux_btrfs_subvol,
         .copy_fallback => .copy_fallback,
     };
+    var actual_backend_used: core.BackendUsed = child_backend_used;
 
     var child_lock = store.NodeLock.acquire(env.io, ctx.locks_dir, child_id) catch return .general_error;
     defer child_lock.release();
@@ -2064,9 +2070,12 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
 
     if (!is_historical) {
         const compiled: core.CompiledPolicy = .{ .rules = reconciled_rules.items };
-        _ = backend.cloneTree(a, parent.work_path, child_work, &compiled) catch {
+        const clone_report = backend.cloneTree(a, parent.work_path, child_work, &compiled) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to clone parent workspace", false, "");
         };
+        if (clone_report.backend == .copy_fallback) {
+            actual_backend_used = .copy_fallback;
+        }
         if (args.copy_build_cache) {
             const empty_pol: core.CompiledPolicy = .{};
             const canon_ws_opt = realPathOwned(a, env.io, ctx.repo.ws_root_path) catch null;
@@ -2080,11 +2089,14 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
                 if (st.kind != .directory) continue;
                 const dst_dir = Dir.path.join(a, &.{ child_work, pe.rel_path }) catch continue;
                 defer a.free(dst_dir);
-                _ = backend.cloneTree(a, src_dir, dst_dir, &empty_pol) catch |err| {
+                const cache_report = backend.cloneTree(a, src_dir, dst_dir, &empty_pol) catch |err| {
                     const msg = std.fmt.allocPrint(a, "copy-build-cache skipped '{s}': {s}", .{ pe.rel_path, @errorName(err) }) catch continue;
                     warnings.append(a, msg) catch a.free(msg);
                     continue;
                 };
+                if (cache_report.backend == .copy_fallback) {
+                    actual_backend_used = .copy_fallback;
+                }
                 if (std.mem.eql(u8, Dir.path.basename(pe.rel_path), "target")) {
                     if (canon_ws_opt) |canon_ws| {
                         stripIncrementalDirsUnderTarget(a, env.io, canon_ws, child_id, pe.rel_path);
@@ -2167,7 +2179,10 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
                 .file => cow.cloneFilePreserveMtime(src_item, dst_item),
                 .sym_link => copySymlinkNoFollow(a, env.io, src_item, dst_item),
                 .directory => blk: {
-                    _ = backend.cloneTree(a, src_item, dst_item, &compiled) catch |e| break :blk e;
+                    const seed_report = backend.cloneTree(a, src_item, dst_item, &compiled) catch |e| break :blk e;
+                    if (seed_report.backend == .copy_fallback) {
+                        actual_backend_used = .copy_fallback;
+                    }
                     break :blk {};
                 },
                 else => error.UnsupportedSeedKind,
@@ -2192,6 +2207,12 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             };
         }
         seed_count = seed_records_to_save.items.len;
+    }
+
+    if (actual_backend_used == .copy_fallback) {
+        if (a.dupe(u8, "copy_fallback used")) |w| {
+            warnings.append(a, w) catch a.free(w);
+        } else |_| {}
     }
 
     ensureZeroRefCas(a, env.io, ctx.repo.git_dir_path, child_base_ref, &origin_commit_sha, env.environ_map) catch {
@@ -2230,6 +2251,9 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             child_ckpt_id,
             now,
         ) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "STATE_CONFLICT", "failed to mark child ready", false, "");
+        if (actual_backend_used != child_backend_used) {
+            store.updateNodeBackendUsed(&ctx.db, child_id, actual_backend_used, now) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_UPDATE_FAILED", "failed to persist runtime fork backend_used", false, "");
+        }
         store.updateNodeMetadata(&ctx.db, child_id, parent.metadata_json, now) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_UPDATE_FAILED", "failed to persist child effective config", false, "");
         store.finishOp(&ctx.db, op_id, .committed, null, now) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to finalize fork op", false, "");
         ctx.db.commit() catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit fork tx", true, "retry");
@@ -2245,7 +2269,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         .origin_checkpoint_id = origin_ckpt_id,
         .depth = child_depth,
         .state = "ready",
-        .backend_used = child_backend_used.dbName(),
+        .backend_used = actual_backend_used.dbName(),
         .work_path = child_work,
         .base_commit_sha = &origin_commit_sha,
         .public_base_sha = parent.public_base_sha,
