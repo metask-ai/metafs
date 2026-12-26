@@ -12,11 +12,12 @@ Reproduce locally or in CI with `./scripts/check_tla.sh` (pinned `tla2tools.jar 
 
 | Specification | States Generated | Distinct States | Actions Fired | Result | Runtime |
 | --- | ---: | ---: | ---: | --- | ---: |
-| `MetaFSNodeLifecycle.tla` | 577,003 | 131,746 | 52/52 (5 revisit-only) | 0 errors, deadlock-free | ~6s |
-| `MetaFSBuildSlots.tla` | 75,487 | 14,592 | 40/40 (3 revisit-only) | 0 errors, deadlock-free | ~1s |
-| `MetaFSGitWorktree.tla` | 5,182,501 | 831,396 | 46/46 (0 revisit-only) | 0 errors, deadlock-free | ~21s |
+| `MetaFSNodeLifecycle.tla` | 660,199 | 148,822 | 63/63 (10 revisit-only) | 0 errors, deadlock-free | ~4s |
+| `MetaFSBuildSlots.tla` | 75,487 | 14,592 | 40/40 (3 revisit-only) | 0 errors, deadlock-free | <1s |
+| `MetaFSGitWorktree.tla` | 5,182,501 | 831,396 | 46/46 (0 revisit-only) | 0 errors, deadlock-free | ~9s |
 
-Note on `revisit-only`: in TLC `-coverage 1`, `<distinct>:<total>` counts new distinct states vs total firings; actions such as clean aborts (`RollbackAbort`, `CommitAbort`, etc.) legitimately return to previously visited states (`distinct = 0, total > 0`). `scripts/check_tla.sh` fails if any top-level action has `total = 0`.
+Note on `revisit-only`: in TLC `-coverage 1`, `<distinct>:<total>` counts new distinct states vs total firings; actions such as clean aborts (`RollbackAbort`, `CommitAbort`, etc.) and shared-post-state paths (`CheckpointBegin`/`CheckpointBeginDivergent` matching `ForkLiveAutoCkptBegin`, `DoctorRepairCheckpointAdopt` matching `CheckpointCommit*`, `DoctorRepairGcFinishRewind` matching `GcCommitRewindRef`, `DoctorRepairCheckpointAbortAndDropOrphanPin` matching `CheckpointAbortClean`) legitimately return to previously visited states (`distinct = 0, total > 0`). `scripts/check_tla.sh` fails if any top-level action has `total = 0`.
+(Search depths: `MetaFSNodeLifecycle` = 45, `MetaFSBuildSlots` = 27, `MetaFSGitWorktree` = 29; `MetaFSBuildSlots` prints `00s`.)
 
 ---
 
@@ -39,7 +40,12 @@ Note on `revisit-only`: in TLC `-coverage 1`, `<distinct>:<total>` counts new di
 
 ### 3.1 `MetaFSNodeLifecycle.tla`
 
-**Invariants**: `TypeOK`, `ValidNodeTransitions`, `PrunedTimestampInvariant`, `NoActiveNameCollision`, `NoDanglingOriginPin`, `NoDanglingParentPin`, `NoDanglingActivePin`, `NoOrphanParentNode`, `LiveNodeCkptsHaveGitRef`, `GcNeverDeletesPinnedCkpt`, `SinglePendingOpPerNode`.
+**Invariants (15)**: `TypeOK`, `ValidNodeTransitions`, `PrunedTimestampInvariant`, `NoActiveNameCollision`, `NoDanglingOriginPin`, `NoDanglingParentPin`, `NoDanglingActivePin`, `NoOrphanParentNode`, `LiveNodeCkptsReachableInGit`, `AllUnclaimedCkptsReachableInGit`, `GcNeverDeletesPinnedCkpt`, `NoLeakedRefsOnAbsentNode`, `SinglePendingOpPerNode`, plus Track 3 protocol invariants `DivergentHeadOnlyAfterPin` and `QuiescentRefsMatchDb`.
+
+**Finite-Model Abstraction Notes**:
+- **Single-leaf GC vs batched `dead_chain`**: `MetaFSNodeLifecycle.tla` models single-leaf `delete` / `rewind` steps so every crash boundary is exercised within `CkptIds = {1, 2, 3}`, whereas `src/store/gc.zig` (`findGcRefActions` / `finalizeGcRefAction`) batches unpinned non-branching `dead_chain` rows in one SQLite transaction.
+- **Pin rewind & non-ready revert bounds**: with `CkptIds = {1, 2, 3}`, `GcClaimRewindRef` / `DoctorRepairGcFinishRewind` exercise `head` rewinds (`3 -> 2`) while `pin` is exercised by `GcClaimDeleteRef` / `DoctorRepairGcFinishDelete` (rewinding a `pin` requires a 4-checkpoint chain). `FaultCorruptReadyNodeWithDeadCkpt` models external corruption / manual DB repair so `DoctorRepairCheckpointNonReadyRevert` is actively checked rather than unreachable.
+- **Track 3 test mappings below** map formal actions/invariants to the planned Track 3 test suite names (`state_matrix_tests.zig`, `src/git/tests.zig`, `E2E 29`, `E2E 30`) without asserting their execution status in this doc.
 
 | State / Action / Guard | Code Location | Zig Test Coverage |
 | --- | --- | --- |
@@ -47,11 +53,15 @@ Note on `revisit-only`: in TLC `-coverage 1`, `<distinct>:<total>` counts new di
 | `pruned_at_ms` nullability & CAS conflict | `src/store/node.zig` | `src/store/state_matrix_tests.zig` (`exhaustive 5x5 SQLite transitionNodeState matrix...`) |
 | State-gated mutations (`updateNodeReady`, `updateNodeBackendUsed`, `updateNodeExport`, `updateNodeActiveCheckpoint`) | `src/store/node.zig` | `src/store/state_matrix_tests.zig` (`state-gated node mutations and active-name uniqueness...`) |
 | Active-name uniqueness across 4 active states + reuse after `pruned` | `src/store/sqlite.zig` (`idx_clone_nodes_active_name`) | `src/store/state_matrix_tests.zig` (`state-gated node mutations and active-name uniqueness...`) |
-| `create` / `fork` (live auto-ckpt & historical `--at`) / `checkpoint` / `rollback` / `commit` / `rm` (`--force` 2-step `creating -> corrupted -> pruning`) | `src/cli/commands.zig` | `E2E 1–3`, `E2E 6–7`, `E2E 21`, `E2E 26`, `E2E 27` |
-| `gc` 3 checkpoint guards individually (`origin_checkpoint_id`, `parent_checkpoint_id`, `active_checkpoint_id`) + non-pruned owner filter | `src/store/gc.zig` | `src/store/root.zig` (`GC eligibility enforces...`), `src/store/state_matrix_tests.zig` (`isolated GC guard matrix...`), `E2E 14` |
-| `gc` 4 tombstone guards individually (child, checkpoint, `pending` op, `needs_doctor` op; `committed`/`aborted` non-blocking) | `src/store/gc.zig` | `src/store/state_matrix_tests.zig` (`isolated GC guard matrix...`) |
+| Converged ref model (`baseRef`, `headRef`, `pinRefs`, `dbHeadRef`, `dbPinRefs`), legacy `UNIQUE(git_ref)` schema migration & `node_git_refs` backfill | `src/store/sqlite.zig`, `src/store/checkpoint.zig` | `src/store/state_matrix_tests.zig` (legacy schema migration & `node_git_refs` backfill), `E2E 29` (50 linear checkpoints -> 2 refs: `base` + `head`) |
+| Linear checkpoint CAS advance (`CheckpointBegin` -> `CheckpointAdvanceHeadRef` -> `CheckpointCommit`) & shared `ForkLiveAutoCkptBegin` | `src/git/checkpoint.zig`, `src/cli/commands.zig` | `src/git/tests.zig` (`createCheckpointAtRef` linear CAS advance & stale `expected_old_sha` `CasMismatch`), `E2E 29` (50 consecutive linear checkpoints, rollback `ckpt-1`/`ckpt-25`/`ckpt-50`, `fork --at ckpt-17`) |
+| Divergent checkpoint pin-before-head (`CheckpointBeginDivergent` -> `CheckpointWritePinRef` -> `CheckpointAdvanceHeadRef` -> `CheckpointCommitDivergent`, `DivergentHeadOnlyAfterPin`) | `src/git/checkpoint.zig`, `src/cli/commands.zig` | `src/git/tests.zig` (`createCheckpointAtRef` divergent `pin-<seq>` created before `head` & idempotent retry), `E2E 30` (rollback divergence -> `pin-<seq>` + `fork --at` + host `git gc --prune=now`) |
+| `EffectiveParent` / `AncestorsOrSelf` reachability (`NoDangling*Pin`, `LiveNodeCkptsReachableInGit`, `AllUnclaimedCkptsReachableInGit`) | `src/store/checkpoint.zig`, `src/git/checkpoint.zig`, `src/cli/commands.zig` | `E2E 29`, `E2E 30` (surviving commits across host `git gc --prune=now`) |
+| `create` / `fork` (live auto-ckpt & historical `--at`) / `checkpoint` / `rollback` / `commit` / `rm` (`--force` 2-step `creating -> corrupted -> pruning`) | `src/cli/commands.zig` | `E2E 1–3`, `E2E 6–7`, `E2E 21`, `E2E 26`, `E2E 27`, `E2E 29`, `E2E 30` |
+| GC Fast-Delete (`GcClaimDeleteRef` -> `GcExecDeleteRef` -> `GcCommitDeleteRef`) & Fast-Rewind (`GcClaimRewindRef` -> `GcExecRewindRef` -> `GcCommitRewindRef`), 3 checkpoint guards + non-pruned owner filter | `src/store/gc.zig`, `src/cli/commands.zig` | `src/store/root.zig` (`GC eligibility enforces...`), `src/store/state_matrix_tests.zig` (`isolated GC guard matrix...`, `findGcRefActions` 50-ckpt linear fast-delete, pinned-ancestor fast-rewind, divergent `pin` delete), `E2E 14`, `E2E 29`, `E2E 30` |
+| `gc` tombstone guards (child, checkpoint, `node_git_refs`, `pending` op, `needs_doctor` op; `committed`/`aborted` non-blocking) & `NoLeakedRefsOnAbsentNode` | `src/store/gc.zig` | `src/store/state_matrix_tests.zig` (`isolated GC guard matrix...`, tombstone guard rejecting live `node_git_refs`), `E2E 29`, `E2E 30` |
 | `hasRecoverableOpForNode` across empty + 4 `OpStatus` values | `src/store/lock.zig` | `src/store/state_matrix_tests.zig` (`hasRecoverableOpForNode and acquireBuildSlot...`) |
-| `doctor --repair` full `OpType` recovery matrix (`.create`, `.fork`, `.checkpoint` adopt / non-ready / already-in-DB, `.gc` ref present / gone / row gone / invalid SHA, `.rollback`, `.commit`, `.rm`, live-PID skip, stuck `creating`/`pruning`) | `src/cli/doctor.zig` | `E2E 6`, `E2E 21`, `E2E 27` |
+| `doctor --repair` full recovery matrix: `.create`/`.fork` orphan `base` drop, `.checkpoint` abort + orphan `pin` drop (pre-`head` advance), `.checkpoint` adopt with `pin` (post-`head` advance, `ready`), `.checkpoint` non-ready revert + orphan `pin` drop (`FaultCorruptReadyNodeWithDeadCkpt`), `.gc` idempotent finish delete & finish rewind, `.rollback`/`.commit`/`.rm` abort, live-PID skip, stuck `creating`/`pruning`, `QuiescentRefsMatchDb` | `src/cli/doctor.zig` | `E2E 6`, `E2E 21`, `E2E 27`, `E2E 30` (3 Track 3 crash boundaries: orphan `pin` before `head` advance, `head` advanced adopted with `pin`, mid-GC rewind crash completed) |
 
 ### 3.2 `MetaFSBuildSlots.tla`
 
