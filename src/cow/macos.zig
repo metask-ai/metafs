@@ -162,7 +162,35 @@ pub const ApfsCloneStats = struct {
     fallback_copies: u64 = 0,
 };
 
-const safe_clone_flags: u32 = CLONE_NOFOLLOW_ANY | CLONE_RESOLVE_BENEATH;
+var cached_clone_flags: std.atomic.Value(u32) = .init(CLONE_NOFOLLOW_ANY | CLONE_RESOLVE_BENEATH);
+
+/// Calls `clonefileat` with the strongest kernel-supported no-follow flags.
+/// macOS 15 (Sequoia) and earlier return `EINVAL` for `CLONE_RESOLVE_BENEATH` (added in macOS 26),
+/// so downgrade gracefully to `CLONE_NOFOLLOW_ANY` and then `CLONE_NOFOLLOW` (macOS 10.12+)
+/// and cache the supported mask to avoid repeated `EINVAL` syscalls.
+pub fn clonefileatSafe(
+    src_dirfd: c_int,
+    src: [*:0]const u8,
+    dst_dirfd: c_int,
+    dst: [*:0]const u8,
+) c_int {
+    const start_flags = cached_clone_flags.load(.acquire);
+    const rc = clonefileat(src_dirfd, src, dst_dirfd, dst, start_flags);
+    if (rc == 0 or std.c.errno(rc) != .INVAL) return rc;
+
+    const fallbacks = [_]u32{ CLONE_NOFOLLOW_ANY, CLONE_NOFOLLOW };
+    for (fallbacks) |flags| {
+        if (flags == start_flags) continue;
+        if (start_flags == CLONE_NOFOLLOW) break;
+        if (start_flags == CLONE_NOFOLLOW_ANY and flags == CLONE_NOFOLLOW_ANY) continue;
+        const retry_rc = clonefileat(src_dirfd, src, dst_dirfd, dst, flags);
+        if (retry_rc == 0 or std.c.errno(retry_rc) != .INVAL) {
+            cached_clone_flags.store(flags, .release);
+            return retry_rc;
+        }
+    }
+    return rc;
+}
 
 fn cloneDirRecursive(
     allocator: std.mem.Allocator,
@@ -195,7 +223,7 @@ fn cloneDirRecursive(
             .dir => {
                 if (!policy_mod.dirMayContainExcluded(rel_path, policy)) {
                     // O(1) directory short-circuit proved 10x faster in M0.
-                    const rc = clonefileat(src_dir_fd, entry.name.ptr, dst_dir_fd, entry.name.ptr, safe_clone_flags);
+                    const rc = clonefileatSafe(src_dir_fd, entry.name.ptr, dst_dir_fd, entry.name.ptr);
                     if (rc == 0) {
                         stats.entries_cloned += 1;
                         continue;
@@ -227,7 +255,7 @@ fn cloneDirRecursive(
                 const src_meta = try posix.statAtNoFollow(src_dir_fd, entry.name.ptr);
                 if (src_meta.kind != .file) return CowError.SymlinkEscape;
 
-                const rc = clonefileat(src_dir_fd, entry.name.ptr, dst_dir_fd, entry.name.ptr, safe_clone_flags);
+                const rc = clonefileatSafe(src_dir_fd, entry.name.ptr, dst_dir_fd, entry.name.ptr);
                 if (rc == 0) {
                     stats.entries_cloned += 1;
                     stats.bytes_logical += src_meta.size;

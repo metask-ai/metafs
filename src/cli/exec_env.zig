@@ -182,7 +182,9 @@ fn decodeWaitStatus(status: c_int) u8 {
 /// Spawns a child process in its own process group (`setpgid`) behind a POSIX pipe launch barrier.
 /// Zero heap allocations occur between `fork()` and `execve()`. The child blocks reading `'G'` from
 /// `go_pipe[0]` until `bind_cb` succeeds; if `bind_cb` fails or parent dies, zero user code executes.
-pub fn spawnWithLaunchBarrier(
+pub extern "c" fn getpgid(pid: std.c.pid_t) std.c.pid_t;
+
+fn spawnWithLaunchBarrier(
     allocator: std.mem.Allocator,
     io: Io,
     opts: BarrierSpawnOptions,
@@ -294,7 +296,10 @@ pub fn spawnWithLaunchBarrier(
     const p_sp_rc = std.c.setpgid(pid, pid);
     if (p_sp_rc != 0) {
         const p_sp_err = std.c.errno(p_sp_rc);
-        if (p_sp_err != .ACCES and p_sp_err != .SRCH) {
+        // On Darwin/macOS, `setpgid(pid, pid)` can return EPERM when the child won the fork
+        // race and already called `setpgid(0, 0)`. Accept EPERM only when verified via `getpgid`.
+        const already_in_own_pg = (p_sp_err == .PERM and getpgid(pid) == pid);
+        if (p_sp_err != .ACCES and p_sp_err != .SRCH and !already_in_own_pg) {
             closeFd(&go_pipe[1]);
             closeFd(&exec_err_pipe[0]);
             if (std.c.kill(-pid, std.posix.SIG.KILL) != 0) {

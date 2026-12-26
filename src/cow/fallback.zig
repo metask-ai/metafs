@@ -237,12 +237,11 @@ fn cloneFilePreserveMtimeImpl(src_path: []const u8, dst_path: []const u8, strict
         };
 
         if (builtin.os.tag == .macos) {
-            const rc = macos.clonefileat(
+            const rc = macos.clonefileatSafe(
                 src_parent_fd,
                 src_base_z,
                 dst_parent_fd,
                 tmp_z,
-                macos.CLONE_NOFOLLOW_ANY | macos.CLONE_RESOLVE_BENEATH,
             );
             if (rc == 0) {
                 tmp_active = true;

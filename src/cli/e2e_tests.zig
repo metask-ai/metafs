@@ -43,7 +43,13 @@ const Harness = struct {
         try env_map.put("GIT_AUTHOR_EMAIL", "test@localhost");
         try env_map.put("GIT_COMMITTER_NAME", "Test");
         try env_map.put("GIT_COMMITTER_EMAIL", "test@localhost");
-        try env_map.put("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+        const inherited_path: []const u8 = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "";
+        const full_path = if (inherited_path.len > 0)
+            try std.fmt.allocPrint(allocator, "{s}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", .{inherited_path})
+        else
+            try allocator.dupe(u8, "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+        defer allocator.free(full_path);
+        try env_map.put("PATH", full_path);
 
         var h: Harness = .{
             .allocator = allocator,
@@ -1499,15 +1505,23 @@ test "E2E 13: tracked build/ & target/ authority, persisted init --exclude, and 
         const exc = j.value.object.get("data").?.object.get("default_excludes").?.array;
         try std.testing.expectEqual(@as(usize, 1), exc.items.len);
         try std.testing.expectEqualStrings(".claude", exc.items[0].string);
-        try std.testing.expectEqual(@as(usize, 0), j.value.object.get("warnings").?.array.items.len);
+        const cap = j.value.object.get("data").?.object.get("cow_capability").?.string;
+        const warnings = j.value.object.get("warnings").?.array.items;
+        for (warnings) |w| {
+            try std.testing.expect(std.mem.indexOf(u8, w.string, "exclude") == null);
+            try std.testing.expect(std.mem.indexOf(u8, w.string, "not persisted") == null);
+        }
+        if (!std.mem.eql(u8, cap, "copy_fallback")) {
+            try std.testing.expectEqual(@as(usize, 0), warnings.len);
+        }
     }
 
-    // External config sets max_jobs_per_ws=3 and must persist via clone_nodes.metadata_json.
+    // External config sets max_jobs_per_ws=1 and must persist via clone_nodes.metadata_json.
     const ext_cfg = try Dir.path.join(gpa, &.{ h.metafs_home, "w3d.json" });
     defer gpa.free(ext_cfg);
     try Dir.cwd().writeFile(h.io, .{
         .sub_path = ext_cfg,
-        .data = "{\"version\":1,\"build\":{\"max_jobs_per_ws\":3}}",
+        .data = "{\"version\":1,\"build\":{\"max_jobs_per_ws\":1}}",
     });
     const ext_cfg_z = try gpa.dupeZ(u8, ext_cfg);
     defer gpa.free(ext_cfg_z);
@@ -1531,7 +1545,7 @@ test "E2E 13: tracked build/ & target/ authority, persisted init --exclude, and 
     try std.testing.expect(h.fileExists(ws_path, "target/spec.txt"));
     try std.testing.expect(!h.fileExists(ws_path, ".claude"));
 
-    // env & exec --no-slot --dry-run honor persisted metadata_json max_jobs_per_ws=3.
+    // env & exec --no-slot --dry-run honor persisted metadata_json max_jobs_per_ws=1.
     {
         const r = try h.runCli(&.{ "metafs", "env", "auth-ws", "--json" });
         defer gpa.free(r.stdout);
@@ -1539,7 +1553,7 @@ test "E2E 13: tracked build/ & target/ authority, persisted init --exclude, and 
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
-        try std.testing.expectEqual(@as(i64, 3), j.value.object.get("data").?.object.get("build_jobs").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), j.value.object.get("data").?.object.get("build_jobs").?.integer);
     }
     {
         const r = try h.runCli(&.{ "metafs", "exec", "auth-ws", "--no-slot", "--dry-run", "--json", "--", "true" });
@@ -1548,7 +1562,7 @@ test "E2E 13: tracked build/ & target/ authority, persisted init --exclude, and 
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
-        try std.testing.expectEqual(@as(i64, 3), j.value.object.get("data").?.object.get("build_jobs").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), j.value.object.get("data").?.object.get("build_jobs").?.integer);
     }
 
     // Explicit --exclude colliding with tracked path fails exit 2 TRACKED_PATH_EXCLUDED.

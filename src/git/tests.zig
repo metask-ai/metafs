@@ -1646,7 +1646,8 @@ test "discoverRepoRoot, readHeadSha, and detectHostMergeRebaseState" {
     // Non-git dir outside any enclosing git repo returns error.NotAGitRepo.
     // (`std.testing.tmpDir` resides under `.zig-cache/tmp` inside the repo worktree.)
     const ts_ns: u128 = @bitCast(@as(i128, Io.Clock.real.now(io).toNanoseconds()));
-    const non_git = try std.fmt.allocPrint(gpa, "/private/tmp/metafs-nongit-{x}", .{ts_ns});
+    const tmp_base = if (@import("builtin").os.tag == .macos) "/private/tmp" else "/tmp";
+    const non_git = try std.fmt.allocPrint(gpa, "{s}/metafs-nongit-{x}", .{ tmp_base, ts_ns });
     defer gpa.free(non_git);
     try Dir.cwd().createDirPath(io, non_git);
     defer Dir.cwd().deleteTree(io, non_git) catch {};
