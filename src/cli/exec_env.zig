@@ -33,8 +33,11 @@ pub const NodeEffectiveConfig = struct {
     ephemeral_exclude: []const []const u8 = &.{},
 };
 
+pub const warm_provenance: []const u8 = "metafs_warm_clean_b0_build";
+
 pub const WarmManifest = struct {
     schema_version: u32 = 2,
+    provenance: []const u8 = "",
     warm_key: []const u8,
     b0_tree_sha: []const u8,
     rustc_vv: []const u8,
@@ -44,6 +47,367 @@ pub const WarmManifest = struct {
     effective_rustflags: []const u8,
     created_at_ms: i64,
 };
+
+pub const BindChildFn = *const fn (ctx: ?*anyopaque, child_pgid: i64, pgid_start_ms: i64) anyerror!void;
+
+pub const BarrierSpawnOptions = struct {
+    argv: []const []const u8,
+    cwd: []const u8,
+    env_map: *const std.process.Environ.Map,
+    install_signals: bool = false,
+    bind_ctx: ?*anyopaque = null,
+    bind_cb: ?BindChildFn = null,
+};
+
+pub const BarrierSpawnResult = struct {
+    exit_code: u8,
+    child_pgid: i64,
+};
+
+pub const BarrierSpawnError = error{
+    ExecutableNotFound,
+    InvalidArgument,
+    PipeFailed,
+    ForkFailed,
+    SlotBindFailed,
+    ExecFailed,
+    WaitFailed,
+    OutOfMemory,
+};
+
+fn closeFd(fd: *std.c.fd_t) void {
+    if (fd.* >= 0) {
+        _ = std.c.close(fd.*);
+        fd.* = -1;
+    }
+}
+
+fn setCloexec(fd: std.c.fd_t) bool {
+    return std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)) == 0;
+}
+
+fn isExecutableFile(io: Io, path_z: [:0]const u8) bool {
+    const st = Dir.cwd().statFile(io, path_z, .{ .follow_symlinks = true }) catch return false;
+    if (st.kind == .directory) return false;
+    return std.c.access(path_z.ptr, std.c.X_OK) == 0;
+}
+
+fn resolveExecutablePath(
+    allocator: std.mem.Allocator,
+    io: Io,
+    argv0: []const u8,
+    cwd: []const u8,
+    env_map: *const std.process.Environ.Map,
+) BarrierSpawnError![:0]u8 {
+    if (argv0.len == 0) return error.InvalidArgument;
+
+    if (std.mem.indexOfScalar(u8, argv0, '/') != null) {
+        if (Dir.path.isAbsolute(argv0)) {
+            const path_z = try allocator.dupeZ(u8, argv0);
+            errdefer allocator.free(path_z);
+            if (!isExecutableFile(io, path_z)) return error.ExecutableNotFound;
+            return path_z;
+        }
+        const abs_cwd = commands.realPathOwned(allocator, io, cwd) catch return error.ExecutableNotFound;
+        defer allocator.free(abs_cwd);
+        const joined = try Dir.path.join(allocator, &.{ abs_cwd, argv0 });
+        defer allocator.free(joined);
+        const path_z = try allocator.dupeZ(u8, joined);
+        errdefer allocator.free(path_z);
+        if (!isExecutableFile(io, path_z)) return error.ExecutableNotFound;
+        return path_z;
+    }
+
+    const path_env = env_map.get("PATH") orelse return error.ExecutableNotFound;
+    var abs_cwd_opt: ?[]u8 = null;
+    defer if (abs_cwd_opt) |c| allocator.free(c);
+
+    var it = std.mem.splitScalar(u8, path_env, ':');
+    while (it.next()) |raw_dir| {
+        const dir_part = if (raw_dir.len == 0) "." else raw_dir;
+        const cand = if (Dir.path.isAbsolute(dir_part))
+            try Dir.path.join(allocator, &.{ dir_part, argv0 })
+        else blk: {
+            if (abs_cwd_opt == null) {
+                abs_cwd_opt = commands.realPathOwned(allocator, io, cwd) catch return error.ExecutableNotFound;
+            }
+            break :blk try Dir.path.join(allocator, &.{ abs_cwd_opt.?, dir_part, argv0 });
+        };
+        defer allocator.free(cand);
+        const cand_z = try allocator.dupeZ(u8, cand);
+        if (isExecutableFile(io, cand_z)) return cand_z;
+        allocator.free(cand_z);
+    }
+    return error.ExecutableNotFound;
+}
+
+fn writeExecErrno(fd: std.c.fd_t, err_code: c_int) void {
+    const bytes: [*]const u8 = std.mem.asBytes(&err_code).ptr;
+    var written: usize = 0;
+    while (written < @sizeOf(c_int)) {
+        const n = std.c.write(fd, bytes + written, @sizeOf(c_int) - written);
+        if (n < 0) {
+            if (std.c.errno(n) == .INTR) continue;
+            return;
+        }
+        if (n == 0) return;
+        written += @intCast(n);
+    }
+}
+
+fn waitpidRetry(pid: std.c.pid_t) ?c_int {
+    var status: c_int = 0;
+    while (true) {
+        const w = std.c.waitpid(pid, &status, 0);
+        if (w < 0) {
+            if (std.c.errno(w) == .INTR) continue;
+            return null;
+        }
+        return status;
+    }
+}
+
+fn decodeWaitStatus(status: c_int) u8 {
+    const st_u32: u32 = @bitCast(status);
+    if (std.posix.W.IFEXITED(st_u32)) {
+        return std.posix.W.EXITSTATUS(st_u32);
+    }
+    if (std.posix.W.IFSIGNALED(st_u32)) {
+        return @intCast(@min(@as(u32, 255), 128 + @as(u32, @intCast(@intFromEnum(std.posix.W.TERMSIG(st_u32))))));
+    }
+    return 1;
+}
+
+/// Spawns a child process in its own process group (`setpgid`) behind a POSIX pipe launch barrier.
+/// Zero heap allocations occur between `fork()` and `execve()`. The child blocks reading `'G'` from
+/// `go_pipe[0]` until `bind_cb` succeeds; if `bind_cb` fails or parent dies, zero user code executes.
+pub fn spawnWithLaunchBarrier(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: BarrierSpawnOptions,
+) BarrierSpawnError!BarrierSpawnResult {
+    if (opts.argv.len == 0 or opts.argv[0].len == 0) return error.InvalidArgument;
+
+    // Pre-fork: resolve executable, materialize null-terminated cwd, argv, and envp.
+    const exe_z = try resolveExecutablePath(allocator, io, opts.argv[0], opts.cwd, opts.env_map);
+    defer allocator.free(exe_z);
+
+    const cwd_z = try allocator.dupeZ(u8, opts.cwd);
+    defer allocator.free(cwd_z);
+
+    var argv_z = try allocator.alloc([:0]u8, opts.argv.len);
+    var argv_built: usize = 0;
+    defer {
+        for (argv_z[0..argv_built]) |s| allocator.free(s);
+        allocator.free(argv_z);
+    }
+    const argv_ptrs = try allocator.allocSentinel(?[*:0]const u8, opts.argv.len, null);
+    defer allocator.free(argv_ptrs);
+    for (opts.argv, 0..) |arg, i| {
+        argv_z[i] = try allocator.dupeZ(u8, arg);
+        argv_built += 1;
+        argv_ptrs[i] = argv_z[i].ptr;
+    }
+
+    var envp_z: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (envp_z.items) |s| allocator.free(s);
+        envp_z.deinit(allocator);
+    }
+    var env_it = opts.env_map.iterator();
+    while (env_it.next()) |kv| {
+        const pair_z = try std.fmt.allocPrintSentinel(allocator, "{s}={s}", .{ kv.key_ptr.*, kv.value_ptr.* }, 0);
+        errdefer allocator.free(pair_z);
+        try envp_z.append(allocator, pair_z);
+    }
+    const envp_ptrs = try allocator.allocSentinel(?[*:0]const u8, envp_z.items.len, null);
+    defer allocator.free(envp_ptrs);
+    for (envp_z.items, 0..) |entry, i| {
+        envp_ptrs[i] = entry.ptr;
+    }
+
+    var go_pipe: [2]std.c.fd_t = .{ -1, -1 };
+    var exec_err_pipe: [2]std.c.fd_t = .{ -1, -1 };
+    defer {
+        closeFd(&go_pipe[0]);
+        closeFd(&go_pipe[1]);
+        closeFd(&exec_err_pipe[0]);
+        closeFd(&exec_err_pipe[1]);
+    }
+    if (std.c.pipe(&go_pipe) != 0) return error.PipeFailed;
+    if (std.c.pipe(&exec_err_pipe) != 0) return error.PipeFailed;
+    if (!setCloexec(go_pipe[0]) or !setCloexec(go_pipe[1]) or
+        !setCloexec(exec_err_pipe[0]) or !setCloexec(exec_err_pipe[1]))
+    {
+        return error.PipeFailed;
+    }
+
+    const pid = std.c.fork();
+    if (pid < 0) return error.ForkFailed;
+
+    if (pid == 0) {
+        // Child: strictly zero heap allocations and only async-signal-safe C/POSIX calls.
+        _ = std.c.close(go_pipe[1]);
+        _ = std.c.close(exec_err_pipe[0]);
+        _ = std.c.setpgid(0, 0);
+
+        var go_byte: [1]u8 = undefined;
+        while (true) {
+            const n = std.c.read(go_pipe[0], &go_byte, 1);
+            if (n < 0) {
+                if (std.c.errno(n) == .INTR) continue;
+                _ = std.c.close(go_pipe[0]);
+                _ = std.c.close(exec_err_pipe[1]);
+                std.c._exit(126);
+            }
+            if (n != 1 or go_byte[0] != 'G') {
+                _ = std.c.close(go_pipe[0]);
+                _ = std.c.close(exec_err_pipe[1]);
+                std.c._exit(126);
+            }
+            break;
+        }
+        _ = std.c.close(go_pipe[0]);
+
+        const chdir_rc = std.c.chdir(cwd_z.ptr);
+        if (chdir_rc != 0) {
+            writeExecErrno(exec_err_pipe[1], @intFromEnum(std.c.errno(chdir_rc)));
+            _ = std.c.close(exec_err_pipe[1]);
+            std.c._exit(127);
+        }
+        const exec_rc = std.c.execve(exe_z.ptr, argv_ptrs.ptr, envp_ptrs.ptr);
+        writeExecErrno(exec_err_pipe[1], @intFromEnum(std.c.errno(exec_rc)));
+        _ = std.c.close(exec_err_pipe[1]);
+        std.c._exit(127);
+    }
+
+    // Parent: close child ends and race-eliminating setpgid(pid, pid).
+    closeFd(&go_pipe[0]);
+    closeFd(&exec_err_pipe[1]);
+    _ = std.c.setpgid(pid, pid);
+
+    const pgid: i64 = @intCast(pid);
+    if (opts.bind_cb) |cb| {
+        const pgid_start_ms = store.getProcessStartTimeMs(pgid) orelse commands.nowMs(io);
+        cb(opts.bind_ctx, pgid, pgid_start_ms) catch {
+            closeFd(&go_pipe[1]);
+            closeFd(&exec_err_pipe[0]);
+            if (std.c.kill(-pid, std.posix.SIG.KILL) != 0) {
+                _ = std.c.kill(pid, std.posix.SIG.KILL);
+            }
+            _ = waitpidRetry(pid);
+            return error.SlotBindFailed;
+        };
+    }
+
+    var prev_int: std.posix.Sigaction = undefined;
+    var prev_term: std.posix.Sigaction = undefined;
+    if (opts.install_signals) {
+        const sa: std.posix.Sigaction = .{
+            .handler = .{ .handler = forwardSignalHandler },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.INT, &sa, &prev_int);
+        std.posix.sigaction(std.posix.SIG.TERM, &sa, &prev_term);
+        active_child_pgid.store(pid, .release);
+    }
+    defer if (opts.install_signals) {
+        active_child_pgid.store(0, .release);
+        std.posix.sigaction(std.posix.SIG.INT, &prev_int, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &prev_term, null);
+    };
+
+    // Release the launch barrier with 'G'.
+    const go_tok = [1]u8{'G'};
+    var go_ok = false;
+    while (true) {
+        const wn = std.c.write(go_pipe[1], &go_tok, 1);
+        if (wn < 0) {
+            if (std.c.errno(wn) == .INTR) continue;
+            break;
+        }
+        go_ok = wn == 1;
+        break;
+    }
+    closeFd(&go_pipe[1]);
+    if (!go_ok) {
+        closeFd(&exec_err_pipe[0]);
+        _ = waitpidRetry(pid);
+        return error.ExecFailed;
+    }
+
+    // Wait for FD_CLOEXEC EOF (execve success) or c_int errno (chdir/execve failure).
+    var exec_errno: c_int = 0;
+    const err_bytes: [*]u8 = std.mem.asBytes(&exec_errno).ptr;
+    var err_read: usize = 0;
+    while (err_read < @sizeOf(c_int)) {
+        const rn = std.c.read(exec_err_pipe[0], err_bytes + err_read, @sizeOf(c_int) - err_read);
+        if (rn < 0) {
+            if (std.c.errno(rn) == .INTR) continue;
+            break;
+        }
+        if (rn == 0) break;
+        err_read += @intCast(rn);
+    }
+    closeFd(&exec_err_pipe[0]);
+    if (err_read > 0) {
+        _ = waitpidRetry(pid);
+        return error.ExecFailed;
+    }
+
+    const status = waitpidRetry(pid) orelse return error.WaitFailed;
+    return .{
+        .exit_code = decodeWaitStatus(status),
+        .child_pgid = pgid,
+    };
+}
+
+const SlotBindCtx = struct {
+    io: Io,
+    db: *store.Db,
+    locks_dir: []const u8,
+    slot_id: i64,
+    out_child_pgid: *i64,
+};
+
+fn bindSlotCb(raw_ctx: ?*anyopaque, pgid: i64, pgid_start_ms: i64) anyerror!void {
+    const bctx: *SlotBindCtx = @ptrCast(@alignCast(raw_ctx.?));
+    try store.bindBuildSlotToChildPgid(bctx.io, bctx.db, bctx.locks_dir, bctx.slot_id, pgid, pgid_start_ms);
+    bctx.out_child_pgid.* = pgid;
+}
+
+fn isCargoNetOffline(env_map: *const std.process.Environ.Map) bool {
+    const val = env_map.get("CARGO_NET_OFFLINE") orelse return false;
+    return std.mem.eql(u8, val, "true");
+}
+
+fn buildWarmCargoArgv(
+    allocator: std.mem.Allocator,
+    args: args_mod.WarmArgs,
+    env_map: *const std.process.Environ.Map,
+) ![][]const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    errdefer argv.deinit(allocator);
+    try argv.append(allocator, "cargo");
+    try argv.append(allocator, "build");
+    if (!std.mem.eql(u8, args.profile, "dev")) {
+        try argv.append(allocator, "--profile");
+        try argv.append(allocator, args.profile);
+    }
+    if (args.target_triple) |triple| {
+        try argv.append(allocator, "--target");
+        try argv.append(allocator, triple);
+    }
+    if (args.features_csv.len > 0) {
+        try argv.append(allocator, "--features");
+        try argv.append(allocator, args.features_csv);
+    }
+    if (args.offline or isCargoNetOffline(env_map)) {
+        try argv.append(allocator, "--offline");
+    }
+    return argv.toOwnedSlice(allocator);
+}
 
 pub fn parseAdaptersCsv(allocator: std.mem.Allocator, csv: []const u8) ![][]u8 {
     var list: std.ArrayList([]u8) = .empty;
@@ -581,67 +945,47 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
         child_env.put(entry.key, entry.value) catch return @intFromEnum(core.ExitCode.general_error);
     }
 
-    var prev_int: std.posix.Sigaction = undefined;
-    var prev_term: std.posix.Sigaction = undefined;
     const install_signals = !builtin.is_test;
-    if (install_signals) {
-        const sa: std.posix.Sigaction = .{
-            .handler = .{ .handler = forwardSignalHandler },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
+    var bind_ctx: SlotBindCtx = undefined;
+    var bind_cb: ?BindChildFn = null;
+    if (acquired_opt) |slot| {
+        bind_ctx = .{
+            .io = env.io,
+            .db = &ctx.db,
+            .locks_dir = ctx.locks_dir,
+            .slot_id = slot.slot_id,
+            .out_child_pgid = &child_pgid,
         };
-        std.posix.sigaction(std.posix.SIG.INT, &sa, &prev_int);
-        std.posix.sigaction(std.posix.SIG.TERM, &sa, &prev_term);
+        bind_cb = bindSlotCb;
     }
-    defer if (install_signals) {
-        active_child_pgid.store(0, .release);
-        std.posix.sigaction(std.posix.SIG.INT, &prev_int, null);
-        std.posix.sigaction(std.posix.SIG.TERM, &prev_term, null);
-    };
 
-    var child = std.process.spawn(env.io, .{
+    const res = spawnWithLaunchBarrier(a, env.io, .{
         .argv = built_argv.argv,
-        .cwd = .{ .path = node.work_path },
-        .environ_map = &child_env,
-        .stdin = .inherit,
-        .stdout = .inherit,
-        .stderr = .inherit,
-        .pgid = 0,
-    }) catch |err| {
-        const msg = std.fmt.allocPrint(a, "failed to spawn '{s}': {s}", .{ built_argv.argv[0], @errorName(err) }) catch "failed to spawn child command";
-        defer if (!std.mem.eql(u8, msg, "failed to spawn child command")) a.free(msg);
-        return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "SPAWN_FAILED", msg, false, "check that command exists in PATH"));
+        .cwd = node.work_path,
+        .env_map = &child_env,
+        .install_signals = install_signals,
+        .bind_ctx = if (bind_cb != null) &bind_ctx else null,
+        .bind_cb = bind_cb,
+    }) catch |err| switch (err) {
+        error.SlotBindFailed => {
+            return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "SLOT_BIND_FAILED", "failed to bind build slot to child process group; child was terminated before exec", true, "retry or run `metafs doctor --repair`"));
+        },
+        error.WaitFailed => {
+            return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "WAIT_FAILED", "failed waiting for child process", false, ""));
+        },
+        else => {
+            const msg = std.fmt.allocPrint(a, "failed to spawn '{s}': {s}", .{ built_argv.argv[0], @errorName(err) }) catch "failed to spawn child command";
+            defer if (!std.mem.eql(u8, msg, "failed to spawn child command")) a.free(msg);
+            return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "SPAWN_FAILED", msg, false, "check that command exists in PATH"));
+        },
     };
-
-    if (child.id) |pid| {
-        child_pgid = @intCast(pid);
-        if (install_signals) {
-            active_child_pgid.store(pid, .release);
-        }
-        if (acquired_opt) |slot| {
-            const pgid_start_ms = store.getProcessStartTimeMs(child_pgid) orelse commands.nowMs(env.io);
-            store.bindBuildSlotToChildPgid(env.io, &ctx.db, ctx.locks_dir, slot.slot_id, child_pgid, pgid_start_ms) catch {
-                env.stderr.print("warning: failed to bind build slot {d} to child pgid {d}\n", .{ slot.slot_id, child_pgid }) catch {};
-            };
-        }
-    }
-
-    const term = child.wait(env.io) catch {
-        return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "WAIT_FAILED", "failed waiting for child process", false, ""));
-    };
-    if (install_signals) {
-        active_child_pgid.store(0, .release);
-    }
-
-    return switch (term) {
-        .exited => |c| c,
-        .signal => |s| @intCast(@min(@as(u32, 255), 128 + @as(u32, @intCast(@intFromEnum(s))))),
-        else => 1,
-    };
+    child_pgid = res.child_pgid;
+    return res.exit_code;
 }
 
-/// Promotes a clean workspace's compiled Rust `target/` into the content-addressed
-/// warm cache keyed by `adapter.computeRustWarmKeyV2` with `manifest.json`.
+/// Builds a clean-B0 Rust `target/` inside an isolated CoW snapshot of `<ws>/work`
+/// (with all `.ephemeral` dirs excluded) and atomically promotes it into the
+/// content-addressed warm cache keyed by `adapter.computeRustWarmKeyV2`.
 pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "warm";
@@ -662,56 +1006,14 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "warm requires a ready workspace node", false, "");
     }
 
-    // Lock hierarchy: NodeLock -> BuildSlotsLock -> BEGIN IMMEDIATE.
-    var nlock = store.NodeLock.acquire(env.io, ctx.locks_dir, node.node_id) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to lock node", true, "retry");
+    var eff = loadEffectiveNodeState(a, env.io, &ctx.repo, &node) catch |err| switch (err) {
+        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json", false, ""),
+        error.UnknownAdapter => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNKNOWN_ADAPTER", "unknown adapter configured for repository", false, ""),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CONFIG_READ_FAILED", "failed to read effective workspace config", false, ""),
     };
-    defer nlock.release();
+    defer eff.deinit(a);
 
-    const reloaded = (store.getNodeById(a, &ctx.db, node.node_id) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to reload workspace node", false, "");
-    }) orelse {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "workspace was removed concurrently", false, "");
-    };
-    node.deinit(a);
-    node = reloaded;
-    if (node.state != .ready or node.node_kind == .host_root) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "warm requires a ready workspace node", false, "");
-    }
-
-    {
-        var slock = store.BuildSlotsLock.acquire(env.io, ctx.locks_dir) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry");
-        };
-        defer slock.release();
-        ctx.db.beginImmediate() catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin lease check transaction", true, "retry");
-        };
-        var tx_done = false;
-        defer if (!tx_done) ctx.db.rollback();
-
-        _ = store.reclaimDeadBuildSlots(a, &ctx.db) catch {};
-        const busy = store.hasActiveBuildLeases(&ctx.db, node.node_id) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to check active build leases", false, "");
-        };
-        if (busy) {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_BUILD_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before warming cache");
-        }
-        ctx.db.commit() catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to finalize lease check transaction", true, "retry");
-        };
-        tx_done = true;
-    }
-
-    const src_target = Dir.path.join(a, &.{ node.work_path, "target" }) catch return .general_error;
-    defer a.free(src_target);
-    const tgt_st = Dir.cwd().statFile(env.io, src_target, .{ .follow_symlinks = false }) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "TARGET_DIR_MISSING", "workspace target/ directory does not exist", false, "build the Rust workspace first with `metafs exec`");
-    };
-    if (tgt_st.kind != .directory) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "TARGET_DIR_MISSING", "workspace target path is not a directory", false, "");
-    }
-
+    // Step 1: Read-only validation FIRST (both normal and --dry-run).
     const base_sha_str = node.base_commit_sha orelse {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_BASE", "workspace node lacks base_commit_sha", false, "");
     };
@@ -735,12 +1037,12 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to compute workspace tree SHA", false, "");
     };
     if (!std.mem.eql(u8, &cur_tree_sha, &b0_tree_sha)) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "WARM_DIRTY_WORKSPACE", "workspace tracked tree differs from B0; warm cache requires a clean baseline workspace", false, "rollback to base or create a fresh workspace before running `metafs warm`");
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "WARM_DIRTY_WORKSPACE", "workspace tracked tree differs from B0; warm cache requires a clean baseline workspace", false, "create a clean workspace or revert and commit baseline before running metafs warm");
     }
 
     const cargo_lock_path = Dir.path.join(a, &.{ node.work_path, "Cargo.lock" }) catch return .general_error;
     defer a.free(cargo_lock_path);
-    const cargo_lock_bytes: ?[]u8 = Dir.cwd().readFileAlloc(env.io, cargo_lock_path, a, .limited(16 * 1024 * 1024)) catch null;
+    var cargo_lock_bytes: ?[]u8 = Dir.cwd().readFileAlloc(env.io, cargo_lock_path, a, .limited(16 * 1024 * 1024)) catch null;
     defer if (cargo_lock_bytes) |b| a.free(b);
 
     const rustc_vv_owned = probeRustcVerboseVersion(a, env.io, env.environ_map);
@@ -750,7 +1052,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     const effective_rustflags = adapter.extractEffectiveRustflags(a, env.environ_map) catch return .general_error;
     defer a.free(effective_rustflags);
 
-    const warm_key = adapter.computeRustWarmKeyV2(.{
+    var warm_key = adapter.computeRustWarmKeyV2(.{
         .b0_tree_sha = &b0_tree_sha,
         .cargo_lock_bytes = cargo_lock_bytes,
         .rustc_vv = rustc_vv,
@@ -760,49 +1062,302 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         .effective_rustflags = effective_rustflags,
     });
 
-    const cache_root = ensureCacheRoot(a, env.io, ctx.metafs_home) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CACHE_DIR_FAILED", "failed to create METAFS_HOME/cache", false, "");
-    };
-    defer a.free(cache_root);
-    const warm_root = Dir.path.join(a, &.{ cache_root, "rust-warm-target" }) catch return .general_error;
-    defer a.free(warm_root);
-    Dir.cwd().createDirPath(env.io, warm_root) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create rust-warm-target directory", false, "");
-    };
-    const canon_warm_root = commands.realPathOwned(a, env.io, warm_root) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve rust-warm-target path", false, "");
-    };
-    defer a.free(canon_warm_root);
+    const preview_final_dir = Dir.path.join(a, &.{ ctx.metafs_home, "cache", "rust-warm-target", &warm_key }) catch return .general_error;
+    defer a.free(preview_final_dir);
 
-    const op_id = store.generateId(a, "op", env.io) catch return .general_error;
-    defer a.free(op_id);
-    const tmp_name = std.fmt.allocPrint(a, ".tmp-{s}", .{op_id}) catch return .general_error;
-    defer a.free(tmp_name);
-    const tmp_dir = Dir.path.join(a, &.{ canon_warm_root, tmp_name }) catch return .general_error;
-    defer a.free(tmp_dir);
+    const cargo_argv = buildWarmCargoArgv(a, args, env.environ_map) catch return .general_error;
+    defer a.free(cargo_argv);
+
+    // Step 2: Pure read-only --dry-run (no reclaim, no mkdir, no clone, no rename, no DB writes).
+    if (env.dry_run) {
+        const busy = store.hasActiveBuildLeases(&ctx.db, node.node_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to check active build leases", false, "");
+        };
+        if (busy) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_BUILD_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before warming cache");
+        }
+        if (env.json) {
+            json_mod.writeOk(env.stdout, t_cmd, .{
+                .node_id = node.node_id,
+                .dry_run = true,
+                .warm_key = &warm_key,
+                .b0_tree_sha = &b0_tree_sha,
+                .cache_dir = preview_final_dir,
+                .profile = args.profile,
+                .target_triple = args.target_triple,
+                .features = args.features_csv,
+                .provenance = warm_provenance,
+                .cargo_argv = cargo_argv,
+            }, &.{}) catch return .general_error;
+        } else {
+            const cmd_preview = joinCommandPreview(a, cargo_argv) catch return .general_error;
+            defer a.free(cmd_preview);
+            env.stdout.print("dry-run warm {s} -> {s} [key={s}, provenance={s}]: {s}\n", .{
+                node.name, preview_final_dir, warm_key[0..12], warm_provenance, cmd_preview,
+            }) catch return .general_error;
+        }
+        return .ok;
+    }
+
+    // Step 3: Snapshot clean B0 tree (excluding ALL .ephemeral dirs) under NodeLock.
+    var canon_warm_root: []u8 = &.{};
+    var canon_warm_root_owned = false;
+    defer if (canon_warm_root_owned) a.free(canon_warm_root);
+
+    var tmp_name: []u8 = &.{};
+    var tmp_name_owned = false;
+    defer if (tmp_name_owned) a.free(tmp_name);
+
+    var tmp_dir: []u8 = &.{};
+    var tmp_dir_owned = false;
+    defer if (tmp_dir_owned) a.free(tmp_dir);
+
+    var build_work: []u8 = &.{};
+    var build_work_owned = false;
+    defer if (build_work_owned) a.free(build_work);
+
+    var op_id: []u8 = &.{};
+    var op_id_owned = false;
+    defer if (op_id_owned) a.free(op_id);
+
+    var promoted = false;
+    var retain_lease = false;
+    defer if (!promoted and !retain_lease and canon_warm_root_owned and tmp_name_owned) {
+        cow.removeSubtree(canon_warm_root, tmp_name) catch {};
+    };
+
+    {
+        // Lock hierarchy: NodeLock -> BuildSlotsLock -> BEGIN IMMEDIATE.
+        var nlock = store.NodeLock.acquire(env.io, ctx.locks_dir, node.node_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to lock node", true, "retry");
+        };
+        defer nlock.release();
+
+        const reloaded = (store.getNodeById(a, &ctx.db, node.node_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to reload workspace node", false, "");
+        }) orelse {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "workspace was removed concurrently", false, "");
+        };
+        node.deinit(a);
+        node = reloaded;
+        if (node.state != .ready or node.node_kind == .host_root) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "warm requires a ready workspace node", false, "");
+        }
+
+        {
+            var slock = store.BuildSlotsLock.acquire(env.io, ctx.locks_dir) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry");
+            };
+            defer slock.release();
+            ctx.db.beginImmediate() catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin lease check transaction", true, "retry");
+            };
+            var tx_done = false;
+            defer if (!tx_done) ctx.db.rollback();
+
+            _ = store.reclaimDeadBuildSlots(a, &ctx.db) catch {};
+            const busy = store.hasActiveBuildLeases(&ctx.db, node.node_id) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to check active build leases", false, "");
+            };
+            if (busy) {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_BUILD_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before warming cache");
+            }
+            ctx.db.commit() catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to finalize lease check transaction", true, "retry");
+            };
+            tx_done = true;
+        }
+
+        // Re-verify clean B0 under NodeLock so snapshot matches committed baseline exactly.
+        const locked_idx = node.index_path orelse {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "workspace node lacks external index_path", false, "");
+        };
+        const locked_g_env: git.GitEnv = .{
+            .git_dir = ctx.repo.git_dir_path,
+            .work_tree = node.work_path,
+            .index_file = locked_idx,
+            .check_stat_minimal = true,
+            .base_environ = env.environ_map,
+        };
+        const locked_tree_sha = git.currentWorkTreeSha(a, env.io, locked_g_env) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to compute workspace tree SHA", false, "");
+        };
+        if (!std.mem.eql(u8, &locked_tree_sha, &b0_tree_sha)) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "WARM_DIRTY_WORKSPACE", "workspace tracked tree differs from B0; warm cache requires a clean baseline workspace", false, "create a clean workspace or revert and commit baseline before running metafs warm");
+        }
+
+        // Refresh Cargo.lock and warm_key from the locked snapshot.
+        const locked_lock_path = Dir.path.join(a, &.{ node.work_path, "Cargo.lock" }) catch return .general_error;
+        defer a.free(locked_lock_path);
+        const locked_lock_bytes: ?[]u8 = Dir.cwd().readFileAlloc(env.io, locked_lock_path, a, .limited(16 * 1024 * 1024)) catch null;
+        if (cargo_lock_bytes) |b| a.free(b);
+        cargo_lock_bytes = locked_lock_bytes;
+        warm_key = adapter.computeRustWarmKeyV2(.{
+            .b0_tree_sha = &b0_tree_sha,
+            .cargo_lock_bytes = cargo_lock_bytes,
+            .rustc_vv = rustc_vv,
+            .profile = args.profile,
+            .target_triple = args.target_triple,
+            .features = args.features_csv,
+            .effective_rustflags = effective_rustflags,
+        });
+
+        const pol_rows = store.listPolicyEntries(a, &ctx.db, node.node_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to load workspace policy entries", false, "");
+        };
+        defer store.freeRecords(store.PolicyEntryRecord, a, pol_rows);
+
+        var pol_patterns: std.ArrayList([]u8) = .empty;
+        defer {
+            for (pol_patterns.items) |p| a.free(p);
+            pol_patterns.deinit(a);
+        }
+        var pol_rules: std.ArrayList(core.PolicyRule) = .empty;
+        defer pol_rules.deinit(a);
+        for (pol_rows) |row| {
+            const pat = if (row.entry_kind == .dir and !std.mem.endsWith(u8, row.rel_path, "/"))
+                std.fmt.allocPrint(a, "{s}/", .{row.rel_path}) catch return .general_error
+            else
+                a.dupe(u8, row.rel_path) catch return .general_error;
+            pol_patterns.append(a, pat) catch {
+                a.free(pat);
+                return .general_error;
+            };
+            // Force seed_mode = .empty on all .ephemeral rules so target/ and all ephemeral dirs start 100% empty.
+            pol_rules.append(a, .{
+                .rel_pattern = pat,
+                .policy = row.policy,
+                .source_rule = row.source_rule,
+                .placement = row.placement,
+                .seed_mode = if (row.policy == .ephemeral) .empty else row.seed_mode,
+            }) catch return .general_error;
+        }
+        const snap_policy: core.CompiledPolicy = .{ .rules = pol_rules.items };
+
+        const cache_root = ensureCacheRoot(a, env.io, ctx.metafs_home) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CACHE_DIR_FAILED", "failed to create METAFS_HOME/cache", false, "");
+        };
+        defer a.free(cache_root);
+        const warm_root = Dir.path.join(a, &.{ cache_root, "rust-warm-target" }) catch return .general_error;
+        defer a.free(warm_root);
+        Dir.cwd().createDirPath(env.io, warm_root) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create rust-warm-target directory", false, "");
+        };
+        canon_warm_root = commands.realPathOwned(a, env.io, warm_root) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve rust-warm-target path", false, "");
+        };
+        canon_warm_root_owned = true;
+
+        op_id = store.generateId(a, "op", env.io) catch return .general_error;
+        op_id_owned = true;
+        tmp_name = std.fmt.allocPrint(a, ".tmp-{s}", .{op_id}) catch return .general_error;
+        tmp_name_owned = true;
+        tmp_dir = Dir.path.join(a, &.{ canon_warm_root, tmp_name }) catch return .general_error;
+        tmp_dir_owned = true;
+        build_work = Dir.path.join(a, &.{ tmp_dir, "build_work" }) catch return .general_error;
+        build_work_owned = true;
+
+        Dir.cwd().createDirPath(env.io, tmp_dir) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create temporary warm cache dir", false, "");
+        };
+        const backend = cow.nativeBackend();
+        _ = backend.cloneTree(a, node.work_path, build_work, &snap_policy) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to snapshot clean workspace tree for warm build", false, "");
+        };
+    } // NodeLock released; build_work is an isolated clean-B0 snapshot.
+
+    const build_target = Dir.path.join(a, &.{ build_work, "target" }) catch return .general_error;
+    defer a.free(build_target);
     const tmp_target = Dir.path.join(a, &.{ tmp_dir, "target" }) catch return .general_error;
     defer a.free(tmp_target);
     const final_dir = Dir.path.join(a, &.{ canon_warm_root, &warm_key }) catch return .general_error;
     defer a.free(final_dir);
 
-    var promoted = false;
-    defer if (!promoted) {
-        cow.removeSubtree(canon_warm_root, tmp_name) catch {};
+    // Acquire a real build slot lease for the clean-B0 provenance cargo build.
+    const cmd_preview = joinCommandPreview(a, cargo_argv) catch return .general_error;
+    defer a.free(cmd_preview);
+    const lease_mode: store.LeaseMode = if (args.no_slot) .unpooled else .pooled;
+    const slot = store.acquireBuildSlot(a, env.io, &ctx.db, ctx.locks_dir, .{
+        .node_id = node.node_id,
+        .adapter = "rust",
+        .requested_jobs = args.jobs,
+        .mem_per_job_mb = eff.cfg.build.mem_per_job_mb,
+        .max_jobs_per_ws = eff.cfg.build.max_jobs_per_ws,
+        .timeout_ms = 300_000,
+        .command = cmd_preview,
+        .lease_mode = lease_mode,
+        .validate_node_ready = true,
+    }) catch |err| switch (err) {
+        error.NodeNotReady => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "workspace is no longer in ready state", false, "check `metafs list --all`"),
+        error.NodeBusy => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry or run `metafs doctor --repair`"),
+        error.SlotTimeout => return json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "SLOT_TIMEOUT", "timed out waiting for global build slot", true, "retry or pass --no-slot"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "SLOT_ACQUIRE_FAILED", "failed to acquire build slot lease for warm build", true, "run `metafs doctor --repair`"),
     };
+    var child_pgid: i64 = 0;
+    defer {
+        if (child_pgid > 0 and store.isProcessGroupAlive(child_pgid)) {
+            env.io.sleep(Io.Duration.fromMilliseconds(50), .awake) catch {};
+            if (store.isProcessGroupAlive(child_pgid)) {
+                env.stderr.print("warning: child process group {d} still alive after warm exit; retaining build slot lease {d}\n", .{ child_pgid, slot.slot_id }) catch {};
+                retain_lease = true;
+            }
+        }
+        if (!retain_lease) {
+            store.releaseBuildSlot(env.io, &ctx.db, ctx.locks_dir, slot.slot_id) catch {};
+        }
+    }
 
-    Dir.cwd().createDirPath(env.io, tmp_dir) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create temporary warm cache dir", false, "");
+    // Clean warm env: no --remap-path-prefix, no RUSTC_WRAPPER; preserve caller CARGO_HOME & RUSTFLAGS.
+    var warm_env = env.environ_map.clone(a) catch return .general_error;
+    defer warm_env.deinit();
+    const jobs_str = std.fmt.allocPrint(a, "{d}", .{@max(@as(u32, 1), slot.jobs_granted)}) catch return .general_error;
+    defer a.free(jobs_str);
+    warm_env.put("CARGO_INCREMENTAL", "0") catch return .general_error;
+    warm_env.put("CARGO_TARGET_DIR", build_target) catch return .general_error;
+    warm_env.put("CARGO_BUILD_JOBS", jobs_str) catch return .general_error;
+    _ = warm_env.swapRemove("RUSTC_WRAPPER");
+
+    var bind_ctx: SlotBindCtx = .{
+        .io = env.io,
+        .db = &ctx.db,
+        .locks_dir = ctx.locks_dir,
+        .slot_id = slot.slot_id,
+        .out_child_pgid = &child_pgid,
     };
-    const empty_pol: core.CompiledPolicy = .{};
-    const backend = cow.nativeBackend();
-    _ = backend.cloneTree(a, src_target, tmp_target, &empty_pol) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to clone target/ into warm cache", false, "");
+    const build_res = spawnWithLaunchBarrier(a, env.io, .{
+        .argv = cargo_argv,
+        .cwd = build_work,
+        .env_map = &warm_env,
+        .install_signals = !builtin.is_test,
+        .bind_ctx = &bind_ctx,
+        .bind_cb = bindSlotCb,
+    }) catch |err| switch (err) {
+        error.SlotBindFailed => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "SLOT_BIND_FAILED", "failed to bind build slot to warm cargo process group; child was terminated before exec", true, "retry or run `metafs doctor --repair`"),
+        else => {
+            const msg = std.fmt.allocPrint(a, "warm cargo build failed to launch: {s}", .{@errorName(err)}) catch "warm cargo build failed to launch";
+            defer if (!std.mem.eql(u8, msg, "warm cargo build failed to launch")) a.free(msg);
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "WARM_BUILD_FAILED", msg, false, "ensure cargo is installed and retry");
+        },
+    };
+    child_pgid = build_res.child_pgid;
+    if (build_res.exit_code != 0) {
+        const msg = std.fmt.allocPrint(a, "clean-B0 cargo build failed with exit code {d}", .{build_res.exit_code}) catch "clean-B0 cargo build failed";
+        defer if (!std.mem.eql(u8, msg, "clean-B0 cargo build failed")) a.free(msg);
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "WARM_BUILD_FAILED", msg, false, "fix build errors or pass --offline when offline");
+    }
+
+    Dir.renameAbsolute(build_target, tmp_target, env.io) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "WARM_BUILD_FAILED", "warm cargo build did not produce a target/ directory", false, "");
+    };
+    cow.removeSubtree(tmp_dir, "build_work") catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLEANUP_FAILED", "failed to remove temporary warm build_work directory", false, "");
     };
     commands.stripIncrementalDirsUnderAbsPath(a, env.io, tmp_dir, "target");
 
     const now = commands.nowMs(env.io);
     const manifest: WarmManifest = .{
         .schema_version = 2,
+        .provenance = warm_provenance,
         .warm_key = &warm_key,
         .b0_tree_sha = &b0_tree_sha,
         .rustc_vv = rustc_vv,
@@ -852,11 +1407,136 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             .profile = args.profile,
             .target_triple = args.target_triple,
             .features = args.features_csv,
+            .provenance = warm_provenance,
             .rustc_vv = rustc_vv,
             .effective_rustflags = effective_rustflags,
+            .cargo_argv = cargo_argv,
         }, &.{}) catch return .general_error;
     } else {
-        env.stdout.print("warmed {s} -> {s} [key={s}]\n", .{ node.name, final_dir, warm_key[0..12] }) catch return .general_error;
+        env.stdout.print("warmed {s} -> {s} [key={s}, provenance={s}]\n", .{ node.name, final_dir, warm_key[0..12], warm_provenance }) catch return .general_error;
     }
     return .ok;
+}
+
+fn isFdOpen(fd: std.c.fd_t) bool {
+    return std.c.fcntl(fd, std.posix.F.GETFD, @as(c_int, 0)) >= 0;
+}
+
+test "spawnWithLaunchBarrier failing bind_cb kills child before exec" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    const marker_path = try Dir.path.join(gpa, &.{ tmp_abs, "should_not_exist.txt" });
+    defer gpa.free(marker_path);
+
+    const script = try std.fmt.allocPrint(gpa, "echo RAN > '{s}'", .{marker_path});
+    defer gpa.free(script);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("PATH", "/usr/bin:/bin");
+
+    const FailCtx = struct {
+        captured_pgid: i64 = 0,
+        fn cb(raw: ?*anyopaque, pgid: i64, _: i64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.captured_pgid = pgid;
+            return error.SimulatedBindFailure;
+        }
+    };
+    var fctx: FailCtx = .{};
+
+    const res = spawnWithLaunchBarrier(gpa, io, .{
+        .argv = &.{ "sh", "-c", script },
+        .cwd = tmp_abs,
+        .env_map = &env_map,
+        .install_signals = false,
+        .bind_ctx = &fctx,
+        .bind_cb = FailCtx.cb,
+    });
+    try std.testing.expectError(error.SlotBindFailed, res);
+    try std.testing.expect(fctx.captured_pgid > 0);
+    try std.testing.expect(!store.isProcessGroupAlive(fctx.captured_pgid));
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, marker_path, .{}));
+}
+
+test "spawnWithLaunchBarrier succeeding bind_cb runs in cwd with env, exits 42, and closes barrier FDs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    const out_path = try Dir.path.join(gpa, &.{ tmp_abs, "child_check.txt" });
+    defer gpa.free(out_path);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("PATH", "/usr/bin:/bin");
+    try env_map.put("METAFS_BARRIER_TEST", "ok_value_42");
+    try env_map.put("METAFS_CHECK_OUT", out_path);
+
+    var pre_open = [_]bool{false} ** 256;
+    for (0..pre_open.len) |i| {
+        pre_open[i] = isFdOpen(@intCast(i));
+    }
+
+    const OkCtx = struct {
+        pre_open: *const [256]bool,
+        called: bool = false,
+        captured_pgid: i64 = 0,
+        barrier_fd_count: usize = 0,
+        all_barrier_fds_cloexec: bool = true,
+        fn cb(raw: ?*anyopaque, pgid: i64, start_ms: i64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.called = true;
+            self.captured_pgid = pgid;
+            if (start_ms <= 0) return error.InvalidStartTime;
+            for (0..self.pre_open.len) |i| {
+                if (!self.pre_open[i] and isFdOpen(@intCast(i))) {
+                    self.barrier_fd_count += 1;
+                    const flags = std.c.fcntl(@intCast(i), std.posix.F.GETFD, @as(c_int, 0));
+                    if (flags < 0 or (flags & std.posix.FD_CLOEXEC) == 0) {
+                        self.all_barrier_fds_cloexec = false;
+                    }
+                }
+            }
+        }
+    };
+    var octx: OkCtx = .{ .pre_open = &pre_open };
+
+    const res = try spawnWithLaunchBarrier(gpa, io, .{
+        .argv = &.{
+            "sh",
+            "-c",
+            "printf '%s|%s' \"$(pwd -P)\" \"$METAFS_BARRIER_TEST\" > \"$METAFS_CHECK_OUT\" && exit 42",
+        },
+        .cwd = tmp_abs,
+        .env_map = &env_map,
+        .install_signals = false,
+        .bind_ctx = &octx,
+        .bind_cb = OkCtx.cb,
+    });
+    try std.testing.expect(octx.called);
+    try std.testing.expect(octx.captured_pgid > 0);
+    try std.testing.expectEqual(octx.captured_pgid, res.child_pgid);
+    try std.testing.expectEqual(@as(u8, 42), res.exit_code);
+    try std.testing.expectEqual(@as(usize, 2), octx.barrier_fd_count);
+    try std.testing.expect(octx.all_barrier_fds_cloexec);
+
+    // Assert zero leaked barrier FDs in parent.
+    for (0..pre_open.len) |i| {
+        try std.testing.expectEqual(pre_open[i], isFdOpen(@intCast(i)));
+    }
+
+    const got = try Dir.cwd().readFileAlloc(io, out_path, gpa, .limited(4096));
+    defer gpa.free(got);
+    const expected = try std.fmt.allocPrint(gpa, "{s}|ok_value_42", .{tmp_abs});
+    defer gpa.free(expected);
+    try std.testing.expectEqualStrings(expected, got);
 }
