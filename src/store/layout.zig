@@ -1,0 +1,146 @@
+//! Deterministic repo IDs, collision-safe entity IDs, and `~/.metafs` layout paths
+//! per DESIGN.md §2.4.
+
+const std = @import("std");
+const sqlite = @import("sqlite.zig");
+
+pub const Error = sqlite.Error;
+pub const repo_id_hex_len: usize = 16;
+pub const random_id_bytes: usize = 8;
+
+/// Rejects path-traversal characters in ID segments before joining into filesystem paths.
+pub fn validateIdSegment(segment: []const u8) Error!void {
+    if (segment.len == 0) return error.InvalidInput;
+    if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return error.InvalidInput;
+    for (segment) |ch| {
+        if (ch == '/' or ch == '\\' or ch == 0) return error.InvalidInput;
+    }
+}
+
+/// Computes the deterministic 16-char lowercase hex SHA-256 prefix for `host_root_path`.
+/// Callers should pass a canonicalized path (e.g., from `realpath`).
+pub fn computeRepoId(host_root_path: []const u8) [repo_id_hex_len]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(host_root_path, &digest, .{});
+    return std.fmt.bytesToHex(digest[0 .. repo_id_hex_len / 2], .lower);
+}
+
+/// Generates `<prefix>_<16 lowercase hex>` using cryptographically random bytes from `io`.
+pub fn generateId(allocator: std.mem.Allocator, prefix: []const u8, io: std.Io) Error![]u8 {
+    try validateIdSegment(prefix);
+    var raw: [random_id_bytes]u8 = undefined;
+    io.random(&raw);
+    const hex = std.fmt.bytesToHex(raw, .lower);
+    return try std.fmt.allocPrint(allocator, "{s}_{s}", .{ prefix, &hex });
+}
+
+/// Pure resolver for unit testing and reuse: prefers non-empty `METAFS_HOME`, else `<HOME>/.metafs`.
+pub fn resolveHomeFromEnv(
+    allocator: std.mem.Allocator,
+    metafs_home_env: ?[]const u8,
+    home_env: ?[]const u8,
+) Error![]u8 {
+    if (metafs_home_env) |override| {
+        if (override.len > 0) return try allocator.dupe(u8, override);
+    }
+    if (home_env) |home| {
+        if (home.len > 0) return try std.Io.Dir.path.join(allocator, &.{ home, ".metafs" });
+    }
+    return error.InvalidInput;
+}
+
+/// Resolves `METAFS_HOME` from a Zig 0.16 `Environ.Map`, defaulting to `~/.metafs`.
+pub fn resolveMetafsHome(
+    allocator: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+) Error![]u8 {
+    return resolveHomeFromEnv(
+        allocator,
+        environ_map.get("METAFS_HOME"),
+        environ_map.get("HOME"),
+    );
+}
+
+pub fn stateDbPath(allocator: std.mem.Allocator, metafs_home: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "state.db" });
+}
+
+pub fn locksDir(allocator: std.mem.Allocator, metafs_home: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "locks" });
+}
+
+pub fn storeLockPath(allocator: std.mem.Allocator, metafs_home: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "locks", "store.lock" });
+}
+
+pub fn buildSlotsLockPath(allocator: std.mem.Allocator, metafs_home: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "locks", "build_slots.lock" });
+}
+
+pub fn nodeLocksDir(allocator: std.mem.Allocator, metafs_home: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "locks", "nodes" });
+}
+
+pub fn nodeLockPath(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    node_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(node_id);
+    const filename = try std.fmt.allocPrint(allocator, "{s}.lock", .{node_id});
+    defer allocator.free(filename);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "locks", "nodes", filename });
+}
+
+pub fn repoDir(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    repo_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(repo_id);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id });
+}
+
+pub fn nodeDir(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    repo_id: []const u8,
+    node_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(repo_id);
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "nodes", node_id });
+}
+
+pub fn nodeIndexPath(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    repo_id: []const u8,
+    node_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(repo_id);
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "nodes", node_id, "index" });
+}
+
+pub fn nodeWorkPath(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    repo_id: []const u8,
+    node_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(repo_id);
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "nodes", node_id, "work" });
+}
+
+pub fn nodeEphemeralPath(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    repo_id: []const u8,
+    node_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(repo_id);
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "ephemeral", node_id });
+}
