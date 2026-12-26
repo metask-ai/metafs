@@ -4,7 +4,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const core = @import("core");
-const policy_mod = @import("policy.zig");
+const parallel_walk = @import("parallel_walk.zig");
 const posix = @import("posix_fs.zig");
 
 pub const CowError = posix.CowError;
@@ -84,84 +84,34 @@ pub fn probeFs(src: []const u8, dst_parent: []const u8) CowError!struct {
     };
 }
 
-pub const LinuxCloneStats = struct {
-    entries_cloned: u64 = 0,
-    entries_excluded: u64 = 0,
-    bytes_logical: u64 = 0,
-    fallback_copies: u64 = 0,
-};
-
-fn cloneDirRecursive(
-    allocator: std.mem.Allocator,
+pub fn linuxCloneFileAt(
     src_dir_fd: posix.Fd,
     dst_dir_fd: posix.Fd,
-    rel_dir: []const u8,
-    policy: *const CompiledPolicy,
-    stats: *LinuxCloneStats,
-) CowError!void {
-    const entries = try posix.readDirEntriesAlloc(allocator, src_dir_fd);
-    defer posix.freeDirEntries(allocator, entries);
+    name_z: [*:0]const u8,
+) CowError!parallel_walk.FileCloneOutcome {
+    const src_fd = try posix.openFileReadNoFollow(src_dir_fd, name_z);
+    defer posix.closeFd(src_fd);
 
-    for (entries) |entry| {
-        const name_slice = entry.name[0..entry.name.len];
-        const rel_path = try posix.joinRelPath(allocator, rel_dir, name_slice);
-        defer allocator.free(rel_path);
+    const src_meta = try posix.statFd(src_fd);
+    if (src_meta.kind != .file) return CowError.SymlinkEscape;
 
-        if (policy_mod.isExcluded(rel_path, policy)) {
-            stats.entries_excluded += 1;
-            continue;
-        }
+    const dst_fd = try posix.createFileExclNoFollow(dst_dir_fd, name_z, src_meta.mode);
+    defer posix.closeFd(dst_fd);
+    errdefer posix.unlinkAt(dst_dir_fd, name_z, false) catch {};
 
-        const kind = entry.kind orelse (try posix.statAtNoFollow(src_dir_fd, entry.name.ptr)).kind;
-        switch (kind) {
-            .symlink => {
-                try posix.copySymlinkAt(allocator, src_dir_fd, dst_dir_fd, entry.name.ptr);
-                stats.entries_cloned += 1;
-            },
-            .dir => {
-                const src_meta = try posix.statAtNoFollow(src_dir_fd, entry.name.ptr);
-                if (src_meta.kind != .dir) return CowError.SymlinkEscape;
-
-                try posix.mkdirAt(dst_dir_fd, entry.name.ptr, src_meta.mode);
-                const src_sub_fd = try posix.openDirNoFollow(src_dir_fd, entry.name.ptr);
-                defer posix.closeFd(src_sub_fd);
-                const dst_sub_fd = try posix.openDirNoFollow(dst_dir_fd, entry.name.ptr);
-                defer posix.closeFd(dst_sub_fd);
-
-                try cloneDirRecursive(allocator, src_sub_fd, dst_sub_fd, rel_path, policy, stats);
-                stats.entries_cloned += 1;
-            },
-            .file => {
-                const src_fd = try posix.openFileReadNoFollow(src_dir_fd, entry.name.ptr);
-                defer posix.closeFd(src_fd);
-
-                const src_meta = try posix.statFd(src_fd);
-                if (src_meta.kind != .file) return CowError.SymlinkEscape;
-
-                const dst_fd = try posix.createFileExclNoFollow(dst_dir_fd, entry.name.ptr, src_meta.mode);
-                defer posix.closeFd(dst_fd);
-                errdefer posix.unlinkAt(dst_dir_fd, entry.name.ptr, false) catch {};
-
-                const err = ficlone(dst_fd, src_fd);
-                switch (err) {
-                    .SUCCESS => {
-                        try posix.fchmodFd(dst_fd, src_meta.mode);
-                        try posix.setFdTimes(dst_fd, src_meta);
-                        stats.entries_cloned += 1;
-                        stats.bytes_logical += src_meta.size;
-                    },
-                    .XDEV => return CowError.CrossDeviceExdev,
-                    .OPNOTSUPP, .INVAL => {
-                        try posix.copyFileFallbackFromFds(src_fd, dst_fd, src_meta);
-                        stats.entries_cloned += 1;
-                        stats.fallback_copies += 1;
-                        stats.bytes_logical += src_meta.size;
-                    },
-                    else => return posix.linuxErrnoToCowError(err),
-                }
-            },
-            .other => continue,
-        }
+    const err = ficlone(dst_fd, src_fd);
+    switch (err) {
+        .SUCCESS => {
+            try posix.fchmodFd(dst_fd, src_meta.mode);
+            try posix.setFdTimes(dst_fd, src_meta);
+            return .{ .bytes_logical = src_meta.size, .was_fallback = false };
+        },
+        .XDEV => return CowError.CrossDeviceExdev,
+        .OPNOTSUPP, .INVAL => {
+            try posix.copyFileFallbackFromFds(src_fd, dst_fd, src_meta);
+            return .{ .bytes_logical = src_meta.size, .was_fallback = true };
+        },
+        else => return posix.linuxErrnoToCowError(err),
     }
 }
 
@@ -202,8 +152,14 @@ pub fn cloneTreeAt(
         posix.removeEntryAt(dst_parent_fd, staging.name.ptr) catch {};
     };
 
-    var stats: LinuxCloneStats = .{};
-    try cloneDirRecursive(allocator, src_fd, staging.fd, "", policy, &stats);
+    const stats = try parallel_walk.cloneTreeParallel(
+        allocator,
+        src_fd,
+        staging.fd,
+        policy,
+        linuxCloneFileAt,
+        null,
+    );
 
     posix.closeFd(staging.fd);
     staging_fd_open = false;

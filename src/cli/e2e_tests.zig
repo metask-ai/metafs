@@ -418,6 +418,71 @@ test "E2E 2: 3-level genealogy, tombstone survival, and Decision 2A seed fallbac
         defer gpa.free(d_src);
         try std.testing.expectEqualStrings("from-A\n", d_src);
     }
+
+    // Regression: resolveSeedSourceNode starts at child_id so:
+    // (a) fork --at off a ready depth-2 parent reports parent_inherited
+    // (b) fork --at off a pruned depth-2 parent under a ready depth-1 parent reports ancestor_fallback.
+    var path_p2: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "P1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", "P1", "P2", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        path_p2 = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(path_p2);
+
+    try h.writeFile(path_p2, "src.txt", "from-P2\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "checkpoint", "P2", "-m", "P2-1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", "P2", "P_ready", "--at", "ckpt-1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expectEqualStrings("parent_inherited", data.get("seed_origin").?.string);
+        const work = data.get("work_path").?.string;
+        try std.testing.expect(h.fileExists(work, ".env.local"));
+        const s = try h.readFile(work, "src.txt");
+        defer gpa.free(s);
+        try std.testing.expectEqualStrings("from-P2\n", s);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "rm", "P2", "--force", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", "P2", "P_anc", "--at", "ckpt-1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expectEqualStrings("ancestor_fallback", data.get("seed_origin").?.string);
+        const work = data.get("work_path").?.string;
+        try std.testing.expect(h.fileExists(work, ".env.local"));
+        const s = try h.readFile(work, "src.txt");
+        defer gpa.free(s);
+        try std.testing.expectEqualStrings("from-P2\n", s);
+    }
 }
 
 test "E2E 3: dirty-host export guard and depth>=2 fork flattening with zero host mutation" {

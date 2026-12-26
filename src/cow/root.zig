@@ -6,6 +6,7 @@ const std = @import("std");
 const core = @import("core");
 
 pub const policy = @import("policy.zig");
+pub const parallel_walk = @import("parallel_walk.zig");
 const posix = @import("posix_fs.zig");
 const fallback = @import("fallback.zig");
 pub const macos = if (builtin.os.tag == .macos) @import("macos.zig") else struct {};
@@ -360,6 +361,7 @@ pub fn nativeBackend() CowBackend {
 
 test {
     _ = policy;
+    _ = parallel_walk;
     std.testing.refAllDecls(@This());
     if (builtin.os.tag == .macos) {
         std.testing.refAllDecls(macos);

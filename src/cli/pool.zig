@@ -70,7 +70,7 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
 
     const cmd_truncate = std.fmt.allocPrint(a, "truncate -s {s} {s}", .{ args.size_str, img_path }) catch return .general_error;
     defer a.free(cmd_truncate);
-    const cmd_mkfs = std.fmt.allocPrint(a, "{s} -f {s}", .{ mkfs_bin, img_path }) catch return .general_error;
+    const cmd_mkfs = formatMkfsCmd(a, args.fs, mkfs_bin, img_path) catch return .general_error;
     defer a.free(cmd_mkfs);
     const cmd_mount = std.fmt.allocPrint(a, "mount -o loop {s} {s}", .{ img_path, pool_dir }) catch return .general_error;
     defer a.free(cmd_mount);
@@ -109,15 +109,16 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
         return .ok;
     }
 
-    if (!hasExecutableInPath(a, env.io, env.environ_map, mkfs_bin)) {
+    const mkfs_exe = resolveExecutableInPathOrSbin(a, env.io, env.environ_map, mkfs_bin) orelse {
         const pkg_hint = switch (args.fs) {
-            .btrfs => "install btrfs-progs so mkfs.btrfs is available in PATH",
-            .xfs => "install xfsprogs so mkfs.xfs is available in PATH",
+            .btrfs => "install btrfs-progs so mkfs.btrfs is available in PATH or /usr/sbin:/sbin",
+            .xfs => "install xfsprogs so mkfs.xfs is available in PATH or /usr/sbin:/sbin",
         };
-        const msg = std.fmt.allocPrint(a, "required tool '{s}' not found in PATH", .{mkfs_bin}) catch return .general_error;
+        const msg = std.fmt.allocPrint(a, "required tool '{s}' not found in PATH or /usr/sbin:/sbin", .{mkfs_bin}) catch return .general_error;
         defer a.free(msg);
         return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "MKFS_TOOL_MISSING", msg, false, pkg_hint);
-    }
+    };
+    defer a.free(mkfs_exe);
 
     const parent_dir = Dir.path.dirname(pool_dir) orelse {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "invalid pool directory path", false, "pass a non-root directory path via --path <dir>");
@@ -183,8 +184,10 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
         return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_TAMPERED", "staged pool image identity changed before mkfs", false, "inspect the pool directory and retry with a clean path");
     }
 
+    var mkfs_argv_buf: MkfsArgvBuf = undefined;
+    const mkfs_argv = mkfsArgv(args.fs, mkfs_exe, "./image.img", &mkfs_argv_buf);
     const mkfs_res = std.process.run(a, env.io, .{
-        .argv = &.{ mkfs_bin, "-f", "./image.img" },
+        .argv = mkfs_argv,
         .cwd = .{ .dir = .{ .handle = stage.fd } },
         .environ_map = env.environ_map,
         .stdout_limit = .limited(256 * 1024),
@@ -868,22 +871,65 @@ fn probeNearestExistingFs(io: Io, path: []const u8) struct {
     }
 }
 
-fn hasExecutableInPath(
+const MkfsArgvBuf = [5][]const u8;
+
+fn mkfsArgv(fs: args_mod.PoolFs, mkfs_exe: []const u8, img_arg: []const u8, buf: *MkfsArgvBuf) []const []const u8 {
+    return switch (fs) {
+        .xfs => blk: {
+            buf.* = .{ mkfs_exe, "-m", "reflink=1", "-f", img_arg };
+            break :blk buf[0..5];
+        },
+        .btrfs => blk: {
+            buf[0..3].* = .{ mkfs_exe, "-f", img_arg };
+            break :blk buf[0..3];
+        },
+    };
+}
+
+fn formatMkfsCmd(allocator: std.mem.Allocator, fs: args_mod.PoolFs, mkfs_bin: []const u8, img_path: []const u8) ![]u8 {
+    var argv_buf: MkfsArgvBuf = undefined;
+    const argv = mkfsArgv(fs, mkfs_bin, img_path, &argv_buf);
+    return std.mem.join(allocator, " ", argv);
+}
+
+const default_sbin_dirs = [_][]const u8{ "/usr/sbin", "/sbin" };
+
+fn isExecutableFile(io: Io, path: []const u8) bool {
+    const st = Dir.cwd().statFile(io, path, .{ .follow_symlinks = true }) catch return false;
+    return st.kind == .file and (st.permissions.toMode() & 0o111) != 0;
+}
+
+fn resolveExecutableInPathOrFallback(
     allocator: std.mem.Allocator,
     io: Io,
     environ_map: *const std.process.Environ.Map,
     exe_name: []const u8,
-) bool {
-    const path_env = environ_map.get("PATH") orelse return false;
-    var it = std.mem.splitScalar(u8, path_env, ':');
-    while (it.next()) |dir_path| {
-        if (dir_path.len == 0) continue;
-        const candidate = Dir.path.join(allocator, &.{ dir_path, exe_name }) catch continue;
-        defer allocator.free(candidate);
-        const st = Dir.cwd().statFile(io, candidate, .{ .follow_symlinks = true }) catch continue;
-        if (st.kind == .file and (st.permissions.toMode() & 0o111) != 0) return true;
+    fallback_dirs: []const []const u8,
+) ?[]u8 {
+    if (environ_map.get("PATH")) |path_env| {
+        var it = std.mem.splitScalar(u8, path_env, ':');
+        while (it.next()) |dir_path| {
+            if (dir_path.len == 0) continue;
+            const candidate = Dir.path.join(allocator, &.{ dir_path, exe_name }) catch continue;
+            if (isExecutableFile(io, candidate)) return candidate;
+            allocator.free(candidate);
+        }
     }
-    return false;
+    for (fallback_dirs) |dir_path| {
+        const candidate = Dir.path.join(allocator, &.{ dir_path, exe_name }) catch continue;
+        if (isExecutableFile(io, candidate)) return candidate;
+        allocator.free(candidate);
+    }
+    return null;
+}
+
+fn resolveExecutableInPathOrSbin(
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    exe_name: []const u8,
+) ?[]u8 {
+    return resolveExecutableInPathOrFallback(allocator, io, environ_map, exe_name, &default_sbin_dirs);
 }
 
 test "parsePoolSizeBytes validates M/G/T suffixes and minimums" {
@@ -1070,4 +1116,88 @@ test "createPrivateStagingDirAt + linkImageAt publishes atomically without overw
     unlinkFileAt(parent_fd, "pool.img");
     try tmp.dir.symLink(io, stage.name_z, "pool.img", .{});
     try std.testing.expect(!verifyImageIdentity(parent_fd, "pool.img", img.dev, img.ino));
+}
+
+test "mkfs helpers enable XFS reflink=1 and resolveExecutable prefers PATH over sbin" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var buf: MkfsArgvBuf = undefined;
+    const xfs_argv = mkfsArgv(.xfs, "/usr/sbin/mkfs.xfs", "./image.img", &buf);
+    try std.testing.expectEqual(@as(usize, 5), xfs_argv.len);
+    try std.testing.expectEqualStrings("/usr/sbin/mkfs.xfs", xfs_argv[0]);
+    try std.testing.expectEqualStrings("-m", xfs_argv[1]);
+    try std.testing.expectEqualStrings("reflink=1", xfs_argv[2]);
+    try std.testing.expectEqualStrings("-f", xfs_argv[3]);
+    try std.testing.expectEqualStrings("./image.img", xfs_argv[4]);
+
+    const xfs_cmd = try formatMkfsCmd(gpa, .xfs, "mkfs.xfs", "/tmp/pool.img");
+    defer gpa.free(xfs_cmd);
+    try std.testing.expectEqualStrings("mkfs.xfs -m reflink=1 -f /tmp/pool.img", xfs_cmd);
+
+    const btrfs_argv = mkfsArgv(.btrfs, "/sbin/mkfs.btrfs", "./image.img", &buf);
+    try std.testing.expectEqual(@as(usize, 3), btrfs_argv.len);
+    try std.testing.expectEqualStrings("/sbin/mkfs.btrfs", btrfs_argv[0]);
+    try std.testing.expectEqualStrings("-f", btrfs_argv[1]);
+    try std.testing.expectEqualStrings("./image.img", btrfs_argv[2]);
+
+    const btrfs_cmd = try formatMkfsCmd(gpa, .btrfs, "mkfs.btrfs", "/tmp/pool.img");
+    defer gpa.free(btrfs_cmd);
+    try std.testing.expectEqualStrings("mkfs.btrfs -f /tmp/pool.img", btrfs_cmd);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    try tmp.dir.createDirPath(io, "fake_bin");
+    try tmp.dir.createDirPath(io, "fake_sbin");
+    const fake_bin = try Dir.path.join(gpa, &.{ tmp_abs, "fake_bin" });
+    defer gpa.free(fake_bin);
+    const fake_sbin = try Dir.path.join(gpa, &.{ tmp_abs, "fake_sbin" });
+    defer gpa.free(fake_sbin);
+
+    const sbin_tool = try Dir.path.join(gpa, &.{ fake_sbin, "mkfs.xfs" });
+    defer gpa.free(sbin_tool);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_sbin/mkfs.xfs", .data = "#!/bin/sh\n" });
+    {
+        var f = try tmp.dir.openFile(io, "fake_sbin/mkfs.xfs", .{ .mode = .read_only });
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+
+    // Fallback hits sbin when missing from PATH.
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("PATH", fake_bin);
+    const fallback_dirs = [_][]const u8{fake_sbin};
+    const found_sbin = resolveExecutableInPathOrFallback(gpa, io, &env_map, "mkfs.xfs", &fallback_dirs) orelse return error.TestUnexpectedResult;
+    defer gpa.free(found_sbin);
+    try std.testing.expectEqualStrings(sbin_tool, found_sbin);
+
+    // Non-executable stub in PATH is skipped in favor of executable fallback.
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_bin/mkfs.xfs", .data = "#!/bin/sh\n" });
+    const found_skip_nonexec = resolveExecutableInPathOrFallback(gpa, io, &env_map, "mkfs.xfs", &fallback_dirs) orelse return error.TestUnexpectedResult;
+    defer gpa.free(found_skip_nonexec);
+    try std.testing.expectEqualStrings(sbin_tool, found_skip_nonexec);
+
+    // Executable stub in PATH takes strict precedence over sbin.
+    const bin_tool = try Dir.path.join(gpa, &.{ fake_bin, "mkfs.xfs" });
+    defer gpa.free(bin_tool);
+    {
+        var f = try tmp.dir.openFile(io, "fake_bin/mkfs.xfs", .{ .mode = .read_only });
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+    const found_path = resolveExecutableInPathOrFallback(gpa, io, &env_map, "mkfs.xfs", &fallback_dirs) orelse return error.TestUnexpectedResult;
+    defer gpa.free(found_path);
+    try std.testing.expectEqualStrings(bin_tool, found_path);
+
+    // Public wrapper also resolves PATH stub ahead of /usr/sbin and /sbin.
+    const found_wrapper = resolveExecutableInPathOrSbin(gpa, io, &env_map, "mkfs.xfs") orelse return error.TestUnexpectedResult;
+    defer gpa.free(found_wrapper);
+    try std.testing.expectEqualStrings(bin_tool, found_wrapper);
+
+    // Missing tool returns null.
+    try std.testing.expectEqual(@as(?[]u8, null), resolveExecutableInPathOrSbin(gpa, io, &env_map, "definitely-no-such-mkfs-tool"));
 }

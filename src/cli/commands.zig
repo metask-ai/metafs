@@ -2473,7 +2473,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         };
 
         // Seed replenishment via nearest living ancestor / host fallback.
-        var seed_src = store.resolveSeedSourceNode(a, &ctx.db, parent.node_id) catch {
+        var seed_src = store.resolveSeedSourceNode(a, &ctx.db, child_id) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SEED_SOURCE_MISSING", "could not find living seed source ancestor", false, "");
         };
         defer seed_src.deinit(a);
