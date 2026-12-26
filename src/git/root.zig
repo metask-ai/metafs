@@ -1,68 +1,73 @@
-//! External Git plumbing engine interface (DESIGN.md §5, Gate 0 v1.1).
-//! Dependency rule (DESIGN.md §2.2): depends ONLY on `core`.
+//! External Git plumbing engine interface (DESIGN.md §5, Gate 0 v1.1, M1).
+//! Dependency rule (DESIGN.md §2.2): depends ONLY on `core` and Zig `std` (no libc).
 
 const std = @import("std");
 const core = @import("core");
 
-pub const GitEnv = struct {
-    git_dir: []const u8,
-    work_tree: []const u8,
-    index_file: []const u8,
-    check_stat_minimal: bool = true,
-};
+pub const runner = @import("runner.zig");
+pub const base = @import("base.zig");
+pub const seeds = @import("seeds.zig");
+pub const checkpoint = @import("checkpoint.zig");
+pub const rollback = @import("rollback.zig");
+pub const export_branch = @import("export_branch.zig");
 
-/// Pure Git diff output (no store/lifecycle `NodeState` leak per Gate 0 F5).
-pub const DiffSummary = struct {
-    files_changed: u64 = 0,
-    additions: u64 = 0,
-    deletions: u64 = 0,
-    has_unmerged: bool = false,
-};
+// Runner & common helpers
+pub const GitEnv = runner.GitEnv;
+pub const GitError = runner.GitError;
+pub const RunResult = runner.RunResult;
+pub const TempIndex = runner.TempIndex;
+pub const zero_sha = runner.zero_sha;
+pub const runExtGit = runner.runExtGit;
+pub const runHostGit = runner.runHostGit;
+pub const runBareGit = runner.runBareGit;
+pub const runGitInCwd = runner.runGitInCwd;
+pub const formatHiddenCheckpointRef = runner.formatHiddenCheckpointRef;
+pub const formatHiddenBaseRef = runner.formatHiddenBaseRef;
+pub const deleteRefCas = runner.deleteRefCas;
+pub const resolveTreeSha = runner.resolveTreeSha;
+pub const parseShaHex = runner.parseShaHex;
+pub const isZeroSha = runner.isZeroSha;
+pub const copyFilePreserveMtime = runner.copyFilePreserveMtime;
 
-/// Guard result determining whether Method B (clone host index + checkStat=minimal) is safe
-/// or must fall back to Method A (`read-tree` + `add -A`) (Astra #1, Fable F2).
-pub const MethodBEligibility = struct {
-    eligible: bool = false,
-    has_assume_unchanged: bool = false,
-    has_skip_worktree: bool = false,
-    has_unmerged: bool = false,
-    has_split_index: bool = false,
-    has_sparse_index: bool = false,
-    host_dirty_state: core.HostDirtyState = .clean,
-    reason: []const u8 = "",
-};
+// Repo discovery, guarded Method B, and freezeBase
+pub const RepoInfo = base.RepoInfo;
+pub const MethodBEligibility = base.MethodBEligibility;
+pub const FreezeBaseResult = base.FreezeBaseResult;
+pub const CopyIndexFn = base.CopyIndexFn;
+pub const discoverRepo = base.discoverRepo;
+pub const detectHostDirtyState = base.detectHostDirtyState;
+pub const checkMethodBEligibility = base.checkMethodBEligibility;
+pub const freezeBase = base.freezeBase;
 
-pub const FreezeBaseResult = struct {
-    base_commit_sha: [40]u8,
-    base_tree_sha: [40]u8,
-    host_head_sha: [40]u8,
-    public_base_sha: [40]u8,
-    host_dirty_state: core.HostDirtyState,
-    used_method_b: bool,
-};
+// Seed discovery
+pub const max_seed_hash_bytes = seeds.max_seed_hash_bytes;
+pub const default_ephemeral_patterns = seeds.default_ephemeral_patterns;
+pub const SeedEntry = seeds.SeedEntry;
+pub const freeSeedEntries = seeds.freeSeedEntries;
+pub const matchesPathPattern = seeds.matchesPathPattern;
+pub const matchesAnyPattern = seeds.matchesAnyPattern;
+pub const scanIgnoredSeeds = seeds.scanIgnoredSeeds;
 
-pub const ExportOptions = struct {
-    onto: core.ExportOnto,
-    branch: []const u8,
-    message: []const u8,
-    force: bool = false,
-};
+// Status, diff, tree SHA, and checkpoints
+pub const DiffSummary = checkpoint.DiffSummary;
+pub const DiffResult = checkpoint.DiffResult;
+pub const CheckpointResult = checkpoint.CheckpointResult;
+pub const currentWorkTreeSha = checkpoint.currentWorkTreeSha;
+pub const diffWorkspace = checkpoint.diffWorkspace;
+pub const createCheckpoint = checkpoint.createCheckpoint;
 
-pub const RollbackOptions = struct {
-    target_commit_sha: []const u8,
-    clean_build: bool = false,
-    dry_run: bool = false,
-    /// Optional highest artifact mtime observed before rollback (Astra #4).
-    artifact_max_mtime_ns: ?i128 = null,
-};
+// Historical checkout & 4-class rollback
+pub const RollbackOptions = rollback.RollbackOptions;
+pub const RollbackFileAction = rollback.RollbackFileAction;
+pub const RollbackFileEntry = rollback.RollbackFileEntry;
+pub const RollbackReport = rollback.RollbackReport;
+pub const checkoutCommitToWorkTree = rollback.checkoutCommitToWorkTree;
+pub const rollbackWorkspace = rollback.rollbackWorkspace;
 
-pub fn formatHiddenCheckpointRef(
-    allocator: std.mem.Allocator,
-    node_id: []const u8,
-    seq: u64,
-) std.mem.Allocator.Error![]u8 {
-    return std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/ckpt-{d}", .{ node_id, seq });
-}
+// Lightweight branch export
+pub const ExportOptions = export_branch.ExportOptions;
+pub const ExportResult = export_branch.ExportResult;
+pub const exportBranch = export_branch.exportBranch;
 
 test "formatHiddenCheckpointRef and Gate 0 git contract structs" {
     const gpa = std.testing.allocator;
@@ -95,4 +100,8 @@ test "formatHiddenCheckpointRef and Gate 0 git contract structs" {
     const rb: RollbackOptions = .{ .target_commit_sha = "0" ** 40 };
     try std.testing.expect(!rb.clean_build);
     try std.testing.expect(rb.artifact_max_mtime_ns == null);
+}
+
+test {
+    _ = @import("tests.zig");
 }
