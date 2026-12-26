@@ -12,6 +12,7 @@ pub const node = @import("node.zig");
 pub const checkpoint = @import("checkpoint.zig");
 pub const lock = @import("lock.zig");
 pub const gc = @import("gc.zig");
+pub const slots = @import("slots.zig");
 
 // Core SQLite bindings & database handle
 pub const sqlite3 = sqlite.sqlite3;
@@ -133,6 +134,27 @@ pub const findGcEligibleCheckpoints = gc.findGcEligibleCheckpoints;
 pub const findPurgeableTombstones = gc.findPurgeableTombstones;
 pub const deleteCheckpointRow = gc.deleteCheckpointRow;
 pub const deleteTombstoneNodeRow = gc.deleteTombstoneNodeRow;
+
+// Global build concurrency slot pool (M2)
+pub const HostResources = slots.HostResources;
+pub const BuildSlotLeaseRecord = slots.BuildSlotLeaseRecord;
+pub const SlotRequest = slots.SlotRequest;
+pub const AcquiredSlot = slots.AcquiredSlot;
+pub const BuildSlotsLock = slots.BuildSlotsLock;
+pub const probeHostResources = slots.probeHostResources;
+pub const computeGlobalMaxJobs = slots.computeGlobalMaxJobs;
+pub const currentPid = slots.currentPid;
+pub const getProcessStartTimeMs = slots.getProcessStartTimeMs;
+pub const isLeaseHolderAlive = slots.isLeaseHolderAlive;
+pub const reclaimDeadBuildSlots = slots.reclaimDeadBuildSlots;
+pub const reclaimDeadBuildSlotsLocked = slots.reclaimDeadBuildSlotsLocked;
+pub const acquireBuildSlot = slots.acquireBuildSlot;
+pub const releaseBuildSlot = slots.releaseBuildSlot;
+pub const listActiveBuildSlots = slots.listActiveBuildSlots;
+
+test {
+    _ = slots;
+}
 
 // ---------------------------------------------------------------------------
 // Gate 0 tests (preserved intact)
