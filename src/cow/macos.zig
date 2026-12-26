@@ -304,9 +304,6 @@ pub fn cloneTree(
     var stats: ApfsCloneStats = .{};
     try cloneDirRecursive(allocator, src_fd, staging.fd, "", policy, &stats);
 
-    // macOS hygiene: always mark cloned root to prevent Spotlight indexing storms.
-    try posix.createEmptyFileAt(staging.fd, ".metadata_never_index");
-
     posix.closeFd(staging.fd);
     staging_fd_open = false;
 

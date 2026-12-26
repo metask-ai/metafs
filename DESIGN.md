@@ -243,8 +243,8 @@ CREATE TABLE IF NOT EXISTS clone_nodes (
     ephemeral_root_path  TEXT,
     index_path           TEXT,
     base_commit_sha      TEXT,                   -- B0 (40 hex)；host_root 为 NULL
-    public_base_sha      TEXT,                   -- 导出压平目标（最近公开祖先 commit）；depth>=2 继承父节点
     host_head_sha        TEXT,                   -- 创建瞬间宿主机 HEAD
+    public_base_sha      TEXT,                   -- 导出压平目标（最近公开祖先 commit）；depth>=2 继承父节点
     host_dirty_state     TEXT NOT NULL DEFAULT 'clean' CHECK (host_dirty_state IN ('clean', 'dirty', 'merging', 'rebasing')),
     active_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE SET NULL,
     last_export_ref      TEXT,                   -- e.g. refs/heads/metafs/task-1
@@ -477,14 +477,14 @@ pub const CowBackend = struct {
 ```
 
 底层平台调用直接走 C ABI / Linux syscall，无需第三方绑定层：
-- macOS：直接声明 `extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;`。**安全区分**：`CLONE_NOFOLLOW = 0x0001` 仅阻止跟随末端组件，遍历受信任工作区路径时优先使用 **`CLONE_NOFOLLOW_ANY = 0x0004`**（或逐级 FD 校验）。
+- macOS：直接声明 `extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;`。**安全区分**：`CLONE_NOFOLLOW = 0x0001` 仅阻止跟随末端组件，遍历受信任工作区路径时优先使用 **`CLONE_NOFOLLOW_ANY = 0x0008`**（注：macOS SDK `sys/clonefile.h` 中 `CLONE_ACL = 0x0004`、`CLONE_RESOLVE_BENEATH = 0x0010`，或逐级 FD 校验）。
 - Linux：直接调用 `std.os.linux.ioctl(dst_fd, FICLONE, @intCast(src_fd))`（`FICLONE = std.os.linux.IOCTL.IOW(0x94, 9, c_int)`，x86_64/aarch64 下为 `0x40049409`）。
 
 ### 4.2 平台实现矩阵
 
 | 平台 / 文件系统 | 原语 | 权限 | 关键实现细节 |
 | --- | --- | --- | --- |
-| **macOS（APFS）** | `clonefile(2)`（`CLONE_NOFOLLOW_ANY` / `CLONE_NOFOLLOW`） | 免 root | **强制目录级短路**：顶层遇到 `.git`、`build/` 等排除项直接跳过；其余无内部排除规则的子目录直接目录级 `clonefile`（M0 实测 10k 仓库目录短路 `74.7 ms` vs 逐文件 `748.3 ms`，**快 10×**）。克隆后在 `work/` 与 `ephemeral/` 根目录写入 `.metadata_never_index` 并调用 `tmutil addexclusion`（静默失败不阻断）以防 Spotlight 索引风暴与 Time Machine 爆盘 |
+| **macOS（APFS）** | `clonefile(2)`（`CLONE_NOFOLLOW_ANY` / `CLONE_NOFOLLOW`） | 免 root | **强制目录级短路**：顶层遇到 `.git`、`build/` 等排除项直接跳过；其余无内部排除规则的子目录直接目录级 `clonefile`（M0 实测 10k 仓库目录短路 `74.7 ms` vs 逐文件 `748.3 ms`，**快 10×**）。在 `<ws_root>/` 与 `<node_id>/`（`work/` 上层，绝不污染 Git 工作树）写入 `.metadata_never_index` 并调用 `tmutil addexclusion`（静默失败不阻断）以防 Spotlight 索引风暴与 Time Machine 爆盘 |
 | **Linux（Btrfs）** | `ioctl(FICLONE)`；纯子树且无内部排除规则时可选 Btrfs subvolume snapshot | 默认免 root（子卷删除视内核挂载选项） | 优先 `FICLONE` 做文件级块克隆，天然无子卷删除权限陷阱；若检测到整棵 `src` 可直接作为子卷且用户显式启用 `--btrfs-subvol`，再切为 O(1) 快照 |
 | **Linux（XFS `reflink=1` / bcachefs）** | `ioctl(FICLONE)` | 免 root | 与 Btrfs 共用 `LinuxFiclone` 路径；遇到单文件不支持（`EOPNOTSUPP` → `UnsupportedCapability`）记录到 `node_policy_map(policy='fallback_copy')` 并退化为常规拷贝；**`EXDEV`（跨卷）严禁静默退化** |
 | **Linux（ext4 默认）** | 并行常规拷贝（跳过 `.git` 与空 `ephemeral`） | 免 root | 明确在 `init`/`create` 输出与 JSON `warnings` 中标注 `copy_fallback`；源码与小型种子文件并行复制，编译加速依赖 `ccache` / `ZIG_GLOBAL_CACHE_DIR` / 可选 `warm_target_cow` |
@@ -780,7 +780,7 @@ pub const LanguageAdapter = struct {
 | **路径级删除 TOCTOU 符号链接竞态** | 先 canonicalize 再按绝对路径删除存在并发替换窗口 | 可能误删工作区外文件 | `removeSubtree` 全程 FD 锚定（`openat` + `O_NOFOLLOW` + `unlinkat`）；macOS 区分 `CLONE_NOFOLLOW_ANY`；全错误路径关闭 FD |
 | **陈旧二进制（等时间戳/未来产物/删头文件）** | 单纯 `mtime=now()` 无法覆盖粗粒度时间戳、时钟调整、删除输入文件或重叠构建 | 回滚后构建产出陈旧代码 | 节点级 `flock` 互斥活跃构建 + `mtime = max(now(), artifact_max_mtime + 1s)` + `build_generation` 递增 + 适配器局部清理兜底 |
 | **SQLite 与 Git 跨库 GC 崩溃窗口** | SQLite 回滚不能撤销 Git ref 删除 | ref 被删而 DB 仍留无保护行 | 强制 `Db.openFile()` 内 PRAGMA 初始化 + `BEGIN IMMEDIATE` 检查 3 类引用闭包 + 先写 `op_journal` 意图再 `update-ref -d <ref> <old_sha>` CAS + `doctor` 幂等重放 |
-| **macOS Spotlight / Time Machine 索引风暴** | 15 个工作区同时产生大量编译文件变化 | CPU 被 `mds`/`mdworker` 吃满、TM 暴涨 | `work/` 与 `ephemeral/` 根目录写入 `.metadata_never_index` + 尝试 `tmutil addexclusion`；`doctor` 检测缺失则自动补写 |
+| **macOS Spotlight / Time Machine 索引风暴** | 15 个工作区同时产生大量编译文件变化 | CPU 被 `mds`/`mdworker` 吃满、TM 暴涨 | 在 `<ws_root>/` 与 `<node_id>/`（`work/` 上层）写入 `.metadata_never_index` + 尝试 `tmutil addexclusion`；`doctor` 检测缺失则自动补写 |
 | **外置盘跨文件系统 (`EXDEV`)** | `~/.metafs` 与宿主机仓库不在同一卷（或 ext4 宿主写入 Btrfs loopback 池） | APFS `clonefile` / Linux `FICLONE` 报 `EXDEV` | `init` 时探测设备号 (`st_dev`)；显式区分 `EXDEV` 与 `EOPNOTSUPP`，跨卷提示 `--ws-root` 或一次性显式拷贝入池，拒绝静默退化 |
 | **操作中途崩溃 / `SIGKILL`** | 克隆、导出或删除为多步 FS+DB+Git 操作 | 残留 `.work.tmp.*`、半成品 `creating` 节点、僵尸编译槽位 | 所有变更写 `op_journal`；`metafs doctor --repair` 扫描 `pending`/`needs_doctor` 日志与孤儿临时目录并幂等清理；编译槽位靠 `pid + start_time` 自动回收 |
 | **Linux `ext4` 无原生 CoW** | 主流 Linux 默认 `ext4` 不支持 `FICLONE` | 克隆退化为并行拷贝，源码占多份盘空间 | 默认优雅降级并保留全部编译器缓存收益；提供 `metafs pool init` 一次性创建稀疏 Btrfs/XFS 镜像池解锁 CoW |

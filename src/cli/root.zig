@@ -9,35 +9,19 @@ const cow = @import("cow");
 const git = @import("git");
 const adapter = @import("adapter");
 
+pub const args_mod = @import("args.zig");
+pub const json_mod = @import("json.zig");
+pub const commands = @import("commands.zig");
+
 pub const VersionData = struct {
     version: []const u8,
     zig_version: []const u8,
     sqlite_version: []const u8,
 };
 
-pub const ErrorPayload = struct {
-    code: []const u8,
-    message: []const u8,
-    retryable: bool,
-    hint: []const u8,
-};
-
-pub fn VersionEnvelope(comptime Data: type) type {
-    return struct {
-        ok: bool = true,
-        schema_version: u32 = core.schema_version,
-        command: []const u8,
-        data: Data,
-        warnings: []const []const u8 = &.{},
-    };
-}
-
-pub const ErrorEnvelope = struct {
-    ok: bool = false,
-    schema_version: u32 = core.schema_version,
-    command: []const u8,
-    @"error": ErrorPayload,
-};
+pub const ErrorPayload = json_mod.ErrorPayload;
+pub const VersionEnvelope = json_mod.SuccessEnvelope;
+pub const ErrorEnvelope = json_mod.ErrorEnvelope;
 
 const usage_text =
     \\metafs - CoW multi-workspace orchestrator for compiled-language AI agents
@@ -45,10 +29,21 @@ const usage_text =
     \\Usage:
     \\  metafs --version [--json]
     \\  metafs --help
+    \\  metafs init [--ws-root <path>] [--json]
+    \\  metafs create <name> [--from <path>] [--json]
+    \\  metafs fork <parent> <child> [--at <base|ckpt-N>] [--json]
+    \\  metafs tree [--all] [--detail] [--json]
+    \\  metafs list [--all] [--json]
+    \\  metafs status <ws> [--json]
+    \\  metafs diff <ws> [--against base|head|ckpt-N] [--stat] [--json]
+    \\  metafs checkpoint <ws> -m <message> [--json]
+    \\  metafs rollback <ws> --to <base|ckpt-N> [--clean-build] [--dry-run] [--json]
+    \\  metafs commit <ws> --branch <name> -m <msg> [--onto head|base] [--force] [--dry-run] [--json]
+    \\  metafs rm <ws> [--force] [--dry-run] [--json]
+    \\  metafs gc [--purge-tombstones] [--dry-run] [--json]
     \\
-    \\Planned commands (M1-M3):
-    \\  init, create, fork, tree, list, status, diff, exec, env,
-    \\  checkpoint, rollback, commit, rm, gc, doctor, pool init
+    \\Planned commands (M2-M3):
+    \\  exec, env, doctor, pool init
     \\
 ;
 
@@ -59,85 +54,109 @@ pub fn zigVersionString() []const u8 {
     );
 }
 
+/// Pure runner for `--version`, `--help`, and argument validation tests (no FS/process access).
 pub fn run(
-    args: []const [:0]const u8,
+    argv: []const [:0]const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) core.ExitCode {
-    // Reference sibling internal modules to verify DAG wiring in M0.
     _ = cow.CowBackend;
     _ = git.GitEnv;
     _ = adapter.LanguageAdapter;
 
-    var show_version = false;
-    var show_help = false;
-    var json_mode = false;
-    var unknown_arg: ?[]const u8 = null;
+    switch (args_mod.parse(argv)) {
+        .err => |pe| {
+            const json_flag = blk: {
+                for (argv[1..]) |a| {
+                    if (std.mem.eql(u8, a, "--json")) break :blk true;
+                }
+                break :blk false;
+            };
+            return json_mod.emitError(stdout, stderr, json_flag, .usage_or_config, pe.command, "INVALID_ARGUMENT", pe.message, false, pe.hint);
+        },
+        .ok => |parsed| switch (parsed.command) {
+            .version => return writeVersion(stdout, parsed.json),
+            .help => {
+                stdout.writeAll(usage_text) catch return .general_error;
+                return .ok;
+            },
+            else => return json_mod.emitError(stdout, stderr, parsed.json, .general_error, "cli", "ENV_REQUIRED", "command requires Io and environment context", false, "call runWithEnv"),
+        },
+    }
+}
 
-    if (args.len <= 1) {
-        show_help = true;
+/// Full M1 CLI dispatcher taking explicit allocator, `std.Io`, environment map, and cwd.
+pub fn runWithEnv(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    cwd: []const u8,
+    argv: []const [:0]const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) core.ExitCode {
+    _ = adapter.LanguageAdapter;
+
+    switch (args_mod.parse(argv)) {
+        .err => |pe| {
+            const json_flag = blk: {
+                for (argv[1..]) |a| {
+                    if (std.mem.eql(u8, a, "--json")) break :blk true;
+                }
+                break :blk false;
+            };
+            return json_mod.emitError(stdout, stderr, json_flag, .usage_or_config, pe.command, "INVALID_ARGUMENT", pe.message, false, pe.hint);
+        },
+        .ok => |parsed| {
+            const env: commands.ExecEnv = .{
+                .allocator = allocator,
+                .io = io,
+                .environ_map = environ_map,
+                .cwd = cwd,
+                .stdout = stdout,
+                .stderr = stderr,
+                .json = parsed.json,
+                .dry_run = parsed.dry_run,
+            };
+            return switch (parsed.command) {
+                .version => writeVersion(stdout, parsed.json),
+                .help => blk: {
+                    stdout.writeAll(usage_text) catch break :blk .general_error;
+                    break :blk .ok;
+                },
+                .init => |a| commands.cmdInit(env, a),
+                .create => |a| commands.cmdCreate(env, a),
+                .fork => |a| commands.cmdFork(env, a),
+                .tree => |a| commands.cmdTree(env, a),
+                .list => |a| commands.cmdList(env, a),
+                .status => |a| commands.cmdStatus(env, a),
+                .diff => |a| commands.cmdDiff(env, a),
+                .checkpoint => |a| commands.cmdCheckpoint(env, a),
+                .rollback => |a| commands.cmdRollback(env, a),
+                .commit => |a| commands.cmdCommit(env, a),
+                .rm => |a| commands.cmdRm(env, a),
+                .gc => |a| commands.cmdGc(env, a),
+            };
+        },
+    }
+}
+
+fn writeVersion(stdout: *std.Io.Writer, json_mode: bool) core.ExitCode {
+    const sqlite_ver = store.sqliteVersion();
+    const zig_ver = zigVersionString();
+    if (json_mode) {
+        json_mod.writeOk(stdout, "version", VersionData{
+            .version = core.app_version,
+            .zig_version = zig_ver,
+            .sqlite_version = sqlite_ver,
+        }, &.{}) catch return .general_error;
     } else {
-        for (args[1..]) |arg| {
-            if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) {
-                show_version = true;
-            } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-                show_help = true;
-            } else if (std.mem.eql(u8, arg, "--json")) {
-                json_mode = true;
-            } else if (unknown_arg == null) {
-                unknown_arg = arg;
-            }
-        }
+        stdout.print("metafs {s} (zig {s}, sqlite {s})\n", .{
+            core.app_version,
+            zig_ver,
+            sqlite_ver,
+        }) catch return .general_error;
     }
-
-    if (unknown_arg != null) {
-        const bad = unknown_arg.?;
-        if (json_mode) {
-            const envelope: ErrorEnvelope = .{
-                .command = "cli",
-                .@"error" = .{
-                    .code = "INVALID_ARGUMENT",
-                    .message = bad,
-                    .retryable = false,
-                    .hint = "run `metafs --help` for supported flags",
-                },
-            };
-            stdout.print("{f}\n", .{std.json.fmt(envelope, .{})}) catch return .general_error;
-        } else {
-            stderr.print("metafs: unknown argument '{s}'\n{s}", .{ bad, usage_text }) catch return .general_error;
-        }
-        return .usage_or_config;
-    }
-
-    if (show_version) {
-        const sqlite_ver = store.sqliteVersion();
-        const zig_ver = zigVersionString();
-        if (json_mode) {
-            const envelope: VersionEnvelope(VersionData) = .{
-                .command = "version",
-                .data = .{
-                    .version = core.app_version,
-                    .zig_version = zig_ver,
-                    .sqlite_version = sqlite_ver,
-                },
-            };
-            stdout.print("{f}\n", .{std.json.fmt(envelope, .{})}) catch return .general_error;
-        } else {
-            stdout.print("metafs {s} (zig {s}, sqlite {s})\n", .{
-                core.app_version,
-                zig_ver,
-                sqlite_ver,
-            }) catch return .general_error;
-        }
-        return .ok;
-    }
-
-    if (show_help or args.len <= 1) {
-        stdout.writeAll(usage_text) catch return .general_error;
-        return .ok;
-    }
-
-    stdout.writeAll(usage_text) catch return .general_error;
     return .ok;
 }
 
@@ -148,8 +167,8 @@ test "version --json produces valid DESIGN.md §7.2 envelope" {
     var out_w: std.Io.Writer = .fixed(&out_buf);
     var err_w: std.Io.Writer = .fixed(&err_buf);
 
-    const args = [_][:0]const u8{ "metafs", "--version", "--json" };
-    const code = run(&args, &out_w, &err_w);
+    const argv = [_][:0]const u8{ "metafs", "--version", "--json" };
+    const code = run(&argv, &out_w, &err_w);
     try std.testing.expectEqual(core.ExitCode.ok, code);
     try std.testing.expectEqual(@as(usize, 0), err_w.buffered().len);
 
@@ -173,8 +192,8 @@ test "unknown flag returns usage_or_config with JSON error envelope" {
     var out_w: std.Io.Writer = .fixed(&out_buf);
     var err_w: std.Io.Writer = .fixed(&err_buf);
 
-    const args = [_][:0]const u8{ "metafs", "--bogus", "--json" };
-    const code = run(&args, &out_w, &err_w);
+    const argv = [_][:0]const u8{ "metafs", "--bogus", "--json" };
+    const code = run(&argv, &out_w, &err_w);
     try std.testing.expectEqual(core.ExitCode.usage_or_config, code);
 
     const trimmed = std.mem.trimEnd(u8, out_w.buffered(), "\n");
@@ -183,4 +202,8 @@ test "unknown flag returns usage_or_config with JSON error envelope" {
 
     try std.testing.expect(!parsed.value.ok);
     try std.testing.expectEqualStrings("INVALID_ARGUMENT", parsed.value.@"error".code);
+}
+
+test {
+    _ = @import("e2e_tests.zig");
 }

@@ -353,9 +353,10 @@ fn assertClonedTreeInvariants(
     try std.testing.expectError(error.FileNotFound, dst_dir.statFile(io, ".git", .{ .follow_symlinks = false }));
     try std.testing.expectError(error.FileNotFound, dst_dir.statFile(io, "build", .{ .follow_symlinks = false }));
 
-    if (expect_spotlight_marker) {
-        _ = try dst_dir.statFile(io, ".metadata_never_index", .{ .follow_symlinks = false });
-    }
+    // Pure tree clone: must not inject `.metadata_never_index` inside the cloned Git worktree
+    // (CLI places Spotlight exclusion in `<ws_root>/` and `<node_id>/` above `work/`).
+    _ = expect_spotlight_marker;
+    try std.testing.expectError(error.FileNotFound, dst_dir.statFile(io, ".metadata_never_index", .{ .follow_symlinks = false }));
 
     // Source files exist with distinct inode and identical contents.
     const src_main_path = try std.Io.Dir.path.join(allocator, &.{ src_abs, "src/main.zig" });

@@ -7,8 +7,9 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const io = init.io;
+    const cwd = try std.process.currentPathAlloc(io, arena);
 
-    var stdout_buf: [4096]u8 = undefined;
+    var stdout_buf: [8192]u8 = undefined;
     var stdout_file_writer: Io.File.Writer = .initStreaming(.stdout(), io, &stdout_buf);
     const stdout = &stdout_file_writer.interface;
 
@@ -16,7 +17,7 @@ pub fn main(init: std.process.Init) !void {
     var stderr_file_writer: Io.File.Writer = .initStreaming(.stderr(), io, &stderr_buf);
     const stderr = &stderr_file_writer.interface;
 
-    const code = cli.run(args, stdout, stderr);
+    const code = cli.runWithEnv(arena, io, init.environ_map, cwd, args, stdout, stderr);
     try stdout_file_writer.flush();
     try stderr_file_writer.flush();
 

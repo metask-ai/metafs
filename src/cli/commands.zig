@@ -1,0 +1,2286 @@
+//! M1 CLI command handlers integrating `core`, `store`, `cow`, and `git`.
+//! Every allocation is explicitly freed via `defer`/`errdefer` so E2E tests pass
+//! under `std.testing.allocator` with zero leaks.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const core = @import("core");
+const store = @import("store");
+const cow = @import("cow");
+const git = @import("git");
+const args_mod = @import("args.zig");
+const json_mod = @import("json.zig");
+
+const Io = std.Io;
+const Dir = Io.Dir;
+
+pub const ExecEnv = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    cwd: []const u8,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+    json: bool,
+    dry_run: bool,
+};
+
+fn nowMs(io: Io) i64 {
+    return @intCast(@divTrunc(Io.Clock.real.now(io).toNanoseconds(), 1_000_000));
+}
+
+fn currentPid() i64 {
+    return @intCast(std.c.getpid());
+}
+
+fn copyIndexViaCow(_: Io, src: []const u8, dst: []const u8) anyerror!void {
+    try cow.cloneFilePreserveMtime(src, dst);
+}
+
+fn fsTypeFromProbe(probe: cow.FsProbe) store.FsType {
+    if (std.mem.eql(u8, probe.fs_type, "apfs")) return .apfs;
+    if (std.mem.eql(u8, probe.fs_type, "btrfs")) return .btrfs;
+    if (std.mem.eql(u8, probe.fs_type, "xfs")) return .xfs_reflink;
+    if (std.mem.eql(u8, probe.fs_type, "bcachefs")) return .bcachefs;
+    return .ext4_fallback;
+}
+
+fn validateWorkspaceName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name) |ch| {
+        if (ch == '/' or ch == '\\' or ch == 0 or ch < 0x20) return false;
+    }
+    return true;
+}
+
+fn realPathOwned(allocator: std.mem.Allocator, io: Io, path: []const u8) ![]u8 {
+    const z = try Dir.cwd().realPathFileAlloc(io, path, allocator);
+    defer allocator.free(z);
+    return try allocator.dupe(u8, z);
+}
+
+const RepoCtx = struct {
+    metafs_home: []u8,
+    locks_dir: []u8,
+    db_path: [:0]u8,
+    db: store.Db,
+    repo: store.RepoRecord,
+
+    fn deinit(self: *RepoCtx, allocator: std.mem.Allocator) void {
+        self.db.close();
+        self.repo.deinit(allocator);
+        allocator.free(self.db_path);
+        allocator.free(self.locks_dir);
+        allocator.free(self.metafs_home);
+    }
+};
+
+fn openMetafsHomeAndDb(allocator: std.mem.Allocator, io: Io, environ_map: *const std.process.Environ.Map) !struct {
+    home: []u8,
+    locks: []u8,
+    db_path: [:0]u8,
+    db: store.Db,
+} {
+    const raw_home = try store.resolveMetafsHome(allocator, environ_map);
+    defer allocator.free(raw_home);
+
+    try Dir.cwd().createDirPath(io, raw_home);
+    const home = try realPathOwned(allocator, io, raw_home);
+    errdefer allocator.free(home);
+
+    const locks = try store.locksDir(allocator, home);
+    errdefer allocator.free(locks);
+    try Dir.cwd().createDirPath(io, locks);
+
+    const db_plain = try store.stateDbPath(allocator, home);
+    defer allocator.free(db_plain);
+    const db_path = try allocator.dupeZ(u8, db_plain);
+    errdefer allocator.free(db_path);
+
+    var db = try store.Db.openFile(db_path);
+    errdefer db.close();
+    try db.initSchemaV1();
+
+    return .{ .home = home, .locks = locks, .db_path = db_path, .db = db };
+}
+
+fn openRepoContext(env: ExecEnv, cmd: []const u8) ?RepoCtx {
+    const a = env.allocator;
+    var info = git.discoverRepo(a, env.io, env.cwd) catch {
+        _ = json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, cmd, "NOT_A_GIT_REPO", "current directory is not inside a git repository", false, "cd into a git repository and retry");
+        return null;
+    };
+    defer info.deinit(a);
+
+    const canonical_root = realPathOwned(a, env.io, info.host_root) catch {
+        _ = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "REALPATH_FAILED", "failed to resolve repository root path", false, "");
+        return null;
+    };
+    defer a.free(canonical_root);
+
+    var h = openMetafsHomeAndDb(a, env.io, env.environ_map) catch {
+        _ = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_OPEN_FAILED", "failed to open METAFS_HOME/state.db", false, "check METAFS_HOME permissions");
+        return null;
+    };
+    errdefer {
+        h.db.close();
+        a.free(h.db_path);
+        a.free(h.locks);
+        a.free(h.home);
+    }
+
+    const repo_opt = store.getRepoByRoot(a, &h.db, canonical_root) catch {
+        h.db.close();
+        a.free(h.db_path);
+        a.free(h.locks);
+        a.free(h.home);
+        _ = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_QUERY_FAILED", "failed to query repository record", false, "");
+        return null;
+    };
+    const repo = repo_opt orelse {
+        h.db.close();
+        a.free(h.db_path);
+        a.free(h.locks);
+        a.free(h.home);
+        _ = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd, "REPO_NOT_INITIALIZED", "repository has not been initialized with metafs", false, "run `metafs init` first");
+        return null;
+    };
+
+    return .{
+        .metafs_home = h.home,
+        .locks_dir = h.locks,
+        .db_path = h.db_path,
+        .db = h.db,
+        .repo = repo,
+    };
+}
+
+fn findNodeByRef(
+    allocator: std.mem.Allocator,
+    db: *store.Db,
+    repo_id: []const u8,
+    ws_ref: []const u8,
+    include_pruned: bool,
+) !?store.CloneNodeRecord {
+    if (try store.getNodeByName(allocator, db, repo_id, ws_ref, include_pruned)) |rec| {
+        return rec;
+    }
+    if (try store.getNodeById(allocator, db, ws_ref)) |rec| {
+        if (std.mem.eql(u8, rec.repo_id, repo_id) and (include_pruned or rec.state != .pruned)) {
+            return rec;
+        }
+        var mut = rec;
+        mut.deinit(allocator);
+    }
+    return null;
+}
+
+fn resolveCheckpointSelector(
+    allocator: std.mem.Allocator,
+    db: *store.Db,
+    node_id: []const u8,
+    sel: args_mod.RefSelector,
+) !?store.CheckpointRecord {
+    const seq: i64 = switch (sel) {
+        .base => 0,
+        .ckpt => |s| @intCast(s),
+        .head => return null,
+    };
+    return try store.getCheckpointBySeq(allocator, db, node_id, seq);
+}
+
+fn makeGitEnv(git_dir: []const u8, work_tree: []const u8, index_file: []const u8, base_env: *const std.process.Environ.Map) git.GitEnv {
+    return .{
+        .git_dir = git_dir,
+        .work_tree = work_tree,
+        .index_file = index_file,
+        .check_stat_minimal = true,
+        .base_environ = base_env,
+    };
+}
+
+const LoadedPolicy = struct {
+    parsed_cfg: ?std.json.Parsed(core.MetafsConfig),
+    rules: []core.PolicyRule,
+    policy_entries: []store.PolicyEntryInput,
+    ephemeral_patterns: [][]const u8,
+    seed_include: []const []const u8,
+
+    fn deinit(self: *LoadedPolicy, allocator: std.mem.Allocator) void {
+        allocator.free(self.ephemeral_patterns);
+        allocator.free(self.policy_entries);
+        allocator.free(self.rules);
+        if (self.parsed_cfg) |*p| p.deinit();
+    }
+};
+
+fn upsertPolicyRule(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(core.PolicyRule),
+    rule: core.PolicyRule,
+) !void {
+    for (list.items) |*existing| {
+        if (std.mem.eql(u8, existing.rel_pattern, rule.rel_pattern)) {
+            existing.* = rule;
+            return;
+        }
+    }
+    try list.append(allocator, rule);
+}
+
+fn loadRepoPolicy(allocator: std.mem.Allocator, io: Io, host_root: []const u8) !LoadedPolicy {
+    const cfg_path = try Dir.path.join(allocator, &.{ host_root, ".metafs.json" });
+    defer allocator.free(cfg_path);
+
+    var parsed_cfg: ?std.json.Parsed(core.MetafsConfig) = null;
+    errdefer if (parsed_cfg) |*p| p.deinit();
+
+    const maybe_bytes: ?[]u8 = Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (maybe_bytes) |bytes| {
+        defer allocator.free(bytes);
+        parsed_cfg = core.parseConfig(allocator, bytes) catch return error.InvalidConfig;
+    }
+
+    var rules: std.ArrayList(core.PolicyRule) = .empty;
+    errdefer rules.deinit(allocator);
+
+    try upsertPolicyRule(allocator, &rules, .{
+        .rel_pattern = ".git",
+        .policy = .excluded_git,
+        .source_rule = "builtin:git",
+        .placement = .in_work_tree,
+        .seed_mode = .empty,
+    });
+    for (git.default_ephemeral_patterns) |pat| {
+        try upsertPolicyRule(allocator, &rules, .{
+            .rel_pattern = pat,
+            .policy = .ephemeral,
+            .source_rule = "builtin:default",
+            .placement = .in_work_tree,
+            .seed_mode = .empty,
+        });
+    }
+
+    const seed_include: []const []const u8 = if (parsed_cfg) |p| p.value.paths.seed_include else &.{};
+    if (parsed_cfg) |p| {
+        for (p.value.paths.ephemeral_exclude) |pat| {
+            try upsertPolicyRule(allocator, &rules, .{
+                .rel_pattern = pat,
+                .policy = .ephemeral,
+                .source_rule = "config:.metafs.json",
+                .placement = .in_work_tree,
+                .seed_mode = .empty,
+            });
+        }
+        for (p.value.paths.seed_include) |pat| {
+            try upsertPolicyRule(allocator, &rules, .{
+                .rel_pattern = pat,
+                .policy = .cow,
+                .source_rule = "config:.metafs.json",
+                .placement = .in_work_tree,
+                .seed_mode = .empty,
+            });
+        }
+    }
+
+    var entries: std.ArrayList(store.PolicyEntryInput) = .empty;
+    errdefer entries.deinit(allocator);
+    var eph_list: std.ArrayList([]const u8) = .empty;
+    errdefer eph_list.deinit(allocator);
+
+    for (rules.items) |r| {
+        const norm = std.mem.trimEnd(u8, r.rel_pattern, "/");
+        if (norm.len == 0) continue;
+        const kind: store.PolicyEntryKind = if (std.mem.indexOfAny(u8, norm, "*?") != null)
+            .pattern
+        else if (std.mem.endsWith(u8, r.rel_pattern, "/"))
+            .dir
+        else
+            .pattern;
+        try entries.append(allocator, .{
+            .rel_path = norm,
+            .entry_kind = kind,
+            .policy = r.policy,
+            .placement = r.placement,
+            .seed_mode = r.seed_mode,
+            .source_rule = r.source_rule,
+        });
+        if (r.policy == .ephemeral) {
+            try eph_list.append(allocator, r.rel_pattern);
+        }
+    }
+
+    return .{
+        .parsed_cfg = parsed_cfg,
+        .rules = try rules.toOwnedSlice(allocator),
+        .policy_entries = try entries.toOwnedSlice(allocator),
+        .ephemeral_patterns = try eph_list.toOwnedSlice(allocator),
+        .seed_include = seed_include,
+    };
+}
+
+fn convertSeedInputs(
+    allocator: std.mem.Allocator,
+    entries: []const git.SeedEntry,
+    origin: store.SeedOrigin,
+) ![]store.SeedEntryInput {
+    const out = try allocator.alloc(store.SeedEntryInput, entries.len);
+    for (entries, 0..) |*e, i| {
+        const mtime_clamped: i64 = @intCast(std.math.clamp(e.mtime_ns, std.math.minInt(i64), std.math.maxInt(i64)));
+        out[i] = .{
+            .rel_path = e.rel_path,
+            .origin = origin,
+            .entry_kind = e.entry_kind,
+            .size_bytes = if (e.size_bytes) |sz| @intCast(sz) else null,
+            .mtime_ns = mtime_clamped,
+            .mode = @intCast(e.mode),
+            .sha256 = if (e.sha256) |*h| h[0..] else null,
+        };
+    }
+    return out;
+}
+
+fn writeMetadataNeverIndex(allocator: std.mem.Allocator, io: Io, parent_dir: []const u8) void {
+    // Place Spotlight marker in `<ws_root>/` or `<node_id>/` (above `work/`), never inside
+    // the Git worktree where `git add -A` would commit it and falsely mark host dirty.
+    if (builtin.os.tag != .macos) return;
+    const p = Dir.path.join(allocator, &.{ parent_dir, ".metadata_never_index" }) catch return;
+    defer allocator.free(p);
+    var f = Dir.cwd().createFile(io, p, .{ .truncate = false }) catch return;
+    f.close(io);
+}
+
+fn copySymlinkNoFollow(allocator: std.mem.Allocator, io: Io, src: []const u8, dst: []const u8) !void {
+    var target_buf: [Dir.max_path_bytes]u8 = undefined;
+    const n = try Dir.cwd().readLink(io, src, &target_buf);
+    const target = target_buf[0..n];
+    Dir.cwd().deleteFile(io, dst) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    if (Dir.path.dirname(dst)) |parent| {
+        if (parent.len > 0) try Dir.cwd().createDirPath(io, parent);
+    }
+    try Dir.cwd().symLink(io, target, dst, .{});
+    _ = allocator;
+}
+
+fn ensureZeroRefCas(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    ref_name: []const u8,
+    sha: []const u8,
+    base_env: *const std.process.Environ.Map,
+) !void {
+    var res = try git.runBareGit(allocator, io, git_dir, &.{ "update-ref", ref_name, sha, &git.zero_sha }, false, base_env);
+    defer res.deinit(allocator);
+    if (res.exit_code != 0) return error.CasMismatch;
+}
+
+fn cleanupPartialNodeDir(allocator: std.mem.Allocator, ws_root: []const u8, node_id: []const u8) void {
+    const work_rel = std.fmt.allocPrint(allocator, "{s}/work", .{node_id}) catch return;
+    defer allocator.free(work_rel);
+    cow.removeSubtree(ws_root, work_rel) catch {};
+
+    const idx_rel = std.fmt.allocPrint(allocator, "{s}/index", .{node_id}) catch return;
+    defer allocator.free(idx_rel);
+    cow.removeSubtree(ws_root, idx_rel) catch {};
+
+    cow.removeSubtree(ws_root, node_id) catch {};
+}
+
+fn scanMaxArtifactMtimeNs(allocator: std.mem.Allocator, io: Io, work_dir: []const u8, eph_patterns: []const []const u8) ?i128 {
+    var max_ns: ?i128 = null;
+    for (eph_patterns) |raw_pat| {
+        const clean = std.mem.trimEnd(u8, raw_pat, "/");
+        if (clean.len == 0 or std.mem.indexOfAny(u8, clean, "*?") != null) continue;
+        const abs = Dir.path.join(allocator, &.{ work_dir, clean }) catch continue;
+        defer allocator.free(abs);
+        var dir = Dir.cwd().openDir(io, abs, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+        defer dir.close(io);
+        var walker = dir.walk(allocator) catch continue;
+        defer walker.deinit();
+        while (walker.next(io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            const st = dir.statFile(io, entry.path, .{ .follow_symlinks = false }) catch continue;
+            const ns: i128 = @intCast(st.mtime.toNanoseconds());
+            if (max_ns == null or ns > max_ns.?) max_ns = ns;
+        }
+    }
+    return max_ns;
+}
+
+// ---------------------------------------------------------------------------
+// Command: init
+// ---------------------------------------------------------------------------
+
+const InitData = struct {
+    repo_id: []const u8,
+    host_root_path: []const u8,
+    git_dir_path: []const u8,
+    ws_root_path: []const u8,
+    fs_type: []const u8,
+    cow_capability: []const u8,
+    already_initialized: bool,
+};
+
+pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "init";
+
+    var info = git.discoverRepo(a, env.io, env.cwd) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "NOT_A_GIT_REPO", "current directory is not inside a git repository", false, "run inside a git working tree");
+    };
+    defer info.deinit(a);
+
+    const host_root = realPathOwned(a, env.io, info.host_root) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve host repo path", false, "");
+    };
+    defer a.free(host_root);
+
+    const git_dir = realPathOwned(a, env.io, info.git_dir) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve git dir path", false, "");
+    };
+    defer a.free(git_dir);
+
+    var h = openMetafsHomeAndDb(a, env.io, env.environ_map) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open METAFS_HOME/state.db", false, "check METAFS_HOME");
+    };
+    defer {
+        h.db.close();
+        a.free(h.db_path);
+        a.free(h.locks);
+        a.free(h.home);
+    }
+
+    if (store.getRepoByRoot(a, &h.db, host_root) catch null) |existing_val| {
+        var existing = existing_val;
+        defer existing.deinit(a);
+        const data: InitData = .{
+            .repo_id = existing.repo_id,
+            .host_root_path = existing.host_root_path,
+            .git_dir_path = existing.git_dir_path,
+            .ws_root_path = existing.ws_root_path,
+            .fs_type = existing.fs_type.dbName(),
+            .cow_capability = existing.cow_capability.dbName(),
+            .already_initialized = true,
+        };
+        if (env.json) {
+            json_mod.writeOk(env.stdout, t_cmd, data, &.{}) catch return .general_error;
+        } else {
+            env.stdout.print("already initialized: repo_id={s} ws_root={s} backend={s}\n", .{
+                data.repo_id, data.ws_root_path, data.cow_capability,
+            }) catch return .general_error;
+        }
+        return .ok;
+    }
+
+    const repo_id = store.computeRepoId(host_root);
+    const raw_ws_root = if (args.ws_root) |ws|
+        a.dupe(u8, ws) catch return .general_error
+    else blk: {
+        const rd = store.repoDir(a, h.home, &repo_id) catch return .general_error;
+        defer a.free(rd);
+        break :blk Dir.path.join(a, &.{ rd, "nodes" }) catch return .general_error;
+    };
+    defer a.free(raw_ws_root);
+
+    Dir.cwd().createDirPath(env.io, raw_ws_root) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create ws_root directory", false, "check permissions or --ws-root path");
+    };
+    const ws_root = realPathOwned(a, env.io, raw_ws_root) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve ws_root path", false, "");
+    };
+    defer a.free(ws_root);
+    writeMetadataNeverIndex(a, env.io, ws_root);
+
+    const backend = cow.nativeBackend();
+    const probe = backend.probeSameFs(host_root, ws_root) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "FS_PROBE_FAILED", "failed to probe filesystem capabilities", false, "");
+    };
+    if (!probe.same_fs) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "METAFS_HOME/ws_root and repository are on different filesystems", false, "pass --ws-root <same-fs-dir> on the same volume as the repository");
+    }
+
+    const fs_type = fsTypeFromProbe(probe);
+    const host_node_id = store.generateId(a, "n_host", env.io) catch return .general_error;
+    defer a.free(host_node_id);
+    const now = nowMs(env.io);
+
+    h.db.beginImmediate() catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to start database transaction", true, "retry");
+    };
+    errdefer h.db.rollback();
+
+    store.insertRepo(&h.db, .{
+        .repo_id = &repo_id,
+        .host_root_path = host_root,
+        .git_dir_path = git_dir,
+        .ws_root_path = ws_root,
+        .fs_type = fs_type,
+        .cow_capability = probe.cow_capability,
+        .default_adapters_json = "[]",
+        .created_at_ms = now,
+        .updated_at_ms = now,
+    }) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert repo record", false, "");
+    };
+
+    store.insertNode(&h.db, .{
+        .node_id = host_node_id,
+        .repo_id = &repo_id,
+        .name = "host_root",
+        .node_kind = .host_root,
+        .parent_node_id = null,
+        .origin_checkpoint_id = null,
+        .depth = 0,
+        .state = .ready,
+        .backend_used = .host_direct,
+        .work_path = host_root,
+        .ephemeral_root_path = null,
+        .index_path = null,
+        .base_commit_sha = null,
+        .host_head_sha = if (info.head_sha) |*s| s[0..] else null,
+        .public_base_sha = if (info.head_sha) |*s| s[0..] else null,
+        .host_dirty_state = info.host_dirty_state,
+        .active_checkpoint_id = null,
+        .created_at_ms = now,
+        .updated_at_ms = now,
+        .pruned_at_ms = null,
+    }) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert host_root node", false, "");
+    };
+
+    h.db.commit() catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit init transaction", true, "retry");
+    };
+
+    const data: InitData = .{
+        .repo_id = &repo_id,
+        .host_root_path = host_root,
+        .git_dir_path = git_dir,
+        .ws_root_path = ws_root,
+        .fs_type = fs_type.dbName(),
+        .cow_capability = probe.cow_capability.dbName(),
+        .already_initialized = false,
+    };
+    const warn_slice: []const []const u8 = if (probe.cow_capability == .copy_fallback)
+        &.{"copy_fallback active: filesystem does not support native block-level CoW"}
+    else
+        &.{};
+    if (env.json) {
+        json_mod.writeOk(env.stdout, t_cmd, data, warn_slice) catch return .general_error;
+    } else {
+        env.stdout.print("initialized: repo_id={s} ws_root={s} fs={s} cow={s}\n", .{
+            data.repo_id, data.ws_root_path, data.fs_type, data.cow_capability,
+        }) catch return .general_error;
+    }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Command: create
+// ---------------------------------------------------------------------------
+
+const CreateData = struct {
+    node_id: []const u8,
+    name: []const u8,
+    parent_node_id: []const u8,
+    depth: i64,
+    state: []const u8,
+    backend_used: []const u8,
+    work_path: []const u8,
+    base_commit_sha: []const u8,
+    host_head_sha: ?[]const u8,
+    public_base_sha: ?[]const u8,
+    host_dirty_state: []const u8,
+    used_method_b: bool,
+    seed_files_count: usize,
+    duration_ms: i64,
+};
+
+pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "create";
+    const t_start = nowMs(env.io);
+
+    if (!validateWorkspaceName(args.name)) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_NAME", "workspace name must be 1-128 chars with no path separators", false, "choose a simple name like agent-1");
+    }
+
+    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    defer ctx.deinit(a);
+
+    // Determine source directory.
+    const src_path = if (args.from) |f|
+        realPathOwned(a, env.io, f) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_FROM", "--from path does not exist", false, "");
+        }
+    else
+        a.dupe(u8, ctx.repo.host_root_path) catch return .general_error;
+    defer a.free(src_path);
+
+    const backend = cow.nativeBackend();
+    const probe = backend.probeSameFs(src_path, ctx.repo.ws_root_path) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "FS_PROBE_FAILED", "failed to probe filesystem", false, "");
+    };
+    if (!probe.same_fs) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "source and ws_root are on different filesystems", false, "pass --ws-root on the same volume during init");
+    }
+
+    var policy = loadRepoPolicy(a, env.io, ctx.repo.host_root_path) catch |err| switch (err) {
+        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json configuration", false, "fix syntax or unknown fields in .metafs.json"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "POLICY_LOAD_FAILED", "failed to load repository policy", false, ""),
+    };
+    defer policy.deinit(a);
+
+    const host_node_opt = store.getNodeByName(a, &ctx.db, ctx.repo.repo_id, "host_root", false) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to load host_root node", false, "");
+    };
+    var host_node = host_node_opt orelse {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_HOST_ROOT", "host_root node missing", false, "re-initialize repository");
+    };
+    defer host_node.deinit(a);
+
+    const node_id = store.generateId(a, "n", env.io) catch return .general_error;
+    defer a.free(node_id);
+    const op_id = store.generateId(a, "op", env.io) catch return .general_error;
+    defer a.free(op_id);
+    const ckpt_id = store.generateId(a, "ckpt", env.io) catch return .general_error;
+    defer a.free(ckpt_id);
+
+    const node_dir = Dir.path.join(a, &.{ ctx.repo.ws_root_path, node_id }) catch return .general_error;
+    defer a.free(node_dir);
+    const work_path = Dir.path.join(a, &.{ node_dir, "work" }) catch return .general_error;
+    defer a.free(work_path);
+    const index_path = Dir.path.join(a, &.{ node_dir, "index" }) catch return .general_error;
+    defer a.free(index_path);
+
+    var nlock = store.NodeLock.acquire(env.io, ctx.locks_dir, node_id) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire node lock", true, "retry");
+    };
+    defer nlock.release();
+
+    // Reserve node name + pending journal entry in a short BEGIN IMMEDIATE transaction.
+    {
+        ctx.db.beginImmediate() catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin transaction", true, "retry");
+        };
+        var committed = false;
+        defer if (!committed) ctx.db.rollback();
+
+        if (store.getNodeByName(a, &ctx.db, ctx.repo.repo_id, args.name, false) catch null) |dup_val| {
+            var dup = dup_val;
+            dup.deinit(a);
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "an active workspace with this name already exists", false, "choose another name or remove the existing workspace");
+        }
+
+        const now = nowMs(env.io);
+        store.insertNode(&ctx.db, .{
+            .node_id = node_id,
+            .repo_id = ctx.repo.repo_id,
+            .name = args.name,
+            .node_kind = .workspace,
+            .parent_node_id = host_node.node_id,
+            .origin_checkpoint_id = null,
+            .depth = 1,
+            .state = .creating,
+            .backend_used = switch (probe.cow_capability) {
+                .apfs_clonefile => .apfs_clonefile,
+                .linux_ficlone => .linux_ficlone,
+                .linux_btrfs_subvol => .linux_btrfs_subvol,
+                .copy_fallback => .copy_fallback,
+            },
+            .work_path = work_path,
+            .index_path = index_path,
+            .created_at_ms = now,
+            .updated_at_ms = now,
+        }) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "failed to reserve workspace node", false, "retry with a unique name");
+        };
+
+        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, node_id, .create, "clone_tree", "{}", currentPid(), now) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record op_journal", true, "retry");
+        };
+
+        ctx.db.commit() catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit create reservation", true, "retry");
+        };
+        committed = true;
+    }
+
+    // Track failure cleanup outside SQLite write lock.
+    var finalized = false;
+    defer if (!finalized) {
+        const fail_ts = nowMs(env.io);
+        store.transitionNodeState(&ctx.db, node_id, .creating, .corrupted, null, fail_ts) catch {};
+        store.finishOp(&ctx.db, op_id, .aborted, "create failed", fail_ts) catch {};
+        cleanupPartialNodeDir(a, ctx.repo.ws_root_path, node_id);
+    };
+
+    Dir.cwd().createDirPath(env.io, node_dir) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create node directory", false, "");
+    };
+    writeMetadataNeverIndex(a, env.io, node_dir);
+
+    const compiled: core.CompiledPolicy = .{ .rules = policy.rules };
+    const report = backend.cloneTree(a, src_path, work_path, &compiled) catch |err| switch (err) {
+        error.CrossDeviceExdev => return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "cross-device clone failed (EXDEV)", false, "use --ws-root on the same volume"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to clone workspace tree", false, ""),
+    };
+
+    var host_info = git.discoverRepo(a, env.io, ctx.repo.host_root_path) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_DISCOVER_FAILED", "failed to inspect host git repo", false, "");
+    };
+    defer host_info.deinit(a);
+
+    const git_env = makeGitEnv(ctx.repo.git_dir_path, work_path, index_path, env.environ_map);
+    const freeze = git.freezeBase(
+        a,
+        env.io,
+        git_env,
+        node_id,
+        src_path,
+        host_info.head_sha,
+        copyIndexViaCow,
+    ) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "FREEZE_BASE_FAILED", "failed to freeze baseline commit B0", false, "");
+    };
+
+    const seed_entries = git.scanIgnoredSeeds(a, env.io, git_env, policy.seed_include, policy.ephemeral_patterns) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "SEED_SCAN_FAILED", "failed to scan ignored seed entries", false, "");
+    };
+    defer git.freeSeedEntries(a, seed_entries);
+
+    const seed_inputs = convertSeedInputs(a, seed_entries, .host_ignored) catch return .general_error;
+    defer a.free(seed_inputs);
+
+    const base_ref = git.formatHiddenBaseRef(a, node_id) catch return .general_error;
+    defer a.free(base_ref);
+
+    // Map zero_sha (unborn empty repo) to SQL NULL (#44 note 2).
+    const host_head_opt: ?[]const u8 = if (git.isZeroSha(freeze.host_head_sha)) null else freeze.host_head_sha[0..];
+    const public_base_opt: ?[]const u8 = if (git.isZeroSha(freeze.public_base_sha)) null else freeze.public_base_sha[0..];
+
+    {
+        const now = nowMs(env.io);
+        ctx.db.beginImmediate() catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to commit ready state", true, "retry");
+        };
+        var committed = false;
+        defer if (!committed) ctx.db.rollback();
+
+        store.insertCheckpoint(&ctx.db, .{
+            .checkpoint_id = ckpt_id,
+            .node_id = node_id,
+            .seq = 0,
+            .kind = .base,
+            .git_commit_sha = &freeze.base_commit_sha,
+            .git_ref = base_ref,
+            .parent_checkpoint_id = null,
+            .message = "base",
+            .files_changed = 0,
+            .pinned_for_fork = 0,
+            .created_at_ms = now,
+        }) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert base checkpoint", false, "");
+        };
+        store.putPolicyEntries(&ctx.db, node_id, policy.policy_entries) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to save policy map", false, "");
+        };
+        store.putSeedEntries(&ctx.db, node_id, seed_inputs) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to save seed entries", false, "");
+        };
+        store.updateNodeReady(
+            &ctx.db,
+            node_id,
+            &freeze.base_commit_sha,
+            host_head_opt,
+            public_base_opt,
+            freeze.host_dirty_state,
+            ckpt_id,
+            now,
+        ) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "STATE_CONFLICT", "failed to transition node to ready", false, "");
+        };
+        store.finishOp(&ctx.db, op_id, .committed, null, now) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to finalize op_journal", false, "");
+        };
+        ctx.db.commit() catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit create transaction", true, "retry");
+        };
+        committed = true;
+    }
+    finalized = true;
+
+    const dur = nowMs(env.io) - t_start;
+    const data: CreateData = .{
+        .node_id = node_id,
+        .name = args.name,
+        .parent_node_id = host_node.node_id,
+        .depth = 1,
+        .state = "ready",
+        .backend_used = report.backend.dbName(),
+        .work_path = work_path,
+        .base_commit_sha = &freeze.base_commit_sha,
+        .host_head_sha = host_head_opt,
+        .public_base_sha = public_base_opt,
+        .host_dirty_state = freeze.host_dirty_state.asString(),
+        .used_method_b = freeze.used_method_b,
+        .seed_files_count = seed_entries.len,
+        .duration_ms = dur,
+    };
+    const warn_slice: []const []const u8 = if (report.backend == .copy_fallback)
+        &.{"copy_fallback used"}
+    else
+        &.{};
+    if (env.json) {
+        json_mod.writeOk(env.stdout, t_cmd, data, warn_slice) catch return .general_error;
+    } else {
+        env.stdout.print("created {s} ({s}) at {s} [backend={s}, method_b={}, seeds={d}, {d}ms]\n", .{
+            data.name, data.node_id, data.work_path, data.backend_used, data.used_method_b, data.seed_files_count, data.duration_ms,
+        }) catch return .general_error;
+    }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Command: fork
+// ---------------------------------------------------------------------------
+
+const ForkData = struct {
+    node_id: []const u8,
+    name: []const u8,
+    parent_node_id: []const u8,
+    origin_checkpoint_id: []const u8,
+    depth: i64,
+    state: []const u8,
+    backend_used: []const u8,
+    work_path: []const u8,
+    base_commit_sha: []const u8,
+    public_base_sha: ?[]const u8,
+    seed_origin: []const u8,
+    seed_files_count: usize,
+    duration_ms: i64,
+};
+
+pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "fork";
+    const t_start = nowMs(env.io);
+
+    if (!validateWorkspaceName(args.child)) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_NAME", "child workspace name is invalid", false, "");
+    }
+
+    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    defer ctx.deinit(a);
+
+    var parent = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.parent, true) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to query parent node", false, "");
+    }) orelse {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "parent workspace not found", false, "check `metafs list --all`");
+    };
+    defer parent.deinit(a);
+
+    if (parent.node_kind == .host_root) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_PARENT", "cannot fork host_root directly; use `metafs create`", false, "run `metafs create <name>`");
+    }
+
+    const is_historical = args.at != null;
+    if (!is_historical and parent.state != .ready) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "live fork requires parent in ready state", false, "pass --at <base|ckpt-N> to fork a pruned parent");
+    }
+    if (is_historical and parent.state != .ready and parent.state != .pruned) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "cannot fork parent in current state", false, "");
+    }
+
+    var policy = loadRepoPolicy(a, env.io, ctx.repo.host_root_path) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json configuration", false, "");
+    };
+    defer policy.deinit(a);
+
+    const child_id = store.generateId(a, "n", env.io) catch return .general_error;
+    defer a.free(child_id);
+    const op_id = store.generateId(a, "op", env.io) catch return .general_error;
+    defer a.free(op_id);
+    const child_ckpt_id = store.generateId(a, "ckpt", env.io) catch return .general_error;
+    defer a.free(child_ckpt_id);
+
+    const child_dir = Dir.path.join(a, &.{ ctx.repo.ws_root_path, child_id }) catch return .general_error;
+    defer a.free(child_dir);
+    const child_work = Dir.path.join(a, &.{ child_dir, "work" }) catch return .general_error;
+    defer a.free(child_work);
+    const child_index = Dir.path.join(a, &.{ child_dir, "index" }) catch return .general_error;
+    defer a.free(child_index);
+
+    // Lock parent across live auto-checkpoint + clone (or historical seed resolution).
+    var parent_lock = store.NodeLock.acquire(env.io, ctx.locks_dir, parent.node_id) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to lock parent node", true, "retry");
+    };
+    defer parent_lock.release();
+
+    // Re-read parent inside lock so a concurrent prune cannot bypass state validation.
+    {
+        const reloaded = (store.getNodeById(a, &ctx.db, parent.node_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to reload parent node", false, "");
+        }) orelse {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "parent workspace was removed concurrently", false, "");
+        };
+        parent.deinit(a);
+        parent = reloaded;
+        if (!is_historical and parent.state != .ready) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "live fork requires parent in ready state", false, "pass --at <base|ckpt-N> to fork a pruned parent");
+        }
+        if (is_historical and parent.state != .ready and parent.state != .pruned) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "cannot fork parent in current state", false, "");
+        }
+    }
+
+    // Determine origin checkpoint (Gate 0 F3 invariant: live fork auto-checkpoints parent first).
+    var origin_ckpt_id: []u8 = undefined;
+    var origin_commit_sha: [40]u8 = undefined;
+    if (is_historical) {
+        const target = (resolveCheckpointSelector(a, &ctx.db, parent.node_id, args.at.?) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to query checkpoint", false, "");
+        }) orelse {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "CHECKPOINT_NOT_FOUND", "requested checkpoint does not exist on parent", false, "");
+        };
+        var tgt = target;
+        defer tgt.deinit(a);
+        origin_ckpt_id = a.dupe(u8, tgt.checkpoint_id) catch return .general_error;
+        origin_commit_sha = git.parseShaHex(tgt.git_commit_sha) orelse {
+            a.free(origin_ckpt_id);
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "INVALID_SHA", "corrupt checkpoint SHA", false, "");
+        };
+    } else {
+        const parent_idx = parent.index_path orelse {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "parent node lacks external index", false, "");
+        };
+        const parent_env = makeGitEnv(ctx.repo.git_dir_path, parent.work_path, parent_idx, env.environ_map);
+        const active_opt = if (parent.active_checkpoint_id) |cid|
+            store.getCheckpointById(a, &ctx.db, cid) catch null
+        else
+            store.getLatestCheckpoint(a, &ctx.db, parent.node_id) catch null;
+        var active_ckpt = active_opt orelse {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "CHECKPOINT_NOT_FOUND", "parent has no active/base checkpoint", false, "");
+        };
+        defer active_ckpt.deinit(a);
+
+        const next_seq = store.nextCheckpointSeq(&ctx.db, parent.node_id) catch return .general_error;
+        const auto_msg = std.fmt.allocPrint(a, "metafs:auto-fork:{s}", .{args.child}) catch return .general_error;
+        defer a.free(auto_msg);
+
+        var ckpt_res = git.createCheckpoint(a, env.io, parent_env, parent.node_id, @intCast(next_seq), active_ckpt.git_commit_sha, auto_msg) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "AUTO_CHECKPOINT_FAILED", "failed to auto-checkpoint parent before fork", false, "");
+        };
+        defer ckpt_res.deinit(a);
+
+        if (ckpt_res.unchanged) {
+            origin_ckpt_id = a.dupe(u8, active_ckpt.checkpoint_id) catch return .general_error;
+            origin_commit_sha = git.parseShaHex(active_ckpt.git_commit_sha) orelse {
+                a.free(origin_ckpt_id);
+                return .general_error;
+            };
+        } else {
+            const auto_id = store.generateId(a, "ckpt", env.io) catch return .general_error;
+            errdefer a.free(auto_id);
+            const now = nowMs(env.io);
+            ctx.db.beginImmediate() catch {
+                a.free(auto_id);
+                return .general_error;
+            };
+            var committed = false;
+            defer if (!committed) ctx.db.rollback();
+
+            store.insertCheckpoint(&ctx.db, .{
+                .checkpoint_id = auto_id,
+                .node_id = parent.node_id,
+                .seq = next_seq,
+                .kind = .checkpoint,
+                .git_commit_sha = &ckpt_res.commit_sha,
+                .git_ref = ckpt_res.git_ref,
+                .parent_checkpoint_id = active_ckpt.checkpoint_id,
+                .message = auto_msg,
+                .files_changed = @intCast(ckpt_res.files_changed),
+                .created_at_ms = now,
+            }) catch {
+                a.free(auto_id);
+                return .general_error;
+            };
+            store.updateNodeActiveCheckpoint(&ctx.db, parent.node_id, auto_id, false, now) catch {
+                a.free(auto_id);
+                return .general_error;
+            };
+            ctx.db.commit() catch {
+                a.free(auto_id);
+                return .general_error;
+            };
+            committed = true;
+            origin_ckpt_id = auto_id;
+            origin_commit_sha = ckpt_res.commit_sha;
+        }
+    }
+    defer a.free(origin_ckpt_id);
+
+    // Reserve child node row.
+    const backend = cow.nativeBackend();
+    const child_depth = parent.depth + 1;
+    const child_backend_used: core.BackendUsed = switch (backend.capability()) {
+        .apfs_clonefile => .apfs_clonefile,
+        .linux_ficlone => .linux_ficlone,
+        .linux_btrfs_subvol => .linux_btrfs_subvol,
+        .copy_fallback => .copy_fallback,
+    };
+
+    var child_lock = store.NodeLock.acquire(env.io, ctx.locks_dir, child_id) catch return .general_error;
+    defer child_lock.release();
+
+    {
+        ctx.db.beginImmediate() catch return .general_error;
+        var committed = false;
+        defer if (!committed) ctx.db.rollback();
+
+        if (store.getNodeByName(a, &ctx.db, ctx.repo.repo_id, args.child, false) catch null) |dup_val| {
+            var dup = dup_val;
+            dup.deinit(a);
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "an active workspace with this child name already exists", false, "");
+        }
+
+        const now = nowMs(env.io);
+        store.insertNode(&ctx.db, .{
+            .node_id = child_id,
+            .repo_id = ctx.repo.repo_id,
+            .name = args.child,
+            .node_kind = .workspace,
+            .parent_node_id = parent.node_id,
+            .origin_checkpoint_id = origin_ckpt_id,
+            .depth = child_depth,
+            .state = .creating,
+            .backend_used = child_backend_used,
+            .work_path = child_work,
+            .index_path = child_index,
+            .created_at_ms = now,
+            .updated_at_ms = now,
+        }) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "failed to reserve child node", false, "");
+        };
+        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, child_id, .fork, "materialize", "{}", currentPid(), now) catch return .general_error;
+        ctx.db.commit() catch return .general_error;
+        committed = true;
+    }
+
+    var finalized = false;
+    defer if (!finalized) {
+        const fail_ts = nowMs(env.io);
+        store.transitionNodeState(&ctx.db, child_id, .creating, .corrupted, null, fail_ts) catch {};
+        store.finishOp(&ctx.db, op_id, .aborted, "fork failed", fail_ts) catch {};
+        cleanupPartialNodeDir(a, ctx.repo.ws_root_path, child_id);
+    };
+
+    Dir.cwd().createDirPath(env.io, child_dir) catch return .general_error;
+    writeMetadataNeverIndex(a, env.io, child_dir);
+
+    const child_env = makeGitEnv(ctx.repo.git_dir_path, child_work, child_index, env.environ_map);
+    var seed_origin_str: []const u8 = "parent_inherited";
+    var seed_count: usize = 0;
+    var seed_records_to_save: std.ArrayList(store.SeedEntryInput) = .empty;
+    defer seed_records_to_save.deinit(a);
+    const parent_seeds = store.listSeedEntries(a, &ctx.db, parent.node_id) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to load parent seed entries", false, "");
+    };
+    defer store.freeRecords(store.SeedEntryRecord, a, parent_seeds);
+
+    if (!is_historical) {
+        const compiled: core.CompiledPolicy = .{ .rules = policy.rules };
+        _ = backend.cloneTree(a, parent.work_path, child_work, &compiled) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to clone parent workspace", false, "");
+        };
+        const parent_idx = parent.index_path.?;
+        cow.cloneFilePreserveMtime(parent_idx, child_index) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INDEX_COPY_FAILED", "failed to copy parent index", false, "");
+        };
+        for (parent_seeds) |ps| {
+            try_append_seed: {
+                seed_records_to_save.append(a, .{
+                    .rel_path = ps.rel_path,
+                    .origin = .parent_inherited,
+                    .entry_kind = ps.entry_kind,
+                    .size_bytes = ps.size_bytes,
+                    .mtime_ns = ps.mtime_ns,
+                    .mode = ps.mode,
+                    .sha256 = ps.sha256,
+                }) catch break :try_append_seed;
+            }
+        }
+        seed_count = seed_records_to_save.items.len;
+    } else {
+        Dir.cwd().createDirPath(env.io, child_work) catch return .general_error;
+
+        git.checkoutCommitToWorkTree(a, env.io, child_env, &origin_commit_sha) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKOUT_FAILED", "failed to checkout target checkpoint into child", false, "");
+        };
+
+        // Decision 2A seed replenishment via nearest living ancestor / host fallback.
+        var seed_src = store.resolveSeedSourceNode(a, &ctx.db, parent.node_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SEED_SOURCE_MISSING", "could not find living seed source ancestor", false, "");
+        };
+        defer seed_src.deinit(a);
+        seed_origin_str = @tagName(seed_src.seed_origin);
+
+        const compiled: core.CompiledPolicy = .{ .rules = policy.rules };
+        for (parent_seeds) |ps| {
+            const src_item = Dir.path.join(a, &.{ seed_src.work_path, ps.rel_path }) catch continue;
+            defer a.free(src_item);
+            const dst_item = Dir.path.join(a, &.{ child_work, ps.rel_path }) catch continue;
+            defer a.free(dst_item);
+
+            const st = Dir.cwd().statFile(env.io, src_item, .{ .follow_symlinks = false }) catch continue;
+            if (Dir.path.dirname(dst_item)) |dparent| {
+                Dir.cwd().createDirPath(env.io, dparent) catch continue;
+            }
+            switch (st.kind) {
+                .file => cow.cloneFilePreserveMtime(src_item, dst_item) catch continue,
+                .sym_link => copySymlinkNoFollow(a, env.io, src_item, dst_item) catch continue,
+                .directory => _ = backend.cloneTree(a, src_item, dst_item, &compiled) catch continue,
+                else => continue,
+            }
+            seed_records_to_save.append(a, .{
+                .rel_path = ps.rel_path,
+                .origin = .parent_inherited,
+                .entry_kind = ps.entry_kind,
+                .size_bytes = ps.size_bytes,
+                .mtime_ns = ps.mtime_ns,
+                .mode = ps.mode,
+                .sha256 = ps.sha256,
+            }) catch continue;
+        }
+        seed_count = seed_records_to_save.items.len;
+    }
+
+    const child_base_ref = git.formatHiddenBaseRef(a, child_id) catch return .general_error;
+    defer a.free(child_base_ref);
+    ensureZeroRefCas(a, env.io, ctx.repo.git_dir_path, child_base_ref, &origin_commit_sha, env.environ_map) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_UPDATE_FAILED", "failed to create child base ref", false, "");
+    };
+
+    {
+        const now = nowMs(env.io);
+        ctx.db.beginImmediate() catch return .general_error;
+        var committed = false;
+        defer if (!committed) ctx.db.rollback();
+
+        store.insertCheckpoint(&ctx.db, .{
+            .checkpoint_id = child_ckpt_id,
+            .node_id = child_id,
+            .seq = 0,
+            .kind = .base,
+            .git_commit_sha = &origin_commit_sha,
+            .git_ref = child_base_ref,
+            .parent_checkpoint_id = origin_ckpt_id,
+            .message = "base",
+            .files_changed = 0,
+            .pinned_for_fork = 0,
+            .created_at_ms = now,
+        }) catch return .general_error;
+        store.putPolicyEntries(&ctx.db, child_id, policy.policy_entries) catch return .general_error;
+        store.putSeedEntries(&ctx.db, child_id, seed_records_to_save.items) catch return .general_error;
+        store.updateNodeReady(
+            &ctx.db,
+            child_id,
+            &origin_commit_sha,
+            parent.host_head_sha,
+            parent.public_base_sha,
+            parent.host_dirty_state,
+            child_ckpt_id,
+            now,
+        ) catch return .general_error;
+        store.finishOp(&ctx.db, op_id, .committed, null, now) catch return .general_error;
+        ctx.db.commit() catch return .general_error;
+        committed = true;
+    }
+    finalized = true;
+
+    const dur = nowMs(env.io) - t_start;
+    const data: ForkData = .{
+        .node_id = child_id,
+        .name = args.child,
+        .parent_node_id = parent.node_id,
+        .origin_checkpoint_id = origin_ckpt_id,
+        .depth = child_depth,
+        .state = "ready",
+        .backend_used = child_backend_used.dbName(),
+        .work_path = child_work,
+        .base_commit_sha = &origin_commit_sha,
+        .public_base_sha = parent.public_base_sha,
+        .seed_origin = seed_origin_str,
+        .seed_files_count = seed_count,
+        .duration_ms = dur,
+    };
+    if (env.json) {
+        json_mod.writeOk(env.stdout, t_cmd, data, &.{}) catch return .general_error;
+    } else {
+        env.stdout.print("forked {s} -> {s} ({s}) [depth={d}, seed_origin={s}, {d}ms]\n", .{
+            parent.name, data.name, data.node_id, data.depth, data.seed_origin, data.duration_ms,
+        }) catch return .general_error;
+    }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Command: tree & list
+// ---------------------------------------------------------------------------
+
+const TreeItemJson = struct {
+    node_id: []const u8,
+    name: []const u8,
+    node_kind: []const u8,
+    parent_node_id: ?[]const u8,
+    origin_checkpoint_id: ?[]const u8,
+    depth: i64,
+    state: []const u8,
+    backend_used: []const u8,
+    base_commit_sha: ?[]const u8,
+    public_base_sha: ?[]const u8,
+    last_export_ref: ?[]const u8,
+    build_generation: i64,
+    is_tombstone_placeholder: bool,
+};
+
+fn renderTreeBranch(
+    writer: *Io.Writer,
+    nodes: []const store.TreeNodeRecord,
+    parent_id: ?[]const u8,
+    prefix: []const u8,
+    detail: bool,
+    buf: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+) !void {
+    var count: usize = 0;
+    for (nodes) |n| {
+        const match = if (parent_id == null)
+            n.parent_node_id == null
+        else
+            (n.parent_node_id != null and std.mem.eql(u8, n.parent_node_id.?, parent_id.?));
+        if (match) count += 1;
+    }
+
+    var seen: usize = 0;
+    for (nodes) |n| {
+        const match = if (parent_id == null)
+            n.parent_node_id == null
+        else
+            (n.parent_node_id != null and std.mem.eql(u8, n.parent_node_id.?, parent_id.?));
+        if (!match) continue;
+        seen += 1;
+        const is_last = seen == count;
+
+        if (parent_id == null) {
+            try writer.print("{s} [{s}]", .{ n.name, n.state.asString() });
+        } else {
+            const connector = if (is_last) "└── " else "├── ";
+            if (n.is_tombstone_placeholder) {
+                try writer.print("{s}{s}({s}) [pruned]", .{ prefix, connector, n.name });
+            } else {
+                try writer.print("{s}{s}{s} [{s}]", .{ prefix, connector, n.name, n.state.asString() });
+            }
+        }
+        if (detail) {
+            try writer.print(" id={s} depth={d} backend={s}", .{ n.node_id, n.depth, n.backend_used.dbName() });
+        }
+        try writer.writeByte('\n');
+
+        const base_len = buf.items.len;
+        if (parent_id != null) {
+            try buf.appendSlice(allocator, if (is_last) "    " else "│   ");
+        }
+        defer buf.shrinkRetainingCapacity(base_len);
+        try renderTreeBranch(writer, nodes, n.node_id, buf.items, detail, buf, allocator);
+    }
+}
+
+pub fn cmdTree(env: ExecEnv, args: args_mod.TreeArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "tree";
+    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    defer ctx.deinit(a);
+
+    const nodes = store.listTreeNodes(a, &ctx.db, ctx.repo.repo_id, args.all) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to load clone tree", false, "");
+    };
+    defer store.freeRecords(store.TreeNodeRecord, a, nodes);
+
+    if (env.json) {
+        const items = a.alloc(TreeItemJson, nodes.len) catch return .general_error;
+        defer a.free(items);
+        for (nodes, 0..) |n, i| {
+            items[i] = .{
+                .node_id = n.node_id,
+                .name = n.name,
+                .node_kind = n.node_kind.dbName(),
+                .parent_node_id = n.parent_node_id,
+                .origin_checkpoint_id = n.origin_checkpoint_id,
+                .depth = n.depth,
+                .state = n.state.asString(),
+                .backend_used = n.backend_used.dbName(),
+                .base_commit_sha = n.base_commit_sha,
+                .public_base_sha = n.public_base_sha,
+                .last_export_ref = n.last_export_ref,
+                .build_generation = n.build_generation,
+                .is_tombstone_placeholder = n.is_tombstone_placeholder,
+            };
+        }
+        json_mod.writeOk(env.stdout, t_cmd, .{ .repo_id = ctx.repo.repo_id, .nodes = items }, &.{}) catch return .general_error;
+    } else {
+        var prefix_buf: std.ArrayList(u8) = .empty;
+        defer prefix_buf.deinit(a);
+        renderTreeBranch(env.stdout, nodes, null, "", args.detail, &prefix_buf, a) catch return .general_error;
+    }
+    return .ok;
+}
+
+const ListItemJson = struct {
+    node_id: []const u8,
+    name: []const u8,
+    node_kind: []const u8,
+    depth: i64,
+    state: []const u8,
+    backend_used: []const u8,
+    work_path: []const u8,
+    last_export_ref: ?[]const u8,
+    host_dirty_state: []const u8,
+};
+
+pub fn cmdList(env: ExecEnv, args: args_mod.ListArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "list";
+    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    defer ctx.deinit(a);
+
+    const nodes = store.listNodes(a, &ctx.db, ctx.repo.repo_id, args.all) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list nodes", false, "");
+    };
+    defer store.freeRecords(store.CloneNodeRecord, a, nodes);
+
+    if (env.json) {
+        const items = a.alloc(ListItemJson, nodes.len) catch return .general_error;
+        defer a.free(items);
+        for (nodes, 0..) |n, i| {
+            items[i] = .{
+                .node_id = n.node_id,
+                .name = n.name,
+                .node_kind = n.node_kind.dbName(),
+                .depth = n.depth,
+                .state = n.state.asString(),
+                .backend_used = n.backend_used.dbName(),
+                .work_path = n.work_path,
+                .last_export_ref = n.last_export_ref,
+                .host_dirty_state = n.host_dirty_state.asString(),
+            };
+        }
+        json_mod.writeOk(env.stdout, t_cmd, .{ .repo_id = ctx.repo.repo_id, .nodes = items }, &.{}) catch return .general_error;
+    } else {
+        for (nodes) |n| {
+            env.stdout.print("{s}\t{s}\tdepth={d}\t{s}\t{s}\n", .{
+                n.name, n.state.asString(), n.depth, n.backend_used.dbName(), n.last_export_ref orelse "-",
+            }) catch return .general_error;
+        }
+    }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Command: status & diff
+// ---------------------------------------------------------------------------
+
+pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "status";
+    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    defer ctx.deinit(a);
+
+    var node = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.ws, true) catch return .general_error) orelse {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "workspace not found", false, "");
+    };
+    defer node.deinit(a);
+
+    if (node.state != .ready or node.node_kind == .host_root) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "status requires a ready workspace node", false, "");
+    }
+
+    const idx_path = node.index_path orelse return .general_error;
+    const base_sha = node.base_commit_sha orelse return .general_error;
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, idx_path, env.environ_map);
+
+    const cur_tree_sha = git.currentWorkTreeSha(a, env.io, g_env) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to inspect workspace tree", false, "");
+    };
+    var diff_res = git.diffWorkspace(a, env.io, g_env, base_sha, true) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "DIFF_FAILED", "failed to diff workspace against base", false, "");
+    };
+    defer diff_res.deinit(a);
+
+    const seeds = store.listSeedEntries(a, &ctx.db, node.node_id) catch return .general_error;
+    defer store.freeRecords(store.SeedEntryRecord, a, seeds);
+
+    const export_fresh = if (node.last_export_tree_sha) |et|
+        std.mem.eql(u8, et, &cur_tree_sha)
+    else
+        false;
+
+    if (env.json) {
+        json_mod.writeOk(env.stdout, t_cmd, .{
+            .node_id = node.node_id,
+            .name = node.name,
+            .state = node.state.asString(),
+            .depth = node.depth,
+            .backend_used = node.backend_used.dbName(),
+            .work_path = node.work_path,
+            .base_commit_sha = base_sha,
+            .public_base_sha = node.public_base_sha,
+            .host_dirty_state = node.host_dirty_state.asString(),
+            .build_generation = node.build_generation,
+            .current_tree_sha = cur_tree_sha[0..],
+            .files_changed = diff_res.summary.files_changed,
+            .additions = diff_res.summary.additions,
+            .deletions = diff_res.summary.deletions,
+            .export_fresh = export_fresh,
+            .last_export_ref = node.last_export_ref,
+            .seed_files_count = seeds.len,
+        }, &.{}) catch return .general_error;
+    } else {
+        env.stdout.print("{s} [{s}] depth={d} changed={d} (+{d}/-{d}) export_fresh={} seeds={d}\n", .{
+            node.name, node.state.asString(), node.depth, diff_res.summary.files_changed, diff_res.summary.additions, diff_res.summary.deletions, export_fresh, seeds.len,
+        }) catch return .general_error;
+    }
+    return .ok;
+}
+
+pub fn cmdDiff(env: ExecEnv, args: args_mod.DiffArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "diff";
+    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    defer ctx.deinit(a);
+
+    var node = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.ws, true) catch return .general_error) orelse {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "workspace not found", false, "");
+    };
+    defer node.deinit(a);
+
+    if (node.state != .ready or node.node_kind == .host_root) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "diff requires a ready workspace node", false, "");
+    }
+
+    var target_sha_owned: ?[]u8 = null;
+    defer if (target_sha_owned) |s| a.free(s);
+    const target_sha: []const u8 = switch (args.against) {
+        .base => node.base_commit_sha orelse return .git_conflict,
+        .head => node.host_head_sha orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "NO_HOST_HEAD", "repository has no HEAD commit", false, ""),
+        .ckpt => |seq| blk: {
+            var ck = (store.getCheckpointBySeq(a, &ctx.db, node.node_id, @intCast(seq)) catch return .general_error) orelse {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "CHECKPOINT_NOT_FOUND", "checkpoint not found", false, "");
+            };
+            target_sha_owned = a.dupe(u8, ck.git_commit_sha) catch {
+                ck.deinit(a);
+                return .general_error;
+            };
+            ck.deinit(a);
+            break :blk target_sha_owned.?;
+        },
+    };
+
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map);
+    var res = git.diffWorkspace(a, env.io, g_env, target_sha, args.stat_only) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "DIFF_FAILED", "failed to compute diff", false, "");
+    };
+    defer res.deinit(a);
+
+    if (env.json) {
+        json_mod.writeOk(env.stdout, t_cmd, .{
+            .node_id = node.node_id,
+            .against_sha = target_sha,
+            .files_changed = res.summary.files_changed,
+            .additions = res.summary.additions,
+            .deletions = res.summary.deletions,
+            .has_unmerged = res.summary.has_unmerged,
+            .patch = res.patch,
+        }, &.{}) catch return .general_error;
+    } else {
+        env.stdout.writeAll(res.patch) catch return .general_error;
+    }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Command: checkpoint
+// ---------------------------------------------------------------------------
+
+pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "checkpoint";
+    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    defer ctx.deinit(a);
+
+    var node = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.ws, true) catch return .general_error) orelse {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "workspace not found", false, "");
+    };
+    defer node.deinit(a);
+
+    if (node.state != .ready or node.node_kind == .host_root) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "checkpoint requires a ready workspace node", false, "");
+    }
+
+    var nlock = store.NodeLock.acquire(env.io, ctx.locks_dir, node.node_id) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to lock node", true, "retry");
+    };
+    defer nlock.release();
+
+    const op_id = store.generateId(a, "op", env.io) catch return .general_error;
+    defer a.free(op_id);
+
+    // Re-read inside lock for rollback lineage rule (F5): parent off `active_checkpoint_id`.
+    var fresh = (store.getNodeById(a, &ctx.db, node.node_id) catch return .general_error) orelse return .state_conflict;
+    defer fresh.deinit(a);
+
+    const parent_ckpt_id_opt = fresh.active_checkpoint_id;
+    var parent_ckpt_opt: ?store.CheckpointRecord = if (parent_ckpt_id_opt) |cid|
+        store.getCheckpointById(a, &ctx.db, cid) catch null
+    else
+        null;
+    defer if (parent_ckpt_opt) |*c| c.deinit(a);
+
+    const parent_commit_sha: []const u8 = if (parent_ckpt_opt) |c|
+        c.git_commit_sha
+    else
+        fresh.base_commit_sha orelse return .state_conflict;
+
+    const seq = store.nextCheckpointSeq(&ctx.db, fresh.node_id) catch return .general_error;
+
+    store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, fresh.node_id, .checkpoint, "write_ckpt", "{}", currentPid(), nowMs(env.io)) catch |err| switch (err) {
+        error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry shortly"),
+        else => return .general_error,
+    };
+    var op_done = false;
+    defer if (!op_done) {
+        store.finishOp(&ctx.db, op_id, .aborted, "checkpoint failed", nowMs(env.io)) catch {};
+    };
+
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, fresh.work_path, fresh.index_path.?, env.environ_map);
+    var res = git.createCheckpoint(a, env.io, g_env, fresh.node_id, @intCast(seq), parent_commit_sha, args.message) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKPOINT_FAILED", "failed to create git checkpoint", false, "");
+    };
+    defer res.deinit(a);
+
+    const now = nowMs(env.io);
+    if (res.unchanged) {
+        store.finishOp(&ctx.db, op_id, .committed, null, now) catch {};
+        op_done = true;
+        if (env.json) {
+            json_mod.writeOk(env.stdout, t_cmd, .{
+                .node_id = fresh.node_id,
+                .checkpoint_id = parent_ckpt_id_opt,
+                .seq = if (parent_ckpt_opt) |c| c.seq else @as(i64, 0),
+                .git_commit_sha = res.commit_sha[0..],
+                .git_ref = if (parent_ckpt_opt) |c| c.git_ref else "",
+                .files_changed = @as(u64, 0),
+                .unchanged = true,
+            }, &.{}) catch return .general_error;
+        } else {
+            env.stdout.print("unchanged (active commit={s})\n", .{res.commit_sha[0..]}) catch return .general_error;
+        }
+        return .ok;
+    }
+
+    const ckpt_id = store.generateId(a, "ckpt", env.io) catch return .general_error;
+    defer a.free(ckpt_id);
+
+    ctx.db.beginImmediate() catch return .general_error;
+    var committed = false;
+    defer if (!committed) ctx.db.rollback();
+
+    store.insertCheckpoint(&ctx.db, .{
+        .checkpoint_id = ckpt_id,
+        .node_id = fresh.node_id,
+        .seq = seq,
+        .kind = .checkpoint,
+        .git_commit_sha = &res.commit_sha,
+        .git_ref = res.git_ref,
+        .parent_checkpoint_id = parent_ckpt_id_opt,
+        .message = args.message,
+        .files_changed = @intCast(res.files_changed),
+        .created_at_ms = now,
+    }) catch return .general_error;
+    store.updateNodeActiveCheckpoint(&ctx.db, fresh.node_id, ckpt_id, false, now) catch return .general_error;
+    store.finishOp(&ctx.db, op_id, .committed, null, now) catch return .general_error;
+    ctx.db.commit() catch return .general_error;
+    committed = true;
+    op_done = true;
+
+    if (env.json) {
+        json_mod.writeOk(env.stdout, t_cmd, .{
+            .node_id = fresh.node_id,
+            .checkpoint_id = ckpt_id,
+            .seq = seq,
+            .git_commit_sha = res.commit_sha[0..],
+            .git_ref = res.git_ref,
+            .files_changed = res.files_changed,
+            .unchanged = false,
+        }, &.{}) catch return .general_error;
+    } else {
+        env.stdout.print("checkpoint ckpt-{d} ({s}) files_changed={d}\n", .{ seq, res.commit_sha[0..], res.files_changed }) catch return .general_error;
+    }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Command: rollback
+// ---------------------------------------------------------------------------
+
+pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "rollback";
+    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    defer ctx.deinit(a);
+
+    var node = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.ws, true) catch return .general_error) orelse {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "workspace not found", false, "");
+    };
+    defer node.deinit(a);
+
+    if (node.state != .ready or node.node_kind == .host_root) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "rollback requires a ready workspace node", false, "");
+    }
+
+    var target = (resolveCheckpointSelector(a, &ctx.db, node.node_id, args.to) catch return .general_error) orelse {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "CHECKPOINT_NOT_FOUND", "rollback target checkpoint not found", false, "");
+    };
+    defer target.deinit(a);
+
+    var nlock_opt: ?store.NodeLock = null;
+    defer if (nlock_opt) |*l| l.release();
+    var op_id_opt: ?[]u8 = null;
+    defer if (op_id_opt) |id| a.free(id);
+    var op_done = false;
+    defer if (!op_done and op_id_opt != null) {
+        store.finishOp(&ctx.db, op_id_opt.?, .aborted, "rollback failed", nowMs(env.io)) catch {};
+    };
+
+    if (!env.dry_run) {
+        nlock_opt = store.NodeLock.acquire(env.io, ctx.locks_dir, node.node_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to lock node", true, "retry");
+        };
+        const reloaded = (store.getNodeById(a, &ctx.db, node.node_id) catch return .general_error) orelse {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "workspace not found", false, "");
+        };
+        node.deinit(a);
+        node = reloaded;
+        if (node.state != .ready or node.node_kind == .host_root) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "rollback requires a ready workspace node", false, "");
+        }
+        if (store.hasActiveBuildLeases(&ctx.db, node.node_id) catch return .general_error) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_BUILD_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before rolling back");
+        }
+        const oid = store.generateId(a, "op", env.io) catch return .general_error;
+        op_id_opt = oid;
+        store.beginOp(&ctx.db, oid, ctx.repo.repo_id, node.node_id, .rollback, "restore", "{}", currentPid(), nowMs(env.io)) catch |err| switch (err) {
+            error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry"),
+            else => return .general_error,
+        };
+    } else if (store.hasActiveBuildLeases(&ctx.db, node.node_id) catch return .general_error) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_BUILD_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before rolling back");
+    }
+
+    const dry_run = env.dry_run;
+    const seeds = store.listSeedEntries(a, &ctx.db, node.node_id) catch return .general_error;
+    defer store.freeRecords(store.SeedEntryRecord, a, seeds);
+    const pols = store.listPolicyEntries(a, &ctx.db, node.node_id) catch return .general_error;
+    defer store.freeRecords(store.PolicyEntryRecord, a, pols);
+
+    const seed_paths = a.alloc([]const u8, seeds.len) catch return .general_error;
+    defer a.free(seed_paths);
+    for (seeds, 0..) |s, i| seed_paths[i] = s.rel_path;
+
+    var eph_list: std.ArrayList([]const u8) = .empty;
+    defer eph_list.deinit(a);
+    for (pols) |p| {
+        if (p.policy == .ephemeral) eph_list.append(a, p.rel_path) catch return .general_error;
+    }
+
+    const max_artifact_ns = scanMaxArtifactMtimeNs(a, env.io, node.work_path, eph_list.items);
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map);
+    var rb_report = git.rollbackWorkspace(
+        a,
+        env.io,
+        g_env,
+        .{
+            .target_commit_sha = target.git_commit_sha,
+            .clean_build = args.clean_build,
+            .dry_run = dry_run,
+            .artifact_max_mtime_ns = max_artifact_ns,
+        },
+        seed_paths,
+        eph_list.items,
+    ) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "ROLLBACK_FAILED", "failed to rollback workspace", false, "");
+    };
+    defer rb_report.deinit(a);
+
+    var new_gen = node.build_generation;
+    if (!dry_run) {
+        if (args.clean_build) {
+            const canon_work = realPathOwned(a, env.io, node.work_path) catch null;
+            if (canon_work) |cw| {
+                defer a.free(cw);
+                for (eph_list.items) |rel| {
+                    cow.removeSubtree(cw, rel) catch {};
+                }
+            }
+        }
+        const now = nowMs(env.io);
+        ctx.db.beginImmediate() catch return .general_error;
+        var committed = false;
+        defer if (!committed) ctx.db.rollback();
+
+        store.updateNodeActiveCheckpoint(&ctx.db, node.node_id, target.checkpoint_id, true, now) catch return .general_error;
+        store.finishOp(&ctx.db, op_id_opt.?, .committed, null, now) catch return .general_error;
+        ctx.db.commit() catch return .general_error;
+        committed = true;
+        op_done = true;
+        new_gen += 1;
+    }
+
+    if (env.json) {
+        json_mod.writeOk(env.stdout, t_cmd, .{
+            .node_id = node.node_id,
+            .target_checkpoint_id = target.checkpoint_id,
+            .target_commit_sha = rb_report.target_commit_sha[0..],
+            .dry_run = dry_run,
+            .build_generation = new_gen,
+            .tracked_restored = rb_report.tracked_restored,
+            .tracked_deleted = rb_report.tracked_deleted,
+            .seeds_preserved = rb_report.seeds_preserved,
+            .post_clone_ignored_preserved = rb_report.post_clone_ignored_preserved,
+            .ephemeral_preserved = rb_report.ephemeral_preserved,
+            .ephemeral_deleted = rb_report.ephemeral_deleted,
+            .untracked_deleted = rb_report.untracked_deleted,
+            .bumped_mtime_ns = rb_report.bumped_mtime_ns,
+        }, &.{}) catch return .general_error;
+    } else {
+        env.stdout.print("rollback {s} -> seq={d} (dry_run={}, gen={d}, restored={d}, deleted={d}, seeds_kept={d})\n", .{
+            node.name, target.seq, dry_run, new_gen, rb_report.tracked_restored, rb_report.untracked_deleted, rb_report.seeds_preserved,
+        }) catch return .general_error;
+    }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Command: commit
+// ---------------------------------------------------------------------------
+
+pub fn cmdCommit(env: ExecEnv, args: args_mod.CommitArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "commit";
+    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    defer ctx.deinit(a);
+
+    var node = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.ws, true) catch return .general_error) orelse {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "workspace not found", false, "");
+    };
+    defer node.deinit(a);
+
+    if (node.state != .ready or node.node_kind == .host_root) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "commit requires a ready workspace node", false, "");
+    }
+
+    var nlock_opt: ?store.NodeLock = null;
+    defer if (nlock_opt) |*l| l.release();
+    if (!env.dry_run) {
+        nlock_opt = store.NodeLock.acquire(env.io, ctx.locks_dir, node.node_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to lock node", true, "retry");
+        };
+        const reloaded = (store.getNodeById(a, &ctx.db, node.node_id) catch return .general_error) orelse {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "workspace not found", false, "");
+        };
+        node.deinit(a);
+        node = reloaded;
+        if (node.state != .ready or node.node_kind == .host_root) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "commit requires a ready workspace node", false, "");
+        }
+    }
+
+    // Decision 1: dirty host requires explicit --onto head|base.
+    if (node.host_dirty_state != .clean and args.onto == null) {
+        return json_mod.emitError(
+            env.stdout,
+            env.stderr,
+            env.json,
+            .git_conflict,
+            t_cmd,
+            "DIRTY_HOST_ONTO_REQUIRED",
+            "workspace was created from a dirty host; pass --onto head or --onto base explicitly",
+            false,
+            "pass --onto head (squash onto host HEAD incl. dirty changes) or --onto base (parent on B0)",
+        );
+    }
+
+    const effective_onto: core.ExportOnto = args.onto orelse .head;
+    const flattened_fork = node.depth >= 2;
+    const includes_host_dirty = node.host_dirty_state != .clean and (flattened_fork or effective_onto == .head);
+
+    const public_base_sha: [40]u8 = if (node.public_base_sha) |s|
+        git.parseShaHex(s) orelse return .git_conflict
+    else
+        git.zero_sha;
+    const base_commit_sha: [40]u8 = if (node.base_commit_sha) |s|
+        git.parseShaHex(s) orelse return .git_conflict
+    else
+        git.zero_sha;
+
+    if (env.dry_run) {
+        const branch_ref = if (std.mem.startsWith(u8, args.branch, "refs/heads/"))
+            a.dupe(u8, args.branch) catch return .general_error
+        else
+            std.fmt.allocPrint(a, "refs/heads/{s}", .{args.branch}) catch return .general_error;
+        defer a.free(branch_ref);
+
+        if (env.json) {
+            json_mod.writeOk(env.stdout, t_cmd, .{
+                .node_id = node.node_id,
+                .branch_ref = branch_ref,
+                .dry_run = true,
+                .onto = effective_onto.asString(),
+                .flattened_fork = flattened_fork,
+                .includes_host_dirty = includes_host_dirty,
+            }, &.{}) catch return .general_error;
+        } else {
+            env.stdout.print("dry-run commit {s} -> {s} (onto={s}, flattened_fork={}, includes_host_dirty={})\n", .{
+                node.name, branch_ref, effective_onto.asString(), flattened_fork, includes_host_dirty,
+            }) catch return .general_error;
+        }
+        return .ok;
+    }
+
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map);
+    var res = git.exportBranch(
+        a,
+        env.io,
+        g_env,
+        .{
+            .onto = effective_onto,
+            .branch = args.branch,
+            .message = args.message,
+            .force = args.force,
+        },
+        @intCast(node.depth),
+        public_base_sha,
+        base_commit_sha,
+    ) catch |err| switch (err) {
+        error.CannotOverwriteHostHead => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CANNOT_OVERWRITE_HOST_HEAD", "cannot export onto the host repository's checked-out branch", false, "choose a different branch name"),
+        error.RefNotFastForward => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_NOT_FAST_FORWARD", "target branch already exists with divergent history", false, "choose a new branch name or pass --force"),
+        error.InvalidRef => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_REF", "invalid branch ref name", false, ""),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "EXPORT_FAILED", "failed to export branch", false, ""),
+    };
+    defer res.deinit(a);
+
+    store.updateNodeExport(&ctx.db, node.node_id, res.branch_ref, &res.commit_sha, &res.tree_sha, nowMs(env.io)) catch return .general_error;
+
+    if (env.json) {
+        json_mod.writeOk(env.stdout, t_cmd, .{
+            .node_id = node.node_id,
+            .branch_ref = res.branch_ref,
+            .commit_sha = res.commit_sha[0..],
+            .tree_sha = res.tree_sha[0..],
+            .parent_sha = res.parent_sha[0..],
+            .flattened_fork = res.flattened_fork,
+            .includes_host_dirty = includes_host_dirty,
+        }, &.{}) catch return .general_error;
+    } else {
+        env.stdout.print("exported {s} -> {s} ({s}) [flattened_fork={}, includes_host_dirty={}]\n", .{
+            node.name, res.branch_ref, res.commit_sha[0..], res.flattened_fork, includes_host_dirty,
+        }) catch return .general_error;
+    }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Crash-safe GC helper (shared by `rm` and `gc`)
+// ---------------------------------------------------------------------------
+
+const GcStats = struct {
+    checkpoints_deleted: usize = 0,
+    checkpoints_skipped: usize = 0,
+    tombstones_purged: usize = 0,
+};
+
+const GcOpPayload = struct {
+    checkpoint_id: []const u8,
+    git_ref: []const u8,
+    old_sha: []const u8,
+};
+
+fn runGcPass(
+    allocator: std.mem.Allocator,
+    io: Io,
+    db: *store.Db,
+    repo: *const store.RepoRecord,
+    locks_dir: []const u8,
+    filter_node_id: ?[]const u8,
+    lock_nodes: bool,
+    purge_tombstones: bool,
+    dry_run: bool,
+) !GcStats {
+    var stats: GcStats = .{};
+
+    // Steps 1-3: Loop leaf-to-root so deleting a child checkpoint unblocks its parent_checkpoint_id.
+    const Claimed = struct {
+        op_id: []u8,
+        cand: store.GcCheckpointCandidate,
+        node_lock: ?store.NodeLock,
+    };
+    while (true) {
+        var claimed: std.ArrayList(Claimed) = .empty;
+        defer {
+            for (claimed.items) |*c| {
+                if (c.node_lock) |*l| l.release();
+                allocator.free(c.op_id);
+                c.cand.deinit(allocator);
+            }
+            claimed.deinit(allocator);
+        }
+
+        try db.beginImmediate();
+        {
+            var committed = false;
+            defer if (!committed) db.rollback();
+
+            const cands = try store.findGcEligibleCheckpoints(allocator, db, repo.repo_id);
+            defer store.freeRecords(store.GcCheckpointCandidate, allocator, cands);
+
+            const now = nowMs(io);
+            for (cands) |cand| {
+                if (filter_node_id) |nid| {
+                    if (!std.mem.eql(u8, cand.node_id, nid)) continue;
+                }
+                if (dry_run) {
+                    stats.checkpoints_deleted += 1;
+                    continue;
+                }
+                // Claim at most one checkpoint per node per pass (per-node lock + pending unique index).
+                var already_claimed = false;
+                for (claimed.items) |existing| {
+                    if (std.mem.eql(u8, existing.cand.node_id, cand.node_id)) {
+                        already_claimed = true;
+                        break;
+                    }
+                }
+                if (already_claimed) continue;
+
+                var node_lock_opt: ?store.NodeLock = null;
+                if (lock_nodes) {
+                    // Non-blocking per-node lock prevents racing with `fork --at` between ref lookup and insert.
+                    node_lock_opt = (store.NodeLock.tryAcquire(io, locks_dir, cand.node_id) catch null) orelse {
+                        stats.checkpoints_skipped += 1;
+                        continue;
+                    };
+                }
+                errdefer if (node_lock_opt) |*l| l.release();
+
+                const oid = try store.generateId(allocator, "op", io);
+                errdefer allocator.free(oid);
+
+                const payload_json = try std.json.Stringify.valueAlloc(allocator, GcOpPayload{
+                    .checkpoint_id = cand.checkpoint_id,
+                    .git_ref = cand.git_ref,
+                    .old_sha = cand.git_commit_sha,
+                }, .{});
+                defer allocator.free(payload_json);
+
+                store.beginOp(db, oid, repo.repo_id, cand.node_id, .gc, "delete_ref_pending", payload_json, currentPid(), now) catch |err| switch (err) {
+                    error.PendingOpExists => {
+                        if (node_lock_opt) |*l| l.release();
+                        allocator.free(oid);
+                        continue;
+                    },
+                    else => return err,
+                };
+                const dup_cand: store.GcCheckpointCandidate = .{
+                    .checkpoint_id = try allocator.dupe(u8, cand.checkpoint_id),
+                    .node_id = try allocator.dupe(u8, cand.node_id),
+                    .git_ref = try allocator.dupe(u8, cand.git_ref),
+                    .git_commit_sha = try allocator.dupe(u8, cand.git_commit_sha),
+                };
+                try claimed.append(allocator, .{ .op_id = oid, .cand = dup_cand, .node_lock = node_lock_opt });
+            }
+
+            try db.commit();
+            committed = true;
+        }
+
+        if (dry_run or claimed.items.len == 0) break;
+
+        var pass_deleted: usize = 0;
+        for (claimed.items) |*item| {
+            const ref_deleted = blk: {
+                const expected_sha = git.parseShaHex(item.cand.git_commit_sha) orelse break :blk false;
+                git.deleteRefCas(allocator, io, repo.git_dir_path, item.cand.git_ref, expected_sha) catch |err| switch (err) {
+                    error.CasMismatch => {
+                        // Check if ref is already absent (idempotent crash recovery).
+                        var check = git.runBareGit(allocator, io, repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", item.cand.git_ref }, true, null) catch break :blk false;
+                        defer check.deinit(allocator);
+                        break :blk check.exit_code == 1;
+                    },
+                    else => break :blk false,
+                };
+                break :blk true;
+            };
+
+            try db.beginImmediate();
+            var committed = false;
+            defer if (!committed) db.rollback();
+            const now = nowMs(io);
+            if (ref_deleted) {
+                if (store.deleteCheckpointRow(db, item.cand.checkpoint_id)) |_| {
+                    store.finishOp(db, item.op_id, .committed, null, now) catch {};
+                    stats.checkpoints_deleted += 1;
+                    pass_deleted += 1;
+                } else |_| {
+                    store.finishOp(db, item.op_id, .needs_doctor, "checkpoint row delete failed", now) catch {};
+                    stats.checkpoints_skipped += 1;
+                }
+            } else {
+                store.finishOp(db, item.op_id, .needs_doctor, "CAS ref deletion failed", now) catch {};
+                stats.checkpoints_skipped += 1;
+            }
+            try db.commit();
+            committed = true;
+        }
+
+        if (pass_deleted == 0) break;
+    }
+
+    // Step 4: Purge unreferenced leaf tombstones when requested.
+    if (purge_tombstones) {
+        try db.beginImmediate();
+        var committed = false;
+        defer if (!committed) db.rollback();
+
+        const tombs = try store.findPurgeableTombstones(allocator, db, repo.repo_id);
+        defer store.freeRecords(store.PurgeableTombstone, allocator, tombs);
+
+        for (tombs) |t| {
+            if (filter_node_id) |nid| {
+                if (!std.mem.eql(u8, t.node_id, nid)) continue;
+            }
+            if (dry_run) {
+                stats.tombstones_purged += 1;
+            } else {
+                var tlock_opt: ?store.NodeLock = null;
+                if (lock_nodes) {
+                    tlock_opt = (store.NodeLock.tryAcquire(io, locks_dir, t.node_id) catch null) orelse continue;
+                }
+                defer if (tlock_opt) |*l| l.release();
+                if (store.deleteTombstoneNodeRow(db, t.node_id)) |_| {
+                    stats.tombstones_purged += 1;
+                } else |_| {}
+            }
+        }
+        try db.commit();
+        committed = true;
+    }
+
+    return stats;
+}
+
+// ---------------------------------------------------------------------------
+// Command: rm
+// ---------------------------------------------------------------------------
+
+pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "rm";
+    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    defer ctx.deinit(a);
+
+    var node = (findNodeByRef(a, &ctx.db, ctx.repo.repo_id, args.ws, true) catch return .general_error) orelse {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "workspace not found", false, "");
+    };
+    defer node.deinit(a);
+
+    if (node.node_kind == .host_root) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "CANNOT_REMOVE_HOST_ROOT", "cannot remove host_root node", false, "");
+    }
+
+    var nlock_opt: ?store.NodeLock = null;
+    defer if (nlock_opt) |*l| l.release();
+    if (!env.dry_run) {
+        nlock_opt = store.NodeLock.acquire(env.io, ctx.locks_dir, node.node_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to lock node", true, "retry");
+        };
+        const reloaded = (store.getNodeById(a, &ctx.db, node.node_id) catch return .general_error) orelse {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_NOT_FOUND", "workspace not found", false, "");
+        };
+        node.deinit(a);
+        node = reloaded;
+    }
+
+    if (node.state == .pruned) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ALREADY_PRUNED", "workspace is already pruned", false, "run `metafs gc --purge-tombstones` to purge eligible tombstones");
+    }
+
+    const has_leases = store.hasActiveBuildLeases(&ctx.db, node.node_id) catch return .general_error;
+    if (has_leases) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_BUILD_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before removing");
+    }
+
+    if (!args.force and node.state == .ready) {
+        if (node.index_path) |idx_path| {
+            if (node.base_commit_sha) |base_sha| {
+                const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, idx_path, env.environ_map);
+                const cur_tree = git.currentWorkTreeSha(a, env.io, g_env) catch {
+                    return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to check workspace cleanliness", false, "pass --force to remove anyway");
+                };
+                const base_parsed = git.parseShaHex(base_sha) orelse return .git_conflict;
+                const base_tree = git.resolveTreeSha(a, env.io, ctx.repo.git_dir_path, base_parsed, env.environ_map) catch return .git_conflict;
+                const matches_base = std.mem.eql(u8, &cur_tree, &base_tree);
+                const matches_export = if (node.last_export_tree_sha) |et| std.mem.eql(u8, &cur_tree, et) else false;
+                if (!matches_base and !matches_export) {
+                    return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "UNEXPORTED_CHANGES", "workspace has unexported changes", false, "export with `metafs commit` or pass --force");
+                }
+            }
+        }
+    }
+
+    if (env.dry_run) {
+        if (env.json) {
+            json_mod.writeOk(env.stdout, t_cmd, .{
+                .node_id = node.node_id,
+                .name = node.name,
+                .dry_run = true,
+                .would_prune = true,
+            }, &.{}) catch return .general_error;
+        } else {
+            env.stdout.print("dry-run rm {s} ({s})\n", .{ node.name, node.node_id }) catch return .general_error;
+        }
+        return .ok;
+    }
+
+    const op_id = store.generateId(a, "op", env.io) catch return .general_error;
+    defer a.free(op_id);
+
+    const start_state = node.state;
+    if (start_state != .ready and start_state != .corrupted) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "cannot remove node in current state", false, "");
+    }
+
+    {
+        const now = nowMs(env.io);
+        ctx.db.beginImmediate() catch return .general_error;
+        var committed = false;
+        defer if (!committed) ctx.db.rollback();
+
+        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, node.node_id, .rm, "pruning", "{}", currentPid(), now) catch |err| switch (err) {
+            error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry"),
+            else => return .general_error,
+        };
+        store.transitionNodeState(&ctx.db, node.node_id, start_state, .pruning, null, now) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "STATE_CONFLICT", "node state changed concurrently", true, "retry");
+        };
+        ctx.db.commit() catch return .general_error;
+        committed = true;
+    }
+
+    // FD-anchored subtree deletion on canonical ws_root (#44 note 4).
+    const canon_ws_root = realPathOwned(a, env.io, ctx.repo.ws_root_path) catch {
+        store.transitionNodeState(&ctx.db, node.node_id, .pruning, .corrupted, null, nowMs(env.io)) catch {};
+        store.finishOp(&ctx.db, op_id, .needs_doctor, "failed to resolve ws_root", nowMs(env.io)) catch {};
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve ws_root", false, "");
+    };
+    defer a.free(canon_ws_root);
+
+    const work_rel = std.fmt.allocPrint(a, "{s}/work", .{node.node_id}) catch return .general_error;
+    defer a.free(work_rel);
+    cow.removeSubtree(canon_ws_root, work_rel) catch |err| switch (err) {
+        error.NotFound => {},
+        else => {
+            store.transitionNodeState(&ctx.db, node.node_id, .pruning, .corrupted, null, nowMs(env.io)) catch {};
+            store.finishOp(&ctx.db, op_id, .needs_doctor, "failed to remove work dir", nowMs(env.io)) catch {};
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REMOVE_FAILED", "failed to safely delete workspace work directory", false, "");
+        },
+    };
+
+    const idx_rel = std.fmt.allocPrint(a, "{s}/index", .{node.node_id}) catch return .general_error;
+    defer a.free(idx_rel);
+    cow.removeSubtree(canon_ws_root, idx_rel) catch |err| switch (err) {
+        error.NotFound => {},
+        else => {
+            store.transitionNodeState(&ctx.db, node.node_id, .pruning, .corrupted, null, nowMs(env.io)) catch {};
+            store.finishOp(&ctx.db, op_id, .needs_doctor, "failed to remove index file", nowMs(env.io)) catch {};
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REMOVE_FAILED", "failed to safely delete workspace index", false, "");
+        },
+    };
+
+    cow.removeSubtree(canon_ws_root, node.node_id) catch {};
+
+    {
+        const now = nowMs(env.io);
+        ctx.db.beginImmediate() catch return .general_error;
+        var committed = false;
+        defer if (!committed) ctx.db.rollback();
+        // Clear the pruned node's own active_checkpoint_id so it doesn't self-pin
+        // its history forever during GC (while keeping external fork pins intact).
+        store.updateNodeActiveCheckpoint(&ctx.db, node.node_id, null, false, now) catch return .general_error;
+        store.transitionNodeState(&ctx.db, node.node_id, .pruning, .pruned, now, now) catch return .general_error;
+        store.finishOp(&ctx.db, op_id, .committed, null, now) catch return .general_error;
+        ctx.db.commit() catch return .general_error;
+        committed = true;
+    }
+
+    const gc_stats = runGcPass(a, env.io, &ctx.db, &ctx.repo, ctx.locks_dir, node.node_id, false, false, false) catch GcStats{};
+
+    if (env.json) {
+        json_mod.writeOk(env.stdout, t_cmd, .{
+            .node_id = node.node_id,
+            .name = node.name,
+            .state = "pruned",
+            .checkpoints_deleted = gc_stats.checkpoints_deleted,
+        }, &.{}) catch return .general_error;
+    } else {
+        env.stdout.print("pruned {s} ({s}) [checkpoints_deleted={d}]\n", .{ node.name, node.node_id, gc_stats.checkpoints_deleted }) catch return .general_error;
+    }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Command: gc
+// ---------------------------------------------------------------------------
+
+pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "gc";
+    var ctx = openRepoContext(env, t_cmd) orelse return .state_conflict;
+    defer ctx.deinit(a);
+
+    const stats = runGcPass(a, env.io, &ctx.db, &ctx.repo, ctx.locks_dir, null, true, args.purge_tombstones, env.dry_run) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "GC_FAILED", "garbage collection pass failed", false, "");
+    };
+
+    if (env.json) {
+        json_mod.writeOk(env.stdout, t_cmd, .{
+            .dry_run = env.dry_run,
+            .purge_tombstones = args.purge_tombstones,
+            .checkpoints_deleted = stats.checkpoints_deleted,
+            .checkpoints_skipped = stats.checkpoints_skipped,
+            .tombstones_purged = stats.tombstones_purged,
+        }, &.{}) catch return .general_error;
+    } else {
+        env.stdout.print("gc (dry_run={}): checkpoints_deleted={d} skipped={d} tombstones_purged={d}\n", .{
+            env.dry_run, stats.checkpoints_deleted, stats.checkpoints_skipped, stats.tombstones_purged,
+        }) catch return .general_error;
+    }
+    return .ok;
+}
