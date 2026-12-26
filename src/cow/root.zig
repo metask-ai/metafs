@@ -1,8 +1,15 @@
-//! Block-level CoW storage engine vtable interface (DESIGN.md §4.1, Gate 0 v1.1).
+//! Block-level CoW storage engine vtable interface and platform backends (DESIGN.md §4.1–§4.3).
 //! Dependency rule (DESIGN.md §2.2): depends ONLY on `core`.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const core = @import("core");
+
+pub const policy = @import("policy.zig");
+const posix = @import("posix_fs.zig");
+const fallback = @import("fallback.zig");
+pub const macos = if (builtin.os.tag == .macos) @import("macos.zig") else struct {};
+pub const linux = if (builtin.os.tag == .linux) @import("linux.zig") else struct {};
 
 pub const CowCapability = core.CowCapability;
 pub const BackendUsed = core.BackendUsed;
@@ -10,14 +17,7 @@ pub const CompiledPolicy = core.CompiledPolicy;
 
 /// Distinct storage errors (Astra #2): `CrossDeviceExdev` (e.g. ext4 -> Btrfs loopback pool)
 /// must NEVER be conflated with `UnsupportedCapability` or symlink escape errors.
-pub const CowError = error{
-    CrossDeviceExdev,
-    UnsupportedCapability,
-    SymlinkEscape,
-    NotFound,
-    IoFailed,
-    OutOfMemory,
-};
+pub const CowError = posix.CowError;
 
 pub const CloneReport = struct {
     backend: BackendUsed,
@@ -72,9 +72,9 @@ pub const CowBackend = struct {
         allocator: std.mem.Allocator,
         src: []const u8,
         dst: []const u8,
-        policy: *const CompiledPolicy,
+        compiled_policy: *const CompiledPolicy,
     ) anyerror!CloneReport {
-        return self.vtable.cloneTree(self.ptr, allocator, src, dst, policy);
+        return self.vtable.cloneTree(self.ptr, allocator, src, dst, compiled_policy);
     }
 
     pub fn removeSubtree(
@@ -85,6 +85,194 @@ pub const CowBackend = struct {
         return self.vtable.removeSubtree(self.ptr, allowed_root_path, rel_subpath);
     }
 };
+
+/// Shared FD-anchored safe deletion (Astra #2).
+pub const removeSubtree = posix.removeSubtree;
+
+/// Fast single-file CoW clone preserving exact nanosecond `mtime` (Git Method B index copy).
+pub const cloneFilePreserveMtime = fallback.cloneFilePreserveMtime;
+
+/// Optional macOS Time Machine exclusion helper (best-effort, non-fatal).
+pub fn excludeFromTimeMachine(dst: []const u8) void {
+    if (builtin.os.tag == .macos) {
+        macos.excludeFromTimeMachine(dst);
+    }
+}
+
+/// Cross-platform FD-anchored copy fallback backend.
+pub const CopyFallbackBackend = struct {
+    var instance_token: u8 = 0;
+
+    fn capabilityImpl(_: *anyopaque) CowCapability {
+        return .copy_fallback;
+    }
+
+    fn probeSameFsImpl(_: *anyopaque, src: []const u8, dst_parent: []const u8) anyerror!FsProbe {
+        const res = try fallback.probeSameFsFallback(src, dst_parent);
+        return .{
+            .same_fs = res.same_fs,
+            .fs_type = res.fs_type,
+            .cow_capability = res.cow_capability,
+        };
+    }
+
+    fn cloneTreeImpl(
+        _: *anyopaque,
+        allocator: std.mem.Allocator,
+        src: []const u8,
+        dst: []const u8,
+        compiled_policy: *const CompiledPolicy,
+    ) anyerror!CloneReport {
+        const res = try fallback.cloneTreeFallback(allocator, src, dst, compiled_policy);
+        return .{
+            .backend = res.backend,
+            .entries_cloned = res.entries_cloned,
+            .entries_excluded = res.entries_excluded,
+            .bytes_logical = res.bytes_logical,
+            .fallback_copies = res.fallback_copies,
+            .duration_ms = res.duration_ms,
+        };
+    }
+
+    fn removeSubtreeImpl(_: *anyopaque, allowed_root_path: []const u8, rel_subpath: []const u8) anyerror!void {
+        return posix.removeSubtree(allowed_root_path, rel_subpath);
+    }
+
+    pub const vtable: CowBackend.VTable = .{
+        .capability = capabilityImpl,
+        .probeSameFs = probeSameFsImpl,
+        .cloneTree = cloneTreeImpl,
+        .removeSubtree = removeSubtreeImpl,
+    };
+
+    pub fn backend() CowBackend {
+        return .{ .ptr = @ptrCast(&instance_token), .vtable = &vtable };
+    }
+};
+
+/// macOS APFS `clonefileat` backend.
+pub const ApfsBackend = if (builtin.os.tag == .macos) struct {
+    var instance_token: u8 = 0;
+
+    fn capabilityImpl(_: *anyopaque) CowCapability {
+        return .apfs_clonefile;
+    }
+
+    fn probeSameFsImpl(_: *anyopaque, src: []const u8, dst_parent: []const u8) anyerror!FsProbe {
+        const res = try macos.probeFs(src, dst_parent);
+        return .{
+            .same_fs = res.same_fs,
+            .fs_type = res.fs_type,
+            .cow_capability = res.cow_capability,
+        };
+    }
+
+    fn cloneTreeImpl(
+        _: *anyopaque,
+        allocator: std.mem.Allocator,
+        src: []const u8,
+        dst: []const u8,
+        compiled_policy: *const CompiledPolicy,
+    ) anyerror!CloneReport {
+        const res = try macos.cloneTree(allocator, src, dst, compiled_policy);
+        return .{
+            .backend = res.backend,
+            .entries_cloned = res.entries_cloned,
+            .entries_excluded = res.entries_excluded,
+            .bytes_logical = res.bytes_logical,
+            .fallback_copies = res.fallback_copies,
+            .duration_ms = res.duration_ms,
+        };
+    }
+
+    fn removeSubtreeImpl(_: *anyopaque, allowed_root_path: []const u8, rel_subpath: []const u8) anyerror!void {
+        return posix.removeSubtree(allowed_root_path, rel_subpath);
+    }
+
+    pub const vtable: CowBackend.VTable = .{
+        .capability = capabilityImpl,
+        .probeSameFs = probeSameFsImpl,
+        .cloneTree = cloneTreeImpl,
+        .removeSubtree = removeSubtreeImpl,
+    };
+
+    pub fn backend() CowBackend {
+        return .{ .ptr = @ptrCast(&instance_token), .vtable = &vtable };
+    }
+} else struct {};
+
+/// Linux `FICLONE` backend (cross-compiles cleanly on x86_64/aarch64 musl).
+pub const LinuxFicloneBackend = if (builtin.os.tag == .linux) struct {
+    var instance_token: u8 = 0;
+
+    fn capabilityImpl(_: *anyopaque) CowCapability {
+        return .linux_ficlone;
+    }
+
+    fn probeSameFsImpl(_: *anyopaque, src: []const u8, dst_parent: []const u8) anyerror!FsProbe {
+        const res = try linux.probeFs(src, dst_parent);
+        return .{
+            .same_fs = res.same_fs,
+            .fs_type = res.fs_type,
+            .cow_capability = res.cow_capability,
+        };
+    }
+
+    fn cloneTreeImpl(
+        _: *anyopaque,
+        allocator: std.mem.Allocator,
+        src: []const u8,
+        dst: []const u8,
+        compiled_policy: *const CompiledPolicy,
+    ) anyerror!CloneReport {
+        const res = try linux.cloneTree(allocator, src, dst, compiled_policy);
+        return .{
+            .backend = res.backend,
+            .entries_cloned = res.entries_cloned,
+            .entries_excluded = res.entries_excluded,
+            .bytes_logical = res.bytes_logical,
+            .fallback_copies = res.fallback_copies,
+            .duration_ms = res.duration_ms,
+        };
+    }
+
+    fn removeSubtreeImpl(_: *anyopaque, allowed_root_path: []const u8, rel_subpath: []const u8) anyerror!void {
+        return posix.removeSubtree(allowed_root_path, rel_subpath);
+    }
+
+    pub const vtable: CowBackend.VTable = .{
+        .capability = capabilityImpl,
+        .probeSameFs = probeSameFsImpl,
+        .cloneTree = cloneTreeImpl,
+        .removeSubtree = removeSubtreeImpl,
+    };
+
+    pub fn backend() CowBackend {
+        return .{ .ptr = @ptrCast(&instance_token), .vtable = &vtable };
+    }
+} else struct {};
+
+/// Return the default `CowBackend` for the host operating system.
+pub fn nativeBackend() CowBackend {
+    return switch (builtin.os.tag) {
+        .macos => ApfsBackend.backend(),
+        .linux => LinuxFicloneBackend.backend(),
+        else => CopyFallbackBackend.backend(),
+    };
+}
+
+test {
+    _ = policy;
+    std.testing.refAllDecls(@This());
+    if (builtin.os.tag == .macos) {
+        std.testing.refAllDecls(macos);
+        std.testing.refAllDecls(ApfsBackend);
+    } else if (builtin.os.tag == .linux) {
+        std.testing.refAllDecls(linux);
+        std.testing.refAllDecls(LinuxFicloneBackend);
+    }
+    std.testing.refAllDecls(CopyFallbackBackend);
+}
 
 test "CowBackend vtable dispatch and distinct CowError variants" {
     const Dummy = struct {
@@ -124,15 +312,249 @@ test "CowBackend vtable dispatch and distinct CowError variants" {
 
     var dummy: u8 = 0;
     const backend: CowBackend = .{ .ptr = @ptrCast(&dummy), .vtable = &Dummy.vtable };
-    const policy: CompiledPolicy = .{};
+    const compiled_policy: CompiledPolicy = .{};
 
     try std.testing.expectEqual(CowCapability.apfs_clonefile, backend.capability());
     const fs_probe = try backend.probeSameFs("/a", "/b");
     try std.testing.expect(fs_probe.same_fs);
-    const report = try backend.cloneTree(std.testing.allocator, "/a", "/b", &policy);
+    const report = try backend.cloneTree(std.testing.allocator, "/a", "/b", &compiled_policy);
     try std.testing.expectEqual(BackendUsed.apfs_clonefile, report.backend);
     try std.testing.expectEqual(@as(u64, 10), report.entries_cloned);
     try backend.removeSubtree("/allowed", "nodes/n_1/work");
     try std.testing.expectError(CowError.SymlinkEscape, backend.removeSubtree("/allowed", "../escape"));
     try std.testing.expect(CowError.CrossDeviceExdev != CowError.UnsupportedCapability);
+}
+
+fn createTestSourceTree(dir: std.Io.Dir, io: std.Io, outside_secret_abs: []const u8) !void {
+    try dir.createDirPath(io, "src/nested");
+    try dir.createDirPath(io, ".git");
+    try dir.createDirPath(io, "build");
+    try dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub fn main() void {}\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/nested/helper.zig", .data = "pub const x = 42;\n" });
+    try dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/main\n" });
+    try dir.writeFile(io, .{ .sub_path = "build/cache.txt", .data = "cached\n" });
+    try dir.symLink(io, "does-not-exist-target", "src/dangling_link", .{});
+    try dir.symLink(io, outside_secret_abs, "src/outside_link", .{});
+    try dir.symLink(io, "nested/helper.zig", "top_link", .{});
+}
+
+fn assertClonedTreeInvariants(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_abs: []const u8,
+    dst_abs: []const u8,
+    outside_secret_abs: []const u8,
+    expect_spotlight_marker: bool,
+) !void {
+    var dst_dir = try std.Io.Dir.openDirAbsolute(io, dst_abs, .{ .iterate = true, .follow_symlinks = false });
+    defer dst_dir.close(io);
+
+    // Excluded directories must not exist.
+    try std.testing.expectError(error.FileNotFound, dst_dir.statFile(io, ".git", .{ .follow_symlinks = false }));
+    try std.testing.expectError(error.FileNotFound, dst_dir.statFile(io, "build", .{ .follow_symlinks = false }));
+
+    if (expect_spotlight_marker) {
+        _ = try dst_dir.statFile(io, ".metadata_never_index", .{ .follow_symlinks = false });
+    }
+
+    // Source files exist with distinct inode and identical contents.
+    const src_main_path = try std.Io.Dir.path.join(allocator, &.{ src_abs, "src/main.zig" });
+    defer allocator.free(src_main_path);
+    const dst_main_path = try std.Io.Dir.path.join(allocator, &.{ dst_abs, "src/main.zig" });
+    defer allocator.free(dst_main_path);
+
+    const src_meta = try posix.statPathFollow(src_main_path);
+    const dst_meta = try posix.statPathFollow(dst_main_path);
+    try std.testing.expect(src_meta.ino != dst_meta.ino);
+
+    const content = try dst_dir.readFileAlloc(io, "src/main.zig", allocator, .limited(4096));
+    defer allocator.free(content);
+    try std.testing.expectEqualStrings("pub fn main() void {}\n", content);
+
+    const nested = try dst_dir.readFileAlloc(io, "src/nested/helper.zig", allocator, .limited(4096));
+    defer allocator.free(nested);
+    try std.testing.expectEqualStrings("pub const x = 42;\n", nested);
+
+    // Symlinks must be preserved verbatim, never dereferenced.
+    var link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dangling_len = try dst_dir.readLink(io, "src/dangling_link", &link_buf);
+    try std.testing.expectEqualStrings("does-not-exist-target", link_buf[0..dangling_len]);
+
+    const outside_len = try dst_dir.readLink(io, "src/outside_link", &link_buf);
+    try std.testing.expectEqualStrings(outside_secret_abs, link_buf[0..outside_len]);
+    const outside_stat = try dst_dir.statFile(io, "src/outside_link", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, outside_stat.kind);
+
+    const top_len = try dst_dir.readLink(io, "top_link", &link_buf);
+    try std.testing.expectEqualStrings("nested/helper.zig", link_buf[0..top_len]);
+}
+
+test "native APFS cloneTree and CopyFallbackBackend satisfy full invariants" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.txt", .data = "untouched" });
+    try tmp.dir.createDirPath(io, "src");
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root_abs);
+    const outside_secret_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "outside/secret.txt" });
+    defer allocator.free(outside_secret_abs);
+    const src_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "src" });
+    defer allocator.free(src_abs);
+
+    var src_dir = try tmp.dir.openDir(io, "src", .{ .follow_symlinks = false });
+    defer src_dir.close(io);
+    try createTestSourceTree(src_dir, io, outside_secret_abs);
+
+    const rules = [_]core.PolicyRule{
+        .{ .rel_pattern = "build", .policy = .ephemeral, .source_rule = "adapter:cpp" },
+    };
+    const compiled_policy: CompiledPolicy = .{ .rules = &rules };
+
+    // 1. CopyFallbackBackend test (always runs on every OS).
+    const fb_dst_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "dst_fallback" });
+    defer allocator.free(fb_dst_abs);
+    const fb = CopyFallbackBackend.backend();
+    const fb_probe = try fb.probeSameFs(src_abs, root_abs);
+    try std.testing.expect(fb_probe.same_fs);
+    try std.testing.expectEqual(CowCapability.copy_fallback, fb_probe.cow_capability);
+
+    const fb_report = try fb.cloneTree(allocator, src_abs, fb_dst_abs, &compiled_policy);
+    try std.testing.expectEqual(BackendUsed.copy_fallback, fb_report.backend);
+    try std.testing.expectEqual(@as(u64, 2), fb_report.entries_excluded);
+    try std.testing.expect(fb_report.fallback_copies >= 2);
+    try assertClonedTreeInvariants(allocator, io, src_abs, fb_dst_abs, outside_secret_abs, false);
+
+    // 2. Native backend test (macOS APFS clonefileat).
+    if (builtin.os.tag == .macos) {
+        const native_dst_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "dst_apfs" });
+        defer allocator.free(native_dst_abs);
+        const nb = nativeBackend();
+        const probe = try nb.probeSameFs(src_abs, root_abs);
+        try std.testing.expect(probe.same_fs);
+        try std.testing.expectEqualStrings("apfs", probe.fs_type);
+        try std.testing.expectEqual(CowCapability.apfs_clonefile, probe.cow_capability);
+
+        const report = try nb.cloneTree(allocator, src_abs, native_dst_abs, &compiled_policy);
+        try std.testing.expectEqual(BackendUsed.apfs_clonefile, report.backend);
+        try std.testing.expectEqual(@as(u64, 2), report.entries_excluded);
+        try std.testing.expectEqual(@as(u64, 0), report.fallback_copies);
+        try assertClonedTreeInvariants(allocator, io, src_abs, native_dst_abs, outside_secret_abs, true);
+
+        // Verify staging temp dir was cleaned up.
+        var root_iter = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+        defer root_iter.close(io);
+        var it = root_iter.iterate();
+        while (try it.next(io)) |e| {
+            try std.testing.expect(!std.mem.startsWith(u8, e.name, ".work.tmp."));
+        }
+    }
+}
+
+test "cloneFilePreserveMtime preserves exact nanosecond mtime and distinct inode" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "index.src", .data = "DIRCfake-index-payload" });
+    try tmp.dir.symLink(io, "index.src", "index.link", .{});
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root_abs);
+    const src_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "index.src" });
+    defer allocator.free(src_abs);
+    const dst_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "index.dst" });
+    defer allocator.free(dst_abs);
+    const link_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "index.link" });
+    defer allocator.free(link_abs);
+
+    // Pin an explicit historical nanosecond timestamp to detect any rounding or clobbering.
+    const target_meta: posix.FileMeta = .{
+        .dev = 0,
+        .ino = 0,
+        .mode = 0o644,
+        .size = 0,
+        .atime_sec = 1_700_000_123,
+        .atime_nsec = 456_789_012,
+        .mtime_sec = 1_700_000_456,
+        .mtime_nsec = 987_654_321,
+        .kind = .file,
+    };
+    const root_fd = try posix.openDirPathNoFollow(root_abs);
+    defer posix.closeFd(root_fd);
+    try posix.setPathTimesNoFollow(root_fd, "index.src", target_meta);
+
+    const before = try posix.statPathFollow(src_abs);
+    try cloneFilePreserveMtime(src_abs, dst_abs);
+    const after = try posix.statPathFollow(dst_abs);
+
+    try std.testing.expect(before.ino != after.ino);
+    try std.testing.expectEqual(before.mtime_sec, after.mtime_sec);
+    try std.testing.expectEqual(before.mtime_nsec, after.mtime_nsec);
+
+    const copied = try tmp.dir.readFileAlloc(io, "index.dst", allocator, .limited(1024));
+    defer allocator.free(copied);
+    try std.testing.expectEqualStrings("DIRCfake-index-payload", copied);
+
+    // Overwriting an existing destination should succeed atomically and still preserve mtime.
+    try cloneFilePreserveMtime(src_abs, dst_abs);
+    const overwritten = try posix.statPathFollow(dst_abs);
+    try std.testing.expectEqual(before.mtime_sec, overwritten.mtime_sec);
+    try std.testing.expectEqual(before.mtime_nsec, overwritten.mtime_nsec);
+
+    // Symlink source must be rejected without dereferencing.
+    try std.testing.expectError(CowError.SymlinkEscape, cloneFilePreserveMtime(link_abs, dst_abs));
+}
+
+test "removeSubtree resists traversal, absolute paths, and symlink escapes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "allowed/nodes/n1");
+    try tmp.dir.createDirPath(io, "victim");
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim/keep.txt", .data = "MUST_SURVIVE" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "allowed/nodes/n1/inside.txt", .data = "ok" });
+
+    const base_abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base_abs);
+    const allowed_abs = try std.Io.Dir.path.join(allocator, &.{ base_abs, "allowed" });
+    defer allocator.free(allowed_abs);
+    const victim_abs = try std.Io.Dir.path.join(allocator, &.{ base_abs, "victim" });
+    defer allocator.free(victim_abs);
+
+    // 1. Traversal and absolute path rejections.
+    try std.testing.expectError(CowError.SymlinkEscape, removeSubtree(allowed_abs, "../escape"));
+    try std.testing.expectError(CowError.SymlinkEscape, removeSubtree(allowed_abs, "nodes/../../victim"));
+    try std.testing.expectError(CowError.SymlinkEscape, removeSubtree(allowed_abs, "/abs"));
+    try std.testing.expectError(CowError.SymlinkEscape, removeSubtree(allowed_abs, ""));
+    try std.testing.expectError(CowError.SymlinkEscape, removeSubtree(allowed_abs, "."));
+    try std.testing.expectError(CowError.SymlinkEscape, removeSubtree(allowed_abs, "nodes/./n1"));
+
+    // 2. Intermediate directory replaced by symlink pointing to outside victim dir.
+    var allowed_dir = try tmp.dir.openDir(io, "allowed", .{ .follow_symlinks = false });
+    defer allowed_dir.close(io);
+    try allowed_dir.symLink(io, victim_abs, "sym_mid", .{});
+
+    try std.testing.expectError(CowError.SymlinkEscape, removeSubtree(allowed_abs, "sym_mid/keep.txt"));
+    const victim_after_mid = try tmp.dir.readFileAlloc(io, "victim/keep.txt", allocator, .limited(64));
+    defer allocator.free(victim_after_mid);
+    try std.testing.expectEqualStrings("MUST_SURVIVE", victim_after_mid);
+
+    // 3. Symlink inside target subtree pointing to outside victim dir: delete ONLY the symlink.
+    try allowed_dir.symLink(io, victim_abs, "nodes/n1/escape_link", .{});
+    try removeSubtree(allowed_abs, "nodes/n1");
+
+    try std.testing.expectError(error.FileNotFound, allowed_dir.statFile(io, "nodes/n1", .{ .follow_symlinks = false }));
+    const victim_after_sub = try tmp.dir.readFileAlloc(io, "victim/keep.txt", allocator, .limited(64));
+    defer allocator.free(victim_after_sub);
+    try std.testing.expectEqualStrings("MUST_SURVIVE", victim_after_sub);
 }

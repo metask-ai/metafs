@@ -1,0 +1,325 @@
+//! macOS APFS `clonefile(2)` backend with directory short-circuiting and Spotlight/TM hygiene.
+//! Constants and prototypes verified against:
+//!   /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/sys/clonefile.h
+//!   /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/sys/mount.h
+
+const builtin = @import("builtin");
+const std = @import("std");
+const core = @import("core");
+const policy_mod = @import("policy.zig");
+const posix = @import("posix_fs.zig");
+
+pub const CowError = posix.CowError;
+pub const CowCapability = core.CowCapability;
+pub const BackendUsed = core.BackendUsed;
+pub const CompiledPolicy = core.CompiledPolicy;
+
+/// Verified from `<sys/clonefile.h>`:
+pub const CLONE_NOFOLLOW: u32 = 0x0001;
+pub const CLONE_NOOWNERCOPY: u32 = 0x0002;
+pub const CLONE_ACL: u32 = 0x0004;
+pub const CLONE_NOFOLLOW_ANY: u32 = 0x0008;
+pub const CLONE_RESOLVE_BENEATH: u32 = 0x0010;
+
+pub extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
+pub extern "c" fn clonefileat(
+    src_dirfd: c_int,
+    src: [*:0]const u8,
+    dst_dirfd: c_int,
+    dst: [*:0]const u8,
+    flags: u32,
+) c_int;
+pub extern "c" fn fclonefileat(srcfd: c_int, dst_dirfd: c_int, dst: [*:0]const u8, flags: u32) c_int;
+
+/// Verified from `<sys/mount.h>` (`__DARWIN_STRUCT_STATFS64`).
+pub const fsid_t = extern struct {
+    val: [2]i32,
+};
+
+pub const MFSTYPENAMELEN = 16;
+pub const MAXPATHLEN = 1024;
+
+pub const StatFs = extern struct {
+    f_bsize: u32,
+    f_iosize: i32,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_fsid: fsid_t,
+    f_owner: u32,
+    f_type: u32,
+    f_flags: u32,
+    f_fssubtype: u32,
+    f_fstypename: [MFSTYPENAMELEN]u8,
+    f_mntonname: [MAXPATHLEN]u8,
+    f_mntfromname: [MAXPATHLEN]u8,
+    f_flags_ext: u32,
+    f_reserved: [7]u32,
+};
+
+const statfs_private = struct {
+    extern "c" fn statfs(path: [*:0]const u8, buf: *StatFs) c_int;
+    extern "c" fn @"statfs$INODE64"(path: [*:0]const u8, buf: *StatFs) c_int;
+};
+
+pub const statfs = switch (builtin.cpu.arch) {
+    .x86_64 => statfs_private.@"statfs$INODE64",
+    else => statfs_private.statfs,
+};
+
+extern "c" fn fork() c_int;
+extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn _exit(status: c_int) noreturn;
+extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
+
+pub fn staticFsTypeName(raw: []const u8) []const u8 {
+    if (std.mem.eql(u8, raw, "apfs")) return "apfs";
+    if (std.mem.eql(u8, raw, "hfs")) return "hfs";
+    if (std.mem.eql(u8, raw, "nfs")) return "nfs";
+    if (std.mem.eql(u8, raw, "smbfs")) return "smbfs";
+    if (std.mem.eql(u8, raw, "exfat")) return "exfat";
+    if (std.mem.eql(u8, raw, "msdos")) return "msdos";
+    if (std.mem.eql(u8, raw, "tmpfs")) return "tmpfs";
+    if (std.mem.eql(u8, raw, "devfs")) return "devfs";
+    return "other";
+}
+
+pub fn queryStatFs(path: []const u8) CowError!StatFs {
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_z = try posix.toCStr(&path_buf, path);
+    var sfs: StatFs = undefined;
+    const rc = statfs(path_z, &sfs);
+    if (rc != 0) return posix.cErrnoToCowError(std.c.errno(rc));
+    return sfs;
+}
+
+fn cStrSlice(buf: []const u8) []const u8 {
+    const len = std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
+    return buf[0..len];
+}
+
+pub fn probeFs(src: []const u8, dst_parent: []const u8) CowError!struct {
+    same_fs: bool,
+    fs_type: []const u8,
+    cow_capability: CowCapability,
+} {
+    const src_st = try posix.statPathFollow(src);
+    const dst_st = try posix.statPathFollow(dst_parent);
+    const sfs = try queryStatFs(dst_parent);
+    const raw_fs = cStrSlice(&sfs.f_fstypename);
+    const fs_type = staticFsTypeName(raw_fs);
+    const cap: CowCapability = if (std.mem.eql(u8, raw_fs, "apfs")) .apfs_clonefile else .copy_fallback;
+    return .{
+        .same_fs = (src_st.dev == dst_st.dev),
+        .fs_type = fs_type,
+        .cow_capability = cap,
+    };
+}
+
+/// Best-effort Time Machine exclusion using `/usr/bin/tmutil addexclusion`.
+/// Never fails or writes to stdout/stderr.
+pub fn excludeFromTimeMachine(dst: []const u8) void {
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dst_z = posix.toCStr(&path_buf, dst) catch return;
+
+    const pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        // Silence child stdio before exec.
+        const devnull = std.c.openat(std.c.AT.FDCWD, "/dev/null", .{
+            .ACCMODE = .RDWR,
+            .CLOEXEC = true,
+        });
+        if (devnull >= 0) {
+            _ = dup2(devnull, 0);
+            _ = dup2(devnull, 1);
+            _ = dup2(devnull, 2);
+            if (devnull > 2) posix.closeFd(devnull);
+        }
+        const argv = [_:null]?[*:0]const u8{
+            "/usr/bin/tmutil",
+            "addexclusion",
+            dst_z,
+        };
+        _ = execv("/usr/bin/tmutil", &argv);
+        _exit(127);
+    }
+
+    var status: c_int = 0;
+    while (true) {
+        const w = std.c.waitpid(pid, &status, 0);
+        if (w >= 0) break;
+        if (std.c.errno(w) != .INTR) break;
+    }
+}
+
+pub const ApfsCloneStats = struct {
+    entries_cloned: u64 = 0,
+    entries_excluded: u64 = 0,
+    bytes_logical: u64 = 0,
+    fallback_copies: u64 = 0,
+};
+
+const safe_clone_flags: u32 = CLONE_NOFOLLOW_ANY | CLONE_RESOLVE_BENEATH;
+
+fn cloneDirRecursive(
+    allocator: std.mem.Allocator,
+    src_dir_fd: posix.Fd,
+    dst_dir_fd: posix.Fd,
+    rel_dir: []const u8,
+    policy: *const CompiledPolicy,
+    stats: *ApfsCloneStats,
+) CowError!void {
+    const entries = try posix.readDirEntriesAlloc(allocator, src_dir_fd);
+    defer posix.freeDirEntries(allocator, entries);
+
+    for (entries) |entry| {
+        const name_slice = entry.name[0..entry.name.len];
+        const rel_path = try posix.joinRelPath(allocator, rel_dir, name_slice);
+        defer allocator.free(rel_path);
+
+        if (policy_mod.isExcluded(rel_path, policy)) {
+            stats.entries_excluded += 1;
+            continue;
+        }
+
+        const kind = entry.kind orelse (try posix.statAtNoFollow(src_dir_fd, entry.name.ptr)).kind;
+        switch (kind) {
+            .symlink => {
+                // Never dereference symlinks: preserve verbatim target string.
+                try posix.copySymlinkAt(allocator, src_dir_fd, dst_dir_fd, entry.name.ptr);
+                stats.entries_cloned += 1;
+            },
+            .dir => {
+                if (!policy_mod.dirMayContainExcluded(rel_path, policy)) {
+                    // O(1) directory short-circuit proved 10x faster in M0.
+                    const rc = clonefileat(src_dir_fd, entry.name.ptr, dst_dir_fd, entry.name.ptr, safe_clone_flags);
+                    if (rc == 0) {
+                        stats.entries_cloned += 1;
+                        continue;
+                    }
+                    const err = std.c.errno(rc);
+                    switch (err) {
+                        .XDEV => return CowError.CrossDeviceExdev,
+                        .LOOP => return CowError.SymlinkEscape,
+                        .OPNOTSUPP, .INVAL => {
+                            // Fall through to recursive FD-anchored walk + copy fallback.
+                        },
+                        else => return posix.cErrnoToCowError(err),
+                    }
+                }
+
+                const src_meta = try posix.statAtNoFollow(src_dir_fd, entry.name.ptr);
+                if (src_meta.kind != .dir) return CowError.SymlinkEscape;
+
+                try posix.mkdirAt(dst_dir_fd, entry.name.ptr, src_meta.mode);
+                const src_sub_fd = try posix.openDirNoFollow(src_dir_fd, entry.name.ptr);
+                defer posix.closeFd(src_sub_fd);
+                const dst_sub_fd = try posix.openDirNoFollow(dst_dir_fd, entry.name.ptr);
+                defer posix.closeFd(dst_sub_fd);
+
+                try cloneDirRecursive(allocator, src_sub_fd, dst_sub_fd, rel_path, policy, stats);
+                stats.entries_cloned += 1;
+            },
+            .file => {
+                const src_meta = try posix.statAtNoFollow(src_dir_fd, entry.name.ptr);
+                if (src_meta.kind != .file) return CowError.SymlinkEscape;
+
+                const rc = clonefileat(src_dir_fd, entry.name.ptr, dst_dir_fd, entry.name.ptr, safe_clone_flags);
+                if (rc == 0) {
+                    stats.entries_cloned += 1;
+                    stats.bytes_logical += src_meta.size;
+                    continue;
+                }
+                const err = std.c.errno(rc);
+                switch (err) {
+                    .XDEV => return CowError.CrossDeviceExdev,
+                    .LOOP => return CowError.SymlinkEscape,
+                    .OPNOTSUPP, .INVAL => {
+                        const copied = try posix.copyFileFallbackAt(src_dir_fd, dst_dir_fd, entry.name.ptr);
+                        stats.entries_cloned += 1;
+                        stats.fallback_copies += 1;
+                        stats.bytes_logical += copied;
+                    },
+                    else => return posix.cErrnoToCowError(err),
+                }
+            },
+            .other => {
+                // Skip special nodes (FIFOs/sockets/devices) to avoid blocking.
+                continue;
+            },
+        }
+    }
+}
+
+pub fn cloneTree(
+    allocator: std.mem.Allocator,
+    src: []const u8,
+    dst: []const u8,
+    policy: *const CompiledPolicy,
+) CowError!struct {
+    backend: BackendUsed,
+    entries_cloned: u64,
+    entries_excluded: u64,
+    bytes_logical: u64,
+    fallback_copies: u64,
+    duration_ms: u64,
+} {
+    const start_ms = posix.nowMs();
+
+    const parts = try posix.splitParentAndBase(dst);
+    var dst_base_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dst_base_z = try posix.toCStr(&dst_base_buf, parts.base);
+
+    const src_fd = try posix.openDirPathNoFollow(src);
+    defer posix.closeFd(src_fd);
+
+    const dst_parent_fd = try posix.openDirPathNoFollow(parts.parent);
+    defer posix.closeFd(dst_parent_fd);
+
+    // Reject cross-device clones upfront rather than silently degrading to copy.
+    const src_meta = try posix.statFd(src_fd);
+    const dst_parent_meta = try posix.statFd(dst_parent_fd);
+    if (src_meta.dev != dst_parent_meta.dev) return CowError.CrossDeviceExdev;
+
+    // Do not clobber an existing destination path.
+    if (try posix.existsAtNoFollow(dst_parent_fd, dst_base_z)) return CowError.IoFailed;
+
+    // Atomic staging (DESIGN.md §4.3): populate sibling temp dir, then rename into `dst`.
+    const staging = try posix.createTempStagingDir(allocator, dst_parent_fd, ".work.tmp.");
+    defer allocator.free(staging.name);
+    var staging_active = true;
+    var staging_fd_open = true;
+    defer if (staging_fd_open) posix.closeFd(staging.fd);
+    errdefer if (staging_active) {
+        if (staging_fd_open) {
+            posix.closeFd(staging.fd);
+            staging_fd_open = false;
+        }
+        posix.removeEntryAt(dst_parent_fd, staging.name.ptr) catch {};
+    };
+
+    var stats: ApfsCloneStats = .{};
+    try cloneDirRecursive(allocator, src_fd, staging.fd, "", policy, &stats);
+
+    // macOS hygiene: always mark cloned root to prevent Spotlight indexing storms.
+    try posix.createEmptyFileAt(staging.fd, ".metadata_never_index");
+
+    posix.closeFd(staging.fd);
+    staging_fd_open = false;
+
+    try posix.renameAt(dst_parent_fd, staging.name.ptr, dst_parent_fd, dst_base_z);
+    staging_active = false;
+
+    const end_ms = posix.nowMs();
+    return .{
+        .backend = .apfs_clonefile,
+        .entries_cloned = stats.entries_cloned,
+        .entries_excluded = stats.entries_excluded,
+        .bytes_logical = stats.bytes_logical,
+        .fallback_copies = stats.fallback_copies,
+        .duration_ms = end_ms -| start_ms,
+    };
+}
