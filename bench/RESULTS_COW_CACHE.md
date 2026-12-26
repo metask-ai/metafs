@@ -1,8 +1,8 @@
 # MetaFS Pre-M1 Cross-Path CoW Build-Cache Mini-Bench Results
 
 - **Run timestamp (UTC)**: `2026-12-26T09:46:22Z`
-- **Script**: [run_cow_cache_bench.py](file:///Users/david/prj/Metafs/bench/run_cow_cache_bench.py) (stdlib-only Python 3.9.6)
-- **Raw dataset**: [results_cow_cache.json](file:///Users/david/prj/Metafs/bench/results_cow_cache.json)
+- **Script**: [run_cow_cache_bench.py](run_cow_cache_bench.py) (stdlib-only Python 3.9.6)
+- **Raw dataset**: [results_cow_cache.json](results_cow_cache.json)
 - **Environment**: Apple M5 (10 CPUs, 32.0 GiB RAM), macOS 27.2.1 (`26B131`), APFS (`st_dev = 16777234`, `0` local snapshots), `zig 0.16.0`, `cargo/rustc 1.95.0`
 - **Temp workspace**: `/private/tmp/metafs-cow-bench` (same APFS volume; deleted on exit)
 

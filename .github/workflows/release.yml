@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Run test suite
+        run: zig build test --summary all
+      - name: Build release archives
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            ./scripts/build_release.sh --check-tag
+          else
+            ./scripts/build_release.sh
+          fi
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/metafs-*.tar.gz
+            dist/SHA256SUMS.txt

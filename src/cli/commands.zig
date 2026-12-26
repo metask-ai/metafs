@@ -1795,7 +1795,7 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
     }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize node effective config", false, "");
     defer a.free(node_eff_cfg_json);
 
-    // Map zero_sha (unborn empty repo) to SQL NULL (#44 note 2).
+    // Map zero_sha (unborn empty repo) to SQL NULL.
     const host_head_opt: ?[]const u8 = if (git.isZeroSha(freeze.host_head_sha)) null else freeze.host_head_sha[0..];
     const public_base_opt: ?[]const u8 = if (git.isZeroSha(freeze.public_base_sha)) null else freeze.public_base_sha[0..];
 
@@ -1979,7 +1979,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
                 return .general_error;
             };
             // Always reset `seed_mode = .empty` on ephemeral rules so `--copy-build-cache`
-            // is never implicitly inherited by ordinary descendants (Astra #3).
+            // is never implicitly inherited by ordinary descendants.
             const eff_seed_mode: core.SeedMode = if (row.policy == .ephemeral) .empty else row.seed_mode;
             inherited_rules.append(a, .{
                 .rel_pattern = pat,
@@ -2081,7 +2081,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         }
     }
 
-    // Determine origin checkpoint (Gate 0 F3 invariant: live fork auto-checkpoints parent first).
+    // Determine origin checkpoint (live fork auto-checkpoints parent first).
     var origin_ckpt_id: []u8 = undefined;
     var origin_commit_sha: [40]u8 = undefined;
     if (is_historical) {
@@ -2406,7 +2406,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKOUT_FAILED", "failed to checkout target checkpoint into child", false, "");
         };
 
-        // Decision 2A seed replenishment via nearest living ancestor / host fallback.
+        // Seed replenishment via nearest living ancestor / host fallback.
         var seed_src = store.resolveSeedSourceNode(a, &ctx.db, parent.node_id) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SEED_SOURCE_MISSING", "could not find living seed source ancestor", false, "");
         };
@@ -3285,7 +3285,7 @@ pub fn cmdCommit(env: ExecEnv, args: args_mod.CommitArgs) core.ExitCode {
         }
     }
 
-    // Decision 1: dirty host requires explicit --onto head|base.
+    // Dirty host requires explicit --onto head|base.
     if (node.host_dirty_state != .clean and args.onto == null) {
         return json_mod.emitError(
             env.stdout,
@@ -3794,7 +3794,7 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         }
     }
 
-    // FD-anchored subtree deletion on canonical ws_root (#44 note 4).
+    // FD-anchored subtree deletion on canonical ws_root.
     const canon_ws_root = realPathOwned(a, env.io, ctx.repo.ws_root_path) catch {
         store.transitionNodeState(&ctx.db, node.node_id, .pruning, .corrupted, null, nowMs(env.io)) catch {};
         store.finishOp(&ctx.db, op_id, .needs_doctor, "failed to resolve ws_root", nowMs(env.io)) catch {};

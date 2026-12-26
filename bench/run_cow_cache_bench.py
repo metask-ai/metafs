@@ -500,7 +500,7 @@ def bench_rust_cow(base_dir: str, mount_point: str) -> Dict[str, Any]:
 
 
 def main() -> int:
-    repo_root = "/Users/david/prj/Metafs"
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     base_dir = os.path.realpath("/tmp/metafs-cow-bench")
     repo_dev = os.stat(repo_root).st_dev
     if os.stat("/tmp").st_dev != repo_dev:

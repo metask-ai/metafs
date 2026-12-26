@@ -1,4 +1,4 @@
-//! External Git plumbing engine interface (DESIGN.md §5, Gate 0 v1.1, M1).
+//! External Git plumbing engine interface (DESIGN.md §5).
 //! Dependency rule (DESIGN.md §2.2): depends ONLY on `core` and Zig `std` (no libc).
 
 const std = @import("std");

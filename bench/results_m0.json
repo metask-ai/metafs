@@ -7,7 +7,7 @@
     "logical_cpus": 10,
     "ram_bytes": 34359738368,
     "ram_gib": 32.0,
-    "repo_root": "/Users/david/prj/Metafs",
+    "repo_root": "<repo_root>",
     "repo_st_dev": 16777234,
     "bench_base_dir": "/private/tmp/metafs-m0-bench",
     "bench_st_dev": 16777234,

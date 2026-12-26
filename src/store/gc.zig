@@ -1,4 +1,4 @@
-//! Crash-safe GC eligibility queries and reference-guarded deletes (DESIGN.md §3.4 / Astra #3).
+//! Crash-safe GC eligibility queries and reference-guarded deletes (DESIGN.md §3.4).
 //!
 //! Protocol:
 //! 1. Caller starts `BEGIN IMMEDIATE`.

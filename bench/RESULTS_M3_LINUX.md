@@ -9,8 +9,8 @@
   ./scripts/build_release.sh --allow-dirty
   python3 -B bench/run_linux_e2e.py
   ```
-- **Raw dataset**: [results_m3_linux.json](file:///Users/david/prj/Metafs/bench/results_m3_linux.json)
-- **Script**: [run_linux_e2e.py](file:///Users/david/prj/Metafs/bench/run_linux_e2e.py) (stdlib-only Python 3.9+, extracts `metafs` directly from `dist/metafs-0.1.0-aarch64-linux-musl.tar.gz`)
+- **Raw dataset**: [results_m3_linux.json](results_m3_linux.json)
+- **Script**: [run_linux_e2e.py](run_linux_e2e.py) (stdlib-only Python 3.9+, extracts `metafs` directly from `dist/metafs-0.1.0-aarch64-linux-musl.tar.gz`)
 - **Runtime**: Docker `27.5.1` (`linux/arm64`), `nginx:alpine` ephemeral `--rm` containers with `apk add --no-cache -q git python3 sqlite`
 - **Container kernel / tools**: `Linux 6.18.58 #3 SMP Thu Nov 19 05:52:24 UTC 2026 aarch64 Linux`, `git version 2.54.1`, `2` CPUs, `MemTotal: 8018 MiB`, root FS `overlay`
 

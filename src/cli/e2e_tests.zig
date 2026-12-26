@@ -396,7 +396,7 @@ test "E2E 2: 3-level genealogy, tombstone survival, and Decision 2A seed fallbac
         try std.testing.expectEqual(@as(i64, 0), j.value.object.get("data").?.object.get("tombstones_purged").?.integer);
     }
 
-    // Decision 2A: fork A D --at ckpt-1 AFTER A is pruned replenishes .env.local with host_fallback!
+    // Replenish .env.local via host fallback when forking A D --at ckpt-1 AFTER A is pruned.
     {
         const r = try h.runCli(&.{ "metafs", "fork", "A", "D", "--at", "ckpt-1", "--json" });
         defer gpa.free(r.stdout);
@@ -893,7 +893,7 @@ test "E2E 8: non-git --json error envelope, --from disables Method B, and nested
     var h = try Harness.init(gpa);
     defer h.deinit();
 
-    // Create a non-git directory truly outside `/Users/david/prj/Metafs` so `git rev-parse` fails.
+    // Create a non-git directory truly outside the repository root so `git rev-parse` fails.
     const base_dir = Dir.path.dirname(h.repo_root).?;
     const nongit = try std.fmt.allocPrint(gpa, "/tmp/metafs-nongit-{s}", .{&h.tmp.sub_path});
     defer gpa.free(nongit);

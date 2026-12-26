@@ -2047,9 +2047,10 @@ def choose_base_dir(repo_root: str, requested: Optional[str]) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="MetaFS M0 Empirical Benchmark Suite")
-    parser.add_argument("--repo-root", default="/Users/david/prj/Metafs")
+    default_repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    parser.add_argument("--repo-root", default=default_repo_root)
     parser.add_argument("--base-dir", default=None, help="Temp directory on same volume as repo-root")
-    parser.add_argument("--json-out", default="/Users/david/prj/Metafs/bench/results_m0.json")
+    parser.add_argument("--json-out", default=os.path.join(default_repo_root, "bench", "results_m0.json"))
     parser.add_argument("--sizes", default="1000,10000,50000", help="Comma-separated synthetic repo sizes")
     parser.add_argument("--sections", default="clone,git,zig,cpp,rust", help="Comma-separated sections")
     parser.add_argument("--ccache-only", action="store_true", help="Run only C++ ccache bench and merge into --json-out")

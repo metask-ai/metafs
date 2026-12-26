@@ -1,6 +1,6 @@
 //! Historical checkout (`fork --at <ckpt>`) and 4-class diff-only rollback with
 //! FD-anchored deletions/timestamp updates and anti-stale timestamp bump
-//! (DESIGN.md §5.3, §5.4, Gate 1 Astra #1, Fable #2).
+//! (DESIGN.md §5.3, §5.4).
 
 const std = @import("std");
 const core = @import("core");
@@ -13,7 +13,7 @@ pub const RollbackOptions = struct {
     target_commit_sha: []const u8,
     clean_build: bool = false,
     dry_run: bool = false,
-    /// Optional highest artifact mtime observed before rollback (Astra #4).
+    /// Optional highest artifact mtime observed before rollback (anti-stale mtime bump).
     artifact_max_mtime_ns: ?i128 = null,
 };
 

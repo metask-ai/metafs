@@ -7,7 +7,7 @@
     "logical_cpus": 10,
     "ram_bytes": 34359738368,
     "ram_gib": 32.0,
-    "repo_root": "/Users/david/prj/Metafs",
+    "repo_root": "<repo_root>",
     "repo_st_dev": 16777234,
     "bench_base_dir": "/private/tmp/metafs-m2-bench",
     "bench_st_dev": 16777234,
@@ -34,7 +34,7 @@
   "metafs_git_head": "7f20c73d6665742a0c13af1c9b0e9346fb43593f",
   "binaries": {
     "debug": {
-      "path": "/Users/david/prj/Metafs/zig-out/bin/metafs",
+      "path": "<repo_root>/zig-out/bin/metafs",
       "size_bytes": 13871256,
       "size_mib": 13.23,
       "version_rc": 0,
@@ -1208,75 +1208,21 @@
       "is_fresh_tree_y": true
     }
   },
-  "exp3_metacodes_dogfood": {
+  "exp3_external_zig_monorepo_dogfood": {
     "pre_flight": {
-      "head": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+      "head": "<redacted-head-sha>",
       "status_short": "",
       "refs_metafs": "",
-      "top_level_entries": [
-        ".DS_Store",
-        ".claude",
-        ".git",
-        ".gitattributes",
-        ".github",
-        ".gitignore",
-        ".home",
-        ".metacodes",
-        ".pytest_cache",
-        ".ruff_cache",
-        ".tinykg.tinykg-daemon.lock",
-        ".zig-cache",
-        "AGENTS.md",
-        "CHANGELOG.md",
-        "CLAUDE.md",
-        "CODE_OF_CONDUCT.md",
-        "CONTRIBUTING.md",
-        "GOVERNANCE.md",
-        "LICENSE",
-        "OPEN_SOURCE_READINESS.md",
-        "README.md",
-        "README.zh-CN.md",
-        "ROADMAP.md",
-        "SECURITY.md",
-        "SUPPORT.md",
-        "THIRD_PARTY_NOTICES.md",
-        "apps",
-        "bench",
-        "build",
-        "build.zig",
-        "build.zig.zon",
-        "changelog.d",
-        "control-plane",
-        "deps",
-        "doc",
-        "evals",
-        "example",
-        "examples",
-        "layer_baseline.zon",
-        "layers.zon",
-        "lean",
-        "lib",
-        "output",
-        "packages",
-        "release",
-        "requirements-dev.txt",
-        "requirements-lint.txt",
-        "ruff.toml",
-        "scripts",
-        "sdk",
-        "src",
-        "tests",
-        "vendor",
-        "zig-out"
-      ]
+      "top_level_redacted": true,
+      "top_level_count": 54
     },
     "excludes": [
       ".claude",
-      "evals/runs",
-      "tests/e2e/runs"
+      "<ignored-runs-dir>",
+      "<ignored-e2e-runs-dir>"
     ],
     "config_workaround": "paths.seed_include=['build/'] works around src/cli/commands.zig:287-297 unconditionally applying git.default_ephemeral_patterns ('build/') even when enabled_adapters=['zig']",
-    "step_probed": "sandbox:helper",
+    "step_probed": "<build-target>",
     "init": {
       "elapsed_ms": 362.56,
       "json": {
@@ -1285,9 +1231,9 @@
         "command": "init",
         "data": {
           "repo_id": "274e33412875292d",
-          "host_root_path": "/Users/david/prj/cc-t2z/metacodes",
-          "git_dir_path": "/Users/david/prj/cc-t2z/metacodes/.git",
-          "ws_root_path": "/private/tmp/metafs-dogfood-metacodes",
+          "host_root_path": "<external-zig-monorepo>",
+          "git_dir_path": "<external-zig-monorepo>/.git",
+          "ws_root_path": "/private/tmp/metafs-dogfood-external_zig_monorepo",
           "fs_type": "apfs",
           "cow_capability": "clonefile",
           "default_adapters": [
@@ -1299,7 +1245,7 @@
           "init --exclude is not persisted in schema v1 (no files written into repo); pass --exclude or --config to `metafs create`"
         ]
       },
-      "metacodes_top_level_unchanged": true
+      "external_zig_monorepo_top_level_unchanged": true
     },
     "create_8x": {
       "wall_ms": 1685.26,
@@ -1332,7 +1278,7 @@
           "name": "ws-0",
           "rc": 0,
           "elapsed_ms": 1531.22,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_1b20b288da9c58a1/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_1b20b288da9c58a1/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -1341,7 +1287,7 @@
           "name": "ws-1",
           "rc": 0,
           "elapsed_ms": 1664.05,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_7c7de9ce4cca6e57/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_7c7de9ce4cca6e57/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -1350,7 +1296,7 @@
           "name": "ws-2",
           "rc": 0,
           "elapsed_ms": 1366.03,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_7008f5c28c453127/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_7008f5c28c453127/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -1359,7 +1305,7 @@
           "name": "ws-3",
           "rc": 0,
           "elapsed_ms": 1348.24,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_ec4631e38e0eee8c/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_ec4631e38e0eee8c/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -1368,7 +1314,7 @@
           "name": "ws-4",
           "rc": 0,
           "elapsed_ms": 1669.73,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_c86f75ee534fbe5a/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_c86f75ee534fbe5a/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -1377,7 +1323,7 @@
           "name": "ws-5",
           "rc": 0,
           "elapsed_ms": 1669.01,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_2eea3202f3b835db/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_2eea3202f3b835db/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -1386,7 +1332,7 @@
           "name": "ws-6",
           "rc": 0,
           "elapsed_ms": 1648.64,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_221530ebaf4b372b/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_221530ebaf4b372b/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -1395,7 +1341,7 @@
           "name": "ws-7",
           "rc": 0,
           "elapsed_ms": 1622.7,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_9c9e081d5eb0f00b/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_9c9e081d5eb0f00b/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -1404,7 +1350,7 @@
     },
     "solo_probes": [
       {
-        "step": "sandbox:helper",
+        "step": "<build-target>",
         "rc": 0,
         "elapsed_ms": 29882.61,
         "output_bin_exists": true,
@@ -1414,7 +1360,7 @@
       }
     ],
     "parallel_8x_exec": {
-      "step": "sandbox:helper",
+      "step": "<build-target>",
       "solo_baseline_ms": 29882.61,
       "wall_ms": 46708.9,
       "speedup_vs_8x_solo_linear_x": 5.12,
@@ -1575,28 +1521,28 @@
                 "pid": 48577,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 3,
                 "pid": 48578,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 4,
                 "pid": 48590,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 5,
                 "pid": 48580,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               }
             ]
           },
@@ -1610,28 +1556,28 @@
                 "pid": 48577,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 3,
                 "pid": 48578,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 4,
                 "pid": 48590,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 5,
                 "pid": 48580,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               }
             ]
           },
@@ -1645,28 +1591,28 @@
                 "pid": 48577,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 3,
                 "pid": 48578,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 4,
                 "pid": 48590,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 5,
                 "pid": 48580,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               }
             ]
           },
@@ -1680,28 +1626,28 @@
                 "pid": 48577,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 3,
                 "pid": 48578,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 4,
                 "pid": 48590,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 5,
                 "pid": 48580,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               }
             ]
           },
@@ -1715,28 +1661,28 @@
                 "pid": 48577,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 3,
                 "pid": 48578,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 4,
                 "pid": 48590,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 5,
                 "pid": 48580,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               }
             ]
           },
@@ -1750,28 +1696,28 @@
                 "pid": 48577,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 3,
                 "pid": 48578,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 4,
                 "pid": 48590,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               },
               {
                 "slot_id": 5,
                 "pid": 48580,
                 "adapter": "zig",
                 "jobs": 2,
-                "cmd": "zig build sandbox:helper"
+                "cmd": "zig build <build-target>"
               }
             ]
           }
@@ -1830,9 +1776,9 @@
           "depth": 2,
           "state": "ready",
           "backend_used": "clonefile",
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_d952e74a2e7c907f/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_d952e74a2e7c907f/work",
           "base_commit_sha": "b637cdc4d704535b556468c226d0a61ddfc7cb5c",
-          "public_base_sha": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+          "public_base_sha": "<redacted-head-sha>",
           "seed_origin": "parent_inherited",
           "seed_files_count": 22,
           "copied_build_dirs": [
@@ -1851,12 +1797,12 @@
           "command": "diff",
           "data": {
             "node_id": "n_1b20b288da9c58a1",
-            "against_sha": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+            "against_sha": "<redacted-head-sha>",
             "files_changed": 1,
             "additions": 2,
             "deletions": 0,
             "has_unmerged": false,
-            "patch": " packages/guard/src/sandbox_helper_root.zig | 2 ++\n 1 file changed, 2 insertions(+)\n"
+            "patch": " <target-module>.zig | 2 ++\n 1 file changed, 2 insertions(+)\n"
           },
           "warnings": []
         }
@@ -1911,7 +1857,7 @@
       },
       "commit_dry_run": {
         "rc": 0,
-        "note": "Real branch export skipped on metacodes to guarantee zero branch mutations; covered by E2E tests in src/cli/e2e_tests.zig.",
+        "note": "Real branch export skipped on external_zig_monorepo to guarantee zero branch mutations; covered by E2E tests in src/cli/e2e_tests.zig.",
         "json": {
           "ok": true,
           "schema_version": 1,
@@ -1969,129 +1915,21 @@
       "refs/metafs/nodes/n_1b20b288da9c58a1/ckpt-1"
     ],
     "post_flight": {
-      "head": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+      "head": "<redacted-head-sha>",
       "status_short": "",
       "refs_metafs": "",
-      "top_level_entries": [
-        ".DS_Store",
-        ".claude",
-        ".git",
-        ".gitattributes",
-        ".github",
-        ".gitignore",
-        ".home",
-        ".metacodes",
-        ".pytest_cache",
-        ".ruff_cache",
-        ".tinykg.tinykg-daemon.lock",
-        ".zig-cache",
-        "AGENTS.md",
-        "CHANGELOG.md",
-        "CLAUDE.md",
-        "CODE_OF_CONDUCT.md",
-        "CONTRIBUTING.md",
-        "GOVERNANCE.md",
-        "LICENSE",
-        "OPEN_SOURCE_READINESS.md",
-        "README.md",
-        "README.zh-CN.md",
-        "ROADMAP.md",
-        "SECURITY.md",
-        "SUPPORT.md",
-        "THIRD_PARTY_NOTICES.md",
-        "apps",
-        "bench",
-        "build",
-        "build.zig",
-        "build.zig.zon",
-        "changelog.d",
-        "control-plane",
-        "deps",
-        "doc",
-        "evals",
-        "example",
-        "examples",
-        "layer_baseline.zon",
-        "layers.zon",
-        "lean",
-        "lib",
-        "output",
-        "packages",
-        "release",
-        "requirements-dev.txt",
-        "requirements-lint.txt",
-        "ruff.toml",
-        "scripts",
-        "sdk",
-        "src",
-        "tests",
-        "vendor",
-        "zig-out"
-      ]
+      "top_level_redacted": true,
+      "top_level_count": 54
     },
     "zero_pollution_ok": true
   },
   "exp3_attempt1_nested_git_rejected": {
     "pre_flight": {
-      "head": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+      "head": "<redacted-head-sha>",
       "status_short": "",
       "refs_metafs": "",
-      "top_level_entries": [
-        ".DS_Store",
-        ".claude",
-        ".git",
-        ".gitattributes",
-        ".github",
-        ".gitignore",
-        ".home",
-        ".metacodes",
-        ".pytest_cache",
-        ".ruff_cache",
-        ".tinykg.tinykg-daemon.lock",
-        ".zig-cache",
-        "AGENTS.md",
-        "CHANGELOG.md",
-        "CLAUDE.md",
-        "CODE_OF_CONDUCT.md",
-        "CONTRIBUTING.md",
-        "GOVERNANCE.md",
-        "LICENSE",
-        "OPEN_SOURCE_READINESS.md",
-        "README.md",
-        "README.zh-CN.md",
-        "ROADMAP.md",
-        "SECURITY.md",
-        "SUPPORT.md",
-        "THIRD_PARTY_NOTICES.md",
-        "apps",
-        "bench",
-        "build",
-        "build.zig",
-        "build.zig.zon",
-        "changelog.d",
-        "control-plane",
-        "deps",
-        "doc",
-        "evals",
-        "example",
-        "examples",
-        "layer_baseline.zon",
-        "layers.zon",
-        "lean",
-        "lib",
-        "output",
-        "packages",
-        "release",
-        "requirements-dev.txt",
-        "requirements-lint.txt",
-        "ruff.toml",
-        "scripts",
-        "sdk",
-        "src",
-        "tests",
-        "vendor",
-        "zig-out"
-      ]
+      "top_level_redacted": true,
+      "top_level_count": 54
     },
     "step_probed": null,
     "init": {
@@ -2102,9 +1940,9 @@
         "command": "init",
         "data": {
           "repo_id": "274e33412875292d",
-          "host_root_path": "/Users/david/prj/cc-t2z/metacodes",
-          "git_dir_path": "/Users/david/prj/cc-t2z/metacodes/.git",
-          "ws_root_path": "/private/tmp/metafs-dogfood-metacodes",
+          "host_root_path": "<external-zig-monorepo>",
+          "git_dir_path": "<external-zig-monorepo>/.git",
+          "ws_root_path": "/private/tmp/metafs-dogfood-external_zig_monorepo",
           "fs_type": "apfs",
           "cow_capability": "clonefile",
           "default_adapters": [
@@ -2116,7 +1954,7 @@
           "init --exclude is not persisted in schema v1 (no files written into repo); pass --exclude or --config to `metafs create`"
         ]
       },
-      "metacodes_top_level_unchanged": true
+      "external_zig_monorepo_top_level_unchanged": true
     },
     "create_8x": {
       "wall_ms": 35373.81,
@@ -2224,70 +2062,16 @@
   },
   "exp3_attempt2_build_dir_excluded": {
     "pre_flight": {
-      "head": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+      "head": "<redacted-head-sha>",
       "status_short": "",
       "refs_metafs": "",
-      "top_level_entries": [
-        ".DS_Store",
-        ".claude",
-        ".git",
-        ".gitattributes",
-        ".github",
-        ".gitignore",
-        ".home",
-        ".metacodes",
-        ".pytest_cache",
-        ".ruff_cache",
-        ".tinykg.tinykg-daemon.lock",
-        ".zig-cache",
-        "AGENTS.md",
-        "CHANGELOG.md",
-        "CLAUDE.md",
-        "CODE_OF_CONDUCT.md",
-        "CONTRIBUTING.md",
-        "GOVERNANCE.md",
-        "LICENSE",
-        "OPEN_SOURCE_READINESS.md",
-        "README.md",
-        "README.zh-CN.md",
-        "ROADMAP.md",
-        "SECURITY.md",
-        "SUPPORT.md",
-        "THIRD_PARTY_NOTICES.md",
-        "apps",
-        "bench",
-        "build",
-        "build.zig",
-        "build.zig.zon",
-        "changelog.d",
-        "control-plane",
-        "deps",
-        "doc",
-        "evals",
-        "example",
-        "examples",
-        "layer_baseline.zon",
-        "layers.zon",
-        "lean",
-        "lib",
-        "output",
-        "packages",
-        "release",
-        "requirements-dev.txt",
-        "requirements-lint.txt",
-        "ruff.toml",
-        "scripts",
-        "sdk",
-        "src",
-        "tests",
-        "vendor",
-        "zig-out"
-      ]
+      "top_level_redacted": true,
+      "top_level_count": 54
     },
     "excludes": [
       ".claude",
-      "evals/runs",
-      "tests/e2e/runs"
+      "<ignored-runs-dir>",
+      "<ignored-e2e-runs-dir>"
     ],
     "step_probed": null,
     "init": {
@@ -2298,9 +2082,9 @@
         "command": "init",
         "data": {
           "repo_id": "274e33412875292d",
-          "host_root_path": "/Users/david/prj/cc-t2z/metacodes",
-          "git_dir_path": "/Users/david/prj/cc-t2z/metacodes/.git",
-          "ws_root_path": "/private/tmp/metafs-dogfood-metacodes",
+          "host_root_path": "<external-zig-monorepo>",
+          "git_dir_path": "<external-zig-monorepo>/.git",
+          "ws_root_path": "/private/tmp/metafs-dogfood-external_zig_monorepo",
           "fs_type": "apfs",
           "cow_capability": "clonefile",
           "default_adapters": [
@@ -2312,7 +2096,7 @@
           "init --exclude is not persisted in schema v1 (no files written into repo); pass --exclude or --config to `metafs create`"
         ]
       },
-      "metacodes_top_level_unchanged": true
+      "external_zig_monorepo_top_level_unchanged": true
     },
     "create_8x": {
       "wall_ms": 1594.8,
@@ -2345,7 +2129,7 @@
           "name": "ws-0",
           "rc": 0,
           "elapsed_ms": 1562.09,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_a66dcad267b5548e/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_a66dcad267b5548e/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -2354,7 +2138,7 @@
           "name": "ws-1",
           "rc": 0,
           "elapsed_ms": 1537.68,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_ebe742c123575cb0/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_ebe742c123575cb0/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -2363,7 +2147,7 @@
           "name": "ws-2",
           "rc": 0,
           "elapsed_ms": 1481.85,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_680d4b64ae9f751e/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_680d4b64ae9f751e/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -2372,7 +2156,7 @@
           "name": "ws-3",
           "rc": 0,
           "elapsed_ms": 1481.7,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_f681a59db6090f99/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_f681a59db6090f99/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -2381,7 +2165,7 @@
           "name": "ws-4",
           "rc": 0,
           "elapsed_ms": 1577.89,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_19a4bf4da86a9718/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_19a4bf4da86a9718/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -2390,7 +2174,7 @@
           "name": "ws-5",
           "rc": 0,
           "elapsed_ms": 1553.62,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_bc85c3d08b64ea52/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_bc85c3d08b64ea52/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -2399,7 +2183,7 @@
           "name": "ws-6",
           "rc": 0,
           "elapsed_ms": 1544.13,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_9b1fa2f3e6003e0d/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_9b1fa2f3e6003e0d/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -2408,7 +2192,7 @@
           "name": "ws-7",
           "rc": 0,
           "elapsed_ms": 1574.33,
-          "work_path": "/private/tmp/metafs-dogfood-metacodes/n_142eaa864c1da101/work",
+          "work_path": "/private/tmp/metafs-dogfood-external_zig_monorepo/n_142eaa864c1da101/work",
           "excluded_ok": true,
           "stderr_tail": "",
           "stdout_tail": ""
@@ -2417,85 +2201,31 @@
     },
     "solo_probes": [
       {
-        "step": "sandbox:helper",
+        "step": "<build-target>",
         "rc": 2,
         "elapsed_ms": 2397.43,
         "output_bin_exists": false,
         "output_bin_bytes": 0,
         "ws0_zig_cache_du_bytes": 888832,
-        "stderr_tail": "to load 'eval.zig': FileNotFound\nbuild.zig:12:26: note: file imported here\npub const eval = @import(\"build/eval.zig\");\n                         ^~~~~~~~~~~~~~~~\nbuild/release.zig:1:1: error: unable to load 'release.zig': FileNotFound\nbuild.zig:7:25: note: file imported here\nconst release = @import(\"build/release.zig\");\n                        ^~~~~~~~~~~~~~~~~~~\nbuild/spawn_serial.zig:1:1: error: unable to load 'spawn_serial.zig': FileNotFound\nbuild.zig:10:30: note: file imported here\nconst spawn_serial = @import(\"build/spawn_serial.zig\");\n                             ^~~~~~~~~~~~~~~~~~~~~~~~\n"
+        "stderr_tail": "to load 'eval.zig': FileNotFound\nbuild.zig:12:26: note: file imported here\npub const eval = @import(\"<tracked-build-file>\");\n                         ^~~~~~~~~~~~~~~~\nbuild/release.zig:1:1: error: unable to load 'release.zig': FileNotFound\nbuild.zig:7:25: note: file imported here\nconst release = @import(\"build/release.zig\");\n                        ^~~~~~~~~~~~~~~~~~~\nbuild/spawn_serial.zig:1:1: error: unable to load 'spawn_serial.zig': FileNotFound\nbuild.zig:10:30: note: file imported here\nconst spawn_serial = @import(\"build/spawn_serial.zig\");\n                             ^~~~~~~~~~~~~~~~~~~~~~~~\n"
       },
       {
-        "step": "session-peer",
+        "step": "<alt-target>",
         "rc": 2,
         "elapsed_ms": 323.97,
         "output_bin_exists": false,
         "output_bin_bytes": 0,
         "ws0_zig_cache_du_bytes": 888832,
-        "stderr_tail": "to load 'eval.zig': FileNotFound\nbuild.zig:12:26: note: file imported here\npub const eval = @import(\"build/eval.zig\");\n                         ^~~~~~~~~~~~~~~~\nbuild/release.zig:1:1: error: unable to load 'release.zig': FileNotFound\nbuild.zig:7:25: note: file imported here\nconst release = @import(\"build/release.zig\");\n                        ^~~~~~~~~~~~~~~~~~~\nbuild/spawn_serial.zig:1:1: error: unable to load 'spawn_serial.zig': FileNotFound\nbuild.zig:10:30: note: file imported here\nconst spawn_serial = @import(\"build/spawn_serial.zig\");\n                             ^~~~~~~~~~~~~~~~~~~~~~~~\n"
+        "stderr_tail": "to load 'eval.zig': FileNotFound\nbuild.zig:12:26: note: file imported here\npub const eval = @import(\"<tracked-build-file>\");\n                         ^~~~~~~~~~~~~~~~\nbuild/release.zig:1:1: error: unable to load 'release.zig': FileNotFound\nbuild.zig:7:25: note: file imported here\nconst release = @import(\"build/release.zig\");\n                        ^~~~~~~~~~~~~~~~~~~\nbuild/spawn_serial.zig:1:1: error: unable to load 'spawn_serial.zig': FileNotFound\nbuild.zig:10:30: note: file imported here\nconst spawn_serial = @import(\"build/spawn_serial.zig\");\n                             ^~~~~~~~~~~~~~~~~~~~~~~~\n"
       }
     ],
     "leftover_refs_after_metafs_gc": [],
     "post_flight": {
-      "head": "4cf1b35ffe54257104ddf70942ba73f766e48693",
+      "head": "<redacted-head-sha>",
       "status_short": "",
       "refs_metafs": "",
-      "top_level_entries": [
-        ".DS_Store",
-        ".claude",
-        ".git",
-        ".gitattributes",
-        ".github",
-        ".gitignore",
-        ".home",
-        ".metacodes",
-        ".pytest_cache",
-        ".ruff_cache",
-        ".tinykg.tinykg-daemon.lock",
-        ".zig-cache",
-        "AGENTS.md",
-        "CHANGELOG.md",
-        "CLAUDE.md",
-        "CODE_OF_CONDUCT.md",
-        "CONTRIBUTING.md",
-        "GOVERNANCE.md",
-        "LICENSE",
-        "OPEN_SOURCE_READINESS.md",
-        "README.md",
-        "README.zh-CN.md",
-        "ROADMAP.md",
-        "SECURITY.md",
-        "SUPPORT.md",
-        "THIRD_PARTY_NOTICES.md",
-        "apps",
-        "bench",
-        "build",
-        "build.zig",
-        "build.zig.zon",
-        "changelog.d",
-        "control-plane",
-        "deps",
-        "doc",
-        "evals",
-        "example",
-        "examples",
-        "layer_baseline.zon",
-        "layers.zon",
-        "lean",
-        "lib",
-        "output",
-        "packages",
-        "release",
-        "requirements-dev.txt",
-        "requirements-lint.txt",
-        "ruff.toml",
-        "scripts",
-        "sdk",
-        "src",
-        "tests",
-        "vendor",
-        "zig-out"
-      ]
+      "top_level_redacted": true,
+      "top_level_count": 54
     },
     "zero_pollution_ok": true
   }

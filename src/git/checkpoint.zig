@@ -5,7 +5,7 @@ const base = @import("base.zig");
 const runner = @import("runner.zig");
 const Io = std.Io;
 
-/// Pure Git diff output (no store/lifecycle `NodeState` leak per Gate 0 F5).
+/// Pure Git diff output (no store/lifecycle `NodeState` leak; export freshness invariant).
 pub const DiffSummary = struct {
     files_changed: u64 = 0,
     additions: u64 = 0,

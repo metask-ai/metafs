@@ -8,7 +8,7 @@ pub const app_version: []const u8 = "0.1.0";
 pub const git_commit: []const u8 = build_options.git_commit;
 pub const schema_version: u32 = 1;
 
-/// 5-state node lifecycle (Gate 0 v1.1 / F5): export freshness is derived from
+/// 5-state node lifecycle: export freshness is derived from
 /// `last_export_tree_sha == current_tree_sha`, not stored as a `committed` state.
 pub const NodeState = enum {
     creating,

@@ -59,6 +59,7 @@ for target in "${TARGETS[@]}"; do
   cp "$prefix_dir/bin/metafs" "$stage_dir/$pkg_name/metafs"
   chmod 0755 "$stage_dir/$pkg_name/metafs"
   cp "$REPO_ROOT/LICENSE" "$stage_dir/$pkg_name/LICENSE"
+  cp "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$stage_dir/$pkg_name/THIRD_PARTY_NOTICES.md"
   cp "$REPO_ROOT/README.md" "$stage_dir/$pkg_name/README.md"
   cp "$REPO_ROOT/CHANGELOG.md" "$stage_dir/$pkg_name/CHANGELOG.md"
   cp "$REPO_ROOT/DESIGN.md" "$stage_dir/$pkg_name/DESIGN.md"

@@ -1,10 +1,10 @@
-# MetaFS `v0.1.0` (`b01dc26`) Scale, 12-Case Anti-Stale & `metacodes` Dogfood Results
+# MetaFS `v0.1.0` (`b01dc26`) Scale, 12-Case Anti-Stale & the private Zig monorepo Dogfood Results
 
 - **Commit tested (Final)**: `b01dc2661578ab921447334093e7541e993c8f78` (`main`, embedded `git_commit: "b01dc2661578"`)
 - **Prior checkpoints**: `5e7fcb27b7b395d75002573505495261d41d2ea7` (`fe646c13`) and `9427e473ac2ba8fa399ce7b27daa41ecefbca605` (`a121c30`)
-- **Script**: [run_m3_scale_bench.py](file:///Users/david/prj/Metafs/bench/run_m3_scale_bench.py) (stdlib-only Python 3.9.6; run with `--bin /private/tmp/metafs-bench-bin/bin/metafs --exps 10k,50k,stale,metacodes,dogfood --skip-metacodes-cpcr`)
-- **Raw dataset**: [results_m3_scale.json](file:///Users/david/prj/Metafs/bench/results_m3_scale.json)
-- **Cross-session reference**: [results_m2_w3d.json](file:///Users/david/prj/Metafs/bench/results_m2_w3d.json) (`ffc01cc167fb025071d136f6dc90d92dfd183893`, labeled below)
+- **Script**: [run_m3_scale_bench.py](run_m3_scale_bench.py) (stdlib-only Python 3.9.6; run with `--bin /private/tmp/metafs-bench-bin/bin/metafs --exps 10k,50k,stale,private Zig monorepo,dogfood --skip-dogfood-cpcr`)
+- **Raw dataset**: [results_m3_scale.json](results_m3_scale.json)
+- **Cross-session reference**: [results_m2_w3d.json](results_m2_w3d.json) (`ffc01cc167fb025071d136f6dc90d92dfd183893`, labeled below)
 - **Host / OS**: Apple M5 (`10` logical CPUs, `32.0 GiB` RAM), macOS `27.2.1` (`26B131`), APFS (`/System/Volumes/Data`, `4096 B` blocks, `st_dev = 16777234`, `0` local snapshots)
 - **Binary**: ReleaseSafe `/private/tmp/metafs-bench-bin/bin/metafs` (`3,221,000` B / `3.07 MiB`, `metafs 0.1.0 (b01dc2661578, zig 0.16.0, sqlite 3.55.0)`; deleted after run, repo `zig-out/bin/metafs` untouched)
 - **Tools**: `zig 0.16.0`, `cargo/rustc 1.95.0`, `ccache 4.14.4`, `sccache 0.15.0`, `cmake 4.3.2`, `ninja 1.13.2`, `Apple clang++ 21.0.0`, `git 2.54.0`
@@ -14,7 +14,7 @@
 > - **PASS — `10k create` Method B P95**: **`317.55 ms`** (med `290.28 ms`, internal P95 `311.80 ms`) — **`3.15×` under `< 1.0 s`**, **`6.94×` faster** than `5e7fcb2` (`2,203.71 ms`).
 > - **PASS — `10×` concurrent `10k create`**: **`1,611.27 ms` wall** (`4.30×` faster than `5e7fcb2`), `10/10 ok`, `10/10` Method B, **`0` `SQLITE_BUSY`**, APFS **`5.65 MiB` (`statvfs` & `diskutil`, `0.116×`/`0.115×`)* (`< 1.5×`)**, `0` refs left after single `gc` (`11.81 ms`).
 > - **PASS — Full 3-language × 4-case Anti-Stale Matrix**: **`12/12 (100%) PASS`** — C++ `4/4`, Rust `4/4`, Zig `4/4` (all via real `metafs`; zero stale binaries; clock-skew clamping emitted **no** `'cmake-build-*'` wildcard warning on `b01dc26`!).
-> - **PASS — Final-commit `metacodes` 8-agent dogfood (`b01dc26`)**: `create 8× = 6.02 s / 198.68 MiB` (`0.122×` of 1 `ws-0` `du` `1,633.86 MiB`, `21.58×` faster than `5e7fcb2` `cp -cR`), `exec 8× = 32.31 s` (`8/8 ok`, `pooled=5/9`, RSS `5,452.02 MiB`, `0 SQLITE_BUSY`), `fork/diff/ckpt/rb/doctor` all `rc=0`, single `gc = 30.14 ms` (**`native_gc_zero_refs_without_fallback: true`**), **`zero_pollution_ok: true`**.
+> - **PASS — Final-commit the private Zig monorepo 8-agent dogfood (`b01dc26`)**: `create 8× = 6.02 s / 198.68 MiB` (`0.122×` of 1 `ws-0` `du` `1,633.86 MiB`, `21.58×` faster than `5e7fcb2` `cp -cR`), `exec 8× = 32.31 s` (`8/8 ok`, `pooled=5/9`, RSS `5,452.02 MiB`, `0 SQLITE_BUSY`), `fork/diff/ckpt/rb/doctor` all `rc=0`, single `gc = 30.14 ms` (**`native_gc_zero_refs_without_fallback: true`**), **`zero_pollution_ok: true`**.
 > - **HONEST MISS — `50k` end-to-end CLI state ops (still above raw M0 targets)**:
 >   - **`50k diff --stat` P95**: **`100.48 ms`** on `b01dc26` (`loadavg_1m=4.57`, concurrent release build; med `86.30 ms`, min `74.14 ms`, max `102.44 ms`; `9427e47`, `loadavg_1m=9.03`, standalone run: `78.56 ms` P95 / `71.63 ms` med) — **`+40.48 ms` (`+18.56 ms` on `9427e47`) over `< 60 ms`**.
 >   - **`50k checkpoint` P95**: **`250.25 ms`** on `b01dc26` (`loadavg_1m=4.57`, concurrent release build; med `182.36 ms`, min `173.76 ms`, max `251.06 ms`; `9427e47`, `loadavg_1m=9.03`, standalone run: `182.84 ms` P95 / `174.10 ms` med) — **`+100.25 ms` (`+32.84 ms` on `9427e47`) over `< 150 ms`**.
@@ -87,22 +87,22 @@ All `5/5` iterations reported `files_changed = 10`, `reverted_ok = true`, and `p
 
 ---
 
-## 4. Final-Commit 8-Agent `metacodes` Dogfood (`b01dc26`, Zero Pollution)
+## 4. Final-Commit 8-Agent the private Zig monorepo Dogfood (`b01dc26`, Zero Pollution)
 
 Isolated `METAFS_HOME` and `ws_root` under `/private/tmp/metafs-v010-dogfood-*-1798297362` (removed in `finally:`). Only `init --adapters zig --exclude .claude` was passed (no `build/` or `runs/` override).
 
 | Step | Measured (`b01dc26`) | Cross-session refs |
 | --- | --- | --- |
 | **`init`** | `67.74 ms`, `warnings: []` | — |
-| **`create` 8×** | **`6,019.85 ms`**, **`198.68 MiB`** (`statvfs` & `diskutil`, `0.122×` of 1 `ws-0` `du` `1,633.86 MiB`), `build/eval.zig=True` (all 8), `.claude` absent (all 8), **`0 SQLITE_BUSY`** | W3D MetaFS: `8.42–8.98 s` (`197.2–332.0 MiB`); `5e7fcb2` `cp -cR`: **`129.89 s`** (`199.23 MiB`, **`21.58×` slower**); W3D `cp -R`: `299.96 s` (`13,817.82 MiB`) |
-| **`exec` 8×** *(`zig build sandbox:helper --jobs 2`)* | **`32,311.09 ms`** (`8/8 ok`, P50 `18,530.79 ms`, P95 `32,285.61 ms`), peak RSS **`5,452.02 MiB`**, `pooled=5/9`, `unpooled=0`, APFS `369.43 MiB`, `io_peak=158.05 MB/s`, **`0 SQLITE_BUSY`**, load `5.23 → 5.82` | `5e7fcb2` `cp -cR r0`: `44.90 s` / `6,880.92 MiB` RSS; W3D MetaFS `r0/r1`: `55.07 / 49.56 s` |
+| **`create` 8×** | **`6,019.85 ms`**, **`198.68 MiB`** (`statvfs` & `diskutil`, `0.122×` of 1 `ws-0` `du` `1,633.86 MiB`), `<tracked-build-file>=True` (all 8), `.claude` absent (all 8), **`0 SQLITE_BUSY`** | W3D MetaFS: `8.42–8.98 s` (`197.2–332.0 MiB`); `5e7fcb2` `cp -cR`: **`129.89 s`** (`199.23 MiB`, **`21.58×` slower**); W3D `cp -R`: `299.96 s` (`13,817.82 MiB`) |
+| **`exec` 8×** *(`<build-cmd> --jobs 2`)* | **`32,311.09 ms`** (`8/8 ok`, P50 `18,530.79 ms`, P95 `32,285.61 ms`), peak RSS **`5,452.02 MiB`**, `pooled=5/9`, `unpooled=0`, APFS `369.43 MiB`, `io_peak=158.05 MB/s`, **`0 SQLITE_BUSY`**, load `5.23 → 5.82` | `5e7fcb2` `cp -cR r0`: `44.90 s` / `6,880.92 MiB` RSS; W3D MetaFS `r0/r1`: `55.07 / 49.56 s` |
 | **Lifecycle (`ws-0`)** | `fork --copy-build-cache` `rc=0` (**`641.46 ms`**, `backend_used="clonefile"`, `seed_files_count=23`, `copied_build_dirs=[".zig-cache", "zig-out"]`); `diff` `rc=0` (`25.18 ms`); `checkpoint` `rc=0` (`42.13 ms`); `rollback --to ckpt-1` `rc=0` (`199.37 ms`); `doctor` `rc=0` (`4.31 ms`, `healthy=true`) | — |
 | **Single `gc --purge-tombstones`** | `rm --force` all `9` (`0` failures); single `gc`: **`30.14 ms`**, `checkpoints_deleted=2`, `tombstones_purged=9`, `refs_after_single_gc=[]`, **`native_gc_zero_refs_without_fallback: true`** | — |
-| **Post-flight zero-pollution** | `HEAD=4cf1b35ffe54257104ddf70942ba73f766e48693`, `status=""`, `refs/metafs=""`, top-level unchanged (**`zero_pollution_ok: true`**) | — |
+| **Post-flight zero-pollution** | `HEAD=<redacted-head-sha>`, `status=""`, `refs/metafs=""`, top-level unchanged (**`zero_pollution_ok: true`**) | — |
 
-### 4.1 Reused `metacodes` Fair APFS `cp -cR` Baseline (`5e7fcb2`, `n=3`)
+### 4.1 Reused the private Zig monorepo Fair APFS `cp -cR` Baseline (`5e7fcb2`, `n=3`)
 
-Skipped re-run via `--skip-metacodes-cpcr` (`reused_from_commit: "5e7fcb27b7b395d75002573505495261d41d2ea7"`, blob `fe646c131f65999ba8eaef928d08e6a88c4efe5c:bench/results_m3_scale.json`). Exact exclusion set `[".claude", ".git", ".zig-cache", "zig-out"]`:
+Skipped re-run via `--skip-dogfood-cpcr` (`reused_from_commit: "5e7fcb27b7b395d75002573505495261d41d2ea7"`, blob `fe646c131f65999ba8eaef928d08e6a88c4efe5c:bench/results_m3_scale.json`). Exact exclusion set `[".claude", ".git", ".zig-cache", "zig-out"]`:
 - `r0`: `131,690.20 ms` / `286.62 MiB` APFS (`exec`: `44,904.43 ms`, RSS `6,880.92 MiB`)
 - `r1`: `125,807.91 ms` / `69.36 MiB` APFS
 - `r2`: `129,886.98 ms` / `199.23 MiB` APFS
@@ -112,13 +112,13 @@ Skipped re-run via `--skip-metacodes-cpcr` (`reused_from_commit: "5e7fcb27b7b395
 
 ## 5. Final-Commit Verification (`fb2e333646a6`, `loadavg_1m = 3.22`)
 
-Stored under `final_commit_verification` in [results_m3_scale.json](file:///Users/david/prj/Metafs/bench/results_m3_scale.json) (all `b01dc26` `10k`/`50k` sections preserved intact above).
+Stored under `final_commit_verification` in [results_m3_scale.json](results_m3_scale.json) (all `b01dc26` `10k`/`50k` sections preserved intact above).
 
 - **Binary**: ReleaseSafe `/private/tmp/metafs-final-bin/bin/metafs` (`3,254,920` B / `3.10 MiB`, `git_commit: "fb2e333646a6"`; deleted after run).
 - **12-Case Anti-Stale Matrix (real `metafs`)**: **`12/12 PASS (100%)`** (`matrix_12_all_passed: true`) — C++ `4/4` (`V1_BASE:OK`), Rust `4/4` (`RUST_V1_BASE:OK`), Zig `4/4` (`ZIG_V1_BASE:OK`).
-- **`metacodes` 8-Agent Dogfood (`init --adapters zig --exclude .claude`, zero pollution)**:
-  - **`create` 8×**: **`6,096.09 ms`** (**`21.31×`** faster than `5e7fcb2` `cp -cR` `129.89 s`), **`250.65 MiB`** APFS (`statvfs` & `diskutil`, `0.153×` of 1 `ws-0` `du` `1,633.86 MiB`), `build/eval.zig=True` (all 8), `.claude` absent (all 8), **`0 SQLITE_BUSY`**.
-  - **`exec` 8×** (`zig build sandbox:helper --jobs 2`): **`31,545.44 ms`** (`8/8 ok`, P50 `15,595.10 ms`, P95 `31,422.31 ms`), peak RSS **`4,402.16 MiB`**, `pooled=5/9`, `unpooled=0`, APFS `373.81 MiB`, `io_peak=188.76 MB/s`, **`0 SQLITE_BUSY`**.
+- **External Zig Monorepo 8-Agent Dogfood (`init --adapters zig --exclude .claude`, zero pollution)**:
+  - **`create` 8×**: **`6,096.09 ms`** (**`21.31×`** faster than `5e7fcb2` `cp -cR` `129.89 s`), **`250.65 MiB`** APFS (`statvfs` & `diskutil`, `0.153×` of 1 `ws-0` `du` `1,633.86 MiB`), `<tracked-build-file>=True` (all 8), `.claude` absent (all 8), **`0 SQLITE_BUSY`**.
+  - **`exec` 8×** (`<build-cmd> --jobs 2`): **`31,545.44 ms`** (`8/8 ok`, P50 `15,595.10 ms`, P95 `31,422.31 ms`), peak RSS **`4,402.16 MiB`**, `pooled=5/9`, `unpooled=0`, APFS `373.81 MiB`, `io_peak=188.76 MB/s`, **`0 SQLITE_BUSY`**.
   - **Lifecycle (`ws-0`)**: `fork --copy-build-cache` `rc=0` (`618.35 ms`, `backend_used="clonefile"`, `seed_files_count=23`, `copied_build_dirs=[".zig-cache", "zig-out"]`); `diff` `rc=0` (`22.81 ms`); `checkpoint` `rc=0` (`38.02 ms`); `rollback --to ckpt-1` `rc=0` (`185.07 ms`); `doctor` `rc=0` (`3.82 ms`, `healthy=true`).
   - **Single `gc --purge-tombstones`**: `rm --force` all `9` (`0` failures); single `gc`: **`24.46 ms`**, `checkpoints_deleted=2`, `tombstones_purged=9`, `refs_after_single_gc=[]`, **`native_gc_zero_refs_without_fallback: true`**.
-  - **Post-flight zero-pollution**: `HEAD=4cf1b35ffe54257104ddf70942ba73f766e48693`, `status=""`, `refs/metafs=""`, top-level unchanged (**`zero_pollution_ok: true`**).
+  - **Post-flight zero-pollution**: `HEAD=<redacted-head-sha>`, `status=""`, `refs/metafs=""`, top-level unchanged (**`zero_pollution_ok: true`**).

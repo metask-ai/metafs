@@ -9,13 +9,13 @@ Experiments:
   Exp 2a : 8-agent parallel Rust (offline serde 1.0.228 + serde_json 1.0.151)
            Cold naive vs MetaFS warm_target_cow (incl. honest probe of
            exec_env.zig:285 external --config gap and rust.zig:68-71 remap bug)
-  Exp 2b : Fable #5 anti-stale-binary regression proof (Tree X T1 vs Tree Y T1-120s)
-  Exp 3  : /Users/david/prj/cc-t2z/metacodes 8-agent zero-pollution dogfooding
+  Exp 2b : Stale-binary mtime hazard regression proof (Tree X T1 vs Tree Y T1-120s)
+  Exp 3  : Optional external Zig monorepo 8-agent zero-pollution dogfooding (METAFS_DOGFOOD_REPO)
            (init, 8x create --exclude .claude, solo probe, 8x parallel exec,
             fork --copy-build-cache, diff, checkpoint, rollback, commit --dry-run,
             doctor, strict finally cleanup & post-flight assertions)
 
-Stdlib-only Python 3.9.6 compatible. Zero writes inside /Users/david/prj/cc-t2z/metacodes.
+Stdlib-only Python 3.9.6 compatible. Zero writes inside METAFS_DOGFOOD_REPO.
 """
 
 import argparse
@@ -41,15 +41,19 @@ if SCRIPT_DIR not in sys.path:
 
 import run_m0_bench as m0  # noqa: E402
 
-REPO_ROOT = "/Users/david/prj/Metafs"
+REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
 DEBUG_BIN = os.path.join(REPO_ROOT, "zig-out", "bin", "metafs")
 BENCH_BASE = "/private/tmp/metafs-m2-bench"
 REL_PREFIX = os.path.join(BENCH_BASE, "rel-out")
 REL_BIN = os.path.join(REL_PREFIX, "bin", "metafs")
-DOGFOOD_REPO = "/Users/david/prj/cc-t2z/metacodes"
+DOGFOOD_REPO = os.environ.get("METAFS_DOGFOOD_REPO", "")
+DOGFOOD_EDIT_FILE = os.environ.get("METAFS_DOGFOOD_EDIT_FILE", "src/main.zig")
+DOGFOOD_BUILD_CMD = os.environ.get("METAFS_DOGFOOD_BUILD_CMD", "zig build")
+DOGFOOD_EXCLUDES = [x for x in os.environ.get("METAFS_DOGFOOD_EXCLUDES", ".claude").split(",") if x]
+DOGFOOD_EXPECTED_HEAD = os.environ.get("METAFS_DOGFOOD_EXPECTED_HEAD", "")
+DOGFOOD_SENTINEL_FILE = os.environ.get("METAFS_DOGFOOD_SENTINEL_FILE", "")
 DOGFOOD_HOME = "/private/tmp/metafs-dogfood-home"
-DOGFOOD_WS_ROOT = "/private/tmp/metafs-dogfood-metacodes"
-EXPECTED_METACODES_HEAD = "4cf1b35ffe54257104ddf70942ba73f766e48693"
+DOGFOOD_WS_ROOT = "/private/tmp/metafs-dogfood-ws"
 
 
 def compute_rust_warm_key(
@@ -977,7 +981,7 @@ def exp2a_rust_parallel(bin_path: str, base_dir: str) -> Dict[str, Any]:
 
 
 def exp2b_anti_stale_regression(bin_path: str, base_dir: str) -> Dict[str, Any]:
-    print("[Exp 2b] Fable #5 anti-stale-binary regression proof (Tree X T1 vs Tree Y T1-120s) ...", flush=True)
+    print("[Exp 2b] Stale-binary mtime hazard regression proof (Tree X T1 vs Tree Y T1-120s) ...", flush=True)
     exp_dir = os.path.join(base_dir, "exp2b_stale")
     m0.remove_tree(exp_dir)
     repo_x = os.path.join(exp_dir, "repo_x")
@@ -1091,7 +1095,7 @@ def exp2b_anti_stale_regression(bin_path: str, base_dir: str) -> Dict[str, Any]:
     return res
 
 
-def _metacodes_snapshot() -> Dict[str, Any]:
+def _dogfood_snapshot() -> Dict[str, Any]:
     head = m0.run_cmd(["git", "-C", DOGFOOD_REPO, "rev-parse", "HEAD"]).stdout.strip()
     status = m0.run_cmd(["git", "-C", DOGFOOD_REPO, "status", "--short"]).stdout.strip()
     refs = m0.run_cmd(["git", "-C", DOGFOOD_REPO, "for-each-ref", "refs/metafs"]).stdout.strip()
@@ -1099,17 +1103,20 @@ def _metacodes_snapshot() -> Dict[str, Any]:
     return {"head": head, "status_short": status, "refs_metafs": refs, "top_level_entries": entries}
 
 
-def exp3_metacodes_dogfood(
+def exp3_dogfood(
     bin_path: str,
     base_dir: str,
     extra_excludes: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    print("[Exp 3] /Users/david/prj/cc-t2z/metacodes 8-agent zero-pollution dogfooding ...", flush=True)
-    pre = _metacodes_snapshot()
-    if pre["head"] != EXPECTED_METACODES_HEAD or pre["status_short"] != "" or pre["refs_metafs"] != "":
-        raise RuntimeError("metacodes pre-flight check failed: %s" % json.dumps(pre))
+    if not DOGFOOD_REPO:
+        print("[Exp 3] Skipping external dogfooding: METAFS_DOGFOOD_REPO is unset.", flush=True)
+        return {"skipped": True, "reason": "METAFS_DOGFOOD_REPO is unset"}
+    print("[Exp 3] External repo (%s) 8-agent zero-pollution dogfooding ..." % DOGFOOD_REPO, flush=True)
+    pre = _dogfood_snapshot()
+    if (DOGFOOD_EXPECTED_HEAD and pre["head"] != DOGFOOD_EXPECTED_HEAD) or pre["status_short"] != "" or pre["refs_metafs"] != "":
+        raise RuntimeError("dogfood repo pre-flight check failed: %s" % json.dumps(pre))
 
-    excludes = list(extra_excludes) if extra_excludes is not None else [".claude", "evals/runs", "tests/e2e/runs"]
+    excludes = list(extra_excludes) if extra_excludes is not None else list(DOGFOOD_EXCLUDES)
     excl_args: List[str] = []
     for pat in excludes:
         excl_args.extend(["--exclude", pat])
@@ -1118,7 +1125,7 @@ def exp3_metacodes_dogfood(
     m0.remove_tree(DOGFOOD_WS_ROOT)
     os.makedirs(DOGFOOD_HOME, exist_ok=True)
     os.makedirs(DOGFOOD_WS_ROOT, exist_ok=True)
-    cfg_path = os.path.join(base_dir, "metacodes_cfg.json")
+    cfg_path = os.path.join(base_dir, "dogfood_cfg.json")
     with open(cfg_path, "w") as f:
         json.dump({
             "version": 1,
@@ -1136,7 +1143,7 @@ def exp3_metacodes_dogfood(
     db_path = os.path.join(DOGFOOD_HOME, "state.db")
 
     try:
-        # 1. init (must write zero files into metacodes)
+        # 1. init (must write zero files into dogfood repo)
         t0 = time.perf_counter()
         p_init = run_metafs(
             bin_path, DOGFOOD_HOME, DOGFOOD_REPO,
@@ -1147,7 +1154,7 @@ def exp3_metacodes_dogfood(
         out["init"] = {
             "elapsed_ms": round(init_ms, 2),
             "json": json.loads(p_init.stdout),
-            "metacodes_top_level_unchanged": post_init_entries == pre["top_level_entries"],
+            "dogfood_top_level_unchanged": post_init_entries == pre["top_level_entries"],
         }
 
         # 2. 8 parallel metafs create ws-0..ws-7 with excludes
@@ -1198,7 +1205,7 @@ def exp3_metacodes_dogfood(
             "agents": create_res,
         }
         print(
-            "  metacodes 8x create: ok=%d/8  wall=%7.1fms  p50=%7.1fms  p95=%7.1fms  excl_ok=%s  apfs=%.2fMiB"
+            "  dogfood repo 8x create: ok=%d/8  wall=%7.1fms  p50=%7.1fms  p95=%7.1fms  excl_ok=%s  apfs=%.2fMiB"
             % (
                 len(created_ws), create_wall_ms, out["create_8x"]["p50_ms"],
                 out["create_8x"]["p95_ms"], out["create_8x"]["all_excluded_ok"],
@@ -1214,33 +1221,34 @@ def exp3_metacodes_dogfood(
 
         work_map = {r["name"]: r["work_path"] for r in create_res if r["rc"] == 0}
 
-        # 3. Solo probe on ws-0: try `sandbox:helper`, fallback `session-peer`
+        # 3. Solo probe on ws-0 using configured METAFS_DOGFOOD_BUILD_CMD
         probes = []
         chosen_step = None
         chosen_src_rel = None
+        build_tokens = DOGFOOD_BUILD_CMD.split()
+        default_step = build_tokens[2] if len(build_tokens) > 2 else ""
         for step, src_rel, bin_name in [
-            ("sandbox:helper", os.path.join("packages", "guard", "src", "sandbox_helper_root.zig"), "metacodes-fs-helper"),
-            ("session-peer", os.path.join("apps", "cli", "tests", "_harness", "session_peer.zig"), "session_peer"),
+            (default_step, DOGFOOD_EDIT_FILE, ""),
         ]:
             tp0 = time.perf_counter()
             p_solo = run_metafs(
                 bin_path, DOGFOOD_HOME, DOGFOOD_REPO,
-                ["exec", "ws-0", "--jobs", "2", "--", "zig", "build", step],
+                ["exec", "ws-0", "--jobs", "2", "--"] + DOGFOOD_BUILD_CMD.split(),
                 check=False,
             )
             solo_ms = (time.perf_counter() - tp0) * 1000.0
-            out_bin = os.path.join(work_map["ws-0"], "zig-out", "bin", bin_name)
+            out_bin = os.path.join(work_map["ws-0"], "zig-out", "bin", bin_name) if bin_name else ""
             zc_bytes = m0.dir_du_kb(os.path.join(work_map["ws-0"], ".zig-cache")) * 1024 if os.path.isdir(os.path.join(work_map["ws-0"], ".zig-cache")) else 0
             probes.append({
                 "step": step,
                 "rc": p_solo.returncode,
                 "elapsed_ms": round(solo_ms, 2),
-                "output_bin_exists": os.path.isfile(out_bin),
-                "output_bin_bytes": os.path.getsize(out_bin) if os.path.isfile(out_bin) else 0,
+                "output_bin_exists": bool(out_bin and os.path.isfile(out_bin)),
+                "output_bin_bytes": os.path.getsize(out_bin) if (out_bin and os.path.isfile(out_bin)) else 0,
                 "ws0_zig_cache_du_bytes": zc_bytes,
                 "stderr_tail": p_solo.stderr[-600:],
             })
-            print("  metacodes solo probe %-15s rc=%d  time=%7.1fms  bin_exists=%s  zig_cache=%.1fMiB" % (
+            print("  dogfood repo solo probe %-15s rc=%d  time=%7.1fms  bin_exists=%s  zig_cache=%.1fMiB" % (
                 step, p_solo.returncode, solo_ms, os.path.isfile(out_bin), zc_bytes / (1024 ** 2)
             ), flush=True)
             if p_solo.returncode == 0 and os.path.isfile(out_bin):
@@ -1288,7 +1296,7 @@ def exp3_metacodes_dogfood(
                 "apfs_delta": _apfs_delta(apfs_b_exec, apfs_a_exec),
             }
             print(
-                "  metacodes 8x exec (%s): wall=%7.1fms  p50=%7.1fms  ok=%d/8  leases_peak=%d(jobs=%d)  leaked=%d  rss=%.1fMiB  io_peak=%.1fMB/s  apfs=%.2fMiB"
+                "  dogfood repo 8x exec (%s): wall=%7.1fms  p50=%7.1fms  ok=%d/8  leases_peak=%d(jobs=%d)  leaked=%d  rss=%.1fMiB  io_peak=%.1fMB/s  apfs=%.2fMiB"
                 % (
                     chosen_step, wall_e_ms, out["parallel_8x_exec"]["agents"]["p50_ms"],
                     out["parallel_8x_exec"]["agents"]["ok"],
@@ -1318,7 +1326,7 @@ def exp3_metacodes_dogfood(
             child_rebuild_rc = None
             if child_work:
                 tr0 = time.perf_counter()
-                pr = run_metafs(bin_path, DOGFOOD_HOME, DOGFOOD_REPO, ["exec", "ws-0-child", "--jobs", "2", "--", "zig", "build", chosen_step], check=False)
+                pr = run_metafs(bin_path, DOGFOOD_HOME, DOGFOOD_REPO, ["exec", "ws-0-child", "--jobs", "2", "--"] + DOGFOOD_BUILD_CMD.split(), check=False)
                 child_rebuild_ms = round((time.perf_counter() - tr0) * 1000.0, 2)
                 child_rebuild_rc = pr.returncode
             lc["fork_copy_build_cache"] = {
@@ -1348,11 +1356,11 @@ def exp3_metacodes_dogfood(
             pre_mod_ino = os.stat(ws0_src).st_ino
             with open(ws0_src, "a") as f:
                 f.write("// post-ckpt-mutation\n")
-            run_metafs(bin_path, DOGFOOD_HOME, DOGFOOD_REPO, ["exec", "ws-0", "--jobs", "2", "--", "zig", "build", chosen_step], check=False)
+            run_metafs(bin_path, DOGFOOD_HOME, DOGFOOD_REPO, ["exec", "ws-0", "--jobs", "2", "--"] + DOGFOOD_BUILD_CMD.split(), check=False)
             prb = run_metafs(bin_path, DOGFOOD_HOME, DOGFOOD_REPO, ["rollback", "ws-0", "--to", ckpt_sel, "--json"], check=False)
             post_rb_content = open(ws0_src, "r").read()
             post_rb_ino = os.stat(ws0_src).st_ino
-            prb_build = run_metafs(bin_path, DOGFOOD_HOME, DOGFOOD_REPO, ["exec", "ws-0", "--jobs", "2", "--", "zig", "build", chosen_step], check=False)
+            prb_build = run_metafs(bin_path, DOGFOOD_HOME, DOGFOOD_REPO, ["exec", "ws-0", "--jobs", "2", "--"] + DOGFOOD_BUILD_CMD.split(), check=False)
             lc["rollback"] = {
                 "target": ckpt_sel,
                 "rc": prb.returncode,
@@ -1364,7 +1372,7 @@ def exp3_metacodes_dogfood(
                 "json": json.loads(prb.stdout) if prb.stdout.strip().startswith("{") else prb.stdout,
             }
 
-            # 5e. commit --dry-run (skip real branch export on metacodes for strict zero-mutation)
+            # 5e. commit --dry-run (skip real branch export on dogfood repo for strict zero-mutation)
             pcm = run_metafs(
                 bin_path, DOGFOOD_HOME, DOGFOOD_REPO,
                 ["commit", "ws-0", "--dry-run", "--branch", "metafs/dogfood-probe", "-m", "probe", "--json"],
@@ -1372,7 +1380,7 @@ def exp3_metacodes_dogfood(
             )
             lc["commit_dry_run"] = {
                 "rc": pcm.returncode,
-                "note": "Real branch export skipped on metacodes to guarantee zero branch mutations; covered by E2E tests in src/cli/e2e_tests.zig.",
+                "note": "Real branch export skipped on dogfood repo to guarantee zero branch mutations; covered by E2E tests in src/cli/e2e_tests.zig.",
                 "json": json.loads(pcm.stdout) if pcm.stdout.strip().startswith("{") else pcm.stderr,
             }
 
@@ -1396,7 +1404,7 @@ def exp3_metacodes_dogfood(
         m0.remove_tree(DOGFOOD_WS_ROOT)
         m0.remove_tree(DOGFOOD_HOME)
 
-    post = _metacodes_snapshot()
+    post = _dogfood_snapshot()
     out["post_flight"] = post
     out["zero_pollution_ok"] = (
         post["head"] == pre["head"]
@@ -1405,7 +1413,7 @@ def exp3_metacodes_dogfood(
         and post["top_level_entries"] == pre["top_level_entries"]
     )
     print(
-        "  metacodes post-flight: zero_pollution=%s  leftover_refs_after_gc=%d"
+        "  dogfood repo post-flight: zero_pollution=%s  leftover_refs_after_gc=%d"
         % (out["zero_pollution_ok"], len(out["leftover_refs_after_metafs_gc"])),
         flush=True,
     )
@@ -1428,8 +1436,8 @@ def main() -> int:
     if args.merge and os.path.exists(args.json_out):
         with open(args.json_out, "r") as f:
             payload = json.load(f)
-        if "3" in exps and "exp3_metacodes_dogfood" in payload:
-            prev = payload["exp3_metacodes_dogfood"]
+        if "3" in exps and "exp3_dogfood" in payload:
+            prev = payload["exp3_dogfood"]
             if prev.get("create_8x", {}).get("ok_count") == 0 and "exp3_attempt1_nested_git_rejected" not in payload:
                 payload["exp3_attempt1_nested_git_rejected"] = prev
             elif prev.get("step_probed") is None and "exp3_attempt2_build_dir_excluded" not in payload:
@@ -1465,7 +1473,7 @@ def main() -> int:
         if "2b" in exps:
             payload["exp2b_anti_stale"] = exp2b_anti_stale_regression(rel_bin, BENCH_BASE)
         if "3" in exps:
-            payload["exp3_metacodes_dogfood"] = exp3_metacodes_dogfood(rel_bin, BENCH_BASE)
+            payload["exp3_dogfood"] = exp3_dogfood(rel_bin, BENCH_BASE)
 
         os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
         with open(args.json_out, "w") as f:

@@ -1,10 +1,10 @@
 # MetaFS M0 Empirical Benchmark Results
 
 - **Run timestamp (UTC)**: `2026-12-26T08:45:37Z` (initial suite) + `2026-12-26T09:35:25Z` (`ccache 4.14.4` supplement via `--ccache-only`)
-- **Script**: [run_m0_bench.py](file:///Users/david/prj/Metafs/bench/run_m0_bench.py) (stdlib-only Python 3.9.6, reproducible via `python3 bench/run_m0_bench.py`)
-- **Raw dataset**: [results_m0.json](file:///Users/david/prj/Metafs/bench/results_m0.json)
-- **Design reference**: [DESIGN.md](file:///Users/david/prj/Metafs/DESIGN.md) (§4, §5.1, §5.2, §6.2, §9.1, §9.2)
-- **Temp workspace**: `/private/tmp/metafs-m0-bench` (same APFS volume `st_dev = 16777234` as `/Users/david/prj/Metafs`; cleaned up on exit)
+- **Script**: [run_m0_bench.py](run_m0_bench.py) (stdlib-only Python 3.9.6, reproducible via `python3 bench/run_m0_bench.py`)
+- **Raw dataset**: [results_m0.json](results_m0.json)
+- **Design reference**: [DESIGN.md](../DESIGN.md) (§4, §5.1, §5.2, §6.2, §9.1, §9.2)
+- **Temp workspace**: `/private/tmp/metafs-m0-bench` (same APFS volume `st_dev = 16777234` as `<repo_root>`; cleaned up on exit)
 
 > **Executive Summary (4 Critical Findings vs `DESIGN.md`)**
 > 1. **APFS `clonefile(2)` crushes latency and disk targets** — 10k-file repo clones in **74.7 ms median / 133.8 ms P95**; 10×10k parallel workspaces consume **33.21 MiB** real APFS delta vs **679.66 MiB** for `cp -R` (**20.5× less physical space**, 0.68× single logical repo size). Directory-level short-circuiting is mandatory (**10× faster** than file-by-file `clonefile` at 10k files).
@@ -24,7 +24,7 @@
 | OS / Build | macOS 27.2.1 (`26B131`), `macOS-27.2.1-arm64-arm-64bit` |
 | Hardware | Apple M5, 10 logical CPUs, 32.0 GiB RAM (`34,359,738,368` B) |
 | Filesystem | APFS (`/System/Volumes/Data`, allocation block size `4,096` B) |
-| Volume match | `/Users/david/prj/Metafs` & `/private/tmp/metafs-m0-bench` both `st_dev = 16777234` (`same_volume = true`) |
+| Volume match | `<repo_root>` & `/private/tmp/metafs-m0-bench` both `st_dev = 16777234` (`same_volume = true`) |
 | Local APFS snapshots | `0` (`tmutil listlocalsnapshots /` empty during run) |
 | `clonefile(2)` | Available via `/usr/lib/libSystem.B.dylib`, `CLONE_NOFOLLOW = 0x0001` |
 | `zig` | `0.16.0` |
@@ -38,7 +38,7 @@
 | `git` | `git version 2.54.0 (Apple Git-157)` |
 | `python3` | `3.9.6` |
 
-*Percentile method*: linear interpolation (`k = (n - 1) * p / 100`), matching NumPy's default. Note small `n` (`n = 3` on 50k) makes P95 close to max; all raw samples are preserved in [results_m0.json](file:///Users/david/prj/Metafs/bench/results_m0.json).
+*Percentile method*: linear interpolation (`k = (n - 1) * p / 100`), matching NumPy's default. Note small `n` (`n = 3` on 50k) makes P95 close to max; all raw samples are preserved in [results_m0.json](results_m0.json).
 
 ---
 

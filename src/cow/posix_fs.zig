@@ -1,6 +1,6 @@
 //! Shared FD-anchored POSIX filesystem helpers for macOS (libc) and Linux (syscalls).
 //! All path traversal and deletion operations anchor in directory FDs with `O_NOFOLLOW`
-//! to eliminate TOCTOU symlink escape races (Astra #2).
+//! to eliminate TOCTOU symlink escape races.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -867,7 +867,7 @@ pub fn removeEntryAt(parent_fd: Fd, name_z: [*:0]const u8) CowError!void {
     }
 }
 
-/// Strictly FD-anchored subtree deletion (Astra #2).
+/// Strictly FD-anchored subtree deletion (TOCTOU symlink escape defense).
 /// Rejects empty paths, leading `/`, `.` / `..` components, interior empty segments,
 /// NUL bytes, and any symlink encountered along `allowed_root_path` or `rel_subpath`.
 pub fn removeSubtree(allowed_root_path: []const u8, rel_subpath: []const u8) CowError!void {

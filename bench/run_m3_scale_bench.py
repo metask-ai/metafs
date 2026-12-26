@@ -18,9 +18,8 @@ Experiments:
               (1) equal timestamp, (2) future artifact mtime,
               (3) deleted header (restore + remove), (4) interrupted/corrupt build.
               Plus fast Rust & Zig future-artifact-mtime sanity checks.
-  metacodes : Fair n=3 APFS `cp -cR` 8x baseline on /Users/david/prj/cc-t2z/metacodes
-              (exact Wave 3D exclusion set: .git, .zig-cache, .claude, zig-out) +
-              1 round of 8x `zig build sandbox:helper -j2`, with strict zero-pollution
+  dogfood   : Optional fair n=3 APFS `cp -cR` 8x baseline & 8-agent dogfood on METAFS_DOGFOOD_REPO
+              (with strict zero-pollution pre/post assertions when configured)
               pre/post assertions on HEAD, status, refs/metafs, and top-level entries.
 
 Stdlib-only Python 3.9.6 compatible.
@@ -47,12 +46,16 @@ import run_m0_bench as m0  # noqa: E402
 import run_m2_bench as m2  # noqa: E402
 import run_w3d_bench as w3d  # noqa: E402
 
-REPO_ROOT = "/Users/david/prj/Metafs"
+REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
 BENCH_BASE = "/private/tmp/metafs-m3-bench"
 REL_PREFIX = os.path.join(BENCH_BASE, "rel-out")
 REL_BIN = os.path.join(REL_PREFIX, "bin", "metafs")
-DOGFOOD_REPO = "/Users/david/prj/cc-t2z/metacodes"
-EXPECTED_METACODES_HEAD = "4cf1b35ffe54257104ddf70942ba73f766e48693"
+DOGFOOD_REPO = os.environ.get("METAFS_DOGFOOD_REPO", "")
+DOGFOOD_EDIT_FILE = os.environ.get("METAFS_DOGFOOD_EDIT_FILE", "src/main.zig")
+DOGFOOD_BUILD_CMD = os.environ.get("METAFS_DOGFOOD_BUILD_CMD", "zig build")
+DOGFOOD_EXCLUDES = [x for x in os.environ.get("METAFS_DOGFOOD_EXCLUDES", ".claude").split(",") if x]
+DOGFOOD_EXPECTED_HEAD = os.environ.get("METAFS_DOGFOOD_EXPECTED_HEAD", "")
+DOGFOOD_SENTINEL_FILE = os.environ.get("METAFS_DOGFOOD_SENTINEL_FILE", "")
 
 
 def ensure_rel_bin() -> str:
@@ -1144,32 +1147,36 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     }
 
 
-def exp_metacodes_cp_cR_baseline(base_dir: str, rounds: int = 3) -> Dict[str, Any]:
-    print("[metacodes] Fair n=%d APFS cp -cR 8x baseline (ZERO pollution) ..." % rounds, flush=True)
-    pre = m2._metacodes_snapshot()
-    assert pre["head"] == EXPECTED_METACODES_HEAD, "Unexpected metacodes HEAD: %s" % pre["head"]
-    assert pre["status_short"] == "", "metacodes dirty before bench: %s" % pre["status_short"]
-    assert pre["refs_metafs"] == "", "metacodes has refs/metafs before bench: %s" % pre["refs_metafs"]
+def exp_dogfood_cp_cR_baseline(base_dir: str, rounds: int = 3) -> Dict[str, Any]:
+    if not DOGFOOD_REPO:
+        print("[dogfood-cpcr] Skipping: METAFS_DOGFOOD_REPO is unset.", flush=True)
+        return {"skipped": True, "reason": "METAFS_DOGFOOD_REPO is unset"}
+    print("[dogfood-cpcr] Fair n=%d APFS cp -cR 8x baseline (ZERO pollution) ..." % rounds, flush=True)
+    pre = m2._dogfood_snapshot()
+    if DOGFOOD_EXPECTED_HEAD:
+        assert pre["head"] == DOGFOOD_EXPECTED_HEAD, "Unexpected dogfood HEAD: %s" % pre["head"]
+    assert pre["status_short"] == "", "dogfood repo dirty before bench: %s" % pre["status_short"]
+    assert pre["refs_metafs"] == "", "dogfood repo has refs/metafs before bench: %s" % pre["refs_metafs"]
 
     mc_dev = os.stat(DOGFOOD_REPO).st_dev
     base_dev = os.stat(base_dir).st_dev
-    assert mc_dev == base_dev, "metacodes (%d) and bench base (%d) not on same volume" % (mc_dev, base_dev)
+    assert mc_dev == base_dev, "dogfood (%d) and bench base (%d) not on same volume" % (mc_dev, base_dev)
 
-    excl = {".git", ".zig-cache", ".claude", "zig-out"}
-    src_rel = "packages/guard/src/sandbox_helper_root.zig"
+    excl = {".git", ".zig-cache", "zig-out"} | set(DOGFOOD_EXCLUDES)
+    src_rel = DOGFOOD_EDIT_FILE
     out: Dict[str, Any] = {
         "pre_flight": pre,
         "same_volume_st_dev": mc_dev,
         "rounds": rounds,
         "num_agents": 8,
         "excluded": sorted(excl),
-        "note": "Matches exact Wave 3D naive_8x_baseline exclusion set (.git, .zig-cache, .claude, zig-out); ignored evals/runs and tests/e2e/runs are copied just like Wave 3D MetaFS r0..r2.",
+        "note": "Matches exact Wave 3D naive_8x_baseline exclusion set (.git, .zig-cache, .claude, zig-out); ignored runtime dirs are copied consistently with the MetaFS dogfood rounds.",
     }
     round_rows: List[Dict[str, Any]] = []
     pid_lock = threading.Lock()
     try:
         for r in range(rounds):
-            rd = os.path.join(base_dir, "metacodes_cp_cR_r%d" % r)
+            rd = os.path.join(base_dir, "dogfood_cp_cR_r%d" % r)
             os.makedirs(rd)
             apfs_b = m2._apfs_space()
             load_pre = m2._read_uptime()
@@ -1185,10 +1192,10 @@ def exp_metacodes_cp_cR_baseline(base_dir: str, rounds: int = 3) -> Dict[str, An
             load_post = m2._read_uptime()
 
             ws0 = dirs[0]
-            build_eval_exists = os.path.isfile(os.path.join(ws0, "build", "eval.zig"))
+            build_eval_exists = (os.path.isfile(os.path.join(ws0, DOGFOOD_SENTINEL_FILE)) if DOGFOOD_SENTINEL_FILE else True)
             excl_absent = all(not os.path.lexists(os.path.join(ws0, e)) for e in excl)
-            evals_runs_copied = os.path.isdir(os.path.join(ws0, "evals", "runs"))
-            tests_e2e_runs_copied = os.path.isdir(os.path.join(ws0, "tests", "e2e", "runs"))
+            evals_runs_copied = False
+            tests_e2e_runs_copied = False
 
             row: Dict[str, Any] = {
                 "round": r,
@@ -1198,13 +1205,13 @@ def exp_metacodes_cp_cR_baseline(base_dir: str, rounds: int = 3) -> Dict[str, An
                 "create_apfs_diskutil_mib": apfs_d["diskutil_volume_used_delta_mib"],
                 "build_eval_zig_present": build_eval_exists,
                 "excluded_absent": excl_absent,
-                "ignored_evals_runs_copied": evals_runs_copied,
-                "ignored_tests_e2e_runs_copied": tests_e2e_runs_copied,
+                "ignored_dir_1_copied": evals_runs_copied,
+                "ignored_dir_2_copied": tests_e2e_runs_copied,
                 "load_pre": load_pre["loadavg_1m"],
                 "load_post": load_post["loadavg_1m"],
             }
             print(
-                "  r%d cp -cR 8x: prep=%.1fms  apfs_bavail=%.2fMiB  diskutil=%.2fMiB  build/eval.zig=%s  excl_absent=%s"
+                "  r%d cp -cR 8x: prep=%.1fms  apfs_bavail=%.2fMiB  diskutil=%.2fMiB  sentinel=%s  excl_absent=%s"
                 % (
                     r,
                     prep_ms,
@@ -1216,9 +1223,9 @@ def exp_metacodes_cp_cR_baseline(base_dir: str, rounds: int = 3) -> Dict[str, An
                 flush=True,
             )
 
-            # Run 1 round (r0) of 8x parallel zig build sandbox:helper -j2 for same-suite exec reference
+            # Run 1 round (r0) of 8x parallel configured build command for same-suite exec reference
             if r == 0:
-                gc_dir = os.path.join(base_dir, "metacodes_cp_cR_zig_global")
+                gc_dir = os.path.join(base_dir, "dogfood_cp_cR_zig_global")
                 os.makedirs(gc_dir)
                 for i, d in enumerate(dirs):
                     with open(os.path.join(d, src_rel), "a") as f:
@@ -1229,7 +1236,7 @@ def exp_metacodes_cp_cR_baseline(base_dir: str, rounds: int = 3) -> Dict[str, An
                     e = dict(os.environ)
                     e["ZIG_GLOBAL_CACHE_DIR"] = gc_dir
                     e["ZIG_LOCAL_CACHE_DIR"] = os.path.join(d, ".zig-cache")
-                    cmds.append(("c_%d" % i, ["zig", "build", "sandbox:helper", "-j2"], d, e))
+                    cmds.append(("c_%d" % i, DOGFOOD_BUILD_CMD.split() + ["-j2"], d, e))
                 apfs_be = m2._apfs_space()
                 with m2.ArmMonitor(None, lambda: list(active)) as mon:
                     ewall_ms, eres = m2._run_parallel_subprocs(cmds, mon, active, pid_lock)
@@ -1261,7 +1268,7 @@ def exp_metacodes_cp_cR_baseline(base_dir: str, rounds: int = 3) -> Dict[str, An
             round_rows.append(row)
             _safe_rmtree(rd)
     finally:
-        post = m2._metacodes_snapshot()
+        post = m2._dogfood_snapshot()
         out["post_flight"] = post
         out["zero_pollution_ok"] = (
             post["head"] == pre["head"]
@@ -1269,7 +1276,7 @@ def exp_metacodes_cp_cR_baseline(base_dir: str, rounds: int = 3) -> Dict[str, An
             and post["refs_metafs"] == ""
             and post["top_level_entries"] == pre["top_level_entries"]
         )
-        print("  metacodes post-flight: zero_pollution=%s" % out["zero_pollution_ok"], flush=True)
+        print("  dogfood post-flight: zero_pollution=%s" % out["zero_pollution_ok"], flush=True)
 
     preps = [r["prep_ms"] for r in round_rows]
     bavails = [r["create_apfs_bavail_mib"] for r in round_rows]
@@ -1284,26 +1291,30 @@ def exp_metacodes_cp_cR_baseline(base_dir: str, rounds: int = 3) -> Dict[str, An
         "samples": bavails,
     }
     if not out["zero_pollution_ok"]:
-        raise RuntimeError("metacodes zero-pollution assertion failed!")
+        raise RuntimeError("dogfood zero-pollution assertion failed!")
     return out
 
 
-def exp_metacodes_v010_dogfood(bin_path: str) -> Dict[str, Any]:
-    """Single clean 8-agent dogfood round on /Users/david/prj/cc-t2z/metacodes."""
-    print("[dogfood] Running 1x 8-agent metacodes dogfood round (ZERO pollution) ...", flush=True)
-    pre = m2._metacodes_snapshot()
-    assert pre["head"] == EXPECTED_METACODES_HEAD, "Unexpected metacodes HEAD: %s" % pre["head"]
-    assert pre["status_short"] == "", "metacodes dirty before dogfood: %s" % pre["status_short"]
-    assert pre["refs_metafs"] == "", "metacodes has refs/metafs before dogfood: %s" % pre["refs_metafs"]
+def exp_dogfood_v010_round(bin_path: str) -> Dict[str, Any]:
+    """Single clean 8-agent dogfood round on METAFS_DOGFOOD_REPO."""
+    if not DOGFOOD_REPO:
+        print("[dogfood] Skipping: METAFS_DOGFOOD_REPO is unset.", flush=True)
+        return {"skipped": True, "reason": "METAFS_DOGFOOD_REPO is unset"}
+    print("[dogfood] Running 1x 8-agent external dogfood round (ZERO pollution) ...", flush=True)
+    pre = m2._dogfood_snapshot()
+    if DOGFOOD_EXPECTED_HEAD:
+        assert pre["head"] == DOGFOOD_EXPECTED_HEAD, "Unexpected dogfood HEAD: %s" % pre["head"]
+    assert pre["status_short"] == "", "dogfood repo dirty before dogfood: %s" % pre["status_short"]
+    assert pre["refs_metafs"] == "", "dogfood repo has refs/metafs before dogfood: %s" % pre["refs_metafs"]
 
     tag = str(int(time.time()))
     df_home = "/private/tmp/metafs-v010-dogfood-home-%s" % tag
     df_ws = "/private/tmp/metafs-v010-dogfood-ws-%s" % tag
     os.makedirs(df_home)
     os.makedirs(df_ws)
-    assert os.stat(DOGFOOD_REPO).st_dev == os.stat(df_ws).st_dev, "metacodes and dogfood ws not on same volume"
+    assert os.stat(DOGFOOD_REPO).st_dev == os.stat(df_ws).st_dev, "dogfood and dogfood ws not on same volume"
 
-    src_rel = "packages/guard/src/sandbox_helper_root.zig"
+    src_rel = DOGFOOD_EDIT_FILE
     out: Dict[str, Any] = {
         "pre_flight": pre,
         "dogfood_home": df_home,
@@ -1314,7 +1325,7 @@ def exp_metacodes_v010_dogfood(bin_path: str) -> Dict[str, Any]:
     try:
         init_ms, ip, ij = _run_metafs_timed(
             bin_path, df_home, DOGFOOD_REPO,
-            ["init", "--ws-root", df_ws, "--adapters", "zig", "--exclude", ".claude", "--json"],
+            ["init", "--ws-root", df_ws, "--adapters", "zig"] + [a for x in DOGFOOD_EXCLUDES for a in ("--exclude", x)] + ["--json"],
         )
         assert ij and ij.get("ok"), "dogfood init failed: %s" % ip.stdout
         out["init"] = {"wall_ms": round(init_ms, 2), "data": ij["data"], "warnings": ij.get("warnings", [])}
@@ -1341,7 +1352,7 @@ def exp_metacodes_v010_dogfood(bin_path: str) -> Dict[str, Any]:
         create_wall_ms = (time.perf_counter() - tc0) * 1000.0
         apfs_ac = m2._apfs_space()
         apfs_cd = m2._apfs_delta(apfs_bc, apfs_ac)
-        build_eval_ok = all(os.path.isfile(os.path.join(p, "build", "eval.zig")) for p in ws_paths)
+        build_eval_ok = all(os.path.isfile(os.path.join(p, DOGFOOD_SENTINEL_FILE)) for p in ws_paths) if DOGFOOD_SENTINEL_FILE else True
         claude_absent = all(not os.path.lexists(os.path.join(p, ".claude")) for p in ws_paths)
         single_ws_du_mib = round((m0.dir_du_kb(ws_paths[0]) * 1024) / (1024 ** 2), 2)
         out["create_8x"] = {
@@ -1357,13 +1368,13 @@ def exp_metacodes_v010_dogfood(bin_path: str) -> Dict[str, Any]:
             "single_ws_du_mib_approx": single_ws_du_mib,
             "apfs_ratio_vs_single_ws_du": round(apfs_cd["statvfs_bavail_consumed_mib"] / single_ws_du_mib, 3) if single_ws_du_mib > 0 else None,
         }
-        print("  dogfood create 8x: wall=%.1fms  apfs=%.2fMiB  diskutil=%.2fMiB  build/eval.zig=%s  busy=%d" % (
+        print("  dogfood create 8x: wall=%.1fms  apfs=%.2fMiB  diskutil=%.2fMiB  sentinel=%s  busy=%d" % (
             create_wall_ms, apfs_cd["statvfs_bavail_consumed_mib"],
             apfs_cd["diskutil_volume_used_delta_mib"] if apfs_cd["diskutil_volume_used_delta_mib"] is not None else -1,
             build_eval_ok, create_busy,
         ), flush=True)
 
-        # Harmless distinct comment edits + 8x parallel exec --jobs 2 -- zig build sandbox:helper
+        # Harmless distinct comment edits + 8x parallel exec --jobs 2 -- <DOGFOOD_BUILD_CMD>
         for i, wp in enumerate(ws_paths):
             with open(os.path.join(wp, src_rel), "a") as f:
                 f.write("\n// v010 dogfood agent %d\n" % i)
@@ -1372,7 +1383,7 @@ def exp_metacodes_v010_dogfood(bin_path: str) -> Dict[str, Any]:
         for i, name in enumerate(ws_names):
             cmds.append((
                 "df_%d" % i,
-                [bin_path, "exec", name, "--jobs", "2", "--", "zig", "build", "sandbox:helper"],
+                [bin_path, "exec", name, "--jobs", "2", "--"] + DOGFOOD_BUILD_CMD.split(),
                 DOGFOOD_REPO,
                 m2.metafs_env(df_home),
             ))
@@ -1451,7 +1462,7 @@ def exp_metacodes_v010_dogfood(bin_path: str) -> Dict[str, Any]:
         _safe_rmtree(df_ws)
         _safe_rmtree(df_home)
 
-    post = m2._metacodes_snapshot()
+    post = m2._dogfood_snapshot()
     out["post_flight"] = post
     out["zero_pollution_ok"] = (
         post["head"] == pre["head"]
@@ -1461,11 +1472,11 @@ def exp_metacodes_v010_dogfood(bin_path: str) -> Dict[str, Any]:
     )
     print("  dogfood post-flight: zero_pollution=%s" % out["zero_pollution_ok"], flush=True)
     if not out["zero_pollution_ok"]:
-        raise RuntimeError("metacodes zero-pollution assertion failed!")
+        raise RuntimeError("dogfood zero-pollution assertion failed!")
     return out
 
 
-def _load_reused_metacodes_cpcr(json_out: str) -> Dict[str, Any]:
+def _load_reused_dogfood_cpcr(json_out: str) -> Dict[str, Any]:
     raw_obj: Optional[Dict[str, Any]] = None
     if os.path.isfile(json_out):
         try:
@@ -1473,16 +1484,16 @@ def _load_reused_metacodes_cpcr(json_out: str) -> Dict[str, Any]:
                 raw_obj = json.load(f)
         except Exception:
             raw_obj = None
-    if not raw_obj or "exp_metacodes_cp_cR_baseline" not in raw_obj:
+    if not raw_obj or "exp_dogfood_cp_cR_baseline" not in raw_obj:
         p = m0.run_cmd(
             ["git", "-C", REPO_ROOT, "show", "fe646c131f65999ba8eaef928d08e6a88c4efe5c:bench/results_m3_scale.json"],
             check=True,
         )
         raw_obj = json.loads(p.stdout)
-    reused = dict(raw_obj["exp_metacodes_cp_cR_baseline"])
+    reused = dict(raw_obj["exp_dogfood_cp_cR_baseline"])
     reused["reused_from_commit"] = "5e7fcb27b7b395d75002573505495261d41d2ea7"
     reused["reused_from_git_blob"] = "fe646c131f65999ba8eaef928d08e6a88c4efe5c:bench/results_m3_scale.json"
-    reused["reused_note"] = "Skipped re-run via --skip-metacodes-cpcr; reused verified 5e7fcb2 APFS cp -cR baseline numbers (zero metacodes reads/writes in this run)."
+    reused["reused_note"] = "Skipped re-run via --skip-dogfood-cpcr; reused verified 5e7fcb2 APFS cp -cR baseline numbers (zero dogfood reads/writes in this run)."
     return reused
 
 
@@ -1490,8 +1501,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="MetaFS M3 Scale, Anti-Stale & cp -cR Baseline Suite")
     parser.add_argument("--bin", dest="bin_override", default=None, help="Path to staged metafs binary")
     parser.add_argument("--json-out", default=os.path.join(SCRIPT_DIR, "results_m3_scale.json"))
-    parser.add_argument("--exps", default="10k,50k,stale,metacodes")
-    parser.add_argument("--skip-metacodes-cpcr", action="store_true")
+    parser.add_argument("--exps", default="10k,50k,stale,dogfood")
+    parser.add_argument("--skip-dogfood-cpcr", action="store_true")
     parser.add_argument("--keep-temp", action="store_true")
     args = parser.parse_args()
 
@@ -1522,14 +1533,14 @@ def main() -> int:
             payload["exp_50k_state"] = exp_50k_state(rel_bin, BENCH_BASE, rounds=5)
         if "stale" in exps:
             payload["exp_anti_stale_matrix"] = exp_anti_stale_matrix(rel_bin, BENCH_BASE)
-        if "metacodes" in exps:
-            if args.skip_metacodes_cpcr:
-                print("[metacodes] Skipping re-run (--skip-metacodes-cpcr); reusing verified 5e7fcb2 baseline.", flush=True)
-                payload["exp_metacodes_cp_cR_baseline"] = _load_reused_metacodes_cpcr(args.json_out)
-            else:
-                payload["exp_metacodes_cp_cR_baseline"] = exp_metacodes_cp_cR_baseline(BENCH_BASE, rounds=3)
         if "dogfood" in exps:
-            payload["exp_metacodes_v010_dogfood"] = exp_metacodes_v010_dogfood(rel_bin)
+            if args.skip_dogfood_cpcr:
+                print("[dogfood] Skipping re-run (--skip-dogfood-cpcr); reusing verified 5e7fcb2 baseline.", flush=True)
+                payload["exp_dogfood_cp_cR_baseline"] = _load_reused_dogfood_cpcr(args.json_out)
+            else:
+                payload["exp_dogfood_cp_cR_baseline"] = exp_dogfood_cp_cR_baseline(BENCH_BASE, rounds=3)
+        if "dogfood" in exps:
+            payload["exp_dogfood_v010_round"] = exp_dogfood_v010_round(rel_bin)
 
         with open(args.json_out, "w") as f:
             json.dump(payload, f, indent=2)

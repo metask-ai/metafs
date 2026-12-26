@@ -1,4 +1,4 @@
-//! Ignored seed discovery and ephemeral pattern filtering (Decision 2A / Fable F4).
+//! Ignored seed discovery and ephemeral pattern filtering (seed replenishment & policy isolation).
 
 const std = @import("std");
 const core = @import("core");

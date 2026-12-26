@@ -1,5 +1,5 @@
 //! Lightweight atomic branch export without mutating host HEAD/index/worktree (DESIGN.md §5.5).
-//! Enforces Decision 1: forked workspaces (`depth >= 2`) always flatten onto `public_base_sha`.
+//! Enforces fork export semantics: forked workspaces (`depth >= 2`) always flatten onto `public_base_sha`.
 
 const std = @import("std");
 const core = @import("core");
@@ -162,7 +162,7 @@ pub fn exportBranch(
     // Compute workspace tree via a temp index so failed exports leave `env.index_file` intact.
     const tree_sha = try checkpoint.currentWorkTreeSha(allocator, io, env);
 
-    // Parent selection (locked Decision 1):
+    // Parent selection (fork flattening & dirty-host policy):
     // - depth >= 2 (forked child): ALWAYS flatten onto `public_base_sha` (`onto == .base` already rejected).
     // - depth < 2 and onto == .head: `public_base_sha`.
     // - depth < 2 and onto == .base: `base_commit_sha`.

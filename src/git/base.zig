@@ -7,7 +7,7 @@ const Io = std.Io;
 const Dir = Io.Dir;
 
 /// Guard result determining whether Method B (clone host index + checkStat=minimal) is safe
-/// or must fall back to Method A (`read-tree` + `add -A`) (Astra #1, Fable F2).
+/// or must fall back to Method A (`read-tree` + `add -A`) (Method B eligibility guard).
 pub const MethodBEligibility = struct {
     eligible: bool = false,
     has_assume_unchanged: bool = false,

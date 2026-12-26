@@ -163,7 +163,7 @@ test {
 }
 
 // ---------------------------------------------------------------------------
-// Gate 0 tests (preserved intact)
+// Core persistence contract tests
 // ---------------------------------------------------------------------------
 
 test "sqlite compile options and version" {

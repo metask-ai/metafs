@@ -16,7 +16,7 @@ pub const BackendUsed = core.BackendUsed;
 pub const CompiledPolicy = core.CompiledPolicy;
 pub const Fd = posix.Fd;
 
-/// Distinct storage errors (Astra #2): `CrossDeviceExdev` (e.g. ext4 -> Btrfs loopback pool)
+/// Distinct storage errors: `CrossDeviceExdev` (e.g. ext4 -> Btrfs loopback pool)
 /// must NEVER be conflated with `UnsupportedCapability` or symlink escape errors.
 pub const CowError = posix.CowError;
 
@@ -60,7 +60,7 @@ pub const CowBackend = struct {
             dst_base: []const u8,
             policy: *const CompiledPolicy,
         ) anyerror!CloneReport,
-        /// FD-anchored subtree deletion (Astra #2): implementations open `allowed_root_path`
+        /// FD-anchored subtree deletion: implementations open `allowed_root_path`
         /// as a trusted directory FD and traverse `rel_subpath` component-by-component with
         /// `openat(..., O_NOFOLLOW)` + `unlinkat` — never canonicalize-then-delete-by-absolute-path.
         removeSubtree: *const fn (
@@ -108,7 +108,7 @@ pub const CowBackend = struct {
     }
 };
 
-/// Shared FD-anchored safe deletion (Astra #2).
+/// Shared FD-anchored safe deletion (TOCTOU symlink escape defense).
 pub const removeSubtree = posix.removeSubtree;
 
 /// Fast single-file CoW clone preserving exact nanosecond `mtime` with cross-fs copy fallback

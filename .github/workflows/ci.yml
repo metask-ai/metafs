@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Build and test (macOS aarch64)
+        run: |
+          zig build
+          zig build test --summary all
+
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Build, test, and cross-compile Linux musl targets
+        run: |
+          zig build
+          zig build test --summary all
+          zig build -Dtarget=x86_64-linux-musl
+          zig build -Dtarget=aarch64-linux-musl
+
+  linux-reflink-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Install btrfs/xfs tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs xfsprogs
+      - name: Build metafs
+        run: zig build -Doptimize=ReleaseSafe
+      - name: Smoke-test native btrfs FICLONE loopback workspace
+        run: |
+          set -euo pipefail
+          WORK_DIR="$(mktemp -d)"
+          echo "WORK_DIR=$WORK_DIR" >> "$GITHUB_ENV"
+          IMG="$WORK_DIR/btrfs.img"
+          MNT="$WORK_DIR/mnt"
+          mkdir -p "$MNT"
+          truncate -s 300M "$IMG"
+          mkfs.btrfs -f "$IMG"
+          sudo mount -o loop "$IMG" "$MNT"
+          sudo chown "$(id -u):$(id -g)" "$MNT"
+
+          export METAFS_HOME="$MNT/metafs-home"
+          REPO="$MNT/repo"
+          mkdir -p "$REPO"
+          cd "$REPO"
+          git init -b main
+          git config user.name "CI"
+          git config user.email "ci@localhost"
+          echo "hello" > main.txt
+          git add main.txt
+          git commit -m "init"
+
+          BIN="$GITHUB_WORKSPACE/zig-out/bin/metafs"
+          INIT_JSON="$("$BIN" init --ws-root "$MNT/nodes" --json)"
+          echo "$INIT_JSON"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and d["data"]["cow_capability"]=="ficlone", d' "$INIT_JSON"
+
+          CREATE_JSON="$("$BIN" create ws1 --json)"
+          echo "$CREATE_JSON"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and d["data"]["backend_used"]=="ficlone", d' "$CREATE_JSON"
+
+          FORK_JSON="$("$BIN" fork ws1 ws2 --json)"
+          echo "$FORK_JSON"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and d["data"]["backend_used"]=="ficlone", d' "$FORK_JSON"
+
+          STATUS_JSON="$("$BIN" status ws1 --json)"
+          echo "$STATUS_JSON"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and d["data"]["backend_used"]=="ficlone", d' "$STATUS_JSON"
+
+          "$BIN" exec ws1 -- sh -c 'echo ok'
+          "$BIN" rm ws2 --force --json
+          "$BIN" rm ws1 --force --json
+          "$BIN" gc --purge-tombstones --json
+      - name: Unmount and clean up loopback image
+        if: always()
+        run: |
+          if [[ -n "${WORK_DIR:-}" && -d "$WORK_DIR" ]]; then
+            if mountpoint -q "$WORK_DIR/mnt"; then
+              sudo umount "$WORK_DIR/mnt"
+            fi
+            rm -rf "$WORK_DIR"
+          fi

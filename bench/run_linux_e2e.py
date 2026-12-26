@@ -590,13 +590,13 @@ def sha256_file(path):
 def find_docker(explicit):
     if explicit:
         return explicit
-    kiri = "/Users/david/.kiri/bin/docker"
-    if os.path.isfile(kiri) and os.access(kiri, os.X_OK):
-        return kiri
+    env_docker = os.environ.get("DOCKER_BIN")
+    if env_docker:
+        return env_docker
     found = shutil.which("docker")
     if found:
         return found
-    raise FileNotFoundError("docker CLI not found")
+    raise FileNotFoundError("docker CLI not found; set DOCKER_BIN or install docker")
 
 
 def run_docker_mode(docker_bin, image, stage_dir, script_path, mode):

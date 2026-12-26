@@ -695,7 +695,7 @@ pub fn listSeedEntries(
     return try out.toOwnedSlice(allocator);
 }
 
-/// Decision 2A seed fallback resolver: walks `parent_node_id` up until finding a
+/// Seed fallback resolver: walks `parent_node_id` up until finding a
 /// living `ready` ancestor or `host_root`.
 pub fn resolveSeedSourceNode(
     allocator: std.mem.Allocator,

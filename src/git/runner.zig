@@ -792,7 +792,7 @@ pub fn formatHiddenBaseRef(
     return std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/base", .{node_id});
 }
 
-/// Atomically deletes `ref_name` only if it still points to `expected_old_sha` (Astra #3).
+/// Atomically deletes `ref_name` only if it still points to `expected_old_sha` (CAS ref deletion).
 pub fn deleteRefCas(
     allocator: std.mem.Allocator,
     io: Io,

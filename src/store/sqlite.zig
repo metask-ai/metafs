@@ -118,7 +118,7 @@ pub fn isFts5Enabled() bool {
     return sqlite3_compileoption_used("ENABLE_FTS5") != 0;
 }
 
-/// Complete Gate 0 v1.1 DDL (7 tables + indexes) per DESIGN.md §3.3.
+/// Complete schema v1 DDL (7 tables + indexes) per DESIGN.md §3.3.
 pub const schema_v1_sql: [:0]const u8 =
     \\CREATE TABLE IF NOT EXISTS repos (
     \\    repo_id          TEXT PRIMARY KEY,
@@ -418,7 +418,7 @@ pub const Db = struct {
     }
 
     /// Opens a file-backed SQLite connection with mandatory WAL/FK/busy_timeout PRAGMAs
-    /// executed and verified before returning (Astra #3).
+    /// executed and verified before returning (foreign-key & WAL enforcement).
     pub fn openFile(path: [:0]const u8) Error!Db {
         var handle: ?*sqlite3 = null;
         const rc = sqlite3_open_v2(
