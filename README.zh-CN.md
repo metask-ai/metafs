@@ -2,7 +2,7 @@
 
 **面向 C++、Rust、Zig 仓库的 AI Coding Agent 写时复制（CoW）多工作区编排器——真实目录、无 FUSE 开销、零污染宿主仓库。**
 
-[English](README.md) · **状态：** `v0.1.0` · macOS `aarch64` (APFS) 可用 · Linux 预览版 · MIT License
+[English](README.md) · **状态：** `v0.1.0` · macOS `aarch64` (APFS) 与 Linux `btrfs`/`xfs` (reflink) 可用 · Linux `ext4`/`overlay` 预览版 · MIT License
 
 ---
 
@@ -48,7 +48,7 @@
 
 ## 实测数据（不注水）
 
-所有数据均由 [`bench/`](bench/) 下的可复现脚本在 Apple M5（10 核、32 GiB 内存、macOS APFS）和 Docker（`linux/arm64`、`overlay`）上实测得出。
+所有数据均由 [`bench/`](bench/) 下的可复现脚本在 Apple M5（10 核、32 GiB 内存、macOS APFS）、原生 Ubuntu 22.04 `x86_64`（`6.8.0-101-generic`、8 核、31 GiB 内存、loopback `btrfs`/`xfs`）和 Docker（`linux/arm64`、`overlay`）上实测得出。
 
 | 基准项 | 实测结果 | 对照 / 目标 | 说明 |
 | --- | --- | --- | --- |
@@ -56,6 +56,7 @@
 | `10×` 并发 `10k create` | **1.61–2.13 s 总耗时**，**1.01–1.20× APFS**，**`0 SQLITE_BUSY`** | 目标 `< 1.5×` 物理占用（**PASS**） | `10/10 ok`，全部走 Method B |
 | 大型 Zig 单仓（约 `1.6 GiB`，8 Agent） | **`6.10 s` 创建** · **`250.65 MiB` APFS** · **`4,402 MiB` 峰值 RSS** | `cp -cR`：`129.89 s`（`6,881 MiB` RSS）· `cp -R`：`299.96 s`（`13,818 MiB`） | **创建比 `cp -cR` 快 `21.3×`、比 `cp -R` 快 `49.2×`**，**磁盘比 `cp -R` 省 `55.1×`**，**峰值 RSS 低 `36.0%`**，`0 SQLITE_BUSY`，`0` 残留 ref，`0` 宿主污染 |
 | 3 语言防陈旧矩阵 | **`12/12 PASS`（100%）** | C++ / Rust / Zig × 4 用例 | 等时间戳、`+120 s` 未来产物、删除头文件/模块、中断构建 |
+| Linux 原生 `btrfs` / `xfs (reflink=1)` | **`12/12 PASS`**（各 `6/6`）· 顺序 `10k`：`btrfs` **`286.39 ms`**（`1.42×`）、`xfs` **`111.24 ms`**（`2.14×`） | 真 `FICLONE` + `pool init` + `10×` 并发 | `5×40 MiB` 随机块：`btrfs` `0.006×`、`xfs` `0.0038×` · `10×` 并发 `10k`：`0 SQLITE_BUSY`，`btrfs` `Data +8.85 MB`（`0.1733×`、`Metadata DUP +53.62 MB × 2`、原始 `statvfs 2.2737×`、`filefrag 20/20 shared`、`2.41 s`），`xfs` 原始 `statvfs 68.67 MB`（`1.3448× < 1.5×`，loopback 下耗时 `5.74 s`）· 详见 [RESULTS_M3_LINUX.md](bench/RESULTS_M3_LINUX.md) |
 | Linux Docker（`ext4`/`overlay`） | **`12/12 PASS`**（`--init` 与非 `--init`） | `copy_fallback` 预览 | 覆盖 `pool init` 路径/权限/私有暂存校验及 `<defunct>` 僵尸首领回收 |
 
 *诚实说明：* C++ 的增量编译加速主要由 `ccache` 驱动（MetaFS 的价值在于保留工作区内 `build/` 布局以维持 direct hit）；全局编译槽位池是用部分并发墙钟时间换取更低的峰值 RSS 和防 OOM 能力（8-Agent 实测峰值 RSS 降低 `36.0%`）。
@@ -75,7 +76,7 @@
 | --- | --- | --- | --- |
 | macOS `aarch64` / APFS | **生产可用** | `clonefile` | 已完整通过规模压测、防陈旧矩阵、真实单仓狗粮及 E2E 1–25 |
 | Linux `aarch64` / `x86_64`（`ext4` / `overlay`） | **仅预览** | `copy_fallback` | 已在 Docker（`--init` 与非 `--init`）通过 `12/12`；无块级 CoW |
-| Linux `btrfs` / `xfs`（reflink） | **仅预览（待原生内核验证）** | `ficlone` | 系统调用与加固后的 `metafs pool init` 已通过交叉编译；原生 `btrfs` 冒烟测试已接入 `.github/workflows/ci.yml`（`linux-reflink-smoke`） |
+| Linux `btrfs` / `xfs`（reflink） | **生产可用** | `ficlone` | 已在 Ubuntu 22.04 `x86_64`（`6.8.0-101-generic`）原生内核通过 **`12/12 PASS`**，涵盖并行遍历、`pool init`（XFS `-m reflink=1`）、防陈旧（`cpp`/`rust`）、`SIGKILL` 回收与 `10k` 压测（默认 `btrfs` `Metadata, DUP` 对 100k 小 inode 有 `2×` 物理元数据开销；`xfs` 1G loopback 下 `10×` 并发耗时 `5.74 s`；`btrfs_subvol` 与 `bcachefs` 尚未实测） |
 
 ## 安装
 
@@ -133,7 +134,7 @@ metafs gc --purge-tombstones --purge-warm-cache
 - **Zig `0.16.0` 跨路径 `.zig-cache`：** 不同绝对路径工作区之间仍会触发部分对象重编。
 - **后续路线图：**
   - 支持 `metafs create --ref <branch|tag|sha>` 直接从任意 Git 引用创建工作区。
-  - 通过 CI（`linux-reflink-smoke`）完成原生 Linux `btrfs` / `xfs` `FICLONE` 与 loopback `pool init` 验证。
+  - 补充 `bcachefs` / `btrfs_subvol` 原生内核验证，并降低 `xfs` 在 loopback 下的 `10×` 并发 `10k` 元数据竞争开销。
   - 扩展更多语言适配器（Go、Python/Node 原生扩展）并继续压低 `50k` 状态操作延迟。
 
 ## 文档与许可

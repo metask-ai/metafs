@@ -1,7 +1,7 @@
 # MetaFS Linux (`aarch64-linux-musl`) E2E & Release Packaging Report
 
-> **Linux Support Status: Preview**
-> `ext4`/`overlay` `copy_fallback` mode is verified end-to-end in `linux/arm64` Docker (`12/12 PASS` with both `--init` and non-`--init` PID 1). Native `btrfs`/`xfs` `FICLONE` block-level CoW and real loopback `pool init` (`mkfs.*` + `mount -o loop`) require a Linux host with `btrfs`/`xfs` kernel support and `CAP_SYS_ADMIN`, and have **not** been executed in this unprivileged container environment.
+> **Linux Support Status: `btrfs` / `xfs (reflink=1)` Production-ready (native kernel verified on Ubuntu 22.04 `x86_64`) · `ext4`/`overlay` Preview (`copy_fallback`)**
+> Native `btrfs` and `xfs (reflink=1)` `FICLONE` block-level CoW, real loopback `metafs pool init`, physical space sharing, anti-stale rollback (`cpp` & `rust`), `SIGKILL` zombie PGID reclaim, and `10k` BEFORE/AFTER concurrency benchmarks all passed **`12/12` (`6/6` each)** on `vm-ubuntu4` (`kunshan`, kernel `6.8.0-101-generic`). `ext4`/`overlay` `copy_fallback` mode remains **Preview** (verified `12/12` in `linux/arm64` Docker with both `--init` and non-`--init` PID 1). `btrfs_subvol` and `bcachefs` remain unverified.
 
 - **Commit tested**: `fb2e333646a698e292105b10302fd1a0b8cb34ab` (`main`, `git_commit` embedded as `fb2e333646a6`)
 - **Reproduce**:
@@ -45,7 +45,48 @@ All three targets built cleanly in `ReleaseSafe` with `-Dgit-commit=fb2e333646a6
 | `sigkill_pgid_survival_and_proc_stat` | **PASS** | **PASS** | `isLeaseRecordAlive` (`isHolderPidAlive` OR `isHolderPgidAlive`) + `getdents64` `/proc` scan + `diff_ms=0` both runs; live grandchild keeps `alive_zombie_found=0` and blocks `rm --force` (`rc=3`); after grandchild killed: `--init` (`leader_pid=107`, `leader_state_after="gone"`) and non-`--init` (`leader_pid=106`, `leader_state_after="Z"` confirmed via `/proc/106/stat`) both reclaim cleanly (`repaired_zombies=1, repaired_healthy=true`), subsequent `rm --force` returns `rc=0` |
 | `doctor_orphan_and_single_gc` | **PASS** | **PASS** | `.work.tmp.orphan-check` removed (`orphan_temp_dirs_removed=1`); single `gc --purge-tombstones --purge-warm-cache --json` returns `purge_warm_cache: true`, `tombstones_purged: 2`, `warm_caches_purged: 0`, `checkpoints_deleted: 2`, `refs/metafs` empty (`""`) |
 
-## 3. Unverified / Preview Limitations
+## 3. Native Linux `btrfs` & `xfs (reflink=1)` Verification (`kunshan`, `12/12 PASS`)
 
-- Native Linux `btrfs` / `xfs` `FICLONE` reflink cloning and `btrfs_subvol` capability paths have **not** been executed on a live `btrfs`/`xfs` filesystem.
-- Real `metafs pool init` execution through `mkfs.btrfs` / `mkfs.xfs` and `mount -o loop` has **not** been executed in this unprivileged `nginx:alpine` container (no `btrfs-progs` / `xfsprogs` / `CAP_SYS_ADMIN`); path validation, parent trust, private `0o700` staging + `fchdir` + `linkat` publish + cleanup, symlink rejection, empty-dir enforcement prior to `mkfs`, and `--dry-run` preview are verified above, and macOS `POOL_LINUX_ONLY` is covered by E2E 25.
+- **Commits tested**: baseline `0bec2dd` vs candidate `0770ef1` (`src/` unchanged through `a71aed4`); harness `a71aed4` (from `f3eb95b`)
+- **Local & Docker re-verification on `0770ef1`**: `zig build test --summary all` **`19/19` steps, `138/138` tests PASS** (`0` leaks, `E2E 12` clean); Docker `aarch64` `bench/run_linux_e2e.py` **`12/12 PASS`** (`--init` and non-`--init`).
+- **Host / Kernel / Tools**: `vm-ubuntu4` (`kunshan`), Ubuntu 22.04 `x86_64`, `Linux 6.8.0-101-generic`, `8` CPUs, `31 GiB` RAM, `git version 2.34.1`, `btrfs-progs v5.16.2`, `mkfs.xfs version 5.13.0`, `/usr/bin/g++`, `rust` (`cargo`/`rustc`), `zig 0.15.2` (skipped; MetaFS anti-stale check requires exact `0.16.0`)
+- **Raw dataset**: [results_linux_reflink.json](results_linux_reflink.json) (`all_passed: true`, `warnings: []`, `NO_LEAKED_MOUNTS`, `NO_LEAKED_LOOPS`)
+- **Script**: [run_linux_reflink_e2e.py](run_linux_reflink_e2e.py) (stdlib-only Python 3.9+, `--fs btrfs,xfs --rounds 5`)
+- **Reproduce**:
+  ```bash
+  python3 -B bench/run_linux_reflink_e2e.py \
+    --bin /path/to/metafs-new \
+    --baseline-bin /path/to/metafs-baseline \
+    --fs btrfs,xfs --rounds 5 \
+    --output bench/results_linux_reflink.json
+  ```
+
+### 3.1 Functional, Pool Init, Space Sharing, Anti-Stale & Crash Recovery (`6/6` each)
+
+| Test | `btrfs` | `xfs (reflink=1)` | Key Evidence |
+| --- | :---: | :---: | --- |
+| `test_1_full_lifecycle` | **PASS** (`0.26 s`) | **PASS** (`0.22 s`) | `fs_type`: `btrfs` / `xfs_reflink`, `cow_capability: "ficlone"`, `ws1` `used_method_b: true`; 3-level fork (`ws1 -> ws2 -> ws3`), `rm ws2 --force` keeps tombstone (`is_tombstone_placeholder: true`), `ws3` stays rw, `fork ws2 ws4 --at ckpt-1` returns `seed_origin: "ancestor_fallback"` + `backend_used: "ficlone"` + `.env.local` restored; `rollback`, `commit`, host untouched, single `gc` -> `0` `refs/metafs` |
+| `test_2_pool_init_e2e` | **PASS** (`0.19 s`) | **PASS** (`0.16 s`) | Real `metafs pool init --size 512M` under root-owned `0700` parent (`/tmp/...`); XFS `commands` contains `mkfs.xfs -m reflink=1 -f`; distinct `st_dev` (`2050` vs `153`/`1793`); `init` and `create` return `rc=5 EXDEV_CROSS_FS` without flag; `--allow-cross-fs-copy` ingests via `copy_fallback`; in-pool `fork ws-in ws-fork` runs **`ficlone`**; `0` `refs/metafs` |
+| `test_3_physical_block_sharing` (`40 × 1 MiB` random × `5` = `200 MiB` logical) | **PASS** (`2.28 s`) | **PASS** (`2.18 s`) | `statvfs` physical delta: **`btrfs` `249,856 B` (`0.006×` single logical)** · **`xfs` `159,744 B` (`0.0038×` single logical)** vs `du -sb` `209,719,600 B` (`btrfs`) / `209,735,680 B` (`xfs`) and `du -B1` `209,715,200 B` (`btrfs`) / `209,735,680 B` (`xfs`); all `5/5` `ficlone`, `0` `refs/metafs` |
+| `test_4_anti_stale` | **PASS** (`2.06 s`) | **PASS** (`1.93 s`) | `cpp` (`/usr/bin/g++` + CMake + Ninja) & `rust` (`cargo build --offline`) both pass `equal_timestamp` and `future_artifact_mtime` (`+120 s` clamped & bumped) -> fresh `V1_BASE:OK` / `RUST_V1_BASE:OK` (`zig=0.15.2` skipped) |
+| `test_5_sigkill_recovery` | **PASS** (`0.49 s`) | **PASS** (`0.47 s`) | `pgid_start_time_ms` drift `diff_ms=0`; live grandchild keeps `alive_zombie_found=0` and blocks `rm --force` (`rc=3 ACTIVE_BUILD_LEASE`); after grandchild kill (`leader_state_after="gone"` under PID 1), `doctor --repair` reclaims `zombie_slots_reclaimed=1`, `healthy=true`; subsequent `rm` + `gc` clean |
+
+### 3.2 `10k`-File `create` Latency (`0bec2dd` vs `0770ef1`) & `10×` Concurrent Space Reuse
+
+Synthetic repo: `100` subdirs × `100` files (`src_count=10,000`, `cloned_count=10,003`, `single_logical_bytes=51,061,100` / `48.70 MiB`, `--adapters cpp`, `25 MiB` `build/` excluded, `rounds=5`).
+
+| Filesystem | Sequential Baseline `0bec2dd` (med / P95) | Sequential Candidate `0770ef1` (med / P95) | Speedup (wall / internal) | `10×` Concurrent Wall | Concurrent Result & Space Accounting |
+| --- | --- | --- | --- | ---: | --- |
+| **`btrfs`** | wall `405.368` / `411.064 ms` · int `400.0` / `409.2 ms` | wall **`286.386`** / `324.582 ms` · int **`284.0`** / `321.6 ms` | **`1.415×`** / **`1.408×`** | **`2,405.66 ms`** | `10/10 ok`, `10/10 ficlone`, `0 SQLITE_BUSY`, `0` refs left · `btrfs` `Data,single`: **`+8,847,360 B` (`0.1733×`)** (~9 KiB above `10 × 883,834 B = 8,838,340 B` Git `index` files) · `Metadata,DUP` (`2×`): `+53,624,832 B` logical (`+107,249,664 B` physical) · raw `statvfs` **`116,097,024 B` (`2.2737×`, `target_ratio_lt_1_5x=false`)** · `du -sb` `513,356,960 B` / `du -B1` `682,065,920 B` · `filefrag` **`20/20 shared`** (`0` inline, `0` non-shared) |
+| **`xfs (reflink=1)`** | wall `237.987` / `779.549 ms` *(sample 0 outlier `912.354 ms`)* · int `236.0` / `776.2 ms` | wall **`111.237`** / `119.488 ms` · int **`109.0`** / `117.4 ms` | **`2.139×`** / **`2.165×`** | **`5,743.88 ms`** | `10/10 ok`, `10/10 ficlone`, `0 SQLITE_BUSY`, `0` refs left · raw `statvfs` **`68,665,344 B` (`1.3448× < 1.5×`, PASS)** · `du -sb` `514,748,660 B` / `du -B1` `690,298,880 B` |
+
+*Honest caveats observed on native loopback:*
+- **`btrfs` `Metadata, DUP` amplification:** default `mkfs.btrfs` on a single loopback device replicates metadata `2×` (`DUP`). Cloning `100,000` tiny `~5 KiB` inodes adds `53,624,832 B` (`51.14 MiB`) logical metadata = `107,249,664 B` (`102.28 MiB`) physical metadata even with near-zero data duplication (`8,847,360 B + 2 × 53,624,832 B = 116,097,024 B`, matching `statvfs` to the exact byte). Operators creating dedicated `btrfs` loopback pools for small-file monorepos should expect `Metadata, DUP` overhead unless formatting with `-m single`.
+- **`xfs` `10×` concurrent wall latency on loopback:** `10×` concurrent `10k create` completed in `5.74 s` on the `1 GiB` loopback `xfs` image (vs `2.41 s` on `btrfs`), despite single-threaded `xfs` being faster (`111.24 ms` vs `286.39 ms` median). This reflects loopback/XFS AG/metadata lock contention under 10 simultaneous directory-tree creates, not `copy_fallback`.
+- **CI note:** `.github/workflows/ci.yml` (`linux-reflink-smoke`) runs `bench/run_linux_reflink_e2e.py --fs btrfs,xfs --rounds 3` and uploads `/tmp/linux_reflink_results.json`.
+
+## 4. Remaining Unverified Paths / Preview Limitations
+
+- **`ext4` / `overlay` (`copy_fallback`)** remains **Preview** — no block-level CoW; verified `12/12` in Docker (`--init` and non-`--init`).
+- **`btrfs_subvol` and `bcachefs`** capability paths remain **unverified** on native kernels.
+- **Zig anti-stale on `kunshan`** was skipped because `kunshan` has Zig `0.15.2` installed (MetaFS requires exact `0.16.0`); macOS `zig 0.16.0` anti-stale is covered in [RESULTS_M3_SCALE.md](RESULTS_M3_SCALE.md).

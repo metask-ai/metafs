@@ -2,7 +2,7 @@
 
 **CoW multi-workspace orchestrator for AI coding agents on C++, Rust, and Zig repositories — real directories, zero FUSE, zero host repo pollution.**
 
-[简体中文](README.zh-CN.md) · **Status:** `v0.1.0` · macOS `aarch64` (APFS) Ready · Linux Preview · MIT License
+[简体中文](README.zh-CN.md) · **Status:** `v0.1.0` · macOS `aarch64` (APFS) & Linux `btrfs`/`xfs` (reflink) Ready · Linux `ext4`/`overlay` Preview · MIT License
 
 ---
 
@@ -48,7 +48,7 @@ Running parallel AI agents on Python or TypeScript is forgiving. Running 8–10 
 
 ## Measured Results (Honest Benchmarks)
 
-Measured on Apple M5 (10 cores, 32 GiB RAM, macOS APFS) and Docker (`linux/arm64`, `overlay`) via reproducible scripts in [`bench/`](bench/).
+Measured on Apple M5 (10 cores, 32 GiB RAM, macOS APFS), native Ubuntu 22.04 `x86_64` (`6.8.0-101-generic`, 8 cores, 31 GiB RAM, loopback `btrfs`/`xfs`), and Docker (`linux/arm64`, `overlay`) via reproducible scripts in [`bench/`](bench/).
 
 | Benchmark | Measured Result | Reference / Target | Notes |
 | --- | --- | --- | --- |
@@ -56,6 +56,7 @@ Measured on Apple M5 (10 cores, 32 GiB RAM, macOS APFS) and Docker (`linux/arm64
 | `10×` concurrent `10k create` | **1.61–2.13 s wall**, **1.01–1.20× APFS**, **`0 SQLITE_BUSY`** | Target `< 1.5×` physical (**PASS**) | `10/10 ok`, Method B on all 10 workspaces |
 | Large Zig monorepo (`~1.6 GiB`, 8 agents) | **`6.10 s` create** · **`250.65 MiB` APFS** · **`4,402 MiB` peak RSS** | `cp -cR`: `129.89 s` (`6,881 MiB` RSS) · `cp -R`: `299.96 s` (`13,818 MiB`) | **`21.3×` faster create vs `cp -cR`**, **`49.2×` vs `cp -R`**, **`55.1×` less disk vs `cp -R`**, **`36.0%` lower peak RSS**, `0 SQLITE_BUSY`, `0` leaked refs, `0` host pollution |
 | 3-language anti-stale matrix | **`12/12 PASS` (100%)** | C++ / Rust / Zig × 4 cases | Equal ts, `+120 s` future artifact mtime, deleted header/module, interrupted build |
+| Linux native `btrfs` / `xfs (reflink=1)` | **`12/12 PASS`** (`6/6` each) · seq `10k`: `btrfs` **`286.39 ms`** (`1.42×`), `xfs` **`111.24 ms`** (`2.14×`) | Real `FICLONE` + `pool init` + `10×` conc | `5×40 MiB` random: `btrfs` `0.006×`, `xfs` `0.0038×` · `10×` conc `10k`: `0 SQLITE_BUSY`, `btrfs` `Data +8.85 MB` (`0.1733×`, `Metadata DUP +53.62 MB × 2`, raw `statvfs 2.2737×`, `filefrag 20/20 shared`, `2.41 s`), `xfs` raw `statvfs 68.67 MB` (`1.3448× < 1.5×`, `5.74 s` on loopback) · see [RESULTS_M3_LINUX.md](bench/RESULTS_M3_LINUX.md) |
 | Linux Docker (`ext4`/`overlay`) | **`12/12 PASS`** (`--init` & non-`--init`) | `copy_fallback` preview | Includes `pool init` path/trust/staging checks & `<defunct>` zombie leader reclaim |
 
 *Honest attribution:* C++ incremental rebuild speedups are driven primarily by `ccache` (MetaFS preserves `in_work_tree` `build/` layout so direct hits stay intact). Global build-slot pooling intentionally trades some wall-clock concurrency for bounded peak RSS and OOM protection (`36.0%` lower peak RSS in the 8-agent dogfood run).
@@ -75,7 +76,7 @@ Measured on Apple M5 (10 cores, 32 GiB RAM, macOS APFS) and Docker (`linux/arm64
 | --- | --- | --- | --- |
 | macOS `aarch64` / APFS | **Production-ready** | `clonefile` | Verified end-to-end across scale, anti-stale, dogfood, and E2E 1–25 suites |
 | Linux `aarch64` / `x86_64` (`ext4` / `overlay`) | **Preview-only** | `copy_fallback` | Verified `12/12` in Docker (`--init` and non-`--init`); no block-level CoW |
-| Linux `btrfs` / `xfs` (reflink) | **Preview-only (pending native kernel validation)** | `ficlone` | Syscall path and hardened `metafs pool init` cross-compile cleanly; native `btrfs` smoke test wired into `.github/workflows/ci.yml` (`linux-reflink-smoke`) |
+| Linux `btrfs` / `xfs` (reflink) | **Production-ready** | `ficlone` | Native kernel verified **`12/12 PASS`** on Ubuntu 22.04 `x86_64` (`6.8.0-101-generic`), incl. parallel walk, `pool init` (XFS `-m reflink=1`), anti-stale (`cpp`/`rust`), `SIGKILL` reclaim, and `10k` bench (`btrfs` default `Metadata, DUP` adds `2×` physical metadata for 100k tiny inodes; `xfs` `10×` conc `5.74 s` on 1G loopback; `btrfs_subvol` & `bcachefs` unverified) |
 
 ## Installation
 
@@ -133,7 +134,7 @@ metafs gc --purge-tombstones --purge-warm-cache
 - **Zig `0.16.0` cross-path `.zig-cache`:** Distinct absolute workspace paths still cause partial object rebuilds.
 - **Roadmap:**
   - `metafs create --ref <branch|tag|sha>` to create workspaces directly from arbitrary Git refs.
-  - Native Linux `btrfs` / `xfs` `FICLONE` and loopback `pool init` validation on CI runners (`linux-reflink-smoke`).
+  - Native kernel verification for `bcachefs` / `btrfs_subvol` and reducing `xfs` concurrent `10k` metadata contention on loopback.
   - Additional language adapters (Go, Python/Node native extensions) and faster `50k` state ops.
 
 ## Documentation & License
