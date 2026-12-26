@@ -138,6 +138,10 @@ pub fn build(b: *std.Build) void {
             .root_module = mod,
         });
         const run_unit_tests = b.addRunArtifact(unit_tests);
+        if (mod == cli_mod) {
+            run_unit_tests.step.dependOn(b.getInstallStep());
+            run_unit_tests.setEnvironmentVariable("METAFS_TEST_BIN", b.getInstallPath(.bin, "metafs"));
+        }
         test_step.dependOn(&run_unit_tests.step);
     }
 }

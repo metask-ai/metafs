@@ -116,6 +116,13 @@ pub const ExecArgs = struct {
     cmd: []const [:0]const u8,
 };
 
+pub const WarmArgs = struct {
+    ws: []const u8,
+    profile: []const u8 = "dev",
+    target_triple: ?[]const u8 = null,
+    features_csv: []const u8 = "",
+};
+
 pub const Command = union(enum) {
     version,
     help,
@@ -134,6 +141,7 @@ pub const Command = union(enum) {
     doctor: DoctorArgs,
     env: EnvArgs,
     exec: ExecArgs,
+    warm: WarmArgs,
 };
 
 pub const ParsedCli = struct {
@@ -221,6 +229,7 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     if (std.mem.eql(u8, cmd_name, "doctor")) return parseDoctor(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "env")) return parseEnv(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "exec")) return parseExec(rest, json, dry_run);
+    if (std.mem.eql(u8, cmd_name, "warm")) return parseWarm(rest, json, dry_run);
 
     return fail("cli", cmd_name, "run `metafs --help` for supported commands");
 }
@@ -769,5 +778,58 @@ fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
         .strict_cache = strict_cache,
         .slot_wait_timeout_s = timeout_s,
         .cmd = cmd_slice,
+    } }, .json = json, .dry_run = dry_run } };
+}
+
+fn parseWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
+    var json = json_in;
+    var dry_run = dry_in;
+    var ws: ?[]const u8 = null;
+    var profile: []const u8 = "dev";
+    var target_triple: ?[]const u8 = null;
+    var features_csv: []const u8 = "";
+
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const a = rest[i];
+        if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, a, "--dry-run")) {
+            dry_run = true;
+        } else if (std.mem.eql(u8, a, "--profile")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("warm", "missing value for --profile", "pass --profile dev|release");
+            }
+            i += 1;
+            if (!std.mem.eql(u8, rest[i], "dev") and !std.mem.eql(u8, rest[i], "release")) {
+                return fail("warm", rest[i], "expected dev or release");
+            }
+            profile = rest[i];
+        } else if (std.mem.eql(u8, a, "--target")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("warm", "missing value for --target", "pass --target <triple>");
+            }
+            i += 1;
+            target_triple = rest[i];
+        } else if (std.mem.eql(u8, a, "--features")) {
+            if (i + 1 >= rest.len) {
+                return fail("warm", "missing value for --features", "pass --features <csv>");
+            }
+            i += 1;
+            features_csv = rest[i];
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return fail("warm", a, "usage: metafs warm <ws> [--profile <dev|release>] [--target <triple>] [--features <csv>] [--json]");
+        } else if (ws == null) {
+            ws = a;
+        } else {
+            return fail("warm", a, "unexpected extra positional argument");
+        }
+    }
+    const target_ws = ws orelse return fail("warm", "missing <ws> argument", "usage: metafs warm <ws> [--profile <dev|release>] [--target <triple>] [--features <csv>] [--json]");
+    return .{ .ok = .{ .command = .{ .warm = .{
+        .ws = target_ws,
+        .profile = profile,
+        .target_triple = target_triple,
+        .features_csv = features_csv,
     } }, .json = json, .dry_run = dry_run } };
 }

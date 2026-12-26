@@ -348,10 +348,10 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             a.free(slots_list);
         }
         for (slots_list) |s| {
-            if (!store.isLeaseHolderAlive(s.holder_pid, s.pid_start_time_ms)) {
+            if (!store.isLeaseRecordAlive(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms)) {
                 zombie_slots_found += 1;
-                if (issues.append(a, std.fmt.allocPrint(a, "zombie build slot {d} (pid={d}, adapter={s})", .{
-                    s.slot_id, s.holder_pid, s.adapter,
+                if (issues.append(a, std.fmt.allocPrint(a, "zombie build slot {d} (pid={d}, pgid={d}, adapter={s})", .{
+                    s.slot_id, s.holder_pid, s.holder_pgid, s.adapter,
                 }) catch continue)) |_| {} else |_| {}
             }
         }

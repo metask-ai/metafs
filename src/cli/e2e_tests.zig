@@ -595,16 +595,20 @@ test "E2E 5: rollback refuses active build lease and gc records recovery payload
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
 
-    // Insert an active build slot lease and verify rollback refuses exit 3 (ACTIVE_BUILD_LEASE).
+    // Insert an active (live PID + real start time) build slot lease and verify rollback refuses exit 3 (ACTIVE_BUILD_LEASE).
     {
         var db = try store.Db.openFile(db_z);
         defer db.close();
+        const my_pid = store.currentPid();
+        const my_start = store.getProcessStartTimeMs(my_pid) orelse return error.TestUnexpectedResult;
         var stmt = try db.prepare(
             "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command) " ++
-                "VALUES (99999, 1, ?, 'zig', 1, 512, 1, 1, 'zig build');",
+                "VALUES (?, ?, ?, 'zig', 1, 512, 1, 1, 'zig build');",
         );
         defer stmt.deinit();
-        try stmt.bindText(1, ws_id);
+        try stmt.bindInt64(1, my_pid);
+        try stmt.bindInt64(2, my_start);
+        try stmt.bindText(3, ws_id);
         try stmt.execDone();
     }
     {
@@ -1453,5 +1457,593 @@ test "E2E 12: real Zig build -> edit -> rebuild -> rollback -> rebuild anti-stal
         defer gpa.free(run_res.stdout);
         defer gpa.free(run_res.stderr);
         try std.testing.expectEqualStrings("BUILD_V1\n", run_res.stdout);
+    }
+}
+
+test "E2E 13: tracked build/ & target/ authority, persisted init --exclude, and metadata_json config persistence" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    try h.writeFile(h.repo_root, "CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n");
+    try h.writeFile(h.repo_root, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    try h.writeFile(h.repo_root, "build.zig", "");
+    try h.writeFile(h.repo_root, "build/eval.zig", "pub const ok = true;\n");
+    try h.writeFile(h.repo_root, "target/spec.txt", "tracked-spec\n");
+    try h.writeFile(h.repo_root, ".claude/local.json", "{}\n");
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", "-f", "CMakeLists.txt", "Cargo.toml", "build.zig", "build/eval.zig", "target/spec.txt" }, false);
+        defer r1.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r1.exit_code);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "tracked build and target",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    // init persists --exclude .claude without warning or touching repo_root.
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--adapters", "cpp,rust,zig", "--exclude", ".claude", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const exc = j.value.object.get("data").?.object.get("default_excludes").?.array;
+        try std.testing.expectEqual(@as(usize, 1), exc.items.len);
+        try std.testing.expectEqualStrings(".claude", exc.items[0].string);
+        try std.testing.expectEqual(@as(usize, 0), j.value.object.get("warnings").?.array.items.len);
+    }
+
+    // External config sets max_jobs_per_ws=3 and must persist via clone_nodes.metadata_json.
+    const ext_cfg = try Dir.path.join(gpa, &.{ h.metafs_home, "w3d.json" });
+    defer gpa.free(ext_cfg);
+    try Dir.cwd().writeFile(h.io, .{
+        .sub_path = ext_cfg,
+        .data = "{\"version\":1,\"build\":{\"max_jobs_per_ws\":3}}",
+    });
+    const ext_cfg_z = try gpa.dupeZ(u8, ext_cfg);
+    defer gpa.free(ext_cfg_z);
+
+    var ws_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "auth-ws", "--config", ext_cfg_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ws_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+        errdefer gpa.free(ws_path);
+        try std.testing.expect(j.value.object.get("warnings").?.array.items.len >= 2);
+    }
+    defer gpa.free(ws_path);
+
+    // Tracked files survived adapter ephemeral reconciliation; persisted init --exclude dropped `.claude`.
+    try std.testing.expect(h.fileExists(ws_path, "build/eval.zig"));
+    try std.testing.expect(h.fileExists(ws_path, "target/spec.txt"));
+    try std.testing.expect(!h.fileExists(ws_path, ".claude"));
+
+    // env & exec --no-slot --dry-run honor persisted metadata_json max_jobs_per_ws=3.
+    {
+        const r = try h.runCli(&.{ "metafs", "env", "auth-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqual(@as(i64, 3), j.value.object.get("data").?.object.get("build_jobs").?.integer);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "auth-ws", "--no-slot", "--dry-run", "--json", "--", "true" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqual(@as(i64, 3), j.value.object.get("data").?.object.get("build_jobs").?.integer);
+    }
+
+    // Explicit --exclude colliding with tracked path fails exit 2 TRACKED_PATH_EXCLUDED.
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "bad-excl", "--exclude", "build/eval.zig", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("TRACKED_PATH_EXCLUDED", j.value.object.get("error").?.object.get("code").?.string);
+    }
+
+    // rollback --clean-build keeps tracked build/eval.zig and target/spec.txt.
+    {
+        const r = try h.runCli(&.{ "metafs", "rollback", "auth-ws", "--to", "base", "--clean-build", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    try std.testing.expect(h.fileExists(ws_path, "build/eval.zig"));
+    try std.testing.expect(h.fileExists(ws_path, "target/spec.txt"));
+}
+
+test "E2E 14: single GC fixed-point leaves 0 refs, pre-clone nested .git skips ignored and reports path" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    // Append ignored directory containing nested `.git` (must pass pre-clone scan).
+    try h.writeFile(h.repo_root, ".gitignore", ".env.local\nbuild/\ntarget/\n.zig-cache/\nzig-out/\n*.ignored\nignored_sub/\n");
+    try h.writeFile(h.repo_root, "ignored_sub/.git/HEAD", "ref: refs/heads/main\n");
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", ".gitignore" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "ignore sub",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // Build 3-level chain p1 -> c1 -> g1 with checkpoints, remove all 3, then single gc --purge-tombstones.
+    var p1_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "p1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        p1_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(p1_path);
+    try h.writeFile(p1_path, "src.txt", "p1-v1\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "checkpoint", "p1", "-m", "p1-c1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var c1_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", "p1", "c1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        c1_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(c1_path);
+    try h.writeFile(c1_path, "src.txt", "c1-v1\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "checkpoint", "c1", "-m", "c1-c1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", "c1", "g1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    for ([_][:0]const u8{ "g1", "c1", "p1" }) |name| {
+        const r = try h.runCli(&.{ "metafs", "rm", name, "--force", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "gc", "--purge-tombstones", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        var refs = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "for-each-ref", "refs/metafs" }, true);
+        defer refs.deinit(gpa);
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, refs.stdout, " \t\r\n"));
+    }
+
+    // Unignored nested `.git` fails pre-clone with exact offending path and leaves 0 workspace rows.
+    try h.writeFile(h.repo_root, "bad_vendor/sub/.git/HEAD", "ref: refs/heads/main\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "bad-nested", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.git_conflict, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const err_obj = j.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("NESTED_GIT_UNSUPPORTED", err_obj.get("code").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "bad_vendor/sub") != null);
+    }
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    defer repo_rec.deinit(gpa);
+    const remaining_nodes = try store.listNodes(gpa, &db, repo_rec.repo_id, true);
+    defer store.freeRecords(store.CloneNodeRecord, gpa, remaining_nodes);
+    try std.testing.expectEqual(@as(usize, 1), remaining_nodes.len); // only host_root
+}
+
+test "E2E 15: offline cargo warm + warm_target_cow exec Fresh + RUSTFLAGS mismatch + dirty warm reject" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+    if (std.c.getenv("PATH")) |p| {
+        try h.env_map.put("PATH", std.mem.span(p));
+    }
+    if (std.c.getenv("HOME")) |home_ptr| {
+        try h.env_map.put("HOME", std.mem.span(home_ptr));
+    }
+
+    try h.writeFile(h.repo_root, "Cargo.toml",
+        \\[package]
+        \\name = "warmdemo"
+        \\version = "0.1.0"
+        \\edition = "2021"
+        \\
+    );
+    try h.writeFile(h.repo_root, "src/main.rs", "fn main() { println!(\"WARM_OK\"); }\n");
+    {
+        const lock_res = try std.process.run(gpa, h.io, .{
+            .argv = &.{ "cargo", "generate-lockfile", "--offline" },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+        });
+        defer gpa.free(lock_res.stdout);
+        defer gpa.free(lock_res.stderr);
+        try std.testing.expectEqual(@as(u8, 0), lock_res.term.exited);
+    }
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", "Cargo.toml", "Cargo.lock", "src/main.rs" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "rust stdlib demo",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--adapters", "rust", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    const warm_cfg = try Dir.path.join(gpa, &.{ h.metafs_home, "rust-warm.json" });
+    defer gpa.free(warm_cfg);
+    try Dir.cwd().writeFile(h.io, .{
+        .sub_path = warm_cfg,
+        .data = "{\"version\":1,\"adapters\":{\"enabled\":[\"rust\"],\"rust\":{\"warm_target_cow\":true}}}",
+    });
+    const warm_cfg_z = try gpa.dupeZ(u8, warm_cfg);
+    defer gpa.free(warm_cfg_z);
+
+    var w1_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w1", "--config", warm_cfg_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        w1_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(w1_path);
+
+    // env omits CARGO_HOME, CARGO_ENCODED_RUSTFLAGS, and RUSTC_WRAPPER when warm_target_cow=true.
+    {
+        const r = try h.runCli(&.{ "metafs", "env", "w1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const env_obj = j.value.object.get("data").?.object.get("env").?.object;
+        try std.testing.expect(env_obj.get("CARGO_HOME") == null);
+        try std.testing.expect(env_obj.get("CARGO_ENCODED_RUSTFLAGS") == null);
+        try std.testing.expect(env_obj.get("RUSTC_WRAPPER") == null);
+    }
+
+    // Build w1 offline.
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "w1", "--", "cargo", "build", "--offline" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // Dirty w1 -> warm rejected exit 3 WARM_DIRTY_WORKSPACE.
+    try h.writeFile(w1_path, "src/main.rs", "fn main() { println!(\"DIRTY\"); }\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "warm", "w1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.state_conflict, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("WARM_DIRTY_WORKSPACE", j.value.object.get("error").?.object.get("code").?.string);
+    }
+
+    // Rollback to base, rebuild, warm succeeds.
+    {
+        const r = try h.runCli(&.{ "metafs", "rollback", "w1", "--to", "base", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "w1", "--", "cargo", "build", "--offline" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "warm", "w1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // Create w2 with matching env -> seeded=true, cargo build --offline stays Fresh (no "Compiling warmdemo").
+    var w2_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w2", "--config", warm_cfg_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("rust_warm_seeded").?.bool);
+        w2_path = try gpa.dupe(u8, data.get("work_path").?.string);
+    }
+    defer gpa.free(w2_path);
+    {
+        const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+        const test_bin = std.mem.span(test_bin_c);
+        const cargo_res = try std.process.run(gpa, h.io, .{
+            .argv = &.{ test_bin, "exec", "w2", "--", "cargo", "build", "--offline" },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+        });
+        defer gpa.free(cargo_res.stdout);
+        defer gpa.free(cargo_res.stderr);
+        try std.testing.expectEqual(@as(u8, 0), cargo_res.term.exited);
+        try std.testing.expect(std.mem.indexOf(u8, cargo_res.stderr, "Compiling warmdemo") == null);
+    }
+
+    // Mismatched RUSTFLAGS -> warm key rejects stale cache (rust_warm_seeded == false).
+    try h.env_map.put("RUSTFLAGS", "-C opt-level=1");
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w3", "--config", warm_cfg_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("data").?.object.get("rust_warm_seeded").?.bool);
+    }
+}
+
+test "E2E 16: subprocess METAFS_TEST_BIN --no-slot exclusion and SIGKILL wrapper retains live grandchild lease" {
+    const gpa = std.testing.allocator;
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--adapters", "zig", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var ws_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "sub-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ws_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(ws_path);
+
+    // 1. Live --no-slot execution blocks rm and rollback with ACTIVE_BUILD_LEASE.
+    {
+        var child = try std.process.spawn(h.io, .{
+            .argv = &.{ test_bin, "exec", "sub-ws", "--no-slot", "--", "sh", "-c", "echo $$ > noslot.pid; sleep 1.2" },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        var waited = false;
+        defer if (!waited) {
+            _ = child.wait(h.io) catch {};
+        };
+
+        var tries: usize = 0;
+        while (tries < 100 and !h.fileExists(ws_path, "noslot.pid")) : (tries += 1) {
+            try h.io.sleep(Io.Duration.fromMilliseconds(20), .awake);
+        }
+        try std.testing.expect(h.fileExists(ws_path, "noslot.pid"));
+
+        const rm_res = try std.process.run(gpa, h.io, .{
+            .argv = &.{ test_bin, "rm", "sub-ws", "--force", "--json" },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+        });
+        defer gpa.free(rm_res.stdout);
+        defer gpa.free(rm_res.stderr);
+        try std.testing.expectEqual(@as(u8, 3), rm_res.term.exited);
+        try std.testing.expect(std.mem.indexOf(u8, rm_res.stdout, "ACTIVE_BUILD_LEASE") != null);
+
+        const rb_res = try std.process.run(gpa, h.io, .{
+            .argv = &.{ test_bin, "rollback", "sub-ws", "--to", "base", "--json" },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+        });
+        defer gpa.free(rb_res.stdout);
+        defer gpa.free(rb_res.stderr);
+        try std.testing.expectEqual(@as(u8, 3), rb_res.term.exited);
+        try std.testing.expect(std.mem.indexOf(u8, rb_res.stdout, "ACTIVE_BUILD_LEASE") != null);
+
+        _ = try child.wait(h.io);
+        waited = true;
+    }
+
+    // 2. SIGKILL wrapper while grandchild lives in same process group -> lease stays alive until grandchild exits.
+    {
+        var child = try std.process.spawn(h.io, .{
+            .argv = &.{ test_bin, "exec", "sub-ws", "--", "sh", "-c", "sleep 10 & gc=$!; echo $$ > sh.pid; echo $gc > gc.pid; wait $gc" },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        var tries: usize = 0;
+        while (tries < 100 and (!h.fileExists(ws_path, "gc.pid") or !h.fileExists(ws_path, "sh.pid"))) : (tries += 1) {
+            try h.io.sleep(Io.Duration.fromMilliseconds(20), .awake);
+        }
+        try std.testing.expect(h.fileExists(ws_path, "gc.pid"));
+        try std.testing.expect(h.fileExists(ws_path, "sh.pid"));
+
+        const sh_pid_raw = try h.readFile(ws_path, "sh.pid");
+        defer gpa.free(sh_pid_raw);
+        const sh_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, sh_pid_raw, " \t\r\n"), 10);
+        const gc_pid_raw = try h.readFile(ws_path, "gc.pid");
+        defer gpa.free(gc_pid_raw);
+        const gc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, gc_pid_raw, " \t\r\n"), 10);
+        defer _ = std.c.kill(-sh_pid, std.posix.SIG.KILL);
+
+        const wrap_pid = child.id.?;
+        _ = std.c.kill(wrap_pid, std.posix.SIG.KILL);
+        _ = try child.wait(h.io);
+
+        // Grandchild still alive -> doctor sees 0 zombie slots, rm still blocked.
+        {
+            const r = try h.runCli(&.{ "metafs", "doctor", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            try std.testing.expectEqual(@as(i64, 0), j.value.object.get("data").?.object.get("zombie_slots_found").?.integer);
+        }
+        {
+            const r = try h.runCli(&.{ "metafs", "rm", "sub-ws", "--force", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.state_conflict, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            try std.testing.expectEqualStrings("ACTIVE_BUILD_LEASE", j.value.object.get("error").?.object.get("code").?.string);
+        }
+
+        // Kill grandchild -> `wait $gc` finishes so `sh` (pgid leader) also exits -> doctor --repair reclaims lease.
+        _ = std.c.kill(gc_pid, std.posix.SIG.KILL);
+        var wait_i: usize = 0;
+        while (wait_i < 150 and std.c.kill(-sh_pid, @enumFromInt(0)) == 0) : (wait_i += 1) {
+            try h.io.sleep(Io.Duration.fromMilliseconds(20), .awake);
+        }
+        {
+            const r = try h.runCli(&.{ "metafs", "doctor", "--repair", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            try std.testing.expectEqual(@as(i64, 1), j.value.object.get("data").?.object.get("zombie_slots_reclaimed").?.integer);
+        }
+    }
+}
+
+test "E2E 17: mock zig build -j injection and no-dup explicit -j5 / --help" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    const mock_zig = try Dir.path.join(gpa, &.{ h.metafs_home, "mock_bin", "zig" });
+    defer gpa.free(mock_zig);
+    if (Dir.path.dirname(mock_zig)) |d| try Dir.cwd().createDirPath(h.io, d);
+    try Dir.cwd().writeFile(h.io, .{
+        .sub_path = mock_zig,
+        .data = "#!/bin/sh\nprintf '%s' \"$*\" > args.txt\n",
+    });
+    const f = try Dir.cwd().openFile(h.io, mock_zig, .{ .mode = .read_only });
+    defer f.close(h.io);
+    try f.setPermissions(h.io, .fromMode(0o755));
+    const mock_zig_z = try gpa.dupeZ(u8, mock_zig);
+    defer gpa.free(mock_zig_z);
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--adapters", "zig", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var ws_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "j-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ws_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(ws_path);
+
+    // Injects -j2 right after "build".
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "j-ws", "--jobs", "2", "--", mock_zig_z, "build" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        const got = try h.readFile(ws_path, "args.txt");
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("build -j2", got);
+    }
+    // Preserves explicit -j5 without duplicating -j2.
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "j-ws", "--jobs", "2", "--", mock_zig_z, "build", "-j5" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        const got = try h.readFile(ws_path, "args.txt");
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("build -j5", got);
+    }
+    // Skips -j injection when --help is present.
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "j-ws", "--jobs", "2", "--", mock_zig_z, "build", "--help" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        const got = try h.readFile(ws_path, "args.txt");
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("build --help", got);
     }
 }
