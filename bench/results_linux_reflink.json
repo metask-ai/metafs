@@ -1,0 +1,1197 @@
+{
+  "env": {
+    "platform": "Linux-6.8.0-101-generic-x86_64-with-glibc2.35",
+    "python": "3.10.12",
+    "uname": "Linux vm-ubuntu4 6.8.0-101-generic #101~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Feb 11 13:19:54 UTC  x86_64 x86_64 x86_64 GNU/Linux",
+    "cpus": 8,
+    "euid": 1000,
+    "git": "git version 2.34.1",
+    "btrfs_progs": "btrfs-progs v5.16.2",
+    "xfsprogs": "mkfs.xfs version 5.13.0",
+    "toolchains": {
+      "cpp": "/usr/bin/g++",
+      "rust": true,
+      "zig": false,
+      "zig_version": "0.15.2"
+    }
+  },
+  "bin_path": "/home/shuzuan/metafs-linux-test/metafs-new",
+  "baseline_bin": "/home/shuzuan/metafs-linux-test/metafs-baseline",
+  "filesystems_requested": [
+    "btrfs",
+    "xfs"
+  ],
+  "skip_bench": false,
+  "rounds": 5,
+  "filesystems": {
+    "btrfs": {
+      "fs": "btrfs",
+      "tests": {
+        "test_1_full_lifecycle": {
+          "pass": true,
+          "fs_type": "btrfs",
+          "cow_capability": "ficlone",
+          "ws1_create_backend": "ficlone",
+          "ws1_used_method_b": true,
+          "ws2_depth": 2,
+          "ws3_depth": 3,
+          "ws2_tombstone": true,
+          "ws4_seed_origin": "ancestor_fallback",
+          "ws4_backend": "ficlone",
+          "host_head_unchanged": true,
+          "host_status_clean": true,
+          "cleanup": {
+            "rm_count": 3,
+            "all_rm_ok": true,
+            "gc": {
+              "dry_run": false,
+              "purge_tombstones": true,
+              "purge_warm_cache": false,
+              "checkpoints_deleted": 4,
+              "checkpoints_skipped": 0,
+              "tombstones_purged": 4,
+              "warm_caches_purged": 0
+            },
+            "refs_metafs_after": [],
+            "refs_clean": true
+          },
+          "elapsed_s": 0.26
+        },
+        "test_2_pool_init_e2e": {
+          "pass": true,
+          "pool_dir": "/tmp/metafs_pool_e2e_btrfs_1807202_1798310035221/pool",
+          "pool_fs_type": "btrfs",
+          "pool_commands": [
+            "truncate -s 512M /tmp/metafs_pool_e2e_btrfs_1807202_1798310035221/pool.img",
+            "mkfs.btrfs -f /tmp/metafs_pool_e2e_btrfs_1807202_1798310035221/pool.img",
+            "mount -o loop /tmp/metafs_pool_e2e_btrfs_1807202_1798310035221/pool.img /tmp/metafs_pool_e2e_btrfs_1807202_1798310035221/pool"
+          ],
+          "host_dev": 2050,
+          "pool_dev": 153,
+          "init_exdev_code": "EXDEV_CROSS_FS",
+          "create_exdev_code": "EXDEV_CROSS_FS",
+          "ingest_backend": "copy_fallback",
+          "in_pool_fork_backend": "ficlone",
+          "cleanup": {
+            "rm_count": 2,
+            "all_rm_ok": true,
+            "gc": {
+              "dry_run": false,
+              "purge_tombstones": true,
+              "purge_warm_cache": false,
+              "checkpoints_deleted": 1,
+              "checkpoints_skipped": 0,
+              "tombstones_purged": 2,
+              "warm_caches_purged": 0
+            },
+            "refs_metafs_after": [],
+            "refs_clean": true
+          },
+          "elapsed_s": 0.19
+        },
+        "test_3_physical_block_sharing": {
+          "pass": true,
+          "workspace_count": 5,
+          "single_logical_bytes": 41943040,
+          "total_logical_5x_bytes": 209715200,
+          "backends": [
+            "ficlone",
+            "ficlone",
+            "ficlone",
+            "ficlone",
+            "ficlone"
+          ],
+          "statvfs_before": {
+            "used_bytes": 90566656,
+            "avail_bytes": 864489472,
+            "total_bytes": 1073741824,
+            "frsize": 4096
+          },
+          "statvfs_after": {
+            "used_bytes": 90816512,
+            "avail_bytes": 864468992,
+            "total_bytes": 1073741824,
+            "frsize": 4096
+          },
+          "physical_delta_bytes": 249856,
+          "physical_ratio_vs_single_logical": 0.006,
+          "du_sb_sum_bytes": 209719600,
+          "du_alloc_sum_bytes": 209715200,
+          "du_caveat": "du sums per-directory apparent/block counts and overcounts shared FICLONE extents; physical delta uses statvfs after sync.",
+          "btrfs_filesystem_df": "Data, single: total=120.00MiB, used=80.20MiB\nSystem, DUP: total=8.00MiB, used=16.00KiB\nMetadata, DUP: total=51.19MiB, used=448.00KiB\nGlobalReserve, single: total=5.50MiB, used=0.00B",
+          "filefrag_sample": "Filesystem type is: 9123683e\nFile size of /home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t3_space/nodes/n_a73acd5e0b933cb3/work/blob_00.bin is 1048576 (256 blocks of 4096 bytes)\n ext:     logical_offset:        physical_offset: length:   expected: flags:\n   0:        0..     255:      20528..     20783:    256:             last,shared,eof\n/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t3_space/nodes/n_a73acd5e0b933cb3/work/blob_00.bin: 1 extent found",
+          "cleanup": {
+            "rm_count": 5,
+            "all_rm_ok": true,
+            "gc": {
+              "dry_run": false,
+              "purge_tombstones": true,
+              "purge_warm_cache": false,
+              "checkpoints_deleted": 0,
+              "checkpoints_skipped": 0,
+              "tombstones_purged": 5,
+              "warm_caches_purged": 0
+            },
+            "refs_metafs_after": [],
+            "refs_clean": true
+          },
+          "elapsed_s": 2.28
+        },
+        "test_4_anti_stale": {
+          "toolchains_detected": {
+            "cpp": "/usr/bin/g++",
+            "rust": true,
+            "zig": false,
+            "zig_version": "0.15.2"
+          },
+          "languages": {
+            "cpp": {
+              "pass": true,
+              "cases": {
+                "equal_timestamp": {
+                  "pass": true,
+                  "aligned_ts": 1798310038.0,
+                  "src_mtime_after_rb": 1798310039.0,
+                  "bumped_mtime_ns": 1798310039000000000,
+                  "v2_build": {
+                    "rc": 0,
+                    "wall_ms": 375.07,
+                    "stdout": "V2_EDIT:OK",
+                    "stderr_tail": ""
+                  },
+                  "post_rollback_build": {
+                    "rc": 0,
+                    "wall_ms": 256.99,
+                    "stdout": "V1_BASE:OK",
+                    "stderr_tail": ""
+                  }
+                },
+                "future_artifact_mtime": {
+                  "pass": true,
+                  "future_ts": 1798310158.0,
+                  "artifact_max_mtime_after_rb": 1798310036.8603847,
+                  "src_mtime_after_rb": 1798310038.8605204,
+                  "bumped_mtime_ns": 1798310038860520375,
+                  "v2_build": {
+                    "rc": 0,
+                    "wall_ms": 380.89,
+                    "stdout": "V2_FUTURE:OK",
+                    "stderr_tail": ""
+                  },
+                  "post_rollback_build": {
+                    "rc": 0,
+                    "wall_ms": 247.21,
+                    "stdout": "V1_BASE:OK",
+                    "stderr_tail": ""
+                  }
+                }
+              },
+              "cleanup": {
+                "rm_count": 2,
+                "all_rm_ok": true,
+                "gc": {
+                  "dry_run": false,
+                  "purge_tombstones": true,
+                  "purge_warm_cache": false,
+                  "checkpoints_deleted": 0,
+                  "checkpoints_skipped": 0,
+                  "tombstones_purged": 2,
+                  "warm_caches_purged": 0
+                },
+                "refs_metafs_after": [],
+                "refs_clean": true
+              }
+            },
+            "rust": {
+              "pass": true,
+              "cases": {
+                "equal_timestamp": {
+                  "pass": true,
+                  "aligned_ts": 1798310039.0,
+                  "src_mtime_after_rb": 1798310040.0,
+                  "bumped_mtime_ns": 1798310040000000000,
+                  "v2_build": {
+                    "rc": 0,
+                    "wall_ms": 104.54,
+                    "stdout": "RUST_V2_EDIT:OK",
+                    "stderr_tail": ""
+                  },
+                  "post_rollback_build": {
+                    "rc": 0,
+                    "wall_ms": 86.66,
+                    "stdout": "RUST_V1_BASE:OK",
+                    "stderr_tail": ""
+                  }
+                },
+                "future_artifact_mtime": {
+                  "pass": true,
+                  "future_ts": 1798310159.0,
+                  "artifact_max_mtime_after_rb": 1798310037.6098676,
+                  "src_mtime_after_rb": 1798310039.6099923,
+                  "bumped_mtime_ns": 1798310039609992266,
+                  "v2_build": {
+                    "rc": 0,
+                    "wall_ms": 100.24,
+                    "stdout": "RUST_V2_FUTURE:OK",
+                    "stderr_tail": ""
+                  },
+                  "post_rollback_build": {
+                    "rc": 0,
+                    "wall_ms": 79.78,
+                    "stdout": "RUST_V1_BASE:OK",
+                    "stderr_tail": ""
+                  }
+                }
+              },
+              "cleanup": {
+                "rm_count": 2,
+                "all_rm_ok": true,
+                "gc": {
+                  "dry_run": false,
+                  "purge_tombstones": true,
+                  "purge_warm_cache": false,
+                  "checkpoints_deleted": 0,
+                  "checkpoints_skipped": 0,
+                  "tombstones_purged": 2,
+                  "warm_caches_purged": 0
+                },
+                "refs_metafs_after": [],
+                "refs_clean": true
+              }
+            }
+          },
+          "pass": true,
+          "elapsed_s": 2.06
+        },
+        "test_5_sigkill_recovery": {
+          "pass": true,
+          "recorded_pgid_start_ms": 1798310038880,
+          "expected_pgid_start_ms": 1798310038880,
+          "diff_ms": 0,
+          "leader_pid": 1808316,
+          "leader_state_after": "gone",
+          "alive_zombie_found": 0,
+          "rm_blocked_code": "ACTIVE_BUILD_LEASE",
+          "zombie_slots_reclaimed": 1,
+          "healthy_after_repair": true,
+          "cleanup": {
+            "rm_count": 1,
+            "all_rm_ok": true,
+            "gc": {
+              "dry_run": false,
+              "purge_tombstones": true,
+              "purge_warm_cache": false,
+              "checkpoints_deleted": 0,
+              "checkpoints_skipped": 0,
+              "tombstones_purged": 1,
+              "warm_caches_purged": 0
+            },
+            "refs_metafs_after": [],
+            "refs_clean": true
+          },
+          "elapsed_s": 0.49
+        },
+        "test_6_bench_10k": {
+          "pass": true,
+          "repo_info": {
+            "head_sha": "74019e3f9a936aed19f5c2aac49c4b37d153238e",
+            "subdirs": 100,
+            "files_per_subdir": 100,
+            "src_count": 10000,
+            "src_logical_bytes": 51061014,
+            "cloned_count": 10003,
+            "cloned_logical_bytes": 51061100
+          },
+          "baseline_sequential": {
+            "bin_path": "/home/shuzuan/metafs-linux-test/metafs-baseline",
+            "rounds": 5,
+            "wall_ms": {
+              "n": 5,
+              "min_ms": 347.298,
+              "median_ms": 405.368,
+              "p95_ms": 411.064,
+              "max_ms": 411.819,
+              "mean_ms": 392.652,
+              "samples_ms": [
+                405.368,
+                347.298,
+                411.819,
+                408.047,
+                390.728
+              ]
+            },
+            "internal_duration_ms": {
+              "n": 5,
+              "min_ms": 344.0,
+              "median_ms": 400.0,
+              "p95_ms": 409.2,
+              "max_ms": 410.0,
+              "mean_ms": 389.8,
+              "samples_ms": [
+                400.0,
+                344.0,
+                410.0,
+                406.0,
+                389.0
+              ]
+            },
+            "cleanup": {
+              "rm_count": 5,
+              "all_rm_ok": true,
+              "gc": {
+                "dry_run": false,
+                "purge_tombstones": true,
+                "purge_warm_cache": false,
+                "checkpoints_deleted": 0,
+                "checkpoints_skipped": 0,
+                "tombstones_purged": 5,
+                "warm_caches_purged": 0
+              },
+              "refs_metafs_after": [],
+              "refs_clean": true
+            }
+          },
+          "candidate_sequential": {
+            "bin_path": "/home/shuzuan/metafs-linux-test/metafs-new",
+            "rounds": 5,
+            "wall_ms": {
+              "n": 5,
+              "min_ms": 254.912,
+              "median_ms": 286.386,
+              "p95_ms": 324.582,
+              "max_ms": 333.213,
+              "mean_ms": 289.253,
+              "samples_ms": [
+                333.213,
+                290.056,
+                281.697,
+                254.912,
+                286.386
+              ]
+            },
+            "internal_duration_ms": {
+              "n": 5,
+              "min_ms": 253.0,
+              "median_ms": 284.0,
+              "p95_ms": 321.6,
+              "max_ms": 330.0,
+              "mean_ms": 287.0,
+              "samples_ms": [
+                330.0,
+                288.0,
+                280.0,
+                253.0,
+                284.0
+              ]
+            },
+            "cleanup": {
+              "rm_count": 5,
+              "all_rm_ok": true,
+              "gc": {
+                "dry_run": false,
+                "purge_tombstones": true,
+                "purge_warm_cache": false,
+                "checkpoints_deleted": 0,
+                "checkpoints_skipped": 0,
+                "tombstones_purged": 5,
+                "warm_caches_purged": 0
+              },
+              "refs_metafs_after": [],
+              "refs_clean": true
+            }
+          },
+          "speedup_median_wall": 1.415,
+          "speedup_median_internal": 1.408,
+          "concurrent_10x": {
+            "n": 10,
+            "ok_count": 10,
+            "ficlone_count": 10,
+            "used_method_b_count": 10,
+            "sqlite_busy_count": 0,
+            "total_wall_ms": 2405.66,
+            "per_create_wall_ms": {
+              "n": 10,
+              "min_ms": 2296.17,
+              "median_ms": 2377.785,
+              "p95_ms": 2393.527,
+              "max_ms": 2398.09,
+              "mean_ms": 2370.89,
+              "samples_ms": [
+                2296.17,
+                2374.23,
+                2367.09,
+                2381.34,
+                2369.0,
+                2387.95,
+                2384.29,
+                2365.76,
+                2398.09,
+                2384.98
+              ]
+            },
+            "statvfs_before": {
+              "used_bytes": 126496768,
+              "avail_bytes": 609603584,
+              "total_bytes": 1073741824,
+              "frsize": 4096
+            },
+            "statvfs_after": {
+              "used_bytes": 242593792,
+              "avail_bytes": 600756224,
+              "total_bytes": 1073741824,
+              "frsize": 4096
+            },
+            "physical_delta_bytes": 116097024,
+            "single_logical_bytes": 51061100,
+            "physical_ratio_vs_single_logical": 2.2737,
+            "target_ratio_lt_1_5x": false,
+            "du_sb_sum_bytes": 513356960,
+            "du_alloc_sum_bytes": 682065920,
+            "du_caveat": "du sums per-workspace apparent/block counts and overcounts shared FICLONE extents; physical delta uses statvfs after sync (includes external git indexes & fs metadata).",
+            "cleanup": {
+              "rm_count": 10,
+              "all_rm_ok": true,
+              "gc": {
+                "dry_run": false,
+                "purge_tombstones": true,
+                "purge_warm_cache": false,
+                "checkpoints_deleted": 0,
+                "checkpoints_skipped": 0,
+                "tombstones_purged": 10,
+                "warm_caches_purged": 0
+              },
+              "refs_metafs_after": [],
+              "refs_clean": true
+            },
+            "per_workspace": [
+              {
+                "name": "ws-c-0",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_f7e7d19f9c189df7/work",
+                "wall_ms": 2296.17,
+                "internal_duration_ms": 2294,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-1",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_007c6fad55131d72/work",
+                "wall_ms": 2374.23,
+                "internal_duration_ms": 2372,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-2",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_b311c5ac38941cb7/work",
+                "wall_ms": 2367.09,
+                "internal_duration_ms": 2366,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-3",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_4a01a40baad59d87/work",
+                "wall_ms": 2381.34,
+                "internal_duration_ms": 2381,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-4",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_89cb23b1c0abf726/work",
+                "wall_ms": 2369.0,
+                "internal_duration_ms": 2368,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-5",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_84dc968cb63421ec/work",
+                "wall_ms": 2387.95,
+                "internal_duration_ms": 2387,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-6",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_c837549d52e3840d/work",
+                "wall_ms": 2384.29,
+                "internal_duration_ms": 2383,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-7",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_97efa2abc8c2a1c7/work",
+                "wall_ms": 2365.76,
+                "internal_duration_ms": 2365,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-8",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_7a52e4f59a0b2f98/work",
+                "wall_ms": 2398.09,
+                "internal_duration_ms": 2395,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-9",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_b32bf5c8be62d939/work",
+                "wall_ms": 2384.98,
+                "internal_duration_ms": 2382,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              }
+            ],
+            "btrfs_space_before": {
+              "data_used_bytes": 104083456,
+              "data_profile": "single",
+              "metadata_used_bytes": 8306688,
+              "metadata_profile": "DUP",
+              "source": "btrfs_filesystem_usage",
+              "raw": "Overall:\n    Device size:\t\t        1073741824\n    Device allocated:\t\t         719716352\n    Device unallocated:\t\t         354025472\n    Device missing:\t\t                 0\n    Used:\t\t\t         120729600\n    Free (estimated):\t\t         610652160\t(min: 433639424)\n    Free (statfs, df):\t\t         609603584\n    Data ratio:\t\t\t              1.00\n    Metadata ratio:\t\t              2.00\n    Global reserve:\t\t           5767168\t(used: 0)\n    Multiple profiles:\t\t                no\n\nData,single: Size:360710144, Used:104083456 (28.86%)\n\nMetadata,DUP: Size:171114496, Used:8306688 (4.85%)\n\nSystem,DUP: Size:8388608, Used:16384 (0.20%)"
+            },
+            "btrfs_space_after": {
+              "data_used_bytes": 112930816,
+              "data_profile": "single",
+              "metadata_used_bytes": 61931520,
+              "metadata_profile": "DUP",
+              "source": "btrfs_filesystem_usage",
+              "raw": "Overall:\n    Device size:\t\t        1073741824\n    Device allocated:\t\t         719716352\n    Device unallocated:\t\t         354025472\n    Device missing:\t\t                 0\n    Used:\t\t\t         236826624\n    Free (estimated):\t\t         601804800\t(min: 424792064)\n    Free (statfs, df):\t\t         600756224\n    Data ratio:\t\t\t              1.00\n    Metadata ratio:\t\t              2.00\n    Global reserve:\t\t           5767168\t(used: 0)\n    Multiple profiles:\t\t                no\n\nData,single: Size:360710144, Used:112930816 (31.31%)\n\nMetadata,DUP: Size:171114496, Used:61931520 (36.19%)\n\nSystem,DUP: Size:8388608, Used:16384 (0.20%)"
+            },
+            "btrfs_data_used_delta_bytes": 8847360,
+            "btrfs_data_ratio": 0.1733,
+            "btrfs_metadata_used_delta_bytes": 53624832,
+            "btrfs_metadata_profile": "DUP",
+            "btrfs_space_caveat": "Default mkfs.btrfs uses Metadata, DUP (2x replicated on loopback), so 100k cloned inodes add substantial physical metadata even with zero cloned data; data_used_delta isolates real data extents (including 10 external git indexes).",
+            "filefrag_spot_check": {
+              "available": true,
+              "checked_files": 20,
+              "shared_files": 20,
+              "inline_files": 0,
+              "non_shared_count": 0,
+              "non_shared_samples": []
+            }
+          },
+          "elapsed_s": 13.75
+        }
+      },
+      "pass": true,
+      "image_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/btrfs.img",
+      "mount_point": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt"
+    },
+    "xfs": {
+      "fs": "xfs",
+      "tests": {
+        "test_1_full_lifecycle": {
+          "pass": true,
+          "fs_type": "xfs_reflink",
+          "cow_capability": "ficlone",
+          "ws1_create_backend": "ficlone",
+          "ws1_used_method_b": true,
+          "ws2_depth": 2,
+          "ws3_depth": 3,
+          "ws2_tombstone": true,
+          "ws4_seed_origin": "ancestor_fallback",
+          "ws4_backend": "ficlone",
+          "host_head_unchanged": true,
+          "host_status_clean": true,
+          "cleanup": {
+            "rm_count": 3,
+            "all_rm_ok": true,
+            "gc": {
+              "dry_run": false,
+              "purge_tombstones": true,
+              "purge_warm_cache": false,
+              "checkpoints_deleted": 4,
+              "checkpoints_skipped": 0,
+              "tombstones_purged": 4,
+              "warm_caches_purged": 0
+            },
+            "refs_metafs_after": [],
+            "refs_clean": true
+          },
+          "elapsed_s": 0.22
+        },
+        "test_2_pool_init_e2e": {
+          "pass": true,
+          "pool_dir": "/tmp/metafs_pool_e2e_xfs_1807202_1798310054339/pool",
+          "pool_fs_type": "xfs",
+          "pool_commands": [
+            "truncate -s 512M /tmp/metafs_pool_e2e_xfs_1807202_1798310054339/pool.img",
+            "mkfs.xfs -m reflink=1 -f /tmp/metafs_pool_e2e_xfs_1807202_1798310054339/pool.img",
+            "mount -o loop /tmp/metafs_pool_e2e_xfs_1807202_1798310054339/pool.img /tmp/metafs_pool_e2e_xfs_1807202_1798310054339/pool"
+          ],
+          "host_dev": 2050,
+          "pool_dev": 1793,
+          "init_exdev_code": "EXDEV_CROSS_FS",
+          "create_exdev_code": "EXDEV_CROSS_FS",
+          "ingest_backend": "copy_fallback",
+          "in_pool_fork_backend": "ficlone",
+          "cleanup": {
+            "rm_count": 2,
+            "all_rm_ok": true,
+            "gc": {
+              "dry_run": false,
+              "purge_tombstones": true,
+              "purge_warm_cache": false,
+              "checkpoints_deleted": 1,
+              "checkpoints_skipped": 0,
+              "tombstones_purged": 2,
+              "warm_caches_purged": 0
+            },
+            "refs_metafs_after": [],
+            "refs_clean": true
+          },
+          "elapsed_s": 0.16
+        },
+        "test_3_physical_block_sharing": {
+          "pass": true,
+          "workspace_count": 5,
+          "single_logical_bytes": 41943040,
+          "total_logical_5x_bytes": 209715200,
+          "backends": [
+            "ficlone",
+            "ficlone",
+            "ficlone",
+            "ficlone",
+            "ficlone"
+          ],
+          "statvfs_before": {
+            "used_bytes": 125558784,
+            "avail_bytes": 937697280,
+            "total_bytes": 1063256064,
+            "frsize": 4096
+          },
+          "statvfs_after": {
+            "used_bytes": 125718528,
+            "avail_bytes": 937537536,
+            "total_bytes": 1063256064,
+            "frsize": 4096
+          },
+          "physical_delta_bytes": 159744,
+          "physical_ratio_vs_single_logical": 0.0038,
+          "du_sb_sum_bytes": 209735680,
+          "du_alloc_sum_bytes": 209735680,
+          "du_caveat": "du sums per-directory apparent/block counts and overcounts shared FICLONE extents; physical delta uses statvfs after sync.",
+          "btrfs_filesystem_df": null,
+          "filefrag_sample": "Filesystem type is: 58465342\nFile size of /home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t3_space/nodes/n_6879447741279163/work/blob_00.bin is 1048576 (256 blocks of 4096 bytes)\n ext:     logical_offset:        physical_offset: length:   expected: flags:\n   0:        0..     255:         40..       295:    256:             last,shared,eof\n/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t3_space/nodes/n_6879447741279163/work/blob_00.bin: 1 extent found",
+          "cleanup": {
+            "rm_count": 5,
+            "all_rm_ok": true,
+            "gc": {
+              "dry_run": false,
+              "purge_tombstones": true,
+              "purge_warm_cache": false,
+              "checkpoints_deleted": 0,
+              "checkpoints_skipped": 0,
+              "tombstones_purged": 5,
+              "warm_caches_purged": 0
+            },
+            "refs_metafs_after": [],
+            "refs_clean": true
+          },
+          "elapsed_s": 2.18
+        },
+        "test_4_anti_stale": {
+          "toolchains_detected": {
+            "cpp": "/usr/bin/g++",
+            "rust": true,
+            "zig": false,
+            "zig_version": "0.15.2"
+          },
+          "languages": {
+            "cpp": {
+              "pass": true,
+              "cases": {
+                "equal_timestamp": {
+                  "pass": true,
+                  "aligned_ts": 1798310057.0,
+                  "src_mtime_after_rb": 1798310058.0,
+                  "bumped_mtime_ns": 1798310058000000000,
+                  "v2_build": {
+                    "rc": 0,
+                    "wall_ms": 352.53,
+                    "stdout": "V2_EDIT:OK",
+                    "stderr_tail": ""
+                  },
+                  "post_rollback_build": {
+                    "rc": 0,
+                    "wall_ms": 247.38,
+                    "stdout": "V1_BASE:OK",
+                    "stderr_tail": ""
+                  }
+                },
+                "future_artifact_mtime": {
+                  "pass": true,
+                  "future_ts": 1798310177.0,
+                  "artifact_max_mtime_after_rb": 1798310055.77039,
+                  "src_mtime_after_rb": 1798310057.7705312,
+                  "bumped_mtime_ns": 1798310057770531110,
+                  "v2_build": {
+                    "rc": 0,
+                    "wall_ms": 351.63,
+                    "stdout": "V2_FUTURE:OK",
+                    "stderr_tail": ""
+                  },
+                  "post_rollback_build": {
+                    "rc": 0,
+                    "wall_ms": 248.43,
+                    "stdout": "V1_BASE:OK",
+                    "stderr_tail": ""
+                  }
+                }
+              },
+              "cleanup": {
+                "rm_count": 2,
+                "all_rm_ok": true,
+                "gc": {
+                  "dry_run": false,
+                  "purge_tombstones": true,
+                  "purge_warm_cache": false,
+                  "checkpoints_deleted": 0,
+                  "checkpoints_skipped": 0,
+                  "tombstones_purged": 2,
+                  "warm_caches_purged": 0
+                },
+                "refs_metafs_after": [],
+                "refs_clean": true
+              }
+            },
+            "rust": {
+              "pass": true,
+              "cases": {
+                "equal_timestamp": {
+                  "pass": true,
+                  "aligned_ts": 1798310058.0,
+                  "src_mtime_after_rb": 1798310059.0,
+                  "bumped_mtime_ns": 1798310059000000000,
+                  "v2_build": {
+                    "rc": 0,
+                    "wall_ms": 103.15,
+                    "stdout": "RUST_V2_EDIT:OK",
+                    "stderr_tail": ""
+                  },
+                  "post_rollback_build": {
+                    "rc": 0,
+                    "wall_ms": 80.15,
+                    "stdout": "RUST_V1_BASE:OK",
+                    "stderr_tail": ""
+                  }
+                },
+                "future_artifact_mtime": {
+                  "pass": true,
+                  "future_ts": 1798310178.0,
+                  "artifact_max_mtime_after_rb": 1798310056.4813423,
+                  "src_mtime_after_rb": 1798310058.4814584,
+                  "bumped_mtime_ns": 1798310058481458373,
+                  "v2_build": {
+                    "rc": 0,
+                    "wall_ms": 102.57,
+                    "stdout": "RUST_V2_FUTURE:OK",
+                    "stderr_tail": ""
+                  },
+                  "post_rollback_build": {
+                    "rc": 0,
+                    "wall_ms": 79.21,
+                    "stdout": "RUST_V1_BASE:OK",
+                    "stderr_tail": ""
+                  }
+                }
+              },
+              "cleanup": {
+                "rm_count": 2,
+                "all_rm_ok": true,
+                "gc": {
+                  "dry_run": false,
+                  "purge_tombstones": true,
+                  "purge_warm_cache": false,
+                  "checkpoints_deleted": 0,
+                  "checkpoints_skipped": 0,
+                  "tombstones_purged": 2,
+                  "warm_caches_purged": 0
+                },
+                "refs_metafs_after": [],
+                "refs_clean": true
+              }
+            }
+          },
+          "pass": true,
+          "elapsed_s": 1.93
+        },
+        "test_5_sigkill_recovery": {
+          "pass": true,
+          "recorded_pgid_start_ms": 1798310057730,
+          "expected_pgid_start_ms": 1798310057730,
+          "diff_ms": 0,
+          "leader_pid": 1810809,
+          "leader_state_after": "gone",
+          "alive_zombie_found": 0,
+          "rm_blocked_code": "ACTIVE_BUILD_LEASE",
+          "zombie_slots_reclaimed": 1,
+          "healthy_after_repair": true,
+          "cleanup": {
+            "rm_count": 1,
+            "all_rm_ok": true,
+            "gc": {
+              "dry_run": false,
+              "purge_tombstones": true,
+              "purge_warm_cache": false,
+              "checkpoints_deleted": 0,
+              "checkpoints_skipped": 0,
+              "tombstones_purged": 1,
+              "warm_caches_purged": 0
+            },
+            "refs_metafs_after": [],
+            "refs_clean": true
+          },
+          "elapsed_s": 0.47
+        },
+        "test_6_bench_10k": {
+          "pass": true,
+          "repo_info": {
+            "head_sha": "ed6c9016c5e709fd37c8f756a0d83abace932ec1",
+            "subdirs": 100,
+            "files_per_subdir": 100,
+            "src_count": 10000,
+            "src_logical_bytes": 51061014,
+            "cloned_count": 10003,
+            "cloned_logical_bytes": 51061100
+          },
+          "baseline_sequential": {
+            "bin_path": "/home/shuzuan/metafs-linux-test/metafs-baseline",
+            "rounds": 5,
+            "wall_ms": {
+              "n": 5,
+              "min_ms": 232.814,
+              "median_ms": 237.987,
+              "p95_ms": 779.549,
+              "max_ms": 912.354,
+              "mean_ms": 372.929,
+              "samples_ms": [
+                912.354,
+                237.987,
+                233.161,
+                232.814,
+                248.326
+              ]
+            },
+            "internal_duration_ms": {
+              "n": 5,
+              "min_ms": 230.0,
+              "median_ms": 236.0,
+              "p95_ms": 776.2,
+              "max_ms": 909.0,
+              "mean_ms": 370.2,
+              "samples_ms": [
+                909.0,
+                236.0,
+                231.0,
+                230.0,
+                245.0
+              ]
+            },
+            "cleanup": {
+              "rm_count": 5,
+              "all_rm_ok": true,
+              "gc": {
+                "dry_run": false,
+                "purge_tombstones": true,
+                "purge_warm_cache": false,
+                "checkpoints_deleted": 0,
+                "checkpoints_skipped": 0,
+                "tombstones_purged": 5,
+                "warm_caches_purged": 0
+              },
+              "refs_metafs_after": [],
+              "refs_clean": true
+            }
+          },
+          "candidate_sequential": {
+            "bin_path": "/home/shuzuan/metafs-linux-test/metafs-new",
+            "rounds": 5,
+            "wall_ms": {
+              "n": 5,
+              "min_ms": 109.037,
+              "median_ms": 111.237,
+              "p95_ms": 119.488,
+              "max_ms": 121.204,
+              "mean_ms": 112.926,
+              "samples_ms": [
+                109.037,
+                121.204,
+                110.527,
+                111.237,
+                112.623
+              ]
+            },
+            "internal_duration_ms": {
+              "n": 5,
+              "min_ms": 107.0,
+              "median_ms": 109.0,
+              "p95_ms": 117.4,
+              "max_ms": 119.0,
+              "mean_ms": 110.8,
+              "samples_ms": [
+                107.0,
+                119.0,
+                108.0,
+                109.0,
+                111.0
+              ]
+            },
+            "cleanup": {
+              "rm_count": 5,
+              "all_rm_ok": true,
+              "gc": {
+                "dry_run": false,
+                "purge_tombstones": true,
+                "purge_warm_cache": false,
+                "checkpoints_deleted": 0,
+                "checkpoints_skipped": 0,
+                "tombstones_purged": 5,
+                "warm_caches_purged": 0
+              },
+              "refs_metafs_after": [],
+              "refs_clean": true
+            }
+          },
+          "speedup_median_wall": 2.139,
+          "speedup_median_internal": 2.165,
+          "concurrent_10x": {
+            "n": 10,
+            "ok_count": 10,
+            "ficlone_count": 10,
+            "used_method_b_count": 10,
+            "sqlite_busy_count": 0,
+            "total_wall_ms": 5743.88,
+            "per_create_wall_ms": {
+              "n": 10,
+              "min_ms": 5482.9,
+              "median_ms": 5728.515,
+              "p95_ms": 5738.382,
+              "max_ms": 5742.0,
+              "mean_ms": 5702.333,
+              "samples_ms": [
+                5729.16,
+                5482.9,
+                5742.0,
+                5721.49,
+                5728.51,
+                5718.25,
+                5733.96,
+                5728.52,
+                5730.32,
+                5708.22
+              ]
+            },
+            "statvfs_before": {
+              "used_bytes": 151875584,
+              "avail_bytes": 911380480,
+              "total_bytes": 1063256064,
+              "frsize": 4096
+            },
+            "statvfs_after": {
+              "used_bytes": 220540928,
+              "avail_bytes": 842715136,
+              "total_bytes": 1063256064,
+              "frsize": 4096
+            },
+            "physical_delta_bytes": 68665344,
+            "single_logical_bytes": 51061100,
+            "physical_ratio_vs_single_logical": 1.3448,
+            "target_ratio_lt_1_5x": true,
+            "du_sb_sum_bytes": 514748660,
+            "du_alloc_sum_bytes": 690298880,
+            "du_caveat": "du sums per-workspace apparent/block counts and overcounts shared FICLONE extents; physical delta uses statvfs after sync (includes external git indexes & fs metadata).",
+            "cleanup": {
+              "rm_count": 10,
+              "all_rm_ok": true,
+              "gc": {
+                "dry_run": false,
+                "purge_tombstones": true,
+                "purge_warm_cache": false,
+                "checkpoints_deleted": 0,
+                "checkpoints_skipped": 0,
+                "tombstones_purged": 10,
+                "warm_caches_purged": 0
+              },
+              "refs_metafs_after": [],
+              "refs_clean": true
+            },
+            "per_workspace": [
+              {
+                "name": "ws-c-0",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_ec4c85020217644f/work",
+                "wall_ms": 5729.16,
+                "internal_duration_ms": 5727,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-1",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_bdbf43caf3fa2ad2/work",
+                "wall_ms": 5482.9,
+                "internal_duration_ms": 5482,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-2",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_1472f3fd3726aa94/work",
+                "wall_ms": 5742.0,
+                "internal_duration_ms": 5736,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-3",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_04487764adcc57c3/work",
+                "wall_ms": 5721.49,
+                "internal_duration_ms": 5721,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-4",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_c2b55dcaeae72522/work",
+                "wall_ms": 5728.51,
+                "internal_duration_ms": 5727,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-5",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_93ddd08d3b50af17/work",
+                "wall_ms": 5718.25,
+                "internal_duration_ms": 5718,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-6",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_d45ff58dd67c491b/work",
+                "wall_ms": 5733.96,
+                "internal_duration_ms": 5731,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-7",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_231c07fe387cfe95/work",
+                "wall_ms": 5728.52,
+                "internal_duration_ms": 5728,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-8",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_985db7f3dd8e3be5/work",
+                "wall_ms": 5730.32,
+                "internal_duration_ms": 5727,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              },
+              {
+                "name": "ws-c-9",
+                "rc": 0,
+                "ok": true,
+                "backend_used": "ficlone",
+                "used_method_b": true,
+                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_b336ea5d324c0259/work",
+                "wall_ms": 5708.22,
+                "internal_duration_ms": 5707,
+                "sqlite_busy": false,
+                "stderr_tail": ""
+              }
+            ]
+          },
+          "elapsed_s": 14.66
+        }
+      },
+      "pass": true,
+      "image_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/xfs.img",
+      "mount_point": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt"
+    }
+  },
+  "warnings": [],
+  "all_passed": true
+}
