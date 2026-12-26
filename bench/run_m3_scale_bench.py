@@ -28,6 +28,7 @@ Stdlib-only Python 3.9.6 compatible.
 
 import argparse
 import concurrent.futures
+import errno
 import json
 import os
 import shutil
@@ -61,6 +62,32 @@ def ensure_rel_bin() -> str:
             cwd=REPO_ROOT,
         )
     return REL_BIN
+
+
+def _safe_rmtree(path: str) -> None:
+    """Remove a directory tree tolerating ENOENT/ENOTEMPTY races (e.g. background `git gc --auto`)."""
+    if not os.path.lexists(path):
+        return
+
+    def _onerr(fn: Any, p: str, exc: Any) -> None:
+        err = exc[1]
+        if isinstance(err, OSError) and err.errno in (errno.ENOENT, errno.ENOTEMPTY):
+            return
+        raise err
+
+    for attempt in range(8):
+        if not os.path.lexists(path):
+            return
+        try:
+            shutil.rmtree(path, onerror=_onerr)
+        except OSError as err:
+            if err.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                raise
+        if not os.path.lexists(path):
+            return
+        time.sleep(0.25 * (attempt + 1))
+    if os.path.lexists(path):
+        subprocess.run(["/bin/rm", "-rf", path], check=False)
 
 
 def _run_metafs_timed(
@@ -164,7 +191,7 @@ def _cp_cr_repo_excl(src: str, dst: str, excl: set) -> None:
 def exp_10k_create(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, Any]:
     print("[10k] Generating 10,000-file synthetic repo ...", flush=True)
     exp_dir = os.path.join(base_dir, "exp_10k")
-    m0.remove_tree(exp_dir)
+    _safe_rmtree(exp_dir)
     repo = os.path.join(exp_dir, "repo")
     home = os.path.join(exp_dir, "home")
     ws_root = os.path.join(exp_dir, "ws_root")
@@ -263,7 +290,7 @@ def exp_10k_create(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, A
         if j.get("warnings"):
             a_warnings.append(j["warnings"])
     a_gc = _rm_all_and_gc(bin_path, home, repo, a_names)
-    m0.remove_tree(from_copy)
+    _safe_rmtree(from_copy)
     out["method_a_forced_from"] = {
         "wall_ms": m0.summarize_ms(a_wall),
         "internal_duration_ms": m0.summarize_ms(a_internal),
@@ -384,14 +411,14 @@ def exp_10k_create(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, A
         flush=True,
     )
 
-    m0.remove_tree(exp_dir)
+    _safe_rmtree(exp_dir)
     return out
 
 
 def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, Any]:
     print("[50k] Generating 50,000-file synthetic repo ...", flush=True)
     exp_dir = os.path.join(base_dir, "exp_50k")
-    m0.remove_tree(exp_dir)
+    _safe_rmtree(exp_dir)
     repo = os.path.join(exp_dir, "repo")
     home = os.path.join(exp_dir, "home")
     ws_root = os.path.join(exp_dir, "ws_root")
@@ -500,7 +527,7 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
         )
 
     cleanup = _rm_all_and_gc(bin_path, home, repo, ["ws-50k"])
-    m0.remove_tree(exp_dir)
+    _safe_rmtree(exp_dir)
     out: Dict[str, Any] = {
         "rounds": rounds,
         "modified_per_round": 10,
@@ -634,7 +661,7 @@ def _write_stale_zig_repo(repo_dir: str) -> None:
 def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     print("[stale] Running 4-case anti-stale matrix via real `metafs` (C++ CMake+Ninja) ...", flush=True)
     exp_dir = os.path.join(base_dir, "exp_stale")
-    m0.remove_tree(exp_dir)
+    _safe_rmtree(exp_dir)
     repo = os.path.join(exp_dir, "cpp_repo")
     home = os.path.join(exp_dir, "cpp_home")
     ws_root = os.path.join(exp_dir, "cpp_ws_root")
@@ -688,21 +715,32 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     touched_fut = _set_tree_mtime(os.path.join(wp, "build"), fut_ts)
     _, _, rbj = _run_metafs_timed(bin_path, home, repo, ["rollback", "ws-fut", "--to", "base", "--json"])
     hdr_mtime_after = os.stat(hdr).st_mtime
+    build_mtimes_after = [
+        os.stat(os.path.join(dp, fn)).st_mtime
+        for dp, _, files in os.walk(os.path.join(wp, "build"))
+        for fn in files
+    ]
+    build_max_mtime_after = max(build_mtimes_after) if build_mtimes_after else 0.0
     b_after = _run_cpp_build_and_probe(bin_path, home, repo, "ws-fut")
     cases["future_artifact_mtime"] = {
         "v2_build": b_v2,
         "future_artifact_ts": fut_ts,
         "build_files_pushed_future": touched_fut,
+        "build_max_mtime_after_rb": build_max_mtime_after,
         "hdr_mtime_after_rb": hdr_mtime_after,
         "hdr_bumped_gt_future": hdr_mtime_after > fut_ts,
+        "hdr_bumped_gt_build_after_rb": hdr_mtime_after > build_max_mtime_after,
         "rollback_data": rbj.get("data") if rbj else None,
+        "rollback_warnings": rbj.get("warnings") if rbj else None,
         "post_rollback_build": b_after,
         "passed": (b_v2["rc"] == 0 and b_v2["stdout"] == "V2_FUTURE:OK" and b_after["rc"] == 0 and b_after["stdout"] == "V1_BASE:OK"),
     }
-    print("  2. future_artifact_mtime: stdout=%r  bumped=%s (delta=+%.1fs)  pass=%s" % (
+    print("  2. future_artifact_mtime: stdout=%r  gt_future=%s  gt_build_after=%s (hdr=%.1f build_max=%.1f)  pass=%s" % (
         b_after["stdout"],
         cases["future_artifact_mtime"]["hdr_bumped_gt_future"],
-        hdr_mtime_after - fut_ts,
+        cases["future_artifact_mtime"]["hdr_bumped_gt_build_after_rb"],
+        hdr_mtime_after,
+        build_max_mtime_after,
         cases["future_artifact_mtime"]["passed"],
     ), flush=True)
 
@@ -804,21 +842,30 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     _set_tree_mtime(os.path.join(rwp, "target"), rfut_ts)
     _run_metafs_timed(bin_path, r_home, r_repo, ["rollback", "ws-rust", "--to", "base", "--json"])
     rmtime = os.stat(rmain).st_mtime
+    rtgt_mtimes = [
+        os.stat(os.path.join(dp, fn)).st_mtime
+        for dp, _, files in os.walk(os.path.join(rwp, "target"))
+        for fn in files
+    ]
+    rtgt_max_after = max(rtgt_mtimes) if rtgt_mtimes else 0.0
     rb_after = _run_metafs_timed(
         bin_path, r_home, r_repo, ["exec", "ws-rust", "--", "sh", "-c", "cargo build --offline -q && ./target/debug/rust_stale_probe"], check=False
     )[1]
     bonus["rust_future_artifact_mtime"] = {
         "v2_stdout": rb_v2.stdout.strip(),
         "future_ts": rfut_ts,
+        "target_max_mtime_after_rb": rtgt_max_after,
         "src_mtime_after_rb": rmtime,
         "src_bumped_gt_future": rmtime > rfut_ts,
+        "src_bumped_gt_artifact_after_rb": rmtime > rtgt_max_after,
         "post_rollback_rc": rb_after.returncode,
         "post_rollback_stdout": rb_after.stdout.strip(),
         "passed": (rb_v2.stdout.strip() == "RUST_V2_FUTURE" and rb_after.returncode == 0 and rb_after.stdout.strip() == "RUST_V1_BASE"),
     }
-    print("  bonus Rust future_mtime: stdout=%r  bumped=%s  pass=%s" % (
+    print("  bonus Rust future_mtime: stdout=%r  gt_future=%s  gt_art_after=%s  pass=%s" % (
         rb_after.stdout.strip(),
         bonus["rust_future_artifact_mtime"]["src_bumped_gt_future"],
+        bonus["rust_future_artifact_mtime"]["src_bumped_gt_artifact_after_rb"],
         bonus["rust_future_artifact_mtime"]["passed"],
     ), flush=True)
     _rm_all_and_gc(bin_path, r_home, r_repo, ["ws-rust"])
@@ -864,7 +911,7 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     ), flush=True)
     _rm_all_and_gc(bin_path, z_home, z_repo, ["ws-zig"])
 
-    m0.remove_tree(exp_dir)
+    _safe_rmtree(exp_dir)
     passed_4 = sum(1 for v in cases.values() if v["passed"])
     return {
         "cpp_4_case_matrix": cases,
@@ -988,10 +1035,10 @@ def exp_metacodes_cp_cR_baseline(base_dir: str, rounds: int = 3) -> Dict[str, An
                     ),
                     flush=True,
                 )
-                m0.remove_tree(gc_dir)
+                _safe_rmtree(gc_dir)
 
             round_rows.append(row)
-            m0.remove_tree(rd)
+            _safe_rmtree(rd)
     finally:
         post = m2._metacodes_snapshot()
         out["post_flight"] = post
@@ -1020,10 +1067,32 @@ def exp_metacodes_cp_cR_baseline(base_dir: str, rounds: int = 3) -> Dict[str, An
     return out
 
 
+def _load_reused_metacodes_cpcr(json_out: str) -> Dict[str, Any]:
+    raw_obj: Optional[Dict[str, Any]] = None
+    if os.path.isfile(json_out):
+        try:
+            with open(json_out, "r") as f:
+                raw_obj = json.load(f)
+        except Exception:
+            raw_obj = None
+    if not raw_obj or "exp_metacodes_cp_cR_baseline" not in raw_obj:
+        p = m0.run_cmd(
+            ["git", "-C", REPO_ROOT, "show", "fe646c131f65999ba8eaef928d08e6a88c4efe5c:bench/results_m3_scale.json"],
+            check=True,
+        )
+        raw_obj = json.loads(p.stdout)
+    reused = dict(raw_obj["exp_metacodes_cp_cR_baseline"])
+    reused["reused_from_commit"] = "5e7fcb27b7b395d75002573505495261d41d2ea7"
+    reused["reused_from_git_blob"] = "fe646c131f65999ba8eaef928d08e6a88c4efe5c:bench/results_m3_scale.json"
+    reused["reused_note"] = "Skipped re-run via --skip-metacodes-cpcr; reused verified 5e7fcb2 APFS cp -cR baseline numbers (zero metacodes reads/writes in this run)."
+    return reused
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="MetaFS M3 Scale, Anti-Stale & cp -cR Baseline Suite")
     parser.add_argument("--json-out", default=os.path.join(SCRIPT_DIR, "results_m3_scale.json"))
     parser.add_argument("--exps", default="10k,50k,stale,metacodes")
+    parser.add_argument("--skip-metacodes-cpcr", action="store_true")
     parser.add_argument("--keep-temp", action="store_true")
     args = parser.parse_args()
 
@@ -1055,14 +1124,18 @@ def main() -> int:
         if "stale" in exps:
             payload["exp_anti_stale_matrix"] = exp_anti_stale_matrix(rel_bin, BENCH_BASE)
         if "metacodes" in exps:
-            payload["exp_metacodes_cp_cR_baseline"] = exp_metacodes_cp_cR_baseline(BENCH_BASE, rounds=3)
+            if args.skip_metacodes_cpcr:
+                print("[metacodes] Skipping re-run (--skip-metacodes-cpcr); reusing verified 5e7fcb2 baseline.", flush=True)
+                payload["exp_metacodes_cp_cR_baseline"] = _load_reused_metacodes_cpcr(args.json_out)
+            else:
+                payload["exp_metacodes_cp_cR_baseline"] = exp_metacodes_cp_cR_baseline(BENCH_BASE, rounds=3)
 
         with open(args.json_out, "w") as f:
             json.dump(payload, f, indent=2)
         print("Saved M3 scale JSON results to %s" % args.json_out, flush=True)
     finally:
         if not args.keep_temp:
-            m0.remove_tree(BENCH_BASE)
+            _safe_rmtree(BENCH_BASE)
             print("Cleaned up temp dir: %s" % BENCH_BASE, flush=True)
     return 0
 

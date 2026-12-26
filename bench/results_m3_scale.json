@@ -1,6 +1,6 @@
 {
   "environment": {
-    "timestamp_utc": "2026-12-26T13:26:34Z",
+    "timestamp_utc": "2026-12-26T14:31:59Z",
     "os": "ProductName: macOS | ProductVersion: 27.2.1 | BuildVersion: 26B131",
     "kernel": "macOS-27.2.1-arm64-arm-64bit",
     "cpu": "Apple M5",
@@ -31,11 +31,11 @@
       "python3": "3.9.6"
     }
   },
-  "metafs_git_head": "5e7fcb27b7b395d75002573505495261d41d2ea7",
+  "metafs_git_head": "9427e473ac2ba8fa399ce7b27daa41ecefbca605",
   "release_safe_bin": {
     "path": "/private/tmp/metafs-m3-bench/rel-out/bin/metafs",
-    "size_bytes": 3164344,
-    "size_mib": 3.02,
+    "size_bytes": 3202072,
+    "size_mib": 3.05,
     "version_rc": 0,
     "version_json": {
       "ok": true,
@@ -50,10 +50,10 @@
     }
   },
   "pre_suite_uptime": {
-    "uptime_raw": "21:26  up 15 days, 21:18, 2 users, load averages: 6.23 7.72 8.27",
-    "loadavg_1m": 6.23,
-    "loadavg_5m": 7.72,
-    "loadavg_15m": 8.27
+    "uptime_raw": "22:31  up 15 days, 22:23, 2 users, load averages: 9.03 4.95 4.28",
+    "loadavg_1m": 9.03,
+    "loadavg_5m": 4.95,
+    "loadavg_15m": 4.28
   },
   "exp_10k_create": {
     "rounds": 5,
@@ -66,9 +66,9 @@
       "single_cloned_tree_files": 10003,
       "single_cloned_tree_logical_bytes": 51291858,
       "single_cloned_tree_logical_mib": 48.92,
-      "head_sha": "380a47ced92ee74e5d9ce84275477bd6a6b47f2e"
+      "head_sha": "e2bed67e8736377e0a45d7a48de7fbd0d2299fc3"
     },
-    "init_wall_ms": 123.65,
+    "init_wall_ms": 69.07,
     "init_data": {
       "repo_id": "19ffebc0ab9d0bd4",
       "host_root_path": "/private/tmp/metafs-m3-bench/exp_10k/repo",
@@ -85,40 +85,40 @@
       "already_initialized": false
     },
     "pre_uptime": {
-      "uptime_raw": "21:26  up 15 days, 21:18, 2 users, load averages: 5.96 7.61 8.22",
-      "loadavg_1m": 5.96,
-      "loadavg_5m": 7.61,
-      "loadavg_15m": 8.22
+      "uptime_raw": "22:32  up 15 days, 22:24, 2 users, load averages: 8.39 4.88 4.26",
+      "loadavg_1m": 8.39,
+      "loadavg_5m": 4.88,
+      "loadavg_15m": 4.26
     },
     "method_b": {
       "wall_ms": {
         "n": 5,
-        "min_ms": 1952.424,
-        "median_ms": 1985.595,
-        "p95_ms": 2203.709,
-        "max_ms": 2224.768,
-        "mean_ms": 2053.244,
+        "min_ms": 248.303,
+        "median_ms": 257.788,
+        "p95_ms": 274.6,
+        "max_ms": 275.963,
+        "mean_ms": 260.998,
         "samples_ms": [
-          1983.958,
-          2224.768,
-          2119.473,
-          1985.595,
-          1952.424
+          269.149,
+          257.788,
+          275.963,
+          248.303,
+          253.789
         ]
       },
       "internal_duration_ms": {
         "n": 5,
-        "min_ms": 1945.0,
-        "median_ms": 1978.0,
-        "p95_ms": 2197.0,
-        "max_ms": 2218.0,
-        "mean_ms": 2046.2,
+        "min_ms": 245.0,
+        "median_ms": 254.0,
+        "p95_ms": 270.8,
+        "max_ms": 272.0,
+        "mean_ms": 257.4,
         "samples_ms": [
-          1977.0,
-          2218.0,
-          2113.0,
-          1978.0,
-          1945.0
+          266.0,
+          254.0,
+          272.0,
+          245.0,
+          250.0
         ]
       },
       "used_method_b_flags": [
@@ -129,12 +129,12 @@
         true
       ],
       "all_used_method_b": true,
-      "target_p95_lt_1000ms": false,
+      "target_p95_lt_1000ms": true,
       "warnings": [],
       "cleanup": {
         "rm_failures": [],
         "gc_rc": 0,
-        "gc_wall_ms": 122.94,
+        "gc_wall_ms": 4.39,
         "gc_data": {
           "dry_run": false,
           "purge_tombstones": true,
@@ -149,32 +149,32 @@
     "method_a_forced_from": {
       "wall_ms": {
         "n": 5,
-        "min_ms": 3783.431,
-        "median_ms": 3853.488,
-        "p95_ms": 4702.097,
-        "max_ms": 4911.962,
-        "mean_ms": 4049.543,
+        "min_ms": 1251.612,
+        "median_ms": 1274.173,
+        "p95_ms": 1462.012,
+        "max_ms": 1505.822,
+        "mean_ms": 1315.892,
         "samples_ms": [
-          4911.962,
-          3862.633,
-          3836.201,
-          3853.488,
-          3783.431
+          1251.612,
+          1261.081,
+          1286.771,
+          1274.173,
+          1505.822
         ]
       },
       "internal_duration_ms": {
         "n": 5,
-        "min_ms": 3775.0,
-        "median_ms": 3847.0,
-        "p95_ms": 4694.2,
-        "max_ms": 4904.0,
-        "mean_ms": 4042.0,
+        "min_ms": 1248.0,
+        "median_ms": 1271.0,
+        "p95_ms": 1458.4,
+        "max_ms": 1502.0,
+        "mean_ms": 1312.6,
         "samples_ms": [
-          4904.0,
-          3855.0,
-          3829.0,
-          3847.0,
-          3775.0
+          1248.0,
+          1258.0,
+          1284.0,
+          1271.0,
+          1502.0
         ]
       },
       "used_method_b_flags": [
@@ -190,7 +190,7 @@
       "cleanup": {
         "rm_failures": [],
         "gc_rc": 0,
-        "gc_wall_ms": 136.07,
+        "gc_wall_ms": 5.06,
         "gc_data": {
           "dry_run": false,
           "purge_tombstones": true,
@@ -207,47 +207,47 @@
       "ok_count": 10,
       "used_method_b_count": 10,
       "sqlite_busy_count": 0,
-      "total_wall_ms": 6925.12,
+      "total_wall_ms": 2130.1,
       "per_create_wall_ms": {
         "n": 10,
-        "min_ms": 6898.16,
-        "median_ms": 6903.61,
-        "p95_ms": 6909.195,
-        "max_ms": 6910.55,
-        "mean_ms": 6903.809,
+        "min_ms": 2074.65,
+        "median_ms": 2108.44,
+        "p95_ms": 2120.868,
+        "max_ms": 2121.3,
+        "mean_ms": 2106.328,
         "samples_ms": [
-          6906.26,
-          6904.48,
-          6902.74,
-          6910.55,
-          6905.12,
-          6907.54,
-          6902.56,
-          6900.65,
-          6900.03,
-          6898.16
+          2116.15,
+          2091.68,
+          2118.05,
+          2121.3,
+          2074.65,
+          2120.34,
+          2109.03,
+          2107.85,
+          2106.05,
+          2098.18
         ]
       },
       "apfs_delta": {
-        "statvfs_bavail_consumed_bytes": 51744768,
-        "statvfs_bavail_consumed_mib": 49.35,
-        "statvfs_used_delta_bytes": 51744768,
-        "statvfs_used_delta_mib": 49.35,
-        "diskutil_volume_used_delta_bytes": 51740672,
-        "diskutil_volume_used_delta_mib": 49.34,
+        "statvfs_bavail_consumed_bytes": 61521920,
+        "statvfs_bavail_consumed_mib": 58.67,
+        "statvfs_used_delta_bytes": 61521920,
+        "statvfs_used_delta_mib": 58.67,
+        "diskutil_volume_used_delta_bytes": 64507904,
+        "diskutil_volume_used_delta_mib": 61.52,
         "before": {
-          "statvfs_bavail_bytes": 286145720320,
-          "statvfs_used_bytes": 708464435200,
-          "diskutil_volume_used_bytes": 681191428096
+          "statvfs_bavail_bytes": 285235888128,
+          "statvfs_used_bytes": 709374267392,
+          "diskutil_volume_used_bytes": 682101207040
         },
         "after": {
-          "statvfs_bavail_bytes": 286093975552,
-          "statvfs_used_bytes": 708516179968,
-          "diskutil_volume_used_bytes": 681243168768
+          "statvfs_bavail_bytes": 285174366208,
+          "statvfs_used_bytes": 709435789312,
+          "diskutil_volume_used_bytes": 682165714944
         }
       },
-      "apfs_bavail_ratio_vs_single_logical_tree": 1.009,
-      "apfs_diskutil_ratio_vs_single_logical_tree": 1.009,
+      "apfs_bavail_ratio_vs_single_logical_tree": 1.199,
+      "apfs_diskutil_ratio_vs_single_logical_tree": 1.258,
       "target_apfs_lt_1_5x": true,
       "du_work_sum_mib": 652.27,
       "du_work_sum_ratio_vs_single_logical_tree": 13.334,
@@ -257,21 +257,21 @@
       "host_head_unchanged": true,
       "host_status_clean": true,
       "load_pre": {
-        "uptime_raw": "21:27  up 15 days, 21:19, 2 users, load averages: 5.64 7.35 8.10",
-        "loadavg_1m": 5.64,
-        "loadavg_5m": 7.35,
-        "loadavg_15m": 8.1
+        "uptime_raw": "22:32  up 15 days, 22:24, 2 users, load averages: 9.76 5.32 4.43",
+        "loadavg_1m": 9.76,
+        "loadavg_5m": 5.32,
+        "loadavg_15m": 4.43
       },
       "load_post": {
-        "uptime_raw": "21:27  up 15 days, 21:19, 2 users, load averages: 12.29 8.76 8.60",
-        "loadavg_1m": 12.29,
-        "loadavg_5m": 8.76,
-        "loadavg_15m": 8.6
+        "uptime_raw": "22:32  up 15 days, 22:24, 2 users, load averages: 9.54 5.35 4.44",
+        "loadavg_1m": 9.54,
+        "loadavg_5m": 5.35,
+        "loadavg_15m": 4.44
       },
       "cleanup": {
         "rm_failures": [],
         "gc_rc": 0,
-        "gc_wall_ms": 133.48,
+        "gc_wall_ms": 5.28,
         "gc_data": {
           "dry_run": false,
           "purge_tombstones": true,
@@ -287,10 +287,10 @@
           "name": "ws-c-0",
           "rc": 0,
           "ok": true,
-          "wall_ms": 6906.26,
-          "internal_duration_ms": 6897,
+          "wall_ms": 2116.15,
+          "internal_duration_ms": 2110,
           "used_method_b": true,
-          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_a526d37b6728ab6b/work",
+          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_fe50b8433d73ad0b/work",
           "sqlite_busy": false,
           "stderr_tail": ""
         },
@@ -298,10 +298,10 @@
           "name": "ws-c-1",
           "rc": 0,
           "ok": true,
-          "wall_ms": 6904.48,
-          "internal_duration_ms": 6892,
+          "wall_ms": 2091.68,
+          "internal_duration_ms": 2087,
           "used_method_b": true,
-          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_be4d617311cceda6/work",
+          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_4ae2e0e4fca2c44b/work",
           "sqlite_busy": false,
           "stderr_tail": ""
         },
@@ -309,10 +309,10 @@
           "name": "ws-c-2",
           "rc": 0,
           "ok": true,
-          "wall_ms": 6902.74,
-          "internal_duration_ms": 6896,
+          "wall_ms": 2118.05,
+          "internal_duration_ms": 2113,
           "used_method_b": true,
-          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_75d893e43768a58c/work",
+          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_6e9148715b94a20c/work",
           "sqlite_busy": false,
           "stderr_tail": ""
         },
@@ -320,10 +320,10 @@
           "name": "ws-c-3",
           "rc": 0,
           "ok": true,
-          "wall_ms": 6910.55,
-          "internal_duration_ms": 6902,
+          "wall_ms": 2121.3,
+          "internal_duration_ms": 2115,
           "used_method_b": true,
-          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_3e2fffa40d67ea71/work",
+          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_6fbafbb70e2f728d/work",
           "sqlite_busy": false,
           "stderr_tail": ""
         },
@@ -331,10 +331,10 @@
           "name": "ws-c-4",
           "rc": 0,
           "ok": true,
-          "wall_ms": 6905.12,
-          "internal_duration_ms": 6897,
+          "wall_ms": 2074.65,
+          "internal_duration_ms": 2065,
           "used_method_b": true,
-          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_1ca75fd00693fa66/work",
+          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_17079eb3207a0436/work",
           "sqlite_busy": false,
           "stderr_tail": ""
         },
@@ -342,10 +342,10 @@
           "name": "ws-c-5",
           "rc": 0,
           "ok": true,
-          "wall_ms": 6907.54,
-          "internal_duration_ms": 6895,
+          "wall_ms": 2120.34,
+          "internal_duration_ms": 2115,
           "used_method_b": true,
-          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_978a4e85efe19705/work",
+          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_fcf10e854b0b62b2/work",
           "sqlite_busy": false,
           "stderr_tail": ""
         },
@@ -353,10 +353,10 @@
           "name": "ws-c-6",
           "rc": 0,
           "ok": true,
-          "wall_ms": 6902.56,
-          "internal_duration_ms": 6896,
+          "wall_ms": 2109.03,
+          "internal_duration_ms": 2103,
           "used_method_b": true,
-          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_6e0979c7be90a54f/work",
+          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_46a76f920d9f2c81/work",
           "sqlite_busy": false,
           "stderr_tail": ""
         },
@@ -364,10 +364,10 @@
           "name": "ws-c-7",
           "rc": 0,
           "ok": true,
-          "wall_ms": 6900.65,
-          "internal_duration_ms": 6895,
+          "wall_ms": 2107.85,
+          "internal_duration_ms": 2102,
           "used_method_b": true,
-          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_46ec85399e3eb6a8/work",
+          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_58070a7a9d641e4e/work",
           "sqlite_busy": false,
           "stderr_tail": ""
         },
@@ -375,10 +375,10 @@
           "name": "ws-c-8",
           "rc": 0,
           "ok": true,
-          "wall_ms": 6900.03,
-          "internal_duration_ms": 6891,
+          "wall_ms": 2106.05,
+          "internal_duration_ms": 2102,
           "used_method_b": true,
-          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_58cc7c8598e129ee/work",
+          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_f439f3b2e695c16a/work",
           "sqlite_busy": false,
           "stderr_tail": ""
         },
@@ -386,10 +386,10 @@
           "name": "ws-c-9",
           "rc": 0,
           "ok": true,
-          "wall_ms": 6898.16,
-          "internal_duration_ms": 6887,
+          "wall_ms": 2098.18,
+          "internal_duration_ms": 2092,
           "used_method_b": true,
-          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_1cf9bd6bcc532ad2/work",
+          "work_path": "/private/tmp/metafs-m3-bench/exp_10k/ws_root/n_ace155af8e8d2fb1/work",
           "sqlite_busy": false,
           "stderr_tail": ""
         }
@@ -404,54 +404,54 @@
       "src_logical_mib": 243.75,
       "build_logical_mib": 25.0,
       "git_logical_mib": 51.96,
-      "gen_seconds": 46.59
+      "gen_seconds": 24.09
     },
-    "init_wall_ms": 194.51,
-    "create_wall_ms": 8301.03,
+    "init_wall_ms": 120.76,
+    "create_wall_ms": 1038.51,
     "create_used_method_b": true,
     "diff_stat_wall_ms": {
       "n": 5,
-      "min_ms": 405.051,
-      "median_ms": 409.663,
-      "p95_ms": 454.573,
-      "max_ms": 461.45,
-      "mean_ms": 421.857,
+      "min_ms": 71.003,
+      "median_ms": 71.634,
+      "p95_ms": 78.564,
+      "max_ms": 79.534,
+      "mean_ms": 73.617,
       "samples_ms": [
-        406.053,
-        405.051,
-        409.663,
-        461.45,
-        427.069
+        71.003,
+        79.534,
+        71.634,
+        71.232,
+        74.684
       ]
     },
     "checkpoint_wall_ms": {
       "n": 5,
-      "min_ms": 451.458,
-      "median_ms": 479.925,
-      "p95_ms": 499.852,
-      "max_ms": 504.015,
-      "mean_ms": 477.729,
+      "min_ms": 161.504,
+      "median_ms": 174.099,
+      "p95_ms": 182.836,
+      "max_ms": 184.129,
+      "mean_ms": 173.22,
       "samples_ms": [
-        470.046,
-        483.201,
-        451.458,
-        504.015,
-        479.925
+        177.663,
+        184.129,
+        174.099,
+        168.704,
+        161.504
       ]
     },
     "rollback_wall_ms": {
       "n": 5,
-      "min_ms": 3017.667,
-      "median_ms": 3056.166,
-      "p95_ms": 3327.127,
-      "max_ms": 3392.222,
-      "mean_ms": 3114.919,
+      "min_ms": 1597.208,
+      "median_ms": 1794.672,
+      "p95_ms": 1904.727,
+      "max_ms": 1909.011,
+      "mean_ms": 1770.357,
       "samples_ms": [
-        3017.667,
-        3056.166,
-        3392.222,
-        3066.746,
-        3041.797
+        1887.589,
+        1909.011,
+        1663.302,
+        1597.208,
+        1794.672
       ]
     },
     "target_diff_p95_lt_60ms": false,
@@ -460,61 +460,61 @@
     "iterations": [
       {
         "iter": 0,
-        "diff_wall_ms": 406.05,
+        "diff_wall_ms": 71.0,
         "diff_files_changed": 10,
-        "ckpt_wall_ms": 470.05,
+        "ckpt_wall_ms": 177.66,
         "ckpt_seq": 1,
         "ckpt_unchanged": false,
         "ckpt_files_changed": 10,
-        "rollback_wall_ms": 3017.67,
+        "rollback_wall_ms": 1887.59,
         "reverted_ok": true,
         "post_rollback_files_changed": 0
       },
       {
         "iter": 1,
-        "diff_wall_ms": 405.05,
+        "diff_wall_ms": 79.53,
         "diff_files_changed": 10,
-        "ckpt_wall_ms": 483.2,
+        "ckpt_wall_ms": 184.13,
         "ckpt_seq": 2,
         "ckpt_unchanged": false,
         "ckpt_files_changed": 10,
-        "rollback_wall_ms": 3056.17,
+        "rollback_wall_ms": 1909.01,
         "reverted_ok": true,
         "post_rollback_files_changed": 0
       },
       {
         "iter": 2,
-        "diff_wall_ms": 409.66,
+        "diff_wall_ms": 71.63,
         "diff_files_changed": 10,
-        "ckpt_wall_ms": 451.46,
+        "ckpt_wall_ms": 174.1,
         "ckpt_seq": 3,
         "ckpt_unchanged": false,
         "ckpt_files_changed": 10,
-        "rollback_wall_ms": 3392.22,
+        "rollback_wall_ms": 1663.3,
         "reverted_ok": true,
         "post_rollback_files_changed": 0
       },
       {
         "iter": 3,
-        "diff_wall_ms": 461.45,
+        "diff_wall_ms": 71.23,
         "diff_files_changed": 10,
-        "ckpt_wall_ms": 504.01,
+        "ckpt_wall_ms": 168.7,
         "ckpt_seq": 4,
         "ckpt_unchanged": false,
         "ckpt_files_changed": 10,
-        "rollback_wall_ms": 3066.75,
+        "rollback_wall_ms": 1597.21,
         "reverted_ok": true,
         "post_rollback_files_changed": 0
       },
       {
         "iter": 4,
-        "diff_wall_ms": 427.07,
+        "diff_wall_ms": 74.68,
         "diff_files_changed": 10,
-        "ckpt_wall_ms": 479.92,
+        "ckpt_wall_ms": 161.5,
         "ckpt_seq": 5,
         "ckpt_unchanged": false,
         "ckpt_files_changed": 10,
-        "rollback_wall_ms": 3041.8,
+        "rollback_wall_ms": 1794.67,
         "reverted_ok": true,
         "post_rollback_files_changed": 0
       }
@@ -522,7 +522,7 @@
     "cleanup": {
       "rm_failures": [],
       "gc_rc": 0,
-      "gc_wall_ms": 191.32,
+      "gc_wall_ms": 13.46,
       "gc_data": {
         "dry_run": false,
         "purge_tombstones": true,
@@ -539,18 +539,18 @@
       "equal_timestamp": {
         "v2_build": {
           "rc": 0,
-          "wall_ms": 2452.89,
+          "wall_ms": 1012.17,
           "stdout": "V2_EDIT:OK",
           "stderr_tail": ""
         },
-        "aligned_eq_ts": 1798291748.0,
-        "exe_mtime_before_rb": 1798291748.0,
-        "hdr_mtime_after_rb": 1798291749.0,
+        "aligned_eq_ts": 1798295589.0,
+        "exe_mtime_before_rb": 1798295589.0,
+        "hdr_mtime_after_rb": 1798295590.0,
         "hdr_bumped_gt_exe": true,
         "rollback_data": {
-          "node_id": "n_edbd0becb51702ae",
-          "target_checkpoint_id": "ckpt_69770aa00a9db2a2",
-          "target_commit_sha": "a79c8e03c5cf4b7260a30738f126c144d6d51516",
+          "node_id": "n_eb6ff587e7a80e99",
+          "target_checkpoint_id": "ckpt_bc1a3d07b8743159",
+          "target_commit_sha": "fd3fa8c2eb24fb311b4b2efd7eccffbcf9e6c8d4",
           "dry_run": false,
           "build_generation": 1,
           "tracked_restored": 1,
@@ -560,11 +560,11 @@
           "ephemeral_preserved": 1,
           "ephemeral_deleted": 0,
           "untracked_deleted": 0,
-          "bumped_mtime_ns": 1798291749000000000
+          "bumped_mtime_ns": 1798295590000000000
         },
         "post_rollback_build": {
           "rc": 0,
-          "wall_ms": 1143.03,
+          "wall_ms": 847.48,
           "stdout": "V1_BASE:OK",
           "stderr_tail": ""
         },
@@ -573,18 +573,20 @@
       "future_artifact_mtime": {
         "v2_build": {
           "rc": 0,
-          "wall_ms": 1363.76,
+          "wall_ms": 1746.58,
           "stdout": "V2_FUTURE:OK",
           "stderr_tail": ""
         },
-        "future_artifact_ts": 1798291872.0,
+        "future_artifact_ts": 1798295711.0,
         "build_files_pushed_future": 18,
-        "hdr_mtime_after_rb": 1798291873.0,
-        "hdr_bumped_gt_future": true,
+        "build_max_mtime_after_rb": 1798295589.98314,
+        "hdr_mtime_after_rb": 1798295591.983613,
+        "hdr_bumped_gt_future": false,
+        "hdr_bumped_gt_build_after_rb": true,
         "rollback_data": {
-          "node_id": "n_e25f5918d6f3227c",
-          "target_checkpoint_id": "ckpt_4f61366586898be0",
-          "target_commit_sha": "a79c8e03c5cf4b7260a30738f126c144d6d51516",
+          "node_id": "n_bddb248dcd7c436e",
+          "target_checkpoint_id": "ckpt_4aba19906e81f852",
+          "target_commit_sha": "fd3fa8c2eb24fb311b4b2efd7eccffbcf9e6c8d4",
           "dry_run": false,
           "build_generation": 1,
           "tracked_restored": 1,
@@ -594,20 +596,24 @@
           "ephemeral_preserved": 1,
           "ephemeral_deleted": 0,
           "untracked_deleted": 0,
-          "bumped_mtime_ns": 1798291873000000000
+          "bumped_mtime_ns": 1798295591983613000
         },
+        "rollback_warnings": [
+          "artifact mtime scan skipped wildcard ephemeral pattern 'cmake-build-*'",
+          "clamped 18 future-dated ephemeral artifact(s) to wall clock - 2s to avoid build tool clock-skew loops"
+        ],
         "post_rollback_build": {
-          "rc": 1,
-          "wall_ms": 7874.43,
-          "stdout": "",
-          "stderr_tail": "ninja: error: manifest 'build.ninja' still dirty after 100 tries, perhaps system time is not set"
+          "rc": 0,
+          "wall_ms": 546.9,
+          "stdout": "V1_BASE:OK",
+          "stderr_tail": ""
         },
-        "passed": false
+        "passed": true
       },
       "deleted_header": {
         "initial_build": {
           "rc": 0,
-          "wall_ms": 724.23,
+          "wall_ms": 414.54,
           "stdout": "V1_BASE:OK",
           "stderr_tail": ""
         },
@@ -615,9 +621,9 @@
         "after_delete_failed_as_expected": true,
         "header_restored_after_rb": true,
         "rollback_data": {
-          "node_id": "n_f491f0ec22871d16",
-          "target_checkpoint_id": "ckpt_9c5656a9d30459e7",
-          "target_commit_sha": "a79c8e03c5cf4b7260a30738f126c144d6d51516",
+          "node_id": "n_1f0b45afcac7c194",
+          "target_checkpoint_id": "ckpt_b97afe5a4149456b",
+          "target_commit_sha": "fd3fa8c2eb24fb311b4b2efd7eccffbcf9e6c8d4",
           "dry_run": false,
           "build_generation": 1,
           "tracked_restored": 1,
@@ -627,11 +633,11 @@
           "ephemeral_preserved": 1,
           "ephemeral_deleted": 0,
           "untracked_deleted": 0,
-          "bumped_mtime_ns": 1798291762707984010
+          "bumped_mtime_ns": 1798295594179747601
         },
         "post_rollback_build": {
           "rc": 0,
-          "wall_ms": 477.61,
+          "wall_ms": 256.83,
           "stdout": "V1_BASE:OK",
           "stderr_tail": ""
         },
@@ -640,7 +646,7 @@
       "interrupted_build": {
         "initial_build": {
           "rc": 0,
-          "wall_ms": 800.57,
+          "wall_ms": 410.73,
           "stdout": "V1_BASE:OK",
           "stderr_tail": ""
         },
@@ -649,9 +655,9 @@
         ],
         "interrupted_exec_rc": 137,
         "default_rollback_data": {
-          "node_id": "n_2a2f056c0ef2d1f8",
-          "target_checkpoint_id": "ckpt_2527bed4ef79ede1",
-          "target_commit_sha": "a79c8e03c5cf4b7260a30738f126c144d6d51516",
+          "node_id": "n_cd1dd6a2ea31ed24",
+          "target_checkpoint_id": "ckpt_d75433c7dd6fe94d",
+          "target_commit_sha": "fd3fa8c2eb24fb311b4b2efd7eccffbcf9e6c8d4",
           "dry_run": false,
           "build_generation": 1,
           "tracked_restored": 1,
@@ -661,11 +667,11 @@
           "ephemeral_preserved": 1,
           "ephemeral_deleted": 0,
           "untracked_deleted": 0,
-          "bumped_mtime_ns": 1798291765387397078
+          "bumped_mtime_ns": 1798295595300870979
         },
         "default_post_rollback_build": {
           "rc": 0,
-          "wall_ms": 477.78,
+          "wall_ms": 278.79,
           "stdout": "V1_BASE:OK",
           "stderr_tail": ""
         },
@@ -674,13 +680,13 @@
         "passed": true
       }
     },
-    "cpp_passed_count": 3,
+    "cpp_passed_count": 4,
     "cpp_total_count": 4,
-    "cpp_all_passed": false,
+    "cpp_all_passed": true,
     "cpp_cleanup": {
       "rm_failures": [],
       "gc_rc": 0,
-      "gc_wall_ms": 103.47,
+      "gc_wall_ms": 4.54,
       "gc_data": {
         "dry_run": false,
         "purge_tombstones": true,
@@ -694,18 +700,20 @@
     "bonus_rust_zig_future_mtime": {
       "rust_future_artifact_mtime": {
         "v2_stdout": "RUST_V2_FUTURE",
-        "future_ts": 1798291888.0,
-        "src_mtime_after_rb": 1798291889.0,
-        "src_bumped_gt_future": true,
+        "future_ts": 1798295715.0,
+        "target_max_mtime_after_rb": 1798295593.826271,
+        "src_mtime_after_rb": 1798295595.826611,
+        "src_bumped_gt_future": false,
+        "src_bumped_gt_artifact_after_rb": true,
         "post_rollback_rc": 0,
         "post_rollback_stdout": "RUST_V1_BASE",
         "passed": true
       },
       "zig_future_artifact_mtime": {
         "v2_stdout": "ZIG_V2_FUTURE",
-        "future_ts": 1798291899.0,
-        "src_mtime_after_rb": 1798291900.0,
-        "src_bumped_gt_future": true,
+        "future_ts": 1798295721.0,
+        "src_mtime_after_rb": 1798295601.661894,
+        "src_bumped_gt_future": false,
         "post_rollback_rc": 0,
         "post_rollback_stdout": "ZIG_V1_BASE",
         "passed": true
@@ -1038,6 +1046,9 @@
         69.36,
         199.23
       ]
-    }
+    },
+    "reused_from_commit": "5e7fcb27b7b395d75002573505495261d41d2ea7",
+    "reused_from_git_blob": "fe646c131f65999ba8eaef928d08e6a88c4efe5c:bench/results_m3_scale.json",
+    "reused_note": "Skipped re-run via --skip-metacodes-cpcr; reused verified 5e7fcb2 APFS cp -cR baseline numbers (zero metacodes reads/writes in this run)."
   }
 }
