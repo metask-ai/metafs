@@ -98,6 +98,7 @@ pub const listNodes = node.listNodes;
 pub const listStuckNodes = node.listStuckNodes;
 pub const transitionNodeState = node.transitionNodeState;
 pub const updateNodeReady = node.updateNodeReady;
+pub const updateNodeBackendUsed = node.updateNodeBackendUsed;
 pub const updateNodeExport = node.updateNodeExport;
 pub const updateNodeActiveCheckpoint = node.updateNodeActiveCheckpoint;
 pub const updateNodeMetadata = node.updateNodeMetadata;

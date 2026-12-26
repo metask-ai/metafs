@@ -14,6 +14,7 @@ pub const json_mod = @import("json.zig");
 pub const commands = @import("commands.zig");
 pub const exec_env = @import("exec_env.zig");
 pub const doctor = @import("doctor.zig");
+pub const pool = @import("pool.zig");
 
 pub const VersionData = struct {
     version: []const u8,
@@ -31,8 +32,8 @@ const usage_text =
     \\Usage:
     \\  metafs --version [--json]
     \\  metafs --help
-    \\  metafs init [--ws-root <path>] [--adapters cpp,rust,zig] [--exclude <pattern>] [--json]
-    \\  metafs create <name> [--from <path>] [--exclude <pattern>] [--config <path>] [--json]
+    \\  metafs init [--ws-root <path>] [--adapters cpp,rust,zig] [--exclude <pattern>] [--allow-cross-fs-copy] [--json]
+    \\  metafs create <name> [--from <path>] [--exclude <pattern>] [--config <path>] [--allow-cross-fs-copy] [--json]
     \\  metafs fork <parent> <child> [--at <base|ckpt-N>] [--copy-build-cache] [--json]
     \\  metafs tree [--all] [--detail] [--json]
     \\  metafs list [--all] [--json]
@@ -47,9 +48,7 @@ const usage_text =
     \\  metafs rm <ws> [--force] [--dry-run] [--json]
     \\  metafs gc [--purge-tombstones] [--dry-run] [--json]
     \\  metafs doctor [--repair] [--dry-run] [--json]
-    \\
-    \\Planned commands (M3):
-    \\  pool init
+    \\  metafs pool init [--size <40G|512M|...>] [--fs <btrfs|xfs>] [--path <dir>] [--dry-run] [--json]
     \\
 ;
 
@@ -145,6 +144,7 @@ pub fn runWithEnvCode(
                 .env => |a| @intFromEnum(exec_env.cmdEnv(env, a)),
                 .exec => |a| exec_env.cmdExec(env, a),
                 .warm => |a| @intFromEnum(exec_env.cmdWarm(env, a)),
+                .pool_init => |a| @intFromEnum(pool.cmdPoolInit(env, a)),
             };
         },
     }
@@ -237,5 +237,6 @@ test "unknown flag returns usage_or_config with JSON error envelope" {
 }
 
 test {
+    _ = pool;
     _ = @import("e2e_tests.zig");
 }

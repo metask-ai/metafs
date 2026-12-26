@@ -110,13 +110,19 @@ const Harness = struct {
         return true;
     }
 
-    fn runCli(self: *Harness, argv: []const [:0]const u8) !struct { code: core.ExitCode, stdout: []u8, stderr: []u8 } {
+    const CliResult = struct { code: core.ExitCode, stdout: []u8, stderr: []u8 };
+
+    fn runCli(self: *Harness, argv: []const [:0]const u8) !CliResult {
+        return self.runCliInDir(self.repo_root, argv);
+    }
+
+    fn runCliInDir(self: *Harness, cwd: []const u8, argv: []const [:0]const u8) !CliResult {
         var out_w: Io.Writer.Allocating = .init(self.allocator);
         errdefer out_w.deinit();
         var err_w: Io.Writer.Allocating = .init(self.allocator);
         errdefer err_w.deinit();
 
-        const code = cli.runWithEnv(self.allocator, self.io, &self.env_map, self.repo_root, argv, &out_w.writer, &err_w.writer);
+        const code = cli.runWithEnv(self.allocator, self.io, &self.env_map, cwd, argv, &out_w.writer, &err_w.writer);
         const out = try out_w.toOwnedSlice();
         errdefer self.allocator.free(out);
         const err_out = try err_w.toOwnedSlice();
@@ -2593,5 +2599,271 @@ test "E2E 21: crash-injection recovery (mid-GC, creating, pruning, needs_doctor 
         var refs = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "for-each-ref", "refs/metafs" }, true);
         defer refs.deinit(gpa);
         try std.testing.expectEqualStrings("", std.mem.trim(u8, refs.stdout, " \t\r\n"));
+    }
+}
+
+fn assertV1OkEnvelope(val: std.json.Value, expected_cmd: []const u8) !std.json.ObjectMap {
+    const obj = val.object;
+    try std.testing.expect(obj.get("ok").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), obj.get("schema_version").?.integer);
+    try std.testing.expectEqualStrings(expected_cmd, obj.get("command").?.string);
+    try std.testing.expect(obj.get("warnings").? == .array);
+    return obj.get("data").?.object;
+}
+
+test "E2E 22: frozen v1 JSON envelopes, pool init validation/Linux guard, and rollback future-mtime clamp" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    // 1. Version envelope.
+    {
+        const r = try h.runCli(&.{ "metafs", "--version", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV1OkEnvelope(j.value, "version");
+        try std.testing.expect(data.get("sqlite_version") != null);
+    }
+
+    // 2. pool init validation errors & macOS POOL_LINUX_ONLY guard.
+    for ([_][]const [:0]const u8{
+        &.{ "metafs", "pool", "init", "--size", "512K", "--json" },
+        &.{ "metafs", "pool", "init", "--size", "512", "--json" },
+        &.{ "metafs", "pool", "init", "--size", "0G", "--json" },
+        &.{ "metafs", "pool", "init", "--size", "255M", "--fs", "btrfs", "--json" },
+        &.{ "metafs", "pool", "init", "--fs", "xfs", "--size", "299M", "--json" },
+    }) |argv| {
+        const r = try h.runCli(argv);
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("ok").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), j.value.object.get("schema_version").?.integer);
+        try std.testing.expectEqualStrings("INVALID_ARGUMENT", j.value.object.get("error").?.object.get("code").?.string);
+    }
+
+    if (@import("builtin").os.tag != .linux) {
+        const r = try h.runCli(&.{ "metafs", "pool", "init", "--size", "512M", "--fs", "btrfs", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("ok").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), j.value.object.get("schema_version").?.integer);
+        try std.testing.expectEqualStrings("pool", j.value.object.get("command").?.string);
+        try std.testing.expectEqualStrings("POOL_LINUX_ONLY", j.value.object.get("error").?.object.get("code").?.string);
+    }
+
+    // 3. Frozen v1 JSON envelopes across all core commands + fast subdir discovery.
+    const sub_dir = try Dir.path.join(gpa, &.{ h.repo_root, "nested_cwd" });
+    defer gpa.free(sub_dir);
+    try Dir.cwd().createDirPath(h.io, sub_dir);
+
+    var ws_work_path: []u8 = &.{};
+    defer if (ws_work_path.len > 0) gpa.free(ws_work_path);
+    var create_backend: []u8 = &.{};
+    defer if (create_backend.len > 0) gpa.free(create_backend);
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--adapters", "cpp", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV1OkEnvelope(j.value, "init");
+    }
+    {
+        const r = try h.runCliInDir(sub_dir, &.{ "metafs", "create", "skew-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV1OkEnvelope(j.value, "create");
+        ws_work_path = try gpa.dupe(u8, data.get("work_path").?.string);
+        create_backend = try gpa.dupe(u8, data.get("backend_used").?.string);
+    }
+    {
+        const r = try h.runCliInDir(sub_dir, &.{ "metafs", "list", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV1OkEnvelope(j.value, "list");
+        const nodes = data.get("nodes").?.array.items;
+        var matched_backend = false;
+        for (nodes) |n| {
+            if (std.mem.eql(u8, n.object.get("name").?.string, "skew-ws")) {
+                try std.testing.expectEqualStrings(create_backend, n.object.get("backend_used").?.string);
+                matched_backend = true;
+            }
+        }
+        try std.testing.expect(matched_backend);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "tree", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV1OkEnvelope(j.value, "tree");
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "status", "skew-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV1OkEnvelope(j.value, "status");
+        try std.testing.expectEqualStrings(create_backend, data.get("backend_used").?.string);
+    }
+
+    try h.writeFile(ws_work_path, "src.txt", "v1\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "diff", "skew-ws", "--stat", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV1OkEnvelope(j.value, "diff");
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "checkpoint", "skew-ws", "-m", "v1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV1OkEnvelope(j.value, "checkpoint");
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "env", "skew-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV1OkEnvelope(j.value, "env");
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "skew-ws", "--dry-run", "--json", "--", "echo", "hi" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV1OkEnvelope(j.value, "exec");
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "commit", "skew-ws", "--branch", "metafs/e2e22", "-m", "exp", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV1OkEnvelope(j.value, "commit");
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV1OkEnvelope(j.value, "doctor");
+    }
+
+    // 4. +120s future-dated ephemeral artifact mtime clamp on real rollback.
+    try h.writeFile(ws_work_path, "build/out.ninja", "phony\n");
+    const artifact_abs = try Dir.path.join(gpa, &.{ ws_work_path, "build/out.ninja" });
+    defer gpa.free(artifact_abs);
+    const future_ns: i128 = @as(i128, @intCast(Io.Clock.real.now(h.io).toNanoseconds())) + 120_000_000_000;
+    try Dir.cwd().setTimestamps(h.io, artifact_abs, .{
+        .access_timestamp = .unchanged,
+        .modify_timestamp = .{ .new = .fromNanoseconds(@intCast(future_ns)) },
+    });
+    try h.writeFile(ws_work_path, "src.txt", "v2\n");
+
+    // Dry-run rollback must NOT clamp artifact mtime.
+    {
+        const r = try h.runCli(&.{ "metafs", "rollback", "skew-ws", "--to", "base", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV1OkEnvelope(j.value, "rollback");
+        const st = try Dir.cwd().statFile(h.io, artifact_abs, .{ .follow_symlinks = false });
+        try std.testing.expect(st.mtime.toNanoseconds() > @as(i96, @intCast(future_ns - 5_000_000_000)));
+    }
+
+    // Real rollback clamps future artifact to ~now-2s and sets bumped_mtime_ns <= after_ns and > artifact mtime.
+    {
+        const r = try h.runCli(&.{ "metafs", "rollback", "skew-ws", "--to", "base", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        const after_ns: i128 = @intCast(Io.Clock.real.now(h.io).toNanoseconds());
+
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV1OkEnvelope(j.value, "rollback");
+        const bumped_ns: i128 = @intCast(data.get("bumped_mtime_ns").?.integer);
+
+        var saw_clamp_warn = false;
+        for (j.value.object.get("warnings").?.array.items) |w| {
+            if (std.mem.indexOf(u8, w.string, "clamped 1 future-dated ephemeral artifact(s)") != null) {
+                saw_clamp_warn = true;
+                break;
+            }
+        }
+        try std.testing.expect(saw_clamp_warn);
+
+        const art_st = try Dir.cwd().statFile(h.io, artifact_abs, .{ .follow_symlinks = false });
+        const art_ns: i128 = @intCast(art_st.mtime.toNanoseconds());
+        const src_abs = try Dir.path.join(gpa, &.{ ws_work_path, "src.txt" });
+        defer gpa.free(src_abs);
+        const src_st = try Dir.cwd().statFile(h.io, src_abs, .{ .follow_symlinks = false });
+        const src_ns: i128 = @intCast(src_st.mtime.toNanoseconds());
+
+        try std.testing.expect(art_ns <= after_ns);
+        try std.testing.expect(bumped_ns <= after_ns);
+        try std.testing.expect(bumped_ns > art_ns);
+        try std.testing.expect(src_ns <= after_ns);
+        try std.testing.expect(src_ns > art_ns);
+        const src_txt = try Dir.cwd().readFileAlloc(h.io, src_abs, gpa, .limited(1024));
+        defer gpa.free(src_txt);
+        try std.testing.expectEqualStrings("v0\n", src_txt);
+    }
+
+    // 5. gc & rm envelopes.
+    {
+        const r = try h.runCli(&.{ "metafs", "rm", "skew-ws", "--force", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV1OkEnvelope(j.value, "rm");
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "gc", "--purge-tombstones", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV1OkEnvelope(j.value, "gc");
     }
 }

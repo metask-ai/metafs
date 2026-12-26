@@ -128,12 +128,12 @@ fn openMetafsHomeAndDb(allocator: std.mem.Allocator, io: Io, environ_map: *const
 
 pub fn openRepoContextOrErr(env: ExecEnv, cmd: []const u8) RepoCtxResult {
     const a = env.allocator;
-    var info = git.discoverRepo(a, env.io, env.cwd) catch {
+    const discovered_root = git.discoverRepoRoot(a, env.io, env.cwd) catch {
         return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, cmd, "NOT_A_GIT_REPO", "current directory is not inside a git repository", false, "cd into a git repository and retry") };
     };
-    defer info.deinit(a);
+    defer a.free(discovered_root);
 
-    const canonical_root = realPathOwned(a, env.io, info.host_root) catch {
+    const canonical_root = realPathOwned(a, env.io, discovered_root) catch {
         return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "REALPATH_FAILED", "failed to resolve repository root path", false, "") };
     };
     defer a.free(canonical_root);
@@ -817,6 +817,80 @@ fn scanMaxArtifactMtimeNs(
     return result;
 }
 
+const ClampArtifactsResult = struct {
+    clamped: usize = 0,
+    max_remaining_ns: ?i128 = null,
+};
+
+fn clampFutureArtifactMtimes(
+    allocator: std.mem.Allocator,
+    io: Io,
+    work_dir: []const u8,
+    eph_patterns: []const []const u8,
+    now_ns: i128,
+    clamp_target_ns: i128,
+    warnings: *std.ArrayList([]u8),
+) ClampArtifactsResult {
+    var result: ClampArtifactsResult = .{};
+    const ts: Io.Timestamp = .fromNanoseconds(@intCast(clamp_target_ns));
+    for (eph_patterns) |raw_pat| {
+        const clean = std.mem.trimEnd(u8, raw_pat, "/");
+        if (clean.len == 0) continue;
+        if (std.mem.indexOfAny(u8, clean, "*?") != null) continue;
+        const abs = Dir.path.join(allocator, &.{ work_dir, clean }) catch continue;
+        defer allocator.free(abs);
+        var dir = Dir.cwd().openDir(io, abs, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => {
+                const msg = std.fmt.allocPrint(allocator, "artifact mtime clamp failed to open '{s}': {s}", .{ clean, @errorName(err) }) catch continue;
+                warnings.append(allocator, msg) catch allocator.free(msg);
+                continue;
+            },
+        };
+        defer dir.close(io);
+        var walker = dir.walk(allocator) catch continue;
+        defer walker.deinit();
+        while (true) {
+            const entry_opt = walker.next(io) catch |err| {
+                const msg = std.fmt.allocPrint(allocator, "artifact mtime clamp traversal error under '{s}': {s}", .{ clean, @errorName(err) }) catch break;
+                warnings.append(allocator, msg) catch allocator.free(msg);
+                break;
+            };
+            const entry = entry_opt orelse break;
+            if (entry.kind != .file) continue;
+            const st = dir.statFile(io, entry.path, .{ .follow_symlinks = false }) catch continue;
+            if (st.kind != .file) continue;
+            const ns: i128 = @intCast(st.mtime.toNanoseconds());
+            if (ns <= now_ns) continue;
+
+            const f = dir.openFile(io, entry.path, .{
+                .mode = .read_only,
+                .follow_symlinks = false,
+                .allow_directory = false,
+            }) catch |err| {
+                if (result.max_remaining_ns == null or ns > result.max_remaining_ns.?) result.max_remaining_ns = ns;
+                const msg = std.fmt.allocPrint(allocator, "artifact mtime clamp failed to open '{s}/{s}': {s}", .{ clean, entry.path, @errorName(err) }) catch continue;
+                warnings.append(allocator, msg) catch allocator.free(msg);
+                continue;
+            };
+            defer f.close(io);
+            const fst = f.stat(io) catch continue;
+            if (fst.kind != .file) continue;
+            f.setTimestamps(io, .{
+                .access_timestamp = .unchanged,
+                .modify_timestamp = .{ .new = ts },
+            }) catch |err| {
+                if (result.max_remaining_ns == null or ns > result.max_remaining_ns.?) result.max_remaining_ns = ns;
+                const msg = std.fmt.allocPrint(allocator, "artifact mtime clamp failed on '{s}/{s}': {s}", .{ clean, entry.path, @errorName(err) }) catch continue;
+                warnings.append(allocator, msg) catch allocator.free(msg);
+                continue;
+            };
+            result.clamped += 1;
+        }
+    }
+    return result;
+}
+
 // ---------------------------------------------------------------------------
 // Command: init
 // ---------------------------------------------------------------------------
@@ -940,10 +1014,15 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     const probe = backend.probeSameFs(host_root, ws_root) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "FS_PROBE_FAILED", "failed to probe filesystem capabilities", false, "");
     };
+    var cross_fs_copy = false;
     if (!probe.same_fs) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "METAFS_HOME/ws_root and repository are on different filesystems", false, "pass --ws-root <same-fs-dir> on the same volume as the repository");
+        if (!args.allow_cross_fs_copy) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "METAFS_HOME/ws_root and repository are on different filesystems", false, "pass --ws-root <same-fs-dir> on the same volume as the repository, or --allow-cross-fs-copy to opt into full copy fallback");
+        }
+        cross_fs_copy = true;
     }
 
+    const effective_cow_cap: core.CowCapability = if (cross_fs_copy) .copy_fallback else probe.cow_capability;
     const fs_type = fsTypeFromProbe(probe);
     const host_node_id = store.generateId(a, "n_host", env.io) catch return .general_error;
     defer a.free(host_node_id);
@@ -960,7 +1039,7 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         .git_dir_path = git_dir,
         .ws_root_path = ws_root,
         .fs_type = fs_type,
-        .cow_capability = probe.cow_capability,
+        .cow_capability = effective_cow_cap,
         .default_adapters_json = adapters_json,
         .default_excludes_json = excludes_json,
         .created_at_ms = now,
@@ -1000,7 +1079,9 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
 
     var warnings: std.ArrayList([]const u8) = .empty;
     defer warnings.deinit(a);
-    if (probe.cow_capability == .copy_fallback) {
+    if (cross_fs_copy) {
+        warnings.append(a, "cross-fs copy fallback enabled: ws_root is on a different volume than repository; workspaces will use full copy instead of CoW") catch {};
+    } else if (effective_cow_cap == .copy_fallback) {
         warnings.append(a, "copy_fallback active: filesystem does not support native block-level CoW") catch {};
     }
 
@@ -1010,7 +1091,7 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         .git_dir_path = git_dir,
         .ws_root_path = ws_root,
         .fs_type = fs_type.dbName(),
-        .cow_capability = probe.cow_capability.dbName(),
+        .cow_capability = effective_cow_cap.dbName(),
         .default_adapters = resolved_adapters,
         .default_excludes = args.excludes.slice(),
         .already_initialized = false,
@@ -1079,9 +1160,17 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
     const probe = backend.probeSameFs(src_path, ctx.repo.ws_root_path) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "FS_PROBE_FAILED", "failed to probe filesystem", false, "");
     };
-    if (!probe.same_fs) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "source and ws_root are on different filesystems", false, "pass --ws-root on the same volume during init");
+    const cross_fs_copy = !probe.same_fs;
+    if (cross_fs_copy and !args.allow_cross_fs_copy) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "source and ws_root are on different filesystems", false, "pass --ws-root on the same volume during init, or --allow-cross-fs-copy to opt into full copy fallback");
     }
+    const clone_backend = if (cross_fs_copy) cow.CopyFallbackBackend.backend() else backend;
+    const initial_backend_used: core.BackendUsed = if (cross_fs_copy) .copy_fallback else switch (probe.cow_capability) {
+        .apfs_clonefile => .apfs_clonefile,
+        .linux_ficlone => .linux_ficlone,
+        .linux_btrfs_subvol => .linux_btrfs_subvol,
+        .copy_fallback => .copy_fallback,
+    };
 
     var policy = loadComposedPolicy(a, env.io, ctx.repo.host_root_path, ctx.repo.default_adapters_json, ctx.repo.default_excludes_json, args.config_path, args.excludes.slice()) catch |err| switch (err) {
         error.FileNotFound => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "CONFIG_NOT_FOUND", "--config file does not exist", false, "pass a valid --config <path>"),
@@ -1091,10 +1180,9 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
     };
     defer policy.deinit(a);
 
-    var host_info = git.discoverRepo(a, env.io, ctx.repo.host_root_path) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_DISCOVER_FAILED", "failed to inspect host git repo", false, "");
+    const host_head_sha = git.readHeadSha(a, env.io, ctx.repo.host_root_path, ctx.repo.git_dir_path, env.environ_map) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_DISCOVER_FAILED", "failed to inspect host git HEAD", false, "");
     };
-    defer host_info.deinit(a);
 
     const use_custom_from = args.from != null and !std.mem.eql(u8, src_path, ctx.repo.host_root_path);
 
@@ -1106,7 +1194,7 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
             tracked_opt = git.listTrackedFiles(a, env.io, src_path, ctx.repo.git_dir_path, env.environ_map) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to list tracked files", false, "");
             };
-        } else if (host_info.head_sha) |hsha| {
+        } else if (host_head_sha) |hsha| {
             tracked_opt = git.listTreeFiles(a, env.io, ctx.repo.git_dir_path, &hsha, env.environ_map) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to list tracked tree files", false, "");
             };
@@ -1220,12 +1308,7 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
             .origin_checkpoint_id = null,
             .depth = 1,
             .state = .creating,
-            .backend_used = switch (probe.cow_capability) {
-                .apfs_clonefile => .apfs_clonefile,
-                .linux_ficlone => .linux_ficlone,
-                .linux_btrfs_subvol => .linux_btrfs_subvol,
-                .copy_fallback => .copy_fallback,
-            },
+            .backend_used = initial_backend_used,
             .work_path = work_path,
             .index_path = index_path,
             .created_at_ms = now,
@@ -1270,8 +1353,8 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
     writeMetadataNeverIndex(a, env.io, node_dir);
 
     const compiled: core.CompiledPolicy = .{ .rules = policy.rules };
-    const report = backend.cloneTree(a, src_path, work_path, &compiled) catch |err| switch (err) {
-        error.CrossDeviceExdev => return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "cross-device clone failed (EXDEV)", false, "use --ws-root on the same volume"),
+    const report = clone_backend.cloneTree(a, src_path, work_path, &compiled) catch |err| switch (err) {
+        error.CrossDeviceExdev => return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "cross-device clone failed (EXDEV)", false, "use --ws-root on the same volume or pass --allow-cross-fs-copy"),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to clone workspace tree", false, ""),
     };
 
@@ -1282,7 +1365,7 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         git_env,
         node_id,
         src_path,
-        host_info.head_sha,
+        host_head_sha,
         copyIndexViaCow,
         .{ .allow_method_b = !use_custom_from },
     ) catch {
@@ -1322,7 +1405,11 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
             create_warnings.append(a, w) catch a.free(w);
         } else |_| {}
     }
-    if (report.backend == .copy_fallback) {
+    if (cross_fs_copy) {
+        if (a.dupe(u8, "cross-fs copy fallback used: source and ws_root are on different filesystems")) |w| {
+            create_warnings.append(a, w) catch a.free(w);
+        } else |_| {}
+    } else if (report.backend == .copy_fallback) {
         if (a.dupe(u8, "copy_fallback used")) |w| {
             create_warnings.append(a, w) catch a.free(w);
         } else |_| {}
@@ -1508,6 +1595,11 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         ) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "STATE_CONFLICT", "failed to transition node to ready", false, "");
         };
+        if (report.backend != initial_backend_used) {
+            store.updateNodeBackendUsed(&ctx.db, node_id, report.backend, now) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_UPDATE_FAILED", "failed to persist runtime backend_used", false, "");
+            };
+        }
         store.updateNodeMetadata(&ctx.db, node_id, node_eff_cfg_json, now) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_UPDATE_FAILED", "failed to persist node effective config", false, "");
         };
@@ -2751,6 +2843,33 @@ pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
         }
     }
 
+    var effective_artifact_max_mtime_ns = scan_res.max_mtime_ns;
+    if (!dry_run and !args.clean_build) {
+        const now_ns: i128 = @intCast(Io.Clock.real.now(env.io).toNanoseconds());
+        if (scan_res.max_mtime_ns) |max_ns| {
+            if (max_ns > now_ns + 1_000_000_000) {
+                const clamp_target_ns = now_ns - 2_000_000_000;
+                const clamp_res = clampFutureArtifactMtimes(
+                    a,
+                    env.io,
+                    node.work_path,
+                    eph_list.items,
+                    now_ns,
+                    clamp_target_ns,
+                    &scan_res.warnings,
+                );
+                if (clamp_res.clamped > 0) {
+                    const msg = std.fmt.allocPrint(a, "clamped {d} future-dated ephemeral artifact(s) to wall clock - 2s to avoid build tool clock-skew loops", .{clamp_res.clamped}) catch null;
+                    if (msg) |m| scan_res.warnings.append(a, m) catch a.free(m);
+                }
+                effective_artifact_max_mtime_ns = if (clamp_res.max_remaining_ns) |rem|
+                    @max(clamp_target_ns, rem)
+                else
+                    clamp_target_ns;
+            }
+        }
+    }
+
     // Do NOT pass ephemeral_excludes into rollbackWorkspace; rollback classifies ephemeral paths directly.
     const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map, &.{});
     var rb_report = git.rollbackWorkspace(
@@ -2761,7 +2880,7 @@ pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
             .target_commit_sha = target.git_commit_sha,
             .clean_build = args.clean_build,
             .dry_run = dry_run,
-            .artifact_max_mtime_ns = scan_res.max_mtime_ns,
+            .artifact_max_mtime_ns = effective_artifact_max_mtime_ns,
         },
         seed_paths,
         cleanable_eph_list.items,

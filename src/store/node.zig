@@ -308,6 +308,28 @@ pub fn updateNodeReady(
     if (db.changes() != 1) return error.StateConflict;
 }
 
+/// Updates `backend_used` when runtime cloning falls back (e.g., Linux overlay/ext4 copy fallback).
+pub fn updateNodeBackendUsed(
+    db: *Db,
+    node_id: []const u8,
+    backend_used: core.BackendUsed,
+    updated_at_ms: i64,
+) Error!void {
+    var stmt = try db.prepare(
+        \\UPDATE clone_nodes
+        \\SET backend_used = ?, updated_at_ms = ?
+        \\WHERE node_id = ? AND state != 'pruned';
+    );
+    defer stmt.deinit();
+
+    try stmt.bindText(1, backend_used.dbName());
+    try stmt.bindInt64(2, updated_at_ms);
+    try stmt.bindText(3, node_id);
+    try stmt.execDone();
+
+    if (db.changes() != 1) return error.StateConflict;
+}
+
 pub fn updateNodeExport(
     db: *Db,
     node_id: []const u8,

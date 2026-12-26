@@ -32,6 +32,7 @@ pub const InitArgs = struct {
     ws_root: ?[]const u8 = null,
     adapters_csv: ?[]const u8 = null,
     excludes: ExcludeList = .{},
+    allow_cross_fs_copy: bool = false,
 };
 
 pub const CreateArgs = struct {
@@ -39,6 +40,7 @@ pub const CreateArgs = struct {
     from: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
     excludes: ExcludeList = .{},
+    allow_cross_fs_copy: bool = false,
 };
 
 pub const ForkArgs = struct {
@@ -126,6 +128,32 @@ pub const WarmArgs = struct {
     no_slot: bool = false,
 };
 
+pub const PoolFs = enum {
+    btrfs,
+    xfs,
+
+    pub fn asString(self: PoolFs) []const u8 {
+        return switch (self) {
+            .btrfs => "btrfs",
+            .xfs => "xfs",
+        };
+    }
+
+    pub fn minSizeBytes(self: PoolFs) u64 {
+        return switch (self) {
+            .btrfs => 256 * 1024 * 1024,
+            .xfs => 300 * 1024 * 1024,
+        };
+    }
+};
+
+pub const PoolInitArgs = struct {
+    size_str: []const u8 = "40G",
+    size_bytes: u64 = 40 * 1024 * 1024 * 1024,
+    fs: PoolFs = .btrfs,
+    path: ?[]const u8 = null,
+};
+
 pub const Command = union(enum) {
     version,
     help,
@@ -145,6 +173,7 @@ pub const Command = union(enum) {
     env: EnvArgs,
     exec: ExecArgs,
     warm: WarmArgs,
+    pool_init: PoolInitArgs,
 };
 
 pub const ParsedCli = struct {
@@ -233,6 +262,7 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     if (std.mem.eql(u8, cmd_name, "env")) return parseEnv(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "exec")) return parseExec(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "warm")) return parseWarm(rest, json, dry_run);
+    if (std.mem.eql(u8, cmd_name, "pool")) return parsePool(rest, json, dry_run);
 
     return fail("cli", cmd_name, "run `metafs --help` for supported commands");
 }
@@ -267,6 +297,8 @@ fn parseInit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
+        } else if (std.mem.eql(u8, a, "--allow-cross-fs-copy")) {
+            out.allow_cross_fs_copy = true;
         } else if (std.mem.eql(u8, a, "--ws-root")) {
             if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
                 return fail("init", "missing value for --ws-root", "pass --ws-root <path>");
@@ -288,7 +320,7 @@ fn parseInit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
                 return fail("init", "too many --exclude flags", "limit --exclude to 64 patterns");
             }
         } else {
-            return fail("init", a, "usage: metafs init [--ws-root <path>] [--adapters cpp,rust,zig] [--exclude <pattern>] [--json]");
+            return fail("init", a, "usage: metafs init [--ws-root <path>] [--adapters cpp,rust,zig] [--exclude <pattern>] [--allow-cross-fs-copy] [--json]");
         }
     }
     return .{ .ok = .{ .command = .{ .init = out }, .json = json, .dry_run = dry_run } };
@@ -301,6 +333,7 @@ fn parseCreate(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
     var from: ?[]const u8 = null;
     var config_path: ?[]const u8 = null;
     var excludes: ExcludeList = .{};
+    var allow_cross_fs_copy = false;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
@@ -308,6 +341,8 @@ fn parseCreate(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
+        } else if (std.mem.eql(u8, a, "--allow-cross-fs-copy")) {
+            allow_cross_fs_copy = true;
         } else if (std.mem.eql(u8, a, "--from")) {
             if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
                 return fail("create", "missing value for --from", "pass --from <path>");
@@ -329,19 +364,20 @@ fn parseCreate(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
                 return fail("create", "too many --exclude flags", "limit --exclude to 64 patterns");
             }
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("create", a, "usage: metafs create <name> [--from <path>] [--exclude <pattern>] [--config <path>] [--json]");
+            return fail("create", a, "usage: metafs create <name> [--from <path>] [--exclude <pattern>] [--config <path>] [--allow-cross-fs-copy] [--json]");
         } else if (name == null) {
             name = a;
         } else {
             return fail("create", a, "unexpected extra positional argument");
         }
     }
-    const ws_name = name orelse return fail("create", "missing workspace <name>", "usage: metafs create <name> [--from <path>] [--exclude <pattern>] [--config <path>] [--json]");
+    const ws_name = name orelse return fail("create", "missing workspace <name>", "usage: metafs create <name> [--from <path>] [--exclude <pattern>] [--config <path>] [--allow-cross-fs-copy] [--json]");
     return .{ .ok = .{ .command = .{ .create = .{
         .name = ws_name,
         .from = from,
         .config_path = config_path,
         .excludes = excludes,
+        .allow_cross_fs_copy = allow_cross_fs_copy,
     } }, .json = json, .dry_run = dry_run } };
 }
 
@@ -855,4 +891,82 @@ fn parseWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
         .jobs = jobs,
         .no_slot = no_slot,
     } }, .json = json, .dry_run = dry_run } };
+}
+
+pub fn parsePoolSizeBytes(raw: []const u8) ?u64 {
+    if (raw.len < 2) return null;
+    const unit = raw[raw.len - 1];
+    const mult: u64 = switch (unit) {
+        'M', 'm' => 1024 * 1024,
+        'G', 'g' => 1024 * 1024 * 1024,
+        'T', 't' => 1024 * 1024 * 1024 * 1024,
+        else => return null,
+    };
+    const digits = raw[0 .. raw.len - 1];
+    if (digits.len == 0) return null;
+    for (digits) |ch| {
+        if (ch < '0' or ch > '9') return null;
+    }
+    const count = std.fmt.parseInt(u64, digits, 10) catch return null;
+    if (count == 0) return null;
+    return std.math.mul(u64, count, mult) catch null;
+}
+
+fn parsePool(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
+    const usage = "usage: metafs pool init [--size <40G|512M|...>] [--fs <btrfs|xfs>] [--path <dir>] [--dry-run] [--json]";
+    if (rest.len == 0) return fail("pool", "missing pool subcommand", usage);
+    if (!std.mem.eql(u8, rest[0], "init")) return fail("pool", rest[0], usage);
+
+    var json = json_in;
+    var dry_run = dry_in;
+    var out: PoolInitArgs = .{};
+    var i: usize = 1;
+    while (i < rest.len) : (i += 1) {
+        const a = rest[i];
+        if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, a, "--dry-run")) {
+            dry_run = true;
+        } else if (std.mem.eql(u8, a, "--size")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("pool", "missing value for --size", "pass --size <N><M|G|T>, e.g. 40G or 512M");
+            }
+            i += 1;
+            const parsed_bytes = parsePoolSizeBytes(rest[i]) orelse {
+                return fail("pool", rest[i], "size must be a positive integer with M, G, or T suffix (e.g. 512M, 40G, 1T)");
+            };
+            out.size_str = rest[i];
+            out.size_bytes = parsed_bytes;
+        } else if (std.mem.eql(u8, a, "--fs")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("pool", "missing value for --fs", "pass --fs btrfs|xfs");
+            }
+            i += 1;
+            if (std.mem.eql(u8, rest[i], "btrfs")) {
+                out.fs = .btrfs;
+            } else if (std.mem.eql(u8, rest[i], "xfs")) {
+                out.fs = .xfs;
+            } else {
+                return fail("pool", rest[i], "expected btrfs or xfs");
+            }
+        } else if (std.mem.eql(u8, a, "--path")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("pool", "missing value for --path", "pass --path <dir>");
+            }
+            i += 1;
+            out.path = rest[i];
+        } else {
+            return fail("pool", a, usage);
+        }
+    }
+
+    if (out.size_bytes < out.fs.minSizeBytes()) {
+        const hint = switch (out.fs) {
+            .btrfs => "btrfs loopback pool requires at least 256M",
+            .xfs => "xfs loopback pool requires at least 300M",
+        };
+        return fail("pool", out.size_str, hint);
+    }
+
+    return .{ .ok = .{ .command = .{ .pool_init = out }, .json = json, .dry_run = dry_run } };
 }

@@ -1,0 +1,273 @@
+# MetaFS JSON Schema v1 (Frozen)
+
+`schema_version` is frozen at `1`. All `--json` responses emit exactly one single-line JSON object to `stdout` matching either the success envelope or the error envelope below.
+
+## Envelopes
+
+### Success Envelope
+
+```json
+{
+  "ok": true,
+  "schema_version": 1,
+  "command": "<command>",
+  "data": { ... },
+  "warnings": ["..."]
+}
+```
+
+### Error Envelope
+
+```json
+{
+  "ok": false,
+  "schema_version": 1,
+  "command": "<command>",
+  "error": {
+    "code": "<UPPER_SNAKE_CODE>",
+    "message": "<human-readable detail>",
+    "retryable": false,
+    "hint": "<actionable hint or empty string>"
+  }
+}
+```
+
+## Exit Codes
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| `0` | `ok` | Command succeeded |
+| `1` | `general_error` | Unexpected internal, I/O, or database error |
+| `2` | `usage_or_config` | Invalid CLI arguments, `.metafs.json`, or unsupported platform command |
+| `3` | `state_conflict` | Invalid node state, name conflict, pending op, active build lease, unexported changes, or existing image |
+| `4` | `git_conflict` | Git operation failed, not a git repo, nested `.git`, or ref conflict |
+| `5` | `env_missing` | Missing tool (`mkfs.*`, cache tool under `--strict-cache`), cross-FS `EXDEV`, or missing mount privilege |
+| `6` | `slot_timeout` | Timed out waiting for a global build slot |
+
+Note: `metafs exec` preserves the child process exit code (`0–255`) directly after spawning the child.
+
+## Command `data` Schemas
+
+### `version` (`metafs --version --json`)
+- `version`: `string`
+- `zig_version`: `string`
+- `sqlite_version`: `string`
+
+### `init` (`metafs init [--ws-root <path>] [--adapters csv] [--exclude pat] [--allow-cross-fs-copy] --json`)
+- `repo_id`: `string`
+- `host_root_path`: `string`
+- `git_dir_path`: `string`
+- `ws_root_path`: `string`
+- `fs_type`: `"apfs" | "btrfs" | "xfs_reflink" | "bcachefs" | "ext4_fallback"` (`FsType` in `src/store/types.zig` also defines `"loopback_btrfs" | "loopback_xfs"`, not currently emitted by `fsTypeFromProbe`)
+- `cow_capability`: `"clonefile" | "ficlone" | "btrfs_subvol" | "copy_fallback"`
+- `default_adapters`: `string[]`
+- `default_excludes`: `string[]`
+- `already_initialized`: `boolean`
+
+### `create` (`metafs create <name> [--from <path>] [--exclude pat] [--config <path>] [--allow-cross-fs-copy] --json`)
+- `node_id`: `string`
+- `name`: `string`
+- `parent_node_id`: `string`
+- `depth`: `integer`
+- `state`: `"ready"`
+- `backend_used`: `"clonefile" | "ficlone" | "btrfs_subvol" | "copy_fallback" | "host_direct"`
+- `work_path`: `string`
+- `base_commit_sha`: `string` (40-hex SHA)
+- `host_head_sha`: `string | null`
+- `public_base_sha`: `string | null`
+- `host_dirty_state`: `"clean" | "dirty" | "merging" | "rebasing"`
+- `used_method_b`: `boolean`
+- `seed_files_count`: `integer`
+- `adapters`: `string[]`
+- `rust_warm_seeded`: `boolean`
+- `duration_ms`: `integer`
+
+### `fork` (`metafs fork <parent> <child> [--at base|ckpt-N] [--copy-build-cache] --json`)
+- `node_id`: `string`
+- `name`: `string`
+- `parent_node_id`: `string`
+- `origin_checkpoint_id`: `string`
+- `depth`: `integer`
+- `state`: `"ready"`
+- `backend_used`: `string`
+- `work_path`: `string`
+- `base_commit_sha`: `string`
+- `public_base_sha`: `string | null`
+- `seed_origin`: `string`
+- `seed_files_count`: `integer`
+- `copied_build_dirs`: `string[]`
+- `duration_ms`: `integer`
+
+### `tree` (`metafs tree [--all] [--detail] --json`)
+- `repo_id`: `string`
+- `nodes`: `Array<{ node_id, name, node_kind, parent_node_id, origin_checkpoint_id, depth, state, backend_used, base_commit_sha, public_base_sha, last_export_ref, build_generation, is_tombstone_placeholder }>`
+
+### `list` (`metafs list [--all] --json`)
+- `repo_id`: `string`
+- `nodes`: `Array<{ node_id, name, node_kind, depth, state, backend_used, work_path, last_export_ref, host_dirty_state }>`
+
+### `status` (`metafs status <ws> --json`)
+- `node_id`: `string`
+- `name`: `string`
+- `state`: `string`
+- `depth`: `integer`
+- `backend_used`: `string`
+- `work_path`: `string`
+- `base_commit_sha`: `string`
+- `public_base_sha`: `string | null`
+- `host_dirty_state`: `string`
+- `build_generation`: `integer`
+- `current_tree_sha`: `string`
+- `files_changed`: `integer`
+- `additions`: `integer`
+- `deletions`: `integer`
+- `export_fresh`: `boolean`
+- `last_export_ref`: `string | null`
+- `seed_files_count`: `integer`
+
+### `diff` (`metafs diff <ws> [--against base|head|ckpt-N] [--stat] --json`)
+- `node_id`: `string`
+- `against_sha`: `string`
+- `files_changed`: `integer`
+- `additions`: `integer`
+- `deletions`: `integer`
+- `has_unmerged`: `boolean`
+- `patch`: `string`
+
+### `checkpoint` (`metafs checkpoint <ws> -m <message> --json`)
+- `node_id`: `string`
+- `checkpoint_id`: `string | null`
+- `seq`: `integer`
+- `git_commit_sha`: `string`
+- `git_ref`: `string`
+- `files_changed`: `integer`
+- `unchanged`: `boolean`
+
+### `rollback` (`metafs rollback <ws> --to base|ckpt-N [--clean-build] [--dry-run] --json`)
+- `node_id`: `string`
+- `target_checkpoint_id`: `string`
+- `target_commit_sha`: `string`
+- `dry_run`: `boolean`
+- `build_generation`: `integer`
+- `tracked_restored`: `integer`
+- `tracked_deleted`: `integer`
+- `seeds_preserved`: `integer`
+- `post_clone_ignored_preserved`: `integer`
+- `ephemeral_preserved`: `integer`
+- `ephemeral_deleted`: `integer`
+- `untracked_deleted`: `integer`
+- `bumped_mtime_ns`: `integer`
+
+### `commit` (`metafs commit <ws> --branch <name> -m <msg> [--onto head|base] [--force] [--allow-non-metafs-branch] [--dry-run] --json`)
+When `dry_run == false`:
+- `node_id`: `string`
+- `branch_ref`: `string`
+- `commit_sha`: `string`
+- `tree_sha`: `string`
+- `parent_sha`: `string`
+- `flattened_fork`: `boolean`
+- `includes_host_dirty`: `boolean`
+
+When `dry_run == true`:
+- `node_id`: `string`
+- `branch_ref`: `string`
+- `dry_run`: `true`
+- `onto`: `"head" | "base"`
+- `flattened_fork`: `boolean`
+- `includes_host_dirty`: `boolean`
+
+### `rm` (`metafs rm <ws> [--force] [--dry-run] --json`)
+When `dry_run == false`:
+- `node_id`: `string`
+- `name`: `string`
+- `state`: `"pruned"`
+- `checkpoints_deleted`: `integer`
+
+When `dry_run == true`:
+- `node_id`: `string`
+- `name`: `string`
+- `dry_run`: `true`
+- `would_prune`: `true`
+
+### `gc` (`metafs gc [--purge-tombstones] [--dry-run] --json`)
+- `dry_run`: `boolean`
+- `purge_tombstones`: `boolean`
+- `checkpoints_deleted`: `integer`
+- `checkpoints_skipped`: `integer`
+- `tombstones_purged`: `integer`
+
+### `doctor` (`metafs doctor [--repair] [--dry-run] --json`)
+- `healthy`: `boolean`
+- `repair`: `boolean`
+- `dry_run`: `boolean`
+- `live_pending_ops`: `integer`
+- `ops_found`: `integer`
+- `ops_reconciled`: `integer`
+- `orphan_refs_deleted`: `integer`
+- `checkpoints_adopted`: `integer`
+- `stuck_nodes_found`: `integer`
+- `stuck_nodes_marked_corrupted`: `integer`
+- `orphan_temp_dirs_found`: `integer`
+- `orphan_temp_dirs_removed`: `integer`
+- `zombie_slots_found`: `integer`
+- `zombie_slots_reclaimed`: `integer`
+- `spotlight_markers_missing`: `integer`
+- `spotlight_markers_repaired`: `integer`
+- `adapters`: `Array<{ adapter_id, ok, summary, missing_cache_tool }>`
+- `issues`: `string[]`
+
+### `env` (`metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] --json`)
+- `node_id`: `string`
+- `name`: `string`
+- `adapters`: `string[]`
+- `build_jobs`: `integer`
+- `missing_required_tools`: `boolean`
+- `env`: `Record<string, string>`
+
+### `exec` (`metafs exec <ws> [flags] --dry-run --json -- <cmd...>`)
+(`--dry-run --json` emits the envelope below; real executions pass child stdout/stderr and exit code directly.)
+- `node_id`: `string`
+- `dry_run`: `true`
+- `build_jobs`: `integer`
+- `no_slot`: `boolean`
+- `command`: `string`
+
+### `warm` (`metafs warm <ws> [--profile dev|release] [--target triple] [--features csv] [--offline] [--jobs N] [--no-slot] [--dry-run] --json`)
+When `dry_run == false`:
+- `node_id`: `string`
+- `warm_key`: `string`
+- `b0_tree_sha`: `string`
+- `cache_dir`: `string`
+- `profile`: `string`
+- `target_triple`: `string | null`
+- `features`: `string`
+- `provenance`: `string`
+- `rustc_vv`: `string`
+- `effective_rustflags`: `string`
+- `cargo_argv`: `string[]`
+
+When `dry_run == true`:
+- `node_id`: `string`
+- `dry_run`: `true`
+- `warm_key`: `string`
+- `b0_tree_sha`: `string`
+- `cache_dir`: `string`
+- `profile`: `string`
+- `target_triple`: `string | null`
+- `features`: `string`
+- `provenance`: `string`
+- `cargo_argv`: `string[]`
+
+### `pool init` (`metafs pool init [--size <40G|512M|...>] [--fs <btrfs|xfs>] [--path <dir>] [--dry-run] --json`)
+Linux only (non-Linux hosts return exit `2`, error code `POOL_LINUX_ONLY`).
+- `pool_dir`: `string`
+- `image_path`: `string`
+- `fs_type`: `"btrfs" | "xfs"`
+- `size_str`: `string`
+- `size_bytes`: `integer`
+- `parent_fs_type`: `string`
+- `parent_cow_capability`: `"clonefile" | "ficlone" | "btrfs_subvol" | "copy_fallback"`
+- `dry_run`: `boolean`
+- `mounted`: `boolean`
+- `commands`: `string[]`
+- `next_steps`: `string[]`
