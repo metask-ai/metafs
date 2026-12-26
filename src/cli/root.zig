@@ -15,6 +15,7 @@ pub const commands = @import("commands.zig");
 pub const exec_env = @import("exec_env.zig");
 pub const doctor = @import("doctor.zig");
 pub const pool = @import("pool.zig");
+pub const git_shim = @import("git_shim.zig");
 
 pub const VersionData = struct {
     version: []const u8,
@@ -40,8 +41,8 @@ const usage_text =
     \\  metafs list [--all] [--json]
     \\  metafs status <ws> [--json]
     \\  metafs diff <ws> [--against base|head|ckpt-N] [--stat] [--json]
-    \\  metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache]
-    \\  metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] -- <cmd...>
+    \\  metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] [--git-shim=readonly|off]
+    \\  metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] -- <cmd...>
     \\  metafs warm <ws> [--profile <dev|release>] [--target <triple>] [--features <csv>] [--offline] [--jobs N] [--no-slot] [--dry-run] [--json]
     \\  metafs checkpoint <ws> -m <message> [--json]
     \\  metafs rollback <ws> --to <base|ckpt-N> [--clean-build] [--dry-run] [--json]
@@ -351,5 +352,6 @@ test "unknown flag returns usage_or_config with JSON error envelope" {
 
 test {
     _ = pool;
+    _ = git_shim;
     _ = @import("e2e_tests.zig");
 }

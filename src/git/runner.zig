@@ -77,6 +77,83 @@ const stripped_git_env_keys: []const []const u8 = &.{
     "GIT_OPTIONAL_LOCKS",
 };
 
+const stripped_metafs_git_shim_keys: []const []const u8 = &.{
+    "METAFS_GIT_SHIM_MODE",
+    "METAFS_GIT_SHIM_DIR",
+    "METAFS_GIT_SHIM_GIT_DIR",
+    "METAFS_GIT_SHIM_WORK_TREE",
+    "METAFS_GIT_SHIM_INDEX_FILE",
+    "METAFS_GIT_SHIM_REAL_GIT",
+    "METAFS_GIT_SHIM_NODE_ID",
+    "METAFS_GIT_SHIM_WS_NAME",
+};
+
+/// Removes exact colon-separated segments equal to `dir_to_strip` from `path_val`.
+pub fn stripPathDir(
+    allocator: std.mem.Allocator,
+    path_val: []const u8,
+    dir_to_strip: []const u8,
+) ![]u8 {
+    if (dir_to_strip.len == 0) return allocator.dupe(u8, path_val);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var first = true;
+    var it = std.mem.splitScalar(u8, path_val, ':');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, dir_to_strip)) continue;
+        if (!first) try out.append(allocator, ':');
+        first = false;
+        try out.appendSlice(allocator, seg);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn hasShimEnv(base_environ: ?*const std.process.Environ.Map) bool {
+    const base = base_environ orelse return false;
+    for (stripped_metafs_git_shim_keys) |key| {
+        if (base.get(key)) |val| {
+            if (val.len > 0) return true;
+        }
+    }
+    return false;
+}
+
+fn isExecutableGitFile(io: Io, abs_path: []const u8) bool {
+    const st = Dir.cwd().statFile(io, abs_path, .{ .follow_symlinks = true }) catch return false;
+    if (st.kind == .directory) return false;
+    return (st.permissions.toMode() & 0o111) != 0;
+}
+
+/// Resolves an explicit `git` path from the scrubbed `env_map["PATH"]` when `metafs`
+/// itself is invoked from inside a shimmed shell. Required because Zig 0.16.0's POSIX
+/// `processSpawnPosix` searches the calling process's `PATH`, not `environ_map["PATH"]`.
+fn resolveUnshimmedGitExe(
+    allocator: std.mem.Allocator,
+    io: Io,
+    base_environ: ?*const std.process.Environ.Map,
+    env_map: *const std.process.Environ.Map,
+) !?[]u8 {
+    if (!hasShimEnv(base_environ)) return null;
+
+    if (env_map.get("PATH")) |path_val| {
+        var it = std.mem.splitScalar(u8, path_val, ':');
+        while (it.next()) |dir| {
+            if (dir.len == 0 or !Dir.path.isAbsolute(dir)) continue;
+            const cand = try Dir.path.join(allocator, &.{ dir, "git" });
+            if (isExecutableGitFile(io, cand)) return cand;
+            allocator.free(cand);
+        }
+    }
+    if (base_environ) |base| {
+        if (base.get("METAFS_GIT_SHIM_REAL_GIT")) |rg| {
+            if (rg.len > 0 and Dir.path.isAbsolute(rg) and isExecutableGitFile(io, rg)) {
+                return try allocator.dupe(u8, rg);
+            }
+        }
+    }
+    return null;
+}
+
 fn buildEnvironMap(
     allocator: std.mem.Allocator,
     base_environ: ?*const std.process.Environ.Map,
@@ -90,6 +167,22 @@ fn buildEnvironMap(
     else
         std.process.Environ.Map.init(allocator);
     errdefer map.deinit();
+
+    // When `metafs` is invoked from inside a shimmed shell, strip the shim dir
+    // from PATH and drop all METAFS_GIT_SHIM_* variables so internal git calls
+    // always invoke the real `git` binary.
+    if (map.get("METAFS_GIT_SHIM_DIR")) |shim_dir| {
+        if (shim_dir.len > 0) {
+            if (map.get("PATH")) |path_val| {
+                const stripped = try stripPathDir(allocator, path_val, shim_dir);
+                defer allocator.free(stripped);
+                try map.put("PATH", stripped);
+            }
+        }
+    }
+    for (stripped_metafs_git_shim_keys) |key| {
+        _ = map.swapRemove(key);
+    }
 
     for (stripped_git_env_keys) |key| {
         _ = map.swapRemove(key);
@@ -251,11 +344,15 @@ fn runExtGitWithStdinOpts(
         try env_map.put("GIT_LITERAL_PATHSPECS", "1");
     }
 
+    const git_exe_opt = resolveUnshimmedGitExe(allocator, io, env.base_environ, &env_map) catch null;
+    defer if (git_exe_opt) |p| allocator.free(p);
+    const git_exe: []const u8 = git_exe_opt orelse "git";
+
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
 
     try argv.appendSlice(allocator, &.{
-        "git",
+        git_exe,
         "-c",
         if (env.check_stat_minimal) "core.checkStat=minimal" else "core.checkStat=default",
         "-c",
@@ -319,11 +416,15 @@ fn runExtGitOpts(
         try env_map.put("GIT_LITERAL_PATHSPECS", "1");
     }
 
+    const git_exe_opt = resolveUnshimmedGitExe(allocator, io, env.base_environ, &env_map) catch null;
+    defer if (git_exe_opt) |p| allocator.free(p);
+    const git_exe: []const u8 = git_exe_opt orelse "git";
+
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
 
     try argv.appendSlice(allocator, &.{
-        "git",
+        git_exe,
         "-c",
         if (env.check_stat_minimal) "core.checkStat=minimal" else "core.checkStat=default",
         "-c",
@@ -795,11 +896,15 @@ pub fn runHostGitWithEnv(
     );
     defer env_map.deinit();
 
+    const git_exe_opt = resolveUnshimmedGitExe(allocator, io, base_environ, &env_map) catch null;
+    defer if (git_exe_opt) |p| allocator.free(p);
+    const git_exe: []const u8 = git_exe_opt orelse "git";
+
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
 
     try argv.appendSlice(allocator, &.{
-        "git",
+        git_exe,
         "-c",
         "core.quotepath=false",
         "-c",
@@ -831,11 +936,15 @@ pub fn runBareGit(
     );
     defer env_map.deinit();
 
+    const git_exe_opt = resolveUnshimmedGitExe(allocator, io, base_environ, &env_map) catch null;
+    defer if (git_exe_opt) |p| allocator.free(p);
+    const git_exe: []const u8 = git_exe_opt orelse "git";
+
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
 
     try argv.appendSlice(allocator, &.{
-        "git",
+        git_exe,
         "-c",
         "core.quotepath=false",
         "-c",
@@ -1215,4 +1324,47 @@ pub fn createTempIndexCopy(allocator: std.mem.Allocator, io: Io, env: GitEnv) !T
         .path = tmp_path,
         .env = tmp_env,
     };
+}
+
+test "stripPathDir strips exact colon-separated segments and buildEnvironMap scrubs shim env" {
+    const gpa = std.testing.allocator;
+
+    const s1 = try stripPathDir(gpa, "/tmp/shim:/usr/bin:/bin", "/tmp/shim");
+    defer gpa.free(s1);
+    try std.testing.expectEqualStrings("/usr/bin:/bin", s1);
+
+    const s2 = try stripPathDir(gpa, "/usr/bin:/tmp/shim-other:/tmp/shim:/bin", "/tmp/shim");
+    defer gpa.free(s2);
+    try std.testing.expectEqualStrings("/usr/bin:/tmp/shim-other:/bin", s2);
+
+    const s3 = try stripPathDir(gpa, "/tmp/shim:/tmp/shim", "/tmp/shim");
+    defer gpa.free(s3);
+    try std.testing.expectEqualStrings("", s3);
+
+    const s4 = try stripPathDir(gpa, "/usr/bin:/tmp/shim", "/tmp/shim");
+    defer gpa.free(s4);
+    try std.testing.expectEqualStrings("/usr/bin", s4);
+
+    const s5 = try stripPathDir(gpa, "/usr/bin:/bin", "");
+    defer gpa.free(s5);
+    try std.testing.expectEqualStrings("/usr/bin:/bin", s5);
+
+    var base = std.process.Environ.Map.init(gpa);
+    defer base.deinit();
+    try base.put("PATH", "/tmp/shim:/tmp/shim-keep:/usr/bin:/bin");
+    try base.put("METAFS_GIT_SHIM_MODE", "readonly");
+    try base.put("METAFS_GIT_SHIM_DIR", "/tmp/shim");
+    try base.put("METAFS_GIT_SHIM_GIT_DIR", "/repo/.git");
+    try base.put("METAFS_GIT_SHIM_WORK_TREE", "/ws/work");
+    try base.put("METAFS_GIT_SHIM_INDEX_FILE", "/ws/index");
+    try base.put("METAFS_GIT_SHIM_REAL_GIT", "/usr/bin/git");
+    try base.put("METAFS_GIT_SHIM_NODE_ID", "n_1");
+    try base.put("METAFS_GIT_SHIM_WS_NAME", "w1");
+
+    var scrubbed = try buildEnvironMap(gpa, &base, null, null, null, false);
+    defer scrubbed.deinit();
+    try std.testing.expectEqualStrings("/tmp/shim-keep:/usr/bin:/bin", scrubbed.get("PATH").?);
+    for (stripped_metafs_git_shim_keys) |key| {
+        try std.testing.expect(scrubbed.get(key) == null);
+    }
 }

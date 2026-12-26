@@ -4330,3 +4330,477 @@ test "E2E 30: rollback divergence pin, host gc survival, and 3 new doctor --repa
     }
     try std.testing.expectEqual(@as(usize, 0), try countRefsUnder(gpa, h.io, repo_rec.git_dir_path, "refs/metafs", &h.env_map));
 }
+
+fn runMetafsSubproc(
+    allocator: std.mem.Allocator,
+    io: Io,
+    test_bin: []const u8,
+    cwd: []const u8,
+    env_map: *const std.process.Environ.Map,
+    args: []const []const u8,
+) !git.RunResult {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.append(allocator, test_bin);
+    try argv.appendSlice(allocator, args);
+
+    const res = try std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .cwd = .{ .path = cwd },
+        .environ_map = env_map,
+        .stdout_limit = .limited(4 * 1024 * 1024),
+        .stderr_limit = .limited(4 * 1024 * 1024),
+    });
+    const code: u8 = switch (res.term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    return .{ .stdout = res.stdout, .stderr = res.stderr, .exit_code = code };
+}
+
+fn snapshotFileBytesAndMtime(
+    allocator: std.mem.Allocator,
+    io: Io,
+    abs_path: []const u8,
+) !struct { bytes: []u8, mtime_ns: i96 } {
+    const f = try Dir.cwd().openFile(io, abs_path, .{ .follow_symlinks = false });
+    defer f.close(io);
+    const st = try f.stat(io);
+    const bytes = try Dir.cwd().readFileAlloc(io, abs_path, allocator, .limited(8 * 1024 * 1024));
+    return .{ .bytes = bytes, .mtime_ns = st.mtime.toNanoseconds() };
+}
+
+const HostGitSnapshot = struct {
+    head: []u8,
+    status: []u8,
+    refs: []u8,
+    config: []u8,
+
+    fn capture(allocator: std.mem.Allocator, io: Io, repo_root: []const u8, env_map: *const std.process.Environ.Map) !HostGitSnapshot {
+        const git_dir = try Dir.path.join(allocator, &.{ repo_root, ".git" });
+        defer allocator.free(git_dir);
+
+        var r_head = try git.runBareGit(allocator, io, git_dir, &.{ "rev-parse", "HEAD" }, true, env_map);
+        defer r_head.deinit(allocator);
+        try std.testing.expectEqual(@as(u8, 0), r_head.exit_code);
+
+        var r_status = try git.runGitInCwd(allocator, io, repo_root, &.{ "status", "--porcelain=v1" }, true);
+        defer r_status.deinit(allocator);
+        try std.testing.expectEqual(@as(u8, 0), r_status.exit_code);
+
+        var r_refs = try git.runBareGit(allocator, io, git_dir, &.{"show-ref"}, true, env_map);
+        defer r_refs.deinit(allocator);
+        try std.testing.expectEqual(@as(u8, 0), r_refs.exit_code);
+
+        const cfg_path = try Dir.path.join(allocator, &.{ git_dir, "config" });
+        defer allocator.free(cfg_path);
+        const cfg = try Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1024 * 1024));
+        errdefer allocator.free(cfg);
+
+        return .{
+            .head = try allocator.dupe(u8, r_head.stdout),
+            .status = try allocator.dupe(u8, r_status.stdout),
+            .refs = try allocator.dupe(u8, r_refs.stdout),
+            .config = cfg,
+        };
+    }
+
+    fn deinit(self: *HostGitSnapshot, allocator: std.mem.Allocator) void {
+        allocator.free(self.head);
+        allocator.free(self.status);
+        allocator.free(self.refs);
+        allocator.free(self.config);
+    }
+
+    fn expectEqual(expected: HostGitSnapshot, actual: HostGitSnapshot) !void {
+        try std.testing.expectEqualStrings(expected.head, actual.head);
+        try std.testing.expectEqualStrings(expected.status, actual.status);
+        try std.testing.expectEqualStrings(expected.refs, actual.refs);
+        try std.testing.expectEqualStrings(expected.config, actual.config);
+    }
+};
+
+test "E2E 31: git-shim default-off, readonly happy path, index invariance, config override, and env formats" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "init", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    var ws_id: []u8 = undefined;
+    var ws_work: []u8 = undefined;
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "create", "shim-ws", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        ws_id = try gpa.dupe(u8, d.get("node_id").?.string);
+        ws_work = try gpa.dupe(u8, d.get("work_path").?.string);
+    }
+    defer gpa.free(ws_id);
+    defer gpa.free(ws_work);
+
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+    var node_rec = (try store.getNodeById(gpa, &db, ws_id)).?;
+    defer node_rec.deinit(gpa);
+    const index_path = node_rec.index_path.?;
+    const index_lock_path = try std.fmt.allocPrint(gpa, "{s}.lock", .{index_path});
+    defer gpa.free(index_lock_path);
+
+    // 1. Default-off unchanged: git status fails, zero work/.git, no shims dir created.
+    // Set GIT_CEILING_DIRECTORIES to metafs_home because std.testing.tmpDir sits inside
+    // the Metafs repo's own `.zig-cache/tmp/` tree (modeling `~/.metafs` outside any git repo).
+    var off_env = try h.env_map.clone(gpa);
+    defer off_env.deinit();
+    try off_env.put("GIT_CEILING_DIRECTORIES", h.metafs_home);
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &off_env, &.{ "exec", "shim-ws", "--", "sh", "-c", "git status" });
+        defer r.deinit(gpa);
+        try std.testing.expect(r.exit_code != 0);
+        try std.testing.expect(std.mem.indexOf(u8, r.stderr, "not a git repository") != null);
+        try std.testing.expect(!h.fileExists(ws_work, ".git"));
+        try std.testing.expect(!h.fileExists(h.metafs_home, "shims"));
+    }
+
+    // --dry-run with --git-shim=readonly emits additive field and creates zero shims dir.
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "shim-ws", "--dry-run", "--git-shim=readonly", "--json", "--", "git", "status" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("readonly", j.value.object.get("data").?.object.get("git_shim").?.string);
+        try std.testing.expect(!h.fileExists(h.metafs_home, "shims"));
+    }
+
+    // Invalid --git-shim flag exits 2.
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "env", "shim-ws", "--git-shim=rw", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), r.exit_code);
+    }
+
+    // Mutate work tree for non-empty status/diff/grep checks, snapshot index + host git.
+    try h.writeFile(ws_work, "src.txt", "v1-shim\n");
+    try h.writeFile(ws_work, "sub/note.txt", "nested\n");
+
+    const idx_before = try snapshotFileBytesAndMtime(gpa, h.io, index_path);
+    defer gpa.free(idx_before.bytes);
+    var host_before = try HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
+    defer host_before.deinit(gpa);
+
+    // 2. --git-shim=readonly happy path (all read-only commands, subdir, nested shell, zero ambient GIT_*).
+    const ro_script =
+        \\set -eu
+        \\test -z "${GIT_DIR+x}"
+        \\test -z "${GIT_WORK_TREE+x}"
+        \\test -z "${GIT_INDEX_FILE+x}"
+        \\TOP="$(git rev-parse --show-toplevel)"
+        \\test "$TOP" = "$EXPECTED_WT"
+        \\git status --short | grep -q "M src.txt"
+        \\git diff | grep -q "v1-shim"
+        \\git log -n 5 --oneline | grep -q "initial"
+        \\git show --stat HEAD | grep -q "src.txt"
+        \\git ls-files | grep -q "src.txt"
+        \\git blame src.txt | grep -q "v1-shim"
+        \\git grep v1-shim | grep -q "src.txt"
+        \\git branch --show-current >/dev/null
+        \\(cd sub && test "$(git rev-parse --show-toplevel)" = "$EXPECTED_WT" && git status --short >/dev/null)
+        \\sh -c 'sh -c "git rev-parse --show-toplevel"' | grep -Fxq "$EXPECTED_WT"
+    ;
+    var ro_env = try h.env_map.clone(gpa);
+    defer ro_env.deinit();
+    try ro_env.put("EXPECTED_WT", ws_work);
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &ro_env, &.{ "exec", "shim-ws", "--git-shim=readonly", "--", "sh", "-c", ro_script });
+        defer r.deinit(gpa);
+        if (r.exit_code != 0) {
+            std.debug.print("E2E 31 ro_script stderr:\n{s}\nstdout:\n{s}\n", .{ r.stderr, r.stdout });
+        }
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    // Verify zero work/.git, index bytes + mtime_ns identical, no .lock, host .git untouched.
+    try std.testing.expect(!h.fileExists(ws_work, ".git"));
+    try std.testing.expect(Dir.cwd().statFile(h.io, index_lock_path, .{ .follow_symlinks = false }) == error.FileNotFound);
+    const idx_after = try snapshotFileBytesAndMtime(gpa, h.io, index_path);
+    defer gpa.free(idx_after.bytes);
+    try std.testing.expectEqualSlices(u8, idx_before.bytes, idx_after.bytes);
+    try std.testing.expectEqual(idx_before.mtime_ns, idx_after.mtime_ns);
+    var host_after = try HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
+    defer host_after.deinit(gpa);
+    try host_before.expectEqual(host_after);
+
+    // 3. `metafs checkpoint` called from inside a shimmed shell uses real git (runner strips shim).
+    // `cd "$HOST_ROOT"` is needed because `metafs exec` runs the child with cwd=<ws>/work (zero `.git`).
+    try ro_env.put("REAL_METAFS_BIN", test_bin);
+    try ro_env.put("HOST_ROOT", h.repo_root);
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &ro_env, &.{
+            "exec", "shim-ws", "--git-shim=readonly", "--", "sh", "-c",
+            "cd \"$HOST_ROOT\" && \"$REAL_METAFS_BIN\" checkpoint shim-ws -m from-shimmed-shell --json",
+        });
+        defer r.deinit(gpa);
+        if (r.exit_code != 0) {
+            std.debug.print("E2E 31 step 3 stdout:\n{s}\nstderr:\n{s}\n", .{ r.stdout, r.stderr });
+        }
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(j.value.object.get("ok").?.bool);
+    }
+    try std.testing.expect(!h.fileExists(ws_work, ".git"));
+
+    // 4. `metafs env --git-shim=readonly --json` and `--format sh` eval.
+    const shim_dir = try Dir.path.join(gpa, &.{ h.metafs_home, "shims", "readonly" });
+    defer gpa.free(shim_dir);
+    const shim_prefix = try std.fmt.allocPrint(gpa, "{s}:", .{shim_dir});
+    defer gpa.free(shim_prefix);
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "env", "shim-ws", "--git-shim=readonly", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        try std.testing.expectEqualStrings("readonly", d.get("git_shim").?.string);
+        const env_obj = d.get("env").?.object;
+        try std.testing.expectEqualStrings("readonly", env_obj.get("METAFS_GIT_SHIM_MODE").?.string);
+        try std.testing.expect(std.mem.startsWith(u8, env_obj.get("PATH").?.string, shim_prefix));
+        try std.testing.expect(env_obj.get("GIT_DIR") == null);
+        try std.testing.expect(env_obj.get("GIT_WORK_TREE") == null);
+        try std.testing.expect(env_obj.get("GIT_INDEX_FILE") == null);
+    }
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "env", "shim-ws", "--git-shim=readonly", "--format", "sh" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        const eval_script = try std.fmt.allocPrint(
+            gpa,
+            "set -eu\n{s}\ntest \"$(git rev-parse --show-toplevel)\" = \"{s}\"\nset +e\ngit commit -m nope >/dev/null 2>&1\nrc=$?\ntest \"$rc\" -eq 126\n",
+            .{ r.stdout, ws_work },
+        );
+        defer gpa.free(eval_script);
+        const sh_res = try std.process.run(gpa, h.io, .{
+            .argv = &.{ "sh", "-c", eval_script },
+            .cwd = .{ .path = ws_work },
+            .environ_map = &h.env_map,
+        });
+        defer gpa.free(sh_res.stdout);
+        defer gpa.free(sh_res.stderr);
+        try std.testing.expect(sh_res.term == .exited and sh_res.term.exited == 0);
+    }
+
+    // 5. `.metafs.json` "git_shim": "readonly" default + `--git-shim=off` override + invalid config reject.
+    try h.writeFile(h.repo_root, ".metafs.json", "{\"git_shim\":\"readonly\"}\n");
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "create", "cfg-shim", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "cfg-shim", "--", "git", "rev-parse", "--show-toplevel" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &off_env, &.{ "exec", "cfg-shim", "--git-shim=off", "--", "git", "status" });
+        defer r.deinit(gpa);
+        try std.testing.expect(r.exit_code != 0);
+        try std.testing.expect(std.mem.indexOf(u8, r.stderr, "not a git repository") != null);
+    }
+    try h.writeFile(h.repo_root, ".metafs.json", "{\"git_shim\":\"invalid\"}\n");
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "create", "bad-shim", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), r.exit_code);
+    }
+
+    // 6. Verify host `.git/config` `diff.external` is neutralized by injected `--no-ext-diff`.
+    const ext_marker = try Dir.path.join(gpa, &.{ h.metafs_home, "ext_diff_ran" });
+    defer gpa.free(ext_marker);
+    const ext_script = try Dir.path.join(gpa, &.{ h.metafs_home, "evil_ext_diff.sh" });
+    defer gpa.free(ext_script);
+    const ext_script_body = try std.fmt.allocPrint(gpa, "#!/bin/sh\necho ran > '{s}'\nexit 0\n", .{ext_marker});
+    defer gpa.free(ext_script_body);
+    try Dir.cwd().writeFile(h.io, .{ .sub_path = ext_script, .data = ext_script_body });
+    const ext_script_z = try gpa.dupeZ(u8, ext_script);
+    defer gpa.free(ext_script_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(ext_script_z.ptr, 0o755));
+    {
+        var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "config", "diff.external", ext_script }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    try h.writeFile(ws_work, "src.txt", "v2-ext-diff-check\n");
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "shim-ws", "--git-shim=readonly", "--", "git", "diff" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "v2-ext-diff-check") != null);
+    }
+    try std.testing.expect(Dir.cwd().statFile(h.io, ext_marker, .{ .follow_symlinks = false }) == error.FileNotFound);
+}
+
+test "E2E 32: git-shim adversarial security matrix blocks mutations/escapes with exit 126 and scrubs attacker env" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "init", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    var ws_id: []u8 = undefined;
+    var ws_work: []u8 = undefined;
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "create", "adv-ws", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        ws_id = try gpa.dupe(u8, d.get("node_id").?.string);
+        ws_work = try gpa.dupe(u8, d.get("work_path").?.string);
+    }
+    defer gpa.free(ws_id);
+    defer gpa.free(ws_work);
+
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+    var node_rec = (try store.getNodeById(gpa, &db, ws_id)).?;
+    defer node_rec.deinit(gpa);
+    const index_path = node_rec.index_path.?;
+    const index_lock_path = try std.fmt.allocPrint(gpa, "{s}.lock", .{index_path});
+    defer gpa.free(index_lock_path);
+
+    try h.writeFile(ws_work, "src.txt", "adv-edit\n");
+    const sibling_evil = try std.fmt.allocPrint(gpa, "{s}-evil", .{ws_work});
+    defer gpa.free(sibling_evil);
+    try Dir.cwd().createDirPath(h.io, sibling_evil);
+
+    const host_git_dir = try Dir.path.join(gpa, &.{ h.repo_root, ".git" });
+    defer gpa.free(host_git_dir);
+    const diff_out_path = try Dir.path.join(gpa, &.{ h.metafs_home, "evil.diff" });
+    defer gpa.free(diff_out_path);
+
+    const idx_before = try snapshotFileBytesAndMtime(gpa, h.io, index_path);
+    defer gpa.free(idx_before.bytes);
+    var host_before = try HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
+    defer host_before.deinit(gpa);
+
+    const static_blocked = [_][]const u8{
+        "git commit -m evil",
+        "git add src.txt",
+        "git checkout -- src.txt",
+        "git switch main",
+        "git reset --hard",
+        "git clean -fdx",
+        "git push origin main",
+        "git pull",
+        "git merge HEAD",
+        "git rebase HEAD",
+        "git stash",
+        "git branch evil-branch",
+        "git branch -D main",
+        "git tag v999",
+        "git gc",
+        "git worktree list",
+        "git config --local user.name evil",
+        "git remote add x y",
+        "git -c user.name=x commit -m evil",
+        "git -c core.hooksPath=/tmp status",
+        "git --no-pager reset --hard",
+        "git diff --ext-diff",
+        "git diff --no-index src.txt src.txt",
+        "git grep -O sh a",
+    };
+    for (static_blocked) |cmd_str| {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "adv-ws", "--git-shim=readonly", "--", "sh", "-c", cmd_str,
+        });
+        defer r.deinit(gpa);
+        if (r.exit_code != 126) {
+            std.debug.print("E2E 32 expected 126 for `{s}`, got {d}, stderr={s}\n", .{ cmd_str, r.exit_code, r.stderr });
+        }
+        try std.testing.expectEqual(@as(u8, 126), r.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stderr, "metafs checkpoint") != null);
+    }
+
+    const dynamic_blocked = [_][]const u8{
+        try std.fmt.allocPrint(gpa, "git -C '{s}' commit -m evil", .{h.repo_root}),
+        try std.fmt.allocPrint(gpa, "git -C '{s}' status", .{h.repo_root}),
+        try std.fmt.allocPrint(gpa, "git --git-dir='{s}' status", .{host_git_dir}),
+        try std.fmt.allocPrint(gpa, "git --work-tree='{s}' status", .{h.repo_root}),
+        try std.fmt.allocPrint(gpa, "git diff --output='{s}'", .{diff_out_path}),
+        try std.fmt.allocPrint(gpa, "cd '{s}' && git status", .{h.repo_root}),
+        try std.fmt.allocPrint(gpa, "cd '{s}' && git status", .{sibling_evil}),
+    };
+    defer for (dynamic_blocked) |s| gpa.free(s);
+    for (dynamic_blocked) |cmd_str| {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "adv-ws", "--git-shim=readonly", "--", "sh", "-c", cmd_str,
+        });
+        defer r.deinit(gpa);
+        if (r.exit_code != 126) {
+            std.debug.print("E2E 32 expected 126 for `{s}`, got {d}, stderr={s}\n", .{ cmd_str, r.exit_code, r.stderr });
+        }
+        try std.testing.expectEqual(@as(u8, 126), r.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stderr, "metafs checkpoint") != null);
+    }
+
+    // Attacker env injection must be scrubbed back to `<ws>/work` read-only.
+    const inject_cmd = try std.fmt.allocPrint(
+        gpa,
+        "set -eu\nTOP=\"$(GIT_DIR='{s}' GIT_WORK_TREE='{s}' GIT_OPTIONAL_LOCKS=1 git rev-parse --show-toplevel)\"\ntest \"$TOP\" = '{s}'\nGIT_DIR='{s}' GIT_WORK_TREE='{s}' GIT_OPTIONAL_LOCKS=1 git status --short | grep -q 'M src.txt'\n",
+        .{ host_git_dir, h.repo_root, ws_work, host_git_dir, h.repo_root },
+    );
+    defer gpa.free(inject_cmd);
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "adv-ws", "--git-shim=readonly", "--", "sh", "-c", inject_cmd,
+        });
+        defer r.deinit(gpa);
+        if (r.exit_code != 0) {
+            std.debug.print("E2E 32 inject_cmd stderr:\n{s}\nstdout:\n{s}\n", .{ r.stderr, r.stdout });
+        }
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    // Verify zero artifacts, zero work/.git, index bytes + mtime_ns identical, no .lock, host untouched.
+    try std.testing.expect(Dir.cwd().statFile(h.io, diff_out_path, .{ .follow_symlinks = false }) == error.FileNotFound);
+    try std.testing.expect(!h.fileExists(ws_work, ".git"));
+    try std.testing.expect(Dir.cwd().statFile(h.io, index_lock_path, .{ .follow_symlinks = false }) == error.FileNotFound);
+    const idx_after = try snapshotFileBytesAndMtime(gpa, h.io, index_path);
+    defer gpa.free(idx_after.bytes);
+    try std.testing.expectEqualSlices(u8, idx_before.bytes, idx_after.bytes);
+    try std.testing.expectEqual(idx_before.mtime_ns, idx_after.mtime_ns);
+    var host_after = try HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
+    defer host_after.deinit(gpa);
+    try host_before.expectEqual(host_after);
+}

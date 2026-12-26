@@ -125,5 +125,6 @@ test "formatHiddenCheckpointRef and Gate 0 git contract structs" {
 }
 
 test {
+    _ = runner;
     _ = @import("tests.zig");
 }
