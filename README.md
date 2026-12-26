@@ -95,7 +95,7 @@ metafs --version --json
 Requires **exact Zig `0.16.0`** (enforced at compile time by `build.zig` and `.zigversion`):
 
 ```sh
-git clone <repo-url> metafs
+git clone https://github.com/metask-ai/metafs.git
 cd metafs
 zig build -Doptimize=ReleaseSafe
 zig build test --summary all

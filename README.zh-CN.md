@@ -95,7 +95,7 @@ metafs --version --json
 需要 **精确的 Zig `0.16.0`**（`build.zig` 与 `.zigversion` 均做编译期强校验）：
 
 ```sh
-git clone <repo-url> metafs
+git clone https://github.com/metask-ai/metafs.git
 cd metafs
 zig build -Doptimize=ReleaseSafe
 zig build test --summary all
