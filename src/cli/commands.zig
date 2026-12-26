@@ -8,8 +8,10 @@ const core = @import("core");
 const store = @import("store");
 const cow = @import("cow");
 const git = @import("git");
+const adapter = @import("adapter");
 const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
+const exec_env = @import("exec_env.zig");
 
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -164,6 +166,16 @@ pub fn openRepoContextOrErr(env: ExecEnv, cmd: []const u8) RepoCtxResult {
     } };
 }
 
+pub fn findNodeByRefPub(
+    allocator: std.mem.Allocator,
+    db: *store.Db,
+    repo_id: []const u8,
+    ws_ref: []const u8,
+    include_pruned: bool,
+) !?store.CloneNodeRecord {
+    return findNodeByRef(allocator, db, repo_id, ws_ref, include_pruned);
+}
+
 fn findNodeByRef(
     allocator: std.mem.Allocator,
     db: *store.Db,
@@ -210,6 +222,8 @@ fn makeGitEnv(git_dir: []const u8, work_tree: []const u8, index_file: []const u8
 
 const LoadedPolicy = struct {
     parsed_cfg: ?std.json.Parsed(core.MetafsConfig),
+    enabled_adapters: [][]u8,
+    composed: adapter.OwnedCompiledPolicy,
     rules: []core.PolicyRule,
     policy_entries: []store.PolicyEntryInput,
     ephemeral_patterns: [][]const u8,
@@ -219,89 +233,77 @@ const LoadedPolicy = struct {
         allocator.free(self.ephemeral_patterns);
         allocator.free(self.policy_entries);
         allocator.free(self.rules);
+        self.composed.deinit(allocator);
+        adapter.deinitAdapterIds(allocator, self.enabled_adapters);
         if (self.parsed_cfg) |*p| p.deinit();
+    }
+
+    fn cfgValue(self: *const LoadedPolicy) core.MetafsConfig {
+        return if (self.parsed_cfg) |p| p.value else .{};
     }
 };
 
-fn upsertPolicyRule(
-    allocator: std.mem.Allocator,
-    list: *std.ArrayList(core.PolicyRule),
-    rule: core.PolicyRule,
-) !void {
-    for (list.items) |*existing| {
-        if (std.mem.eql(u8, existing.rel_pattern, rule.rel_pattern)) {
-            existing.* = rule;
-            return;
-        }
-    }
-    try list.append(allocator, rule);
+fn normalizeRuleKey(raw: []const u8) []const u8 {
+    var p = raw;
+    while (std.mem.startsWith(u8, p, "./")) p = p[2..];
+    while (p.len > 0 and p[0] == '/') p = p[1..];
+    while (p.len > 0 and p[p.len - 1] == '/') p = p[0 .. p.len - 1];
+    return p;
 }
 
-fn loadRepoPolicy(allocator: std.mem.Allocator, io: Io, host_root: []const u8) !LoadedPolicy {
-    const cfg_path = try Dir.path.join(allocator, &.{ host_root, ".metafs.json" });
-    defer allocator.free(cfg_path);
-
-    var parsed_cfg: ?std.json.Parsed(core.MetafsConfig) = null;
-    errdefer if (parsed_cfg) |*p| p.deinit();
-
-    const maybe_bytes: ?[]u8 = Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    if (maybe_bytes) |bytes| {
-        defer allocator.free(bytes);
-        parsed_cfg = core.parseConfig(allocator, bytes) catch return error.InvalidConfig;
+fn hasNormalizedRule(rules: []const core.PolicyRule, pat: []const u8) bool {
+    const key = normalizeRuleKey(pat);
+    for (rules) |r| {
+        if (std.mem.eql(u8, normalizeRuleKey(r.rel_pattern), key)) return true;
     }
+    return false;
+}
+
+fn loadComposedPolicy(
+    allocator: std.mem.Allocator,
+    io: Io,
+    host_root: []const u8,
+    default_adapters_json: []const u8,
+    explicit_config_opt: ?[]const u8,
+    extra_excludes: []const []const u8,
+) !LoadedPolicy {
+    var parsed_cfg = try exec_env.loadMetafsConfig(allocator, io, host_root, explicit_config_opt);
+    errdefer if (parsed_cfg) |*p| p.deinit();
+    const cfg: core.MetafsConfig = if (parsed_cfg) |p| p.value else .{};
+
+    const enabled_adapters = try exec_env.resolveAdaptersForRepo(allocator, io, host_root, default_adapters_json, &cfg);
+    errdefer adapter.deinitAdapterIds(allocator, enabled_adapters);
+
+    var composed = try adapter.composePolicyRules(allocator, enabled_adapters, &cfg, extra_excludes);
+    errdefer composed.deinit(allocator);
 
     var rules: std.ArrayList(core.PolicyRule) = .empty;
     errdefer rules.deinit(allocator);
-
-    try upsertPolicyRule(allocator, &rules, .{
-        .rel_pattern = ".git",
-        .policy = .excluded_git,
-        .source_rule = "builtin:git",
-        .placement = .in_work_tree,
-        .seed_mode = .empty,
-    });
-    for (git.default_ephemeral_patterns) |pat| {
-        try upsertPolicyRule(allocator, &rules, .{
-            .rel_pattern = pat,
-            .policy = .ephemeral,
-            .source_rule = "builtin:default",
-            .placement = .in_work_tree,
-            .seed_mode = .empty,
-        });
+    for (composed.rules) |r| {
+        try rules.append(allocator, r);
     }
-
-    const seed_include: []const []const u8 = if (parsed_cfg) |p| p.value.paths.seed_include else &.{};
-    if (parsed_cfg) |p| {
-        for (p.value.paths.ephemeral_exclude) |pat| {
-            try upsertPolicyRule(allocator, &rules, .{
+    // Preserve M1 baseline ephemeral patterns when no adapter/config/CLI rule specifies them
+    // (e.g. generic repos without Cargo.toml/CMakeLists.txt/build.zig). Never overrides existing rules.
+    for (git.default_ephemeral_patterns) |pat| {
+        if (!hasNormalizedRule(rules.items, pat)) {
+            try rules.append(allocator, .{
                 .rel_pattern = pat,
                 .policy = .ephemeral,
-                .source_rule = "config:.metafs.json",
-                .placement = .in_work_tree,
-                .seed_mode = .empty,
-            });
-        }
-        for (p.value.paths.seed_include) |pat| {
-            try upsertPolicyRule(allocator, &rules, .{
-                .rel_pattern = pat,
-                .policy = .cow,
-                .source_rule = "config:.metafs.json",
+                .source_rule = "builtin:default",
                 .placement = .in_work_tree,
                 .seed_mode = .empty,
             });
         }
     }
 
+    const seed_include: []const []const u8 = cfg.paths.seed_include;
     var entries: std.ArrayList(store.PolicyEntryInput) = .empty;
     errdefer entries.deinit(allocator);
     var eph_list: std.ArrayList([]const u8) = .empty;
     errdefer eph_list.deinit(allocator);
 
     for (rules.items) |r| {
-        const norm = std.mem.trimEnd(u8, r.rel_pattern, "/");
+        const norm = normalizeRuleKey(r.rel_pattern);
         if (norm.len == 0) continue;
         const kind: store.PolicyEntryKind = if (std.mem.indexOfAny(u8, norm, "*?") != null)
             .pattern
@@ -324,11 +326,115 @@ fn loadRepoPolicy(allocator: std.mem.Allocator, io: Io, host_root: []const u8) !
 
     return .{
         .parsed_cfg = parsed_cfg,
+        .enabled_adapters = enabled_adapters,
+        .composed = composed,
         .rules = try rules.toOwnedSlice(allocator),
         .policy_entries = try entries.toOwnedSlice(allocator),
         .ephemeral_patterns = try eph_list.toOwnedSlice(allocator),
         .seed_include = seed_include,
     };
+}
+
+fn isAdapterEnabled(enabled: []const []u8, target: []const u8) bool {
+    for (enabled) |id| {
+        if (std.mem.eql(u8, id, target)) return true;
+    }
+    return false;
+}
+
+fn setPolicySeedMode(entries: []store.PolicyEntryInput, norm_path: []const u8, mode: core.SeedMode) void {
+    for (entries) |*e| {
+        if (std.mem.eql(u8, normalizeRuleKey(e.rel_path), norm_path)) {
+            e.seed_mode = mode;
+        }
+    }
+}
+
+fn refreshFileMtimeNoFollow(io: Io, root_dir: Dir, rel_path: []const u8, mtime_ns: i128) void {
+    if (rel_path.len == 0 or rel_path[0] == '/') return;
+    if (std.mem.indexOfScalar(u8, rel_path, 0) != null) return;
+
+    var comp_count: usize = 0;
+    var cit = std.mem.splitScalar(u8, rel_path, '/');
+    while (cit.next()) |comp| {
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return;
+        comp_count += 1;
+    }
+    if (comp_count == 0) return;
+
+    var cur = root_dir;
+    var cur_owned = false;
+    defer if (cur_owned) cur.close(io);
+
+    var it = std.mem.splitScalar(u8, rel_path, '/');
+    var idx: usize = 0;
+    while (it.next()) |comp| : (idx += 1) {
+        if (idx + 1 < comp_count) {
+            const next = cur.openDir(io, comp, .{ .follow_symlinks = false }) catch return;
+            if (cur_owned) cur.close(io);
+            cur = next;
+            cur_owned = true;
+        } else {
+            const f = cur.openFile(io, comp, .{
+                .mode = .read_only,
+                .follow_symlinks = false,
+                .allow_directory = false,
+            }) catch return;
+            defer f.close(io);
+            const st = f.stat(io) catch return;
+            if (st.kind != .file) return;
+            const ts: Io.Timestamp = .fromNanoseconds(@intCast(mtime_ns));
+            f.setTimestamps(io, .{
+                .access_timestamp = .unchanged,
+                .modify_timestamp = .{ .new = ts },
+            }) catch {};
+        }
+    }
+}
+
+fn stripIncrementalDirsUnderTarget(
+    allocator: std.mem.Allocator,
+    io: Io,
+    canon_ws_root: []const u8,
+    node_id: []const u8,
+    target_rel: []const u8,
+) void {
+    const abs_target = std.fmt.allocPrint(allocator, "{s}/{s}/work/{s}", .{ canon_ws_root, node_id, target_rel }) catch return;
+    defer allocator.free(abs_target);
+
+    var dir = Dir.cwd().openDir(io, abs_target, .{ .iterate = true, .follow_symlinks = false }) catch return;
+    defer dir.close(io);
+    var walker = dir.walk(allocator) catch return;
+    defer walker.deinit();
+
+    var matches: std.ArrayList([]u8) = .empty;
+    defer {
+        for (matches.items) |m| allocator.free(m);
+        matches.deinit(allocator);
+    }
+
+    while (walker.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        if (!std.mem.eql(u8, entry.basename, "incremental")) continue;
+        var covered = false;
+        for (matches.items) |prev| {
+            if (std.mem.startsWith(u8, entry.path, prev) and
+                entry.path.len > prev.len and entry.path[prev.len] == '/')
+            {
+                covered = true;
+                break;
+            }
+        }
+        if (covered) continue;
+        const dup = allocator.dupe(u8, entry.path) catch continue;
+        matches.append(allocator, dup) catch allocator.free(dup);
+    }
+
+    for (matches.items) |sub_rel| {
+        const ws_rel = std.fmt.allocPrint(allocator, "{s}/work/{s}/{s}", .{ node_id, target_rel, sub_rel }) catch continue;
+        defer allocator.free(ws_rel);
+        cow.removeSubtree(canon_ws_root, ws_rel) catch {};
+    }
 }
 
 fn convertSeedInputs(
@@ -475,6 +581,7 @@ const InitData = struct {
     ws_root_path: []const u8,
     fs_type: []const u8,
     cow_capability: []const u8,
+    default_adapters: []const []const u8,
     already_initialized: bool,
 };
 
@@ -510,6 +617,8 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     if (store.getRepoByRoot(a, &h.db, host_root) catch null) |existing_val| {
         var existing = existing_val;
         defer existing.deinit(a);
+        const stored_adapters = exec_env.decodeDefaultAdaptersJson(a, existing.default_adapters_json) catch return .general_error;
+        defer adapter.deinitAdapterIds(a, stored_adapters);
         const data: InitData = .{
             .repo_id = existing.repo_id,
             .host_root_path = existing.host_root_path,
@@ -517,6 +626,7 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
             .ws_root_path = existing.ws_root_path,
             .fs_type = existing.fs_type.dbName(),
             .cow_capability = existing.cow_capability.dbName(),
+            .default_adapters = stored_adapters,
             .already_initialized = true,
         };
         if (env.json) {
@@ -528,6 +638,30 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         }
         return .ok;
     }
+
+    var parsed_cfg = exec_env.loadMetafsConfig(a, env.io, host_root, null) catch |err| switch (err) {
+        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json configuration", false, "fix syntax or unknown fields in .metafs.json"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CONFIG_READ_FAILED", "failed to read .metafs.json", false, ""),
+    };
+    defer if (parsed_cfg) |*p| p.deinit();
+    const cfg_enabled: ?[]const []const u8 = if (parsed_cfg) |p| p.value.adapters.enabled else null;
+
+    var cli_adapters_owned: ?[][]u8 = null;
+    defer if (cli_adapters_owned) |list| adapter.deinitAdapterIds(a, list);
+    const cli_adapters_opt: ?[]const []const u8 = if (args.adapters_csv) |csv| blk: {
+        const parsed = exec_env.parseAdaptersCsv(a, csv) catch return .general_error;
+        cli_adapters_owned = parsed;
+        break :blk parsed;
+    } else null;
+
+    const resolved_adapters = adapter.resolveAdapters(a, env.io, host_root, cfg_enabled, cli_adapters_opt) catch |err| switch (err) {
+        error.UnknownAdapter => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNKNOWN_ADAPTER", "unknown adapter id in --adapters or .metafs.json", false, "supported adapters: cpp, rust, zig"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to resolve adapters", false, ""),
+    };
+    defer adapter.deinitAdapterIds(a, resolved_adapters);
+
+    const adapters_json = exec_env.encodeAdaptersJson(a, resolved_adapters) catch return .general_error;
+    defer a.free(adapters_json);
 
     const repo_id = store.computeRepoId(host_root);
     const raw_ws_root = if (args.ws_root) |ws|
@@ -573,7 +707,7 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         .ws_root_path = ws_root,
         .fs_type = fs_type,
         .cow_capability = probe.cow_capability,
-        .default_adapters_json = "[]",
+        .default_adapters_json = adapters_json,
         .created_at_ms = now,
         .updated_at_ms = now,
     }) catch {
@@ -609,6 +743,15 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit init transaction", true, "retry");
     };
 
+    var warnings: std.ArrayList([]const u8) = .empty;
+    defer warnings.deinit(a);
+    if (probe.cow_capability == .copy_fallback) {
+        warnings.append(a, "copy_fallback active: filesystem does not support native block-level CoW") catch {};
+    }
+    if (args.excludes.len > 0) {
+        warnings.append(a, "init --exclude is not persisted in schema v1 (no files written into repo); pass --exclude or --config to `metafs create`") catch {};
+    }
+
     const data: InitData = .{
         .repo_id = &repo_id,
         .host_root_path = host_root,
@@ -616,18 +759,18 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         .ws_root_path = ws_root,
         .fs_type = fs_type.dbName(),
         .cow_capability = probe.cow_capability.dbName(),
+        .default_adapters = resolved_adapters,
         .already_initialized = false,
     };
-    const warn_slice: []const []const u8 = if (probe.cow_capability == .copy_fallback)
-        &.{"copy_fallback active: filesystem does not support native block-level CoW"}
-    else
-        &.{};
     if (env.json) {
-        json_mod.writeOk(env.stdout, t_cmd, data, warn_slice) catch return .general_error;
+        json_mod.writeOk(env.stdout, t_cmd, data, warnings.items) catch return .general_error;
     } else {
-        env.stdout.print("initialized: repo_id={s} ws_root={s} fs={s} cow={s}\n", .{
-            data.repo_id, data.ws_root_path, data.fs_type, data.cow_capability,
+        env.stdout.print("initialized: repo_id={s} ws_root={s} fs={s} cow={s} adapters={s}\n", .{
+            data.repo_id, data.ws_root_path, data.fs_type, data.cow_capability, adapters_json,
         }) catch return .general_error;
+        for (warnings.items) |w| {
+            env.stderr.print("warning: {s}\n", .{w}) catch {};
+        }
     }
     return .ok;
 }
@@ -650,6 +793,8 @@ const CreateData = struct {
     host_dirty_state: []const u8,
     used_method_b: bool,
     seed_files_count: usize,
+    adapters: []const []const u8,
+    rust_warm_seeded: bool,
     duration_ms: i64,
 };
 
@@ -685,8 +830,10 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "source and ws_root are on different filesystems", false, "pass --ws-root on the same volume during init");
     }
 
-    var policy = loadRepoPolicy(a, env.io, ctx.repo.host_root_path) catch |err| switch (err) {
-        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json configuration", false, "fix syntax or unknown fields in .metafs.json"),
+    var policy = loadComposedPolicy(a, env.io, ctx.repo.host_root_path, ctx.repo.default_adapters_json, args.config_path, args.excludes.slice()) catch |err| switch (err) {
+        error.FileNotFound => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "CONFIG_NOT_FOUND", "--config file does not exist", false, "pass a valid --config <path>"),
+        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json configuration", false, "fix syntax or unknown fields in config JSON"),
+        error.UnknownAdapter => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNKNOWN_ADAPTER", "unknown adapter id configured for repository", false, "supported adapters: cpp, rust, zig"),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "POLICY_LOAD_FAILED", "failed to load repository policy", false, ""),
     };
     defer policy.deinit(a);
@@ -852,6 +999,98 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
     const seed_inputs = convertSeedInputs(a, seed_entries, .host_ignored) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to convert seed entries", false, "");
     defer a.free(seed_inputs);
 
+    var create_warnings: std.ArrayList([]u8) = .empty;
+    defer {
+        for (create_warnings.items) |w| a.free(w);
+        create_warnings.deinit(a);
+    }
+    if (report.backend == .copy_fallback) {
+        if (a.dupe(u8, "copy_fallback used")) |w| {
+            create_warnings.append(a, w) catch a.free(w);
+        } else |_| {}
+    }
+
+    // Opt-in Rust warm_target_cow seeding keyed by (b0_tree_sha, Cargo.lock, rustc_version).
+    var rust_warm_seeded = false;
+    const cfg_val = policy.cfgValue();
+    if (isAdapterEnabled(policy.enabled_adapters, "rust") and cfg_val.adapters.rust.warm_target_cow) {
+        const b0_tree_sha_opt: ?[40]u8 = git.resolveTreeSha(a, env.io, ctx.repo.git_dir_path, freeze.base_commit_sha, env.environ_map) catch null;
+        if (b0_tree_sha_opt) |b0_tree_sha| {
+            const cargo_lock_path = Dir.path.join(a, &.{ work_path, "Cargo.lock" }) catch null;
+            defer if (cargo_lock_path) |p| a.free(p);
+            const cargo_lock_bytes: ?[]u8 = if (cargo_lock_path) |p|
+                Dir.cwd().readFileAlloc(env.io, p, a, .limited(16 * 1024 * 1024)) catch null
+            else
+                null;
+            defer if (cargo_lock_bytes) |b| a.free(b);
+
+            const rustc_ver_owned = exec_env.probeRustcVersionForCreate(a, env.io, env.environ_map);
+            defer if (rustc_ver_owned) |v| a.free(v);
+            const rustc_ver: []const u8 = rustc_ver_owned orelse "unknown";
+
+            const warm_key = adapter.computeRustWarmKey(a, &b0_tree_sha, cargo_lock_bytes, rustc_ver);
+            const warm_target = Dir.path.join(a, &.{ ctx.metafs_home, "cache", "rust-warm-target", &warm_key, "target" }) catch null;
+            defer if (warm_target) |p| a.free(p);
+
+            if (warm_target) |wt| {
+                const st_opt = Dir.cwd().statFile(env.io, wt, .{ .follow_symlinks = false }) catch null;
+                if (st_opt != null and st_opt.?.kind == .directory) {
+                    const dst_target = Dir.path.join(a, &.{ work_path, "target" }) catch null;
+                    defer if (dst_target) |p| a.free(p);
+                    if (dst_target) |dt| {
+                        const empty_pol: core.CompiledPolicy = .{};
+                        if (backend.cloneTree(a, wt, dt, &empty_pol)) |_| {
+                            rust_warm_seeded = true;
+                            setPolicySeedMode(policy.policy_entries, "target", .cow_from_warm_base);
+                            // Refresh mtimes of files differing from public_base_sha so Cargo never treats warm artifacts as newer.
+                            const pub_opt: ?[]const u8 = if (git.isZeroSha(freeze.public_base_sha)) null else freeze.public_base_sha[0..];
+                            if (pub_opt) |pub_sha| {
+                                if (!std.mem.eql(u8, pub_sha, &freeze.base_commit_sha)) {
+                                    var mtime_scan = scanMaxArtifactMtimeNs(a, env.io, work_path, &.{"target/"});
+                                    defer mtime_scan.deinit(a);
+                                    const now_ns: i128 = @as(i128, nowMs(env.io)) * 1_000_000;
+                                    const bump_ns: i128 = if (mtime_scan.max_mtime_ns) |mx|
+                                        @max(now_ns, mx + 1_000_000_000)
+                                    else
+                                        now_ns;
+                                    var dt_res = git.runBareGit(a, env.io, ctx.repo.git_dir_path, &.{ "diff-tree", "-r", "--name-only", "-z", pub_sha, &b0_tree_sha }, true, env.environ_map) catch null;
+                                    if (dt_res) |*dr| {
+                                        defer dr.deinit(a);
+                                        if (dr.exit_code == 0) {
+                                            if (Dir.cwd().openDir(env.io, work_path, .{ .follow_symlinks = false })) |wdir_val| {
+                                                var wdir = wdir_val;
+                                                defer wdir.close(env.io);
+                                                var it = std.mem.splitScalar(u8, dr.stdout, 0);
+                                                while (it.next()) |rel| {
+                                                    if (rel.len > 0) refreshFileMtimeNoFollow(env.io, wdir, rel, bump_ns);
+                                                }
+                                            } else |_| {}
+                                        }
+                                    }
+                                }
+                            }
+                        } else |err| {
+                            setPolicySeedMode(policy.policy_entries, "target", .empty);
+                            if (std.fmt.allocPrint(a, "rust warm_target_cow clone failed: {s}", .{@errorName(err)})) |w| {
+                                create_warnings.append(a, w) catch a.free(w);
+                            } else |_| {}
+                        }
+                    }
+                } else {
+                    setPolicySeedMode(policy.policy_entries, "target", .empty);
+                    if (std.fmt.allocPrint(a, "rust warm_target_cow cache miss for key {s}", .{warm_key[0..12]})) |w| {
+                        create_warnings.append(a, w) catch a.free(w);
+                    } else |_| {}
+                }
+            }
+        } else {
+            setPolicySeedMode(policy.policy_entries, "target", .empty);
+            if (a.dupe(u8, "rust warm_target_cow skipped: failed to resolve B0 tree SHA")) |w| {
+                create_warnings.append(a, w) catch a.free(w);
+            } else |_| {}
+        }
+    }
+
     // Map zero_sha (unborn empty repo) to SQL NULL (#44 note 2).
     const host_head_opt: ?[]const u8 = if (git.isZeroSha(freeze.host_head_sha)) null else freeze.host_head_sha[0..];
     const public_base_opt: ?[]const u8 = if (git.isZeroSha(freeze.public_base_sha)) null else freeze.public_base_sha[0..];
@@ -922,18 +1161,19 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         .host_dirty_state = freeze.host_dirty_state.asString(),
         .used_method_b = freeze.used_method_b,
         .seed_files_count = seed_entries.len,
+        .adapters = policy.enabled_adapters,
+        .rust_warm_seeded = rust_warm_seeded,
         .duration_ms = dur,
     };
-    const warn_slice: []const []const u8 = if (report.backend == .copy_fallback)
-        &.{"copy_fallback used"}
-    else
-        &.{};
     if (env.json) {
-        json_mod.writeOk(env.stdout, t_cmd, data, warn_slice) catch return .general_error;
+        json_mod.writeOk(env.stdout, t_cmd, data, create_warnings.items) catch return .general_error;
     } else {
         env.stdout.print("created {s} ({s}) at {s} [backend={s}, method_b={}, seeds={d}, {d}ms]\n", .{
             data.name, data.node_id, data.work_path, data.backend_used, data.used_method_b, data.seed_files_count, data.duration_ms,
         }) catch return .general_error;
+        for (create_warnings.items) |w| {
+            env.stderr.print("warning: {s}\n", .{w}) catch {};
+        }
     }
     return .ok;
 }
@@ -955,6 +1195,7 @@ const ForkData = struct {
     public_base_sha: ?[]const u8,
     seed_origin: []const u8,
     seed_files_count: usize,
+    copied_build_dirs: []const []const u8,
     duration_ms: i64,
 };
 
@@ -992,8 +1233,10 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "cannot fork parent in current state", false, "");
     }
 
-    var policy = loadRepoPolicy(a, env.io, ctx.repo.host_root_path) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json configuration", false, "");
+    var policy = loadComposedPolicy(a, env.io, ctx.repo.host_root_path, ctx.repo.default_adapters_json, null, &.{}) catch |err| switch (err) {
+        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json configuration", false, ""),
+        error.UnknownAdapter => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNKNOWN_ADAPTER", "unknown adapter id configured for repository", false, ""),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "POLICY_LOAD_FAILED", "failed to load repository policy", false, ""),
     };
     defer policy.deinit(a);
 
@@ -1203,6 +1446,11 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         for (warnings.items) |w| a.free(w);
         warnings.deinit(a);
     }
+    var copied_build_dirs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (copied_build_dirs.items) |d| a.free(d);
+        copied_build_dirs.deinit(a);
+    }
     const parent_seeds = store.listSeedEntries(a, &ctx.db, parent.node_id) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to load parent seed entries", false, "");
     };
@@ -1213,6 +1461,35 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         _ = backend.cloneTree(a, parent.work_path, child_work, &compiled) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to clone parent workspace", false, "");
         };
+        if (args.copy_build_cache) {
+            const empty_pol: core.CompiledPolicy = .{};
+            const canon_ws_opt = realPathOwned(a, env.io, ctx.repo.ws_root_path) catch null;
+            defer if (canon_ws_opt) |p| a.free(p);
+            for (policy.policy_entries) |*pe| {
+                if (pe.policy != .ephemeral or pe.placement != .in_work_tree) continue;
+                if (std.mem.indexOfAny(u8, pe.rel_path, "*?") != null) continue;
+                const src_dir = Dir.path.join(a, &.{ parent.work_path, pe.rel_path }) catch continue;
+                defer a.free(src_dir);
+                const st = Dir.cwd().statFile(env.io, src_dir, .{ .follow_symlinks = false }) catch continue;
+                if (st.kind != .directory) continue;
+                const dst_dir = Dir.path.join(a, &.{ child_work, pe.rel_path }) catch continue;
+                defer a.free(dst_dir);
+                _ = backend.cloneTree(a, src_dir, dst_dir, &empty_pol) catch |err| {
+                    const msg = std.fmt.allocPrint(a, "copy-build-cache skipped '{s}': {s}", .{ pe.rel_path, @errorName(err) }) catch continue;
+                    warnings.append(a, msg) catch a.free(msg);
+                    continue;
+                };
+                if (std.mem.eql(u8, Dir.path.basename(pe.rel_path), "target")) {
+                    if (canon_ws_opt) |canon_ws| {
+                        stripIncrementalDirsUnderTarget(a, env.io, canon_ws, child_id, pe.rel_path);
+                    }
+                }
+                pe.seed_mode = .cow_from_parent;
+                if (a.dupe(u8, pe.rel_path)) |d| {
+                    copied_build_dirs.append(a, d) catch a.free(d);
+                } else |_| {}
+            }
+        }
         const parent_idx = parent.index_path.?;
         cow.cloneFilePreserveMtime(parent_idx, child_index) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INDEX_COPY_FAILED", "failed to copy parent index", false, "");
@@ -1359,6 +1636,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         .public_base_sha = parent.public_base_sha,
         .seed_origin = seed_origin_str,
         .seed_files_count = seed_count,
+        .copied_build_dirs = copied_build_dirs.items,
         .duration_ms = dur,
     };
     if (env.json) {

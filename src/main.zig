@@ -17,12 +17,12 @@ pub fn main(init: std.process.Init) !void {
     var stderr_file_writer: Io.File.Writer = .initStreaming(.stderr(), io, &stderr_buf);
     const stderr = &stderr_file_writer.interface;
 
-    const code = cli.runWithEnv(arena, io, init.environ_map, cwd, args, stdout, stderr);
+    const code = cli.runWithEnvCode(arena, io, init.environ_map, cwd, args, stdout, stderr);
     try stdout_file_writer.flush();
     try stderr_file_writer.flush();
 
-    if (code != .ok) {
-        std.process.exit(@intFromEnum(code));
+    if (code != 0) {
+        std.process.exit(code);
     }
 }
 

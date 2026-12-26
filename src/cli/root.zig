@@ -12,6 +12,7 @@ const adapter = @import("adapter");
 pub const args_mod = @import("args.zig");
 pub const json_mod = @import("json.zig");
 pub const commands = @import("commands.zig");
+pub const exec_env = @import("exec_env.zig");
 pub const doctor = @import("doctor.zig");
 
 pub const VersionData = struct {
@@ -30,13 +31,15 @@ const usage_text =
     \\Usage:
     \\  metafs --version [--json]
     \\  metafs --help
-    \\  metafs init [--ws-root <path>] [--json]
-    \\  metafs create <name> [--from <path>] [--json]
-    \\  metafs fork <parent> <child> [--at <base|ckpt-N>] [--json]
+    \\  metafs init [--ws-root <path>] [--adapters cpp,rust,zig] [--exclude <pattern>] [--json]
+    \\  metafs create <name> [--from <path>] [--exclude <pattern>] [--config <path>] [--json]
+    \\  metafs fork <parent> <child> [--at <base|ckpt-N>] [--copy-build-cache] [--json]
     \\  metafs tree [--all] [--detail] [--json]
     \\  metafs list [--all] [--json]
     \\  metafs status <ws> [--json]
     \\  metafs diff <ws> [--against base|head|ckpt-N] [--stat] [--json]
+    \\  metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache]
+    \\  metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] -- <cmd...>
     \\  metafs checkpoint <ws> -m <message> [--json]
     \\  metafs rollback <ws> --to <base|ckpt-N> [--clean-build] [--dry-run] [--json]
     \\  metafs commit <ws> --branch <name> -m <msg> [--onto head|base] [--force] [--allow-non-metafs-branch] [--dry-run] [--json]
@@ -44,8 +47,8 @@ const usage_text =
     \\  metafs gc [--purge-tombstones] [--dry-run] [--json]
     \\  metafs doctor [--repair] [--dry-run] [--json]
     \\
-    \\Planned commands (M2-M3):
-    \\  exec, env, pool init
+    \\Planned commands (M3):
+    \\  pool init
     \\
 ;
 
@@ -87,8 +90,8 @@ pub fn run(
     }
 }
 
-/// Full M1 CLI dispatcher taking explicit allocator, `std.Io`, environment map, and cwd.
-pub fn runWithEnv(
+/// Lossless CLI dispatcher returning exact `u8` exit code (preserves child exit codes from `exec`).
+pub fn runWithEnvCode(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
@@ -96,18 +99,17 @@ pub fn runWithEnv(
     argv: []const [:0]const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
-) core.ExitCode {
-    _ = adapter.LanguageAdapter;
-
+) u8 {
     switch (args_mod.parse(argv)) {
         .err => |pe| {
             const json_flag = blk: {
                 for (argv[1..]) |a| {
+                    if (std.mem.eql(u8, a, "--")) break;
                     if (std.mem.eql(u8, a, "--json")) break :blk true;
                 }
                 break :blk false;
             };
-            return json_mod.emitError(stdout, stderr, json_flag, .usage_or_config, pe.command, "INVALID_ARGUMENT", pe.message, false, pe.hint);
+            return @intFromEnum(json_mod.emitError(stdout, stderr, json_flag, .usage_or_config, pe.command, "INVALID_ARGUMENT", pe.message, false, pe.hint));
         },
         .ok => |parsed| {
             const env: commands.ExecEnv = .{
@@ -121,27 +123,52 @@ pub fn runWithEnv(
                 .dry_run = parsed.dry_run,
             };
             return switch (parsed.command) {
-                .version => writeVersion(stdout, parsed.json),
+                .version => @intFromEnum(writeVersion(stdout, parsed.json)),
                 .help => blk: {
-                    stdout.writeAll(usage_text) catch break :blk .general_error;
-                    break :blk .ok;
+                    stdout.writeAll(usage_text) catch break :blk @intFromEnum(core.ExitCode.general_error);
+                    break :blk 0;
                 },
-                .init => |a| commands.cmdInit(env, a),
-                .create => |a| commands.cmdCreate(env, a),
-                .fork => |a| commands.cmdFork(env, a),
-                .tree => |a| commands.cmdTree(env, a),
-                .list => |a| commands.cmdList(env, a),
-                .status => |a| commands.cmdStatus(env, a),
-                .diff => |a| commands.cmdDiff(env, a),
-                .checkpoint => |a| commands.cmdCheckpoint(env, a),
-                .rollback => |a| commands.cmdRollback(env, a),
-                .commit => |a| commands.cmdCommit(env, a),
-                .rm => |a| commands.cmdRm(env, a),
-                .gc => |a| commands.cmdGc(env, a),
-                .doctor => |a| doctor.cmdDoctor(env, a),
+                .init => |a| @intFromEnum(commands.cmdInit(env, a)),
+                .create => |a| @intFromEnum(commands.cmdCreate(env, a)),
+                .fork => |a| @intFromEnum(commands.cmdFork(env, a)),
+                .tree => |a| @intFromEnum(commands.cmdTree(env, a)),
+                .list => |a| @intFromEnum(commands.cmdList(env, a)),
+                .status => |a| @intFromEnum(commands.cmdStatus(env, a)),
+                .diff => |a| @intFromEnum(commands.cmdDiff(env, a)),
+                .checkpoint => |a| @intFromEnum(commands.cmdCheckpoint(env, a)),
+                .rollback => |a| @intFromEnum(commands.cmdRollback(env, a)),
+                .commit => |a| @intFromEnum(commands.cmdCommit(env, a)),
+                .rm => |a| @intFromEnum(commands.cmdRm(env, a)),
+                .gc => |a| @intFromEnum(commands.cmdGc(env, a)),
+                .doctor => |a| @intFromEnum(doctor.cmdDoctor(env, a)),
+                .env => |a| @intFromEnum(exec_env.cmdEnv(env, a)),
+                .exec => |a| exec_env.cmdExec(env, a),
             };
         },
     }
+}
+
+/// Full CLI dispatcher returning `core.ExitCode` (clamps non-0..6 child exit codes to `.general_error`).
+pub fn runWithEnv(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    cwd: []const u8,
+    argv: []const [:0]const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) core.ExitCode {
+    const raw = runWithEnvCode(allocator, io, environ_map, cwd, argv, stdout, stderr);
+    return switch (raw) {
+        0 => .ok,
+        1 => .general_error,
+        2 => .usage_or_config,
+        3 => .state_conflict,
+        4 => .git_conflict,
+        5 => .env_missing,
+        6 => .slot_timeout,
+        else => .general_error,
+    };
 }
 
 fn writeVersion(stdout: *std.Io.Writer, json_mode: bool) core.ExitCode {

@@ -1,7 +1,26 @@
-//! Zero-allocation CLI argument parser for MetaFS M1 commands (DESIGN.md §7.1).
+//! Zero-allocation CLI argument parser for MetaFS M1/M2 commands (DESIGN.md §7.1).
 
 const std = @import("std");
 const core = @import("core");
+const adapter = @import("adapter");
+
+pub const max_cli_excludes: usize = 64;
+
+pub const ExcludeList = struct {
+    items: [max_cli_excludes][]const u8 = undefined,
+    len: usize = 0,
+
+    pub fn append(self: *ExcludeList, val: []const u8) bool {
+        if (self.len >= max_cli_excludes) return false;
+        self.items[self.len] = val;
+        self.len += 1;
+        return true;
+    }
+
+    pub fn slice(self: *const ExcludeList) []const []const u8 {
+        return self.items[0..self.len];
+    }
+};
 
 pub const RefSelector = union(enum) {
     base,
@@ -11,17 +30,22 @@ pub const RefSelector = union(enum) {
 
 pub const InitArgs = struct {
     ws_root: ?[]const u8 = null,
+    adapters_csv: ?[]const u8 = null,
+    excludes: ExcludeList = .{},
 };
 
 pub const CreateArgs = struct {
     name: []const u8,
     from: ?[]const u8 = null,
+    config_path: ?[]const u8 = null,
+    excludes: ExcludeList = .{},
 };
 
 pub const ForkArgs = struct {
     parent: []const u8,
     child: []const u8,
     at: ?RefSelector = null,
+    copy_build_cache: bool = false,
 };
 
 pub const TreeArgs = struct {
@@ -76,6 +100,22 @@ pub const DoctorArgs = struct {
     repair: bool = false,
 };
 
+pub const EnvArgs = struct {
+    ws: []const u8,
+    format: adapter.EnvFormat = .dotenv,
+    jobs: ?u32 = null,
+    strict_cache: bool = false,
+};
+
+pub const ExecArgs = struct {
+    ws: []const u8,
+    jobs: ?u32 = null,
+    no_slot: bool = false,
+    strict_cache: bool = false,
+    slot_wait_timeout_s: u64 = 300,
+    cmd: []const [:0]const u8,
+};
+
 pub const Command = union(enum) {
     version,
     help,
@@ -92,6 +132,8 @@ pub const Command = union(enum) {
     rm: RmArgs,
     gc: GcArgs,
     doctor: DoctorArgs,
+    env: EnvArgs,
+    exec: ExecArgs,
 };
 
 pub const ParsedCli = struct {
@@ -177,6 +219,8 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     if (std.mem.eql(u8, cmd_name, "rm")) return parseRm(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "gc")) return parseGc(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "doctor")) return parseDoctor(rest, json, dry_run);
+    if (std.mem.eql(u8, cmd_name, "env")) return parseEnv(rest, json, dry_run);
+    if (std.mem.eql(u8, cmd_name, "exec")) return parseExec(rest, json, dry_run);
 
     return fail("cli", cmd_name, "run `metafs --help` for supported commands");
 }
@@ -217,8 +261,22 @@ fn parseInit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             }
             i += 1;
             out.ws_root = rest[i];
+        } else if (std.mem.eql(u8, a, "--adapters")) {
+            if (i + 1 >= rest.len) {
+                return fail("init", "missing value for --adapters", "pass --adapters cpp,rust,zig");
+            }
+            i += 1;
+            out.adapters_csv = rest[i];
+        } else if (std.mem.eql(u8, a, "--exclude")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("init", "missing value for --exclude", "pass --exclude <pattern>");
+            }
+            i += 1;
+            if (!out.excludes.append(rest[i])) {
+                return fail("init", "too many --exclude flags", "limit --exclude to 64 patterns");
+            }
         } else {
-            return fail("init", a, "usage: metafs init [--ws-root <path>] [--json]");
+            return fail("init", a, "usage: metafs init [--ws-root <path>] [--adapters cpp,rust,zig] [--exclude <pattern>] [--json]");
         }
     }
     return .{ .ok = .{ .command = .{ .init = out }, .json = json, .dry_run = dry_run } };
@@ -229,6 +287,8 @@ fn parseCreate(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
     var dry_run = dry_in;
     var name: ?[]const u8 = null;
     var from: ?[]const u8 = null;
+    var config_path: ?[]const u8 = null;
+    var excludes: ExcludeList = .{};
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
@@ -242,16 +302,35 @@ fn parseCreate(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
             }
             i += 1;
             from = rest[i];
+        } else if (std.mem.eql(u8, a, "--config")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("create", "missing value for --config", "pass --config <path>");
+            }
+            i += 1;
+            config_path = rest[i];
+        } else if (std.mem.eql(u8, a, "--exclude")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("create", "missing value for --exclude", "pass --exclude <pattern>");
+            }
+            i += 1;
+            if (!excludes.append(rest[i])) {
+                return fail("create", "too many --exclude flags", "limit --exclude to 64 patterns");
+            }
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("create", a, "usage: metafs create <name> [--from <path>] [--json]");
+            return fail("create", a, "usage: metafs create <name> [--from <path>] [--exclude <pattern>] [--config <path>] [--json]");
         } else if (name == null) {
             name = a;
         } else {
             return fail("create", a, "unexpected extra positional argument");
         }
     }
-    const ws_name = name orelse return fail("create", "missing workspace <name>", "usage: metafs create <name> [--from <path>] [--json]");
-    return .{ .ok = .{ .command = .{ .create = .{ .name = ws_name, .from = from } }, .json = json, .dry_run = dry_run } };
+    const ws_name = name orelse return fail("create", "missing workspace <name>", "usage: metafs create <name> [--from <path>] [--exclude <pattern>] [--config <path>] [--json]");
+    return .{ .ok = .{ .command = .{ .create = .{
+        .name = ws_name,
+        .from = from,
+        .config_path = config_path,
+        .excludes = excludes,
+    } }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseFork(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
@@ -260,6 +339,7 @@ fn parseFork(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
     var parent: ?[]const u8 = null;
     var child: ?[]const u8 = null;
     var at: ?RefSelector = null;
+    var copy_build_cache = false;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
@@ -267,6 +347,8 @@ fn parseFork(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
+        } else if (std.mem.eql(u8, a, "--copy-build-cache")) {
+            copy_build_cache = true;
         } else if (std.mem.eql(u8, a, "--at")) {
             if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
                 return fail("fork", "missing value for --at", "pass --at <base|ckpt-N>");
@@ -274,7 +356,7 @@ fn parseFork(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             i += 1;
             at = parseRefSelector(rest[i], false) orelse return fail("fork", rest[i], "expected base or ckpt-N");
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("fork", a, "usage: metafs fork <parent> <child> [--at <base|ckpt-N>] [--json]");
+            return fail("fork", a, "usage: metafs fork <parent> <child> [--at <base|ckpt-N>] [--copy-build-cache] [--json]");
         } else if (parent == null) {
             parent = a;
         } else if (child == null) {
@@ -283,9 +365,14 @@ fn parseFork(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             return fail("fork", a, "unexpected extra positional argument");
         }
     }
-    const p = parent orelse return fail("fork", "missing <parent> argument", "usage: metafs fork <parent> <child> [--at <base|ckpt-N>]");
-    const c = child orelse return fail("fork", "missing <child> argument", "usage: metafs fork <parent> <child> [--at <base|ckpt-N>]");
-    return .{ .ok = .{ .command = .{ .fork = .{ .parent = p, .child = c, .at = at } }, .json = json, .dry_run = dry_run } };
+    const p = parent orelse return fail("fork", "missing <parent> argument", "usage: metafs fork <parent> <child> [--at <base|ckpt-N>] [--copy-build-cache]");
+    const c = child orelse return fail("fork", "missing <child> argument", "usage: metafs fork <parent> <child> [--at <base|ckpt-N>] [--copy-build-cache]");
+    return .{ .ok = .{ .command = .{ .fork = .{
+        .parent = p,
+        .child = c,
+        .at = at,
+        .copy_build_cache = copy_build_cache,
+    } }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseTree(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
@@ -570,4 +657,117 @@ fn parseDoctor(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
         }
     }
     return .{ .ok = .{ .command = .{ .doctor = .{ .repair = repair } }, .json = json, .dry_run = dry_run } };
+}
+
+fn parseEnv(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
+    var json = json_in;
+    var dry_run = dry_in;
+    var ws: ?[]const u8 = null;
+    var format: adapter.EnvFormat = .dotenv;
+    var jobs: ?u32 = null;
+    var strict_cache = false;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const a = rest[i];
+        if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, a, "--dry-run")) {
+            dry_run = true;
+        } else if (std.mem.eql(u8, a, "--strict-cache")) {
+            strict_cache = true;
+        } else if (std.mem.eql(u8, a, "--format")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("env", "missing value for --format", "pass --format dotenv|sh|json");
+            }
+            i += 1;
+            if (std.mem.eql(u8, rest[i], "dotenv")) {
+                format = .dotenv;
+            } else if (std.mem.eql(u8, rest[i], "sh")) {
+                format = .sh;
+            } else if (std.mem.eql(u8, rest[i], "json")) {
+                format = .json;
+            } else {
+                return fail("env", rest[i], "expected dotenv, sh, or json");
+            }
+        } else if (std.mem.eql(u8, a, "--jobs")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("env", "missing value for --jobs", "pass --jobs <N>");
+            }
+            i += 1;
+            const n = std.fmt.parseInt(u32, rest[i], 10) catch return fail("env", rest[i], "expected positive integer for --jobs");
+            if (n == 0) return fail("env", rest[i], "--jobs must be >= 1");
+            jobs = n;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return fail("env", a, "usage: metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache]");
+        } else if (ws == null) {
+            ws = a;
+        } else {
+            return fail("env", a, "unexpected extra positional argument");
+        }
+    }
+    const target = ws orelse return fail("env", "missing <ws> argument", "usage: metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache]");
+    return .{ .ok = .{ .command = .{ .env = .{
+        .ws = target,
+        .format = format,
+        .jobs = jobs,
+        .strict_cache = strict_cache,
+    } }, .json = json, .dry_run = dry_run } };
+}
+
+fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
+    var json = json_in;
+    var dry_run = dry_in;
+    var ws: ?[]const u8 = null;
+    var jobs: ?u32 = null;
+    var no_slot = false;
+    var strict_cache = false;
+    var timeout_s: u64 = 300;
+    var cmd_slice: []const [:0]const u8 = &.{};
+
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const a = rest[i];
+        if (std.mem.eql(u8, a, "--")) {
+            cmd_slice = rest[i + 1 ..];
+            break;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, a, "--dry-run")) {
+            dry_run = true;
+        } else if (std.mem.eql(u8, a, "--no-slot")) {
+            no_slot = true;
+        } else if (std.mem.eql(u8, a, "--strict-cache")) {
+            strict_cache = true;
+        } else if (std.mem.eql(u8, a, "--jobs")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("exec", "missing value for --jobs", "pass --jobs <N>");
+            }
+            i += 1;
+            const n = std.fmt.parseInt(u32, rest[i], 10) catch return fail("exec", rest[i], "expected positive integer for --jobs");
+            if (n == 0) return fail("exec", rest[i], "--jobs must be >= 1");
+            jobs = n;
+        } else if (std.mem.eql(u8, a, "--slot-wait-timeout")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("exec", "missing value for --slot-wait-timeout", "pass --slot-wait-timeout <seconds>");
+            }
+            i += 1;
+            timeout_s = std.fmt.parseInt(u64, rest[i], 10) catch return fail("exec", rest[i], "expected non-negative integer seconds");
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return fail("exec", a, "usage: metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] -- <cmd...>");
+        } else if (ws == null) {
+            ws = a;
+        } else {
+            return fail("exec", a, "separate child command with `--`");
+        }
+    }
+    const target = ws orelse return fail("exec", "missing <ws> argument", "usage: metafs exec <ws> [flags] -- <cmd...>");
+    if (cmd_slice.len == 0) return fail("exec", "missing command after `--`", "usage: metafs exec <ws> [flags] -- <cmd...>");
+    return .{ .ok = .{ .command = .{ .exec = .{
+        .ws = target,
+        .jobs = jobs,
+        .no_slot = no_slot,
+        .strict_cache = strict_cache,
+        .slot_wait_timeout_s = timeout_s,
+        .cmd = cmd_slice,
+    } }, .json = json, .dry_run = dry_run } };
 }

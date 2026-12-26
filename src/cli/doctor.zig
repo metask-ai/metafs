@@ -3,13 +3,16 @@
 //! orphaned published checkpoint/base Git refs, and stray `.work.tmp.*` staging directories.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("core");
 const store = @import("store");
 const cow = @import("cow");
 const git = @import("git");
+const adapter = @import("adapter");
 const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
 const commands = @import("commands.zig");
+const exec_env = @import("exec_env.zig");
 
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -336,9 +339,108 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         temp_removed = tr.removed;
     } else |_| {}
 
+    // 4. Detect & reclaim zombie `build_slot_leases` (dead PID or mismatched PID start time).
+    var zombie_slots_found: usize = 0;
+    var zombie_slots_reclaimed: usize = 0;
+    if (store.listActiveBuildSlots(a, &ctx.db)) |slots_list| {
+        defer {
+            for (slots_list) |*s| s.deinit(a);
+            a.free(slots_list);
+        }
+        for (slots_list) |s| {
+            if (!store.isLeaseHolderAlive(s.holder_pid, s.pid_start_time_ms)) {
+                zombie_slots_found += 1;
+                if (issues.append(a, std.fmt.allocPrint(a, "zombie build slot {d} (pid={d}, adapter={s})", .{
+                    s.slot_id, s.holder_pid, s.adapter,
+                }) catch continue)) |_| {} else |_| {}
+            }
+        }
+        if (do_repair and zombie_slots_found > 0) {
+            if (store.reclaimDeadBuildSlotsLocked(a, env.io, &ctx.db, ctx.locks_dir)) |rec| {
+                zombie_slots_reclaimed = @intCast(rec);
+            } else |_| {}
+        }
+    } else |_| {}
+
+    // 5. Check & repair macOS Spotlight `.metadata_never_index` in `<ws_root>/` and each ready `<node_id>/`.
+    var spotlight_missing: usize = 0;
+    var spotlight_repaired: usize = 0;
+    if (builtin.os.tag == .macos) {
+        const ws_marker = Dir.path.join(a, &.{ ctx.repo.ws_root_path, ".metadata_never_index" }) catch null;
+        defer if (ws_marker) |p| a.free(p);
+        if (ws_marker) |mp| {
+            const exists = (Dir.cwd().statFile(env.io, mp, .{ .follow_symlinks = false }) catch null) != null;
+            if (!exists) {
+                spotlight_missing += 1;
+                if (std.fmt.allocPrint(a, "missing Spotlight marker: {s}", .{mp})) |msg| {
+                    issues.append(a, msg) catch a.free(msg);
+                } else |_| {}
+                if (do_repair) {
+                    if (Dir.cwd().createFile(env.io, mp, .{ .truncate = false })) |f_val| {
+                        var f = f_val;
+                        f.close(env.io);
+                        spotlight_repaired += 1;
+                    } else |_| {}
+                }
+            }
+        }
+        if (store.listNodes(a, &ctx.db, ctx.repo.repo_id, false)) |nodes_list| {
+            defer store.freeRecords(store.CloneNodeRecord, a, nodes_list);
+            for (nodes_list) |n| {
+                if (n.node_kind != .workspace or n.state != .ready) continue;
+                const node_dir = Dir.path.dirname(n.work_path) orelse continue;
+                const mp = Dir.path.join(a, &.{ node_dir, ".metadata_never_index" }) catch continue;
+                defer a.free(mp);
+                const exists = (Dir.cwd().statFile(env.io, mp, .{ .follow_symlinks = false }) catch null) != null;
+                if (!exists) {
+                    spotlight_missing += 1;
+                    if (issues.append(a, std.fmt.allocPrint(a, "missing Spotlight marker: {s}", .{mp}) catch continue)) |_| {} else |_| {}
+                    if (do_repair) {
+                        if (Dir.cwd().createFile(env.io, mp, .{ .truncate = false })) |f_val| {
+                            var f = f_val;
+                            f.close(env.io);
+                            spotlight_repaired += 1;
+                        } else |_| {}
+                    }
+                }
+            }
+        } else |_| {}
+    }
+
+    // 6. Report health of active language adapters.
+    const AdapterHealthJson = struct {
+        adapter_id: []const u8,
+        ok: bool,
+        summary: []const u8,
+        missing_cache_tool: bool,
+    };
+    var adapter_json_list: std.ArrayList(AdapterHealthJson) = .empty;
+    defer adapter_json_list.deinit(a);
+    var parsed_cfg_opt: ?std.json.Parsed(core.MetafsConfig) = exec_env.loadMetafsConfig(a, env.io, ctx.repo.host_root_path, null) catch null;
+    defer if (parsed_cfg_opt) |*p| p.deinit();
+    const cfg: core.MetafsConfig = if (parsed_cfg_opt) |p| p.value else .{};
+    const enabled_adapters_opt: ?[][]u8 = exec_env.resolveAdaptersForRepo(a, env.io, ctx.repo.host_root_path, ctx.repo.default_adapters_json, &cfg) catch null;
+    defer if (enabled_adapters_opt) |list| adapter.deinitAdapterIds(a, list);
+    const health_reports_opt: ?[]adapter.AdapterHealthReport = if (enabled_adapters_opt) |enabled|
+        adapter.checkAllHealth(a, env.io, enabled, env.environ_map) catch null
+    else
+        null;
+    defer if (health_reports_opt) |reps| adapter.deinitHealthReports(a, reps);
+    if (health_reports_opt) |reps| {
+        for (reps) |r| {
+            adapter_json_list.append(a, .{
+                .adapter_id = r.adapter_id,
+                .ok = r.ok,
+                .summary = r.summary,
+                .missing_cache_tool = r.missing_cache_tool,
+            }) catch {};
+        }
+    }
+
     const healthy = issues.items.len == 0 or (do_repair and
-        ops_reconciled + stuck_nodes_marked + temp_removed > 0 and
-        stuck_nodes_marked == stuck.len and temp_removed == temp_found);
+        ops_reconciled + stuck_nodes_marked + temp_removed + zombie_slots_reclaimed + spotlight_repaired > 0 and
+        stuck_nodes_marked == stuck.len and temp_removed == temp_found and
+        zombie_slots_reclaimed == zombie_slots_found and spotlight_repaired == spotlight_missing);
 
     if (env.json) {
         json_mod.writeOk(env.stdout, t_cmd, .{
@@ -354,12 +456,20 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             .stuck_nodes_marked_corrupted = stuck_nodes_marked,
             .orphan_temp_dirs_found = temp_found,
             .orphan_temp_dirs_removed = temp_removed,
+            .zombie_slots_found = zombie_slots_found,
+            .zombie_slots_reclaimed = zombie_slots_reclaimed,
+            .spotlight_markers_missing = spotlight_missing,
+            .spotlight_markers_repaired = spotlight_repaired,
+            .adapters = adapter_json_list.items,
             .issues = issues.items,
         }, &.{}) catch return .general_error;
     } else {
-        env.stdout.print("doctor (repair={}, dry_run={}): healthy={} ops={d}/{d} refs_deleted={d} adopted={d} stuck={d}/{d} tmp={d}/{d}\n", .{
-            args.repair, env.dry_run, healthy, ops_reconciled, ops.len, orphan_refs_deleted, checkpoints_adopted, stuck_nodes_marked, stuck.len, temp_removed, temp_found,
+        env.stdout.print("doctor (repair={}, dry_run={}): healthy={} ops={d}/{d} refs_deleted={d} adopted={d} stuck={d}/{d} tmp={d}/{d} zombie_slots={d}/{d} spotlight={d}/{d}\n", .{
+            args.repair, env.dry_run, healthy, ops_reconciled, ops.len, orphan_refs_deleted, checkpoints_adopted, stuck_nodes_marked, stuck.len, temp_removed, temp_found, zombie_slots_reclaimed, zombie_slots_found, spotlight_repaired, spotlight_missing,
         }) catch return .general_error;
+        for (adapter_json_list.items) |ah| {
+            env.stdout.print("  adapter {s}: ok={} ({s})\n", .{ ah.adapter_id, ah.ok, ah.summary }) catch return .general_error;
+        }
         for (issues.items) |msg| {
             env.stdout.print("  - {s}\n", .{msg}) catch return .general_error;
         }

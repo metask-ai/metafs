@@ -231,7 +231,7 @@ pub fn createCheckpoint(
             allocator,
             io,
             env.git_dir,
-            &.{ "update-ref", git_ref, &commit_sha, &runner.zero_sha },
+            &.{ "update-ref", "--no-deref", git_ref, &commit_sha, &runner.zero_sha },
             false,
             env.base_environ,
         );
