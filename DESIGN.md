@@ -88,7 +88,7 @@ MetaFS v1 **刻意不做**以下事情：
 | `store` | `src/store/` | 内嵌 `vendor/sqlite3/sqlite3.c`（`build.zig` 通过 `addCSourceFile` 编译，启用 `-DSQLITE_THREADSAFE=1`、`-DSQLITE_OMIT_LOAD_EXTENSION=1`、`-USQLITE_ENABLE_FTS5`、`-DSQLITE_DQS=0`）、连接内强制 PRAGMA 初始化、WAL 迁移脚本、双层克隆状态树 CRUD、两段式谱系查询、`op_journal` 部分唯一索引与崩溃安全 GC 协议、`build_slot_leases` + `flock` 并发槽位与 PID 活性回收 | `core`、`sqlite3.c` |
 | `cow` | `src/cow/` | `CowCapability` / `BackendUsed` 与 `CowBackend` vtable 接口及平台实现（macOS APFS `clonefile(2)`、Linux `FICLONE` / Btrfs subvolume、ext4 并行拷贝降级、可选 loopback 池管理）、FD 锚定安全遍历与删除、显式区分 `EXDEV` 与 `EOPNOTSUPP`、macOS Spotlight / Time Machine 排除标记 | `core` |
 | `git` | `src/git/` | 系统 `git` plumbing 封装（无 `.git` 工作树操作、带守卫 Method B `B0` 快路径与 Method A 回退、隐藏 `ckpt-N` 写入、`diff`、持锁 `mtime` + `build_generation` 回滚、压平至 `public_base_sha` 的无工作树导出 `refs/heads/metafs/<task>`、隐藏 ref CAS 回收） | `core` |
-| `adapter` | `src/adapter/` | `LanguageAdapter` vtable 接口、项目栈自动探测、一期 C/C++（`ccache` + 工作区内 `build/`）/ Rust（`sccache` + 提升至 v1/M2 的可选 `warm_target_cow`）/ Zig（`ZIG_GLOBAL_CACHE_DIR`）适配器、正交 `placement` + `seed_mode` 策略、环境变量/编译参数合成、主机 CPU/内存预算估算 | `core` |
+| `adapter` | `src/adapter/` | `LanguageAdapter` vtable 接口、项目栈自动探测、一期 C/C++（`ccache` + 工作区内 `build/`）/ Rust（`CARGO_INCREMENTAL=0`，默认空 `target/`；M2 目标为 `fork` 优先 `cow_from_parent`，以及按键校验或差异文件 `mtime` 刷新的 opt-in `warm_target_cow`；`sccache` 跨路径实测 0%）/ Zig（`ZIG_GLOBAL_CACHE_DIR` + 可选 `.zig-cache` CoW）适配器、正交 `placement` + `seed_mode` 策略、环境变量/编译参数合成、主机 CPU/内存预算估算 | `core` |
 | `cli` | `src/cli/` | 无状态命令行入口、参数解析、统一 JSON 信封与退出码、`metafs exec` 子进程托管与信号转发（SIGINT/SIGTERM 回收槽位） | 全部 5 个内部模块 |
 | `capi`（预留） | `src/capi/` | 未来扩展层：导出 C-ABI `libmetafs.{a,dylib,so}` 供 Daemon / MCP / 外部语言通过 FFI 接入 | 全部 5 个库模块 |
 
@@ -523,12 +523,14 @@ git -c core.checkStat=minimal -c core.fsmonitor=false -c core.splitIndex=false -
 
 M0 实测显示：字面 `read-tree` + `add -A`（**Method A**）会清空 `lstat` 缓存，10k `clone + B0` P95 为 **`1,296.90 ms`**（未达 `< 1.0 s`）；而复制宿主 index + `core.checkStat=minimal`（**Method B**）为 **`175.44 ms` P95（快 7.6×）**。但无条件使用 Method B 会继承危险索引标志与扩展，因此 v1.1 采用**带守卫快路径**：
 
-1. **宿主状态与 Method B 准入检测**：
+1. **宿主状态、`--from` 禁用与嵌套 `.git` 预检**：
    - 检查宿主 `.git/MERGE_HEAD`、`.git/rebase-merge`、`.git/rebase-apply`，映射 `host_dirty_state` 为 `merging | rebasing`（否则初判 `clean` / `dirty`）。
-   - 执行 `git ls-files -v -t -u` 检查是否存在 `assume-unchanged`、`skip-worktree` 或 unmerged 条目；并解析宿主 `.git/index` 扩展头，拒绝 `splitIndex` / `sparseIndex` / 未安全隔离的 `fsmonitor` 扩展；空仓（无 `HEAD`）或缺失宿主 index 同样不准入。
-2. **准入通过 → Method B（快路径）**：
-   - 使用 APFS `clonefile`（Linux 使用保留 `mtime` 的拷贝或 `FICLONE`）将 `<host>/.git/index` 复制至节点专属外置 `index`，**必须保持 index 文件自身 `mtime` 不变以维持 racy-git 保护**（`checkStat=minimal` 下 racy 窗口为整秒）。
-   - 在 `-c core.checkStat=minimal -c core.fsmonitor=false -c core.splitIndex=false` 下执行 `git add -A` → `git write-tree`。
+   - 若调用方传入 **`--from <path>`**，直接**禁用 Method B**（严禁把宿主 `.git/index` 配对给另一棵源目录树），强制走 Method A。
+   - **gitlink `160000` / 嵌套 `.git` 拒绝（M1 策略）**：工作区不允许包含嵌套 `.git` 目录/文件（如子模块或 Agent 自行 `git clone` 的子仓库）；索引含 `160000`（gitlink）条目或工作树出现嵌套 `.git` 时一律明确拒绝（子模块支持留待后续单独设计）。空仓（无 `HEAD`）或缺失宿主 index 同样不准入 Method B。
+2. **Method B（先复制后校验的快路径）**：
+   - **强制 copy-then-validate 顺序**：先使用 APFS `clonefile`（Linux 使用保留 `mtime` 的拷贝或 `FICLONE`）将 `<host>/.git/index` 复制至节点专属外置 `index`，**保持 index 文件自身 `mtime` 不变以维持 racy-git 保护**；随后**仅针对这份不可变候选副本**执行全部准入校验（`ls-files -v -t -u` 检查 `assume-unchanged`、`skip-worktree`、unmerged 条目；解析扩展头拒绝 `splitIndex` / `sparseIndex` / 未安全隔离的 `fsmonitor` 扩展；拒绝 `160000` gitlink 条目）。绝不允许“先查宿主 index 再二次按路径复制”。
+   - 任一守卫失败即丢弃候选副本并回退 Method A；全部通过后，在 `-c core.checkStat=minimal -c core.fsmonitor=false -c core.splitIndex=false` 下执行 `git add -A` → `git write-tree`。
+   - **`core.checkStat=minimal` 有界权衡说明**：保留候选 index 的 `mtime` 仅能保护 Git 的 racy-index 窗口（`minimal` 下为整秒精度）；因为 `minimal` 会忽略亚秒时间戳与 inode 编号，对于**早于 index `mtime`（落在 racy 窗口之外）、字节数完全相同且整秒 `mtime` 恰好一致**的就地篡改，仅靠 stat 元数据无法检出，此类场景必须依赖内容校验或 Method A。
 3. **准入拒绝 → Method A（安全兜底）**：
    - 将主仓 `HEAD` 对应的树读入节点专属外置 index：`git read-tree <host_head_sha>`（空仓跳过），再执行 `git add -A` → `git write-tree`。
 4. **写入 `B0` 与种子清单**：
@@ -536,7 +538,7 @@ M0 实测显示：字面 `read-tree` + `add -A`（**Method A**）会清空 `lsta
    - 否则：用 `git commit-tree T0 -p <host_head_sha> -m "metafs:base:<node_id>"` 生成隐藏基线提交 `B0`，非 `merging`/`rebasing` 时置 `host_dirty_state = 'dirty'`。
    - 统一记录 `public_base_sha = host_head_sha`（空仓为 `NULL`），写入隐藏引用 `refs/metafs/nodes/<node_id>/base -> B0` 与 `checkpoints(seq=0, kind='base')`，并扫描被 `.gitignore` 忽略且已克隆进 `<ws>` 的种子（`file | symlink | dir`，`<= 1 MiB` 常规文件惰性算 SHA-256）写入 `node_seed_entries`。
 
-> **M1 强制对抗等价门禁**：自动化测试必须覆盖 `assume-unchanged`、`skip-worktree`、同秒等字节修改、已暂存未提交、已删除、未合并冲突、split/sparse index 与 `fsmonitor` 矩阵，断言 `tree(Method A) == tree(Method B_guarded)`。
+> **M1 强制对抗等价门禁**：自动化测试必须覆盖 `assume-unchanged`、`skip-worktree`、同秒等字节修改、**早于 index 的等字节同秒碰撞（明确其内容校验 / Method A 边界）**、**检查与复制之间替换宿主 index**、`--from` 禁用 Method B、**gitlink `160000` 与嵌套 `.git` 拒绝**、已暂存未提交、已删除、未合并冲突、split/sparse index 与 `fsmonitor` 矩阵，断言 `tree(Method A) == tree(Method B_guarded)`。
 
 **收益**：
 - `metafs diff <ws>` 默认对比 `<ws>` vs **`B0`**，精确剥离开发者原有的脏改动，只展示该 Agent 真正做的修改。
@@ -546,7 +548,7 @@ M0 实测显示：字面 `read-tree` + `add -A`（**Method A**）会清空 `lsta
 
 执行 `metafs fork <parent_ws> [--at <ckpt>] <child_ws>`（持父节点 `flock`）：
 
-- **实时模式（省略 `--at`）**：**强制先给父节点自动执行一次 `checkpoint`**（无新改动则复用当前 `active_checkpoint_id`），再按策略树（含正交 `placement` / `seed_mode`）CoW 克隆 `<parent_ws>/work`（及需要播种的构建目录）并冻结 `B0_child`，建立硬不变量 **`tree(B0_child) == tree(origin_ckpt)`**。子节点设置 `parent_node_id = parent.node_id`、`origin_checkpoint_id = parent_ckpt.id`、`public_base_sha = parent.public_base_sha`、`host_dirty_state = parent.host_dirty_state`、`depth = parent.depth + 1`。
+- **实时模式（省略 `--at`）**：**强制先给父节点自动执行一次 `checkpoint`**（无新改动则复用当前 `active_checkpoint_id`），再按策略树（含正交 `placement` / `seed_mode`）CoW 克隆 `<parent_ws>/work` 并冻结 `B0_child`（M1 默认仍排除构建目录；M2 优先为 `fork` 启用同树安全的 `cow_from_parent` 作为默认），建立硬不变量 **`tree(B0_child) == tree(origin_ckpt)`**。子节点设置 `parent_node_id = parent.node_id`、`origin_checkpoint_id = parent_ckpt.id`、`public_base_sha = parent.public_base_sha`、`host_dirty_state = parent.host_dirty_state`、`depth = parent.depth + 1`。
 - **历史定点模式（`--at <ckpt>`）**：用外置 index 从 `<ckpt>` 的 `git_commit_sha` 检出 tracked 文件（应用 §5.4 时间戳规则），再按**非版本化免删种子语义**补齐忽略本地文件：
   - 若父节点仍存活：从 `<parent_ws>/work` CoW 补齐种子（`seed_origin = "parent"`）。
   - 若父节点已 `pruned`（物理 `work/` 已删除）：依次回退至**最近存活祖先**或**宿主机工作目录** CoW 补齐（`seed_origin = "nearest_living_ancestor:<node_id>" | "host_root" | "none"`），并在 JSON `warnings` 中显式说明种子来自当前存活源而非 `<ckpt>` 历史时刻。
@@ -573,18 +575,20 @@ M0 实测显示：字面 `read-tree` + `add -A`（**Method A**）会清空 `lsta
 
 ### 5.5 轻量导出 `metafs commit`（绝不触碰主仓工作树、禁止泄漏隐藏链）
 
-`metafs commit <ws> --branch metafs/<task> -m "..." [--onto head|base] [--force]`（持节点级 `flock`）：
+`metafs commit <ws> --branch metafs/<task> -m "..." [--onto head|base] [--allow-non-metafs-branch] [--force]`（持节点级 `flock`）：
 
 1. 将当前 `<ws>` 拍成临时提交树 `T_final`。
 2. **明确选择导出基线并严防隐藏链外泄**：
    - 若 `host_dirty_state != 'clean'` 且未显式传 `--onto head` 或 `--onto base`，**直接拒绝导出（退出码 `4`）**，提示用户明确选择。
    - **所有 `fork` 子节点（`depth >= 2`）一律压平至 `public_base_sha`**（即以最近公开提交为唯一父提交，构造单个干净提交 `C_export`），**严禁**将任何隐藏 `metafs:base:*` 或 `ckpt-*` 提交链带入公开分支 `refs/heads/metafs/<task>`。
-   - `--onto head`：以 `public_base_sha`（即 `host_head_sha`）为父提交，将改动压成单提交；JSON 明确返回 `includes_host_dirty: true|false`（不隐式做三方剥离/冲突合并，严格遵守 §1.3 非目标）。
-   - `--onto base`：仅当 `depth == 1` 且用户显式接受以冻结基线 `B0` 为父提交时允许（`depth >= 2` 拒绝或要求 `--onto head`，杜绝隐藏链外泄）。
+   - `--onto head`：以 `public_base_sha`（即 `host_head_sha`）为父提交，将改动压成单提交；JSON 的 `includes_host_dirty` 如实反映导出提交的祖先链或树是否包含宿主未提交改动（不隐式做三方剥离/冲突合并，严格遵守 §1.3 非目标）。
+   - `--onto base`：仅当 `depth == 1` 且用户显式接受以冻结基线 `B0` 为父提交时允许（`depth >= 2` **必须报错拒绝**，禁止静默忽略，杜绝隐藏链外泄）；由于 `B0` 含宿主脏改动，`includes_host_dirty` 应为 `true`（当 `host_dirty_state != 'clean'`）。
    - 执行 `git commit-tree T_final -p <export_parent> -m "<msg>"`。
-3. 原子 CAS 更新目标分支：`git update-ref refs/heads/metafs/<task> <C_export> <expected_old_sha_or_zeros>`。
-   - **硬约束**：禁止直接写入主仓当前检出的分支（检查 `git symbolic-ref HEAD`），禁止修改主仓 `.git/index` 与工作目录文件。
-   - 默认拒绝覆盖已存在且非快进的 `refs/heads/metafs/<task>`（需显式 `--force`）。
+3. 原子 CAS 更新目标分支：`git update-ref --no-deref refs/heads/metafs/<task> <C_export> <expected_old_sha_or_zeros>`。
+   - **默认命名空间守卫**：默认仅允许写入 `refs/heads/metafs/*`；写入其他分支命名空间必须显式传入 `--allow-non-metafs-branch`。
+   - **符号引用拒绝与 `--no-deref`**：所有受管 ref 写入与隐藏 ref 删除一律使用 `--no-deref`，并在更新前显式拒绝符号引用目标（防止 `refs/heads/metafs/<task>` 作为 symbolic ref 间接改写受检出的 `refs/heads/main`）。
+   - **主仓与 linked worktree 分支保护**：通过 `git worktree list --porcelain`（而不仅是主仓 `git symbolic-ref HEAD`）禁止写入主仓及任意 linked worktree 当前检出的分支；禁止修改主仓 `.git/index` 与工作目录文件。
+   - **基于 `last_export_sha` 的 CAS 重导出规则**：无 `--force` 时，仅允许目标分支不存在（期望全零 SHA）或**当前 tip 恰好等于 `clone_nodes.last_export_sha`**（支持同一工作区安全重导出，同时防止静默覆盖他人追加或分叉的提交）；其余不一致情况一律拒绝（退出码 `4`，需显式 `--force`）。
 4. 记录 `checkpoints` 行（`kind = 'export'`），并更新 `clone_nodes.last_export_ref`、`last_export_sha`、`last_export_tree_sha`（节点 `state` 保持 `ready`，导出新鲜度由 `last_export_tree_sha == current_tree_sha` 派生）。
 
 ### 5.6 `.git` 缺失兼容环境变量
@@ -657,14 +661,14 @@ pub const LanguageAdapter = struct {
 - `paths.ephemeral_exclude`：额外易失构建目录（不克隆源码语义下的缓存目录、回滚不删）。
 - `PolicyRule` 正交语义：构建目录策略拆分为 **`placement`（`in_work_tree` | `external_dir`）** 与 **`seed_mode`（`empty` | `cow_from_parent` | `cow_from_warm_base`）**，避免将“物理位置”与“是否 CoW 播种热状态”混写进单一 `ephemeral` 枚举。
 - `build.mem_per_job_mb`：单个编译任务估算内存峰值（MB），用于全局槽位防 OOM 调度；`max_jobs_per_ws` 为 `0` 时自动按全局预算分配。
-- `adapters.rust.warm_target_cow`：**已提升至 v1/M2 设计范围（opt-in 开关）**；默认仍为 `false`，待真实 200+ crate crates.io 仓库实测验证链接与磁盘放大后，再决定是否改为默认开启。
+- `adapters.rust.warm_target_cow`：**已提升至 v1/M2 设计范围（opt-in 开关）**；默认仍为 `false`。在将默认改为 `true` 前，除 200+ crate crates.io 仓库的链接与磁盘放大实测外，还**必须通过 M2 对抗性“底座树 ≠ 工作区树且工作区文件 mtime 更旧”反例基准**；同时 `fork` 实时路径优先实现同树安全的 `cow_from_parent` 作为默认。
 
 ### 6.2 一期三类语言适配器精确规格（已按 M0 实测校准）
 
 | 语言 | 探测标志 | 目录策略（`placement` / `seed_mode`） | 共享缓存与路径重映射环境变量 | 关键避坑点与 M0 实测结论 |
 | --- | --- | --- | --- | --- |
 | **C / C++** | `CMakeLists.txt`、`meson.build`、`Makefile`、`compile_commands.json` | 源码 + `third_party/`/`vendor/`：`cow`；**`build/` 锁定 `placement=in_work_tree`**（`<work_dir>/build/`，排除克隆与 Git）、`seed_mode=empty` | `CCACHE_DIR=<cache>/ccache`<br>`CCACHE_BASEDIR=<realpath(work_dir)>`<br>`CCACHE_NOHASHDIR=true`<br>`CCACHE_SLOPPINESS=pch_defines,time_macros,locale`<br>`CMAKE_C_COMPILER_LAUNCHER=ccache`<br>`CMAKE_CXX_COMPILER_LAUNCHER=ccache`<br>`CMAKE_BUILD_PARALLEL_LEVEL=<jobs>`<br>附加编译标志 `-ffile-prefix-map=<work_dir>=/metafs/ws`（经 `CFLAGS`/`CXXFLAGS` 或工具链 wrapper 合并保留原值） | **硬性陷阱（M0 实测）**：`ccache 4.14.4` 仅在 `build/` 位于 `<work_dir>/build/` 时达到 **`100.0%` 直接命中（26/26，`6,554.7 -> 267.9 ms`，24.47×）**；移至兄弟 `ephemeral/<node_id>/build/` 后，`CCACHE_BASEDIR` 将相对路径改写为 `../ws1/src/...` vs `../ws2/src/...`，命中率暴跌至 **`0.0% (0/26)`**。**严禁 CoW 克隆 CMake `build/` 目录**（`CMakeCache.txt` 与 `.d` 写死绝对路径）。<br>**`sccache 0.15.0` 兜底警告**：仅作未装 `ccache` 时的降级选项，且须设 `SCCACHE_DIRECT=false` 并去掉随路径变化的 `-ffile-prefix-map=<ws>=/metafs/ws`（否则 `0.0%`；若含 `__FILE__` 宏也会失效）。 |
-| **Rust** | `Cargo.toml` | 源码：`cow`；**`target/`：统一 `placement=in_work_tree`（`<work_dir>/target/`，Git 忽略）**；默认 `seed_mode=empty`，**opt-in `warm_target_cow` 使用 `seed_mode=cow_from_warm_base`（或 `cow_from_parent`，克隆前剥离 `target/**/incremental`）** | `CARGO_HOME=<cache>/cargo-home`<br>`CARGO_INCREMENTAL=0`<br>`CARGO_BUILD_JOBS=<jobs>`<br>（启用 `warm_target_cow` 时**不**依赖 `sccache`；若启用 `sccache` 模式，附加 `RUSTC_WRAPPER=sccache`、`SCCACHE_DIR=<cache>/sccache` 及 `CARGO_ENCODED_RUSTFLAGS` 追加 `--remap-path-prefix=<work_dir>=/metafs/ws`） | **硬性陷阱 1（M0 实测更正）**：`CARGO_INCREMENTAL=1` 在 `sccache 0.15.0` 下**直接硬失败（`rc=101`: `incremental compilation is prohibited`）**，不是静默跳过；注入 `sccache` 时**必须强制 `0`**。<br>**硬性陷阱 2（M0 实测否定原假设）**：独立 `CARGO_TARGET_DIR` 下 `sccache 0.15.0` + `rustc 1.95.0` 跨路径命中率为 **`0.0%`（0/9 本地 crate，0/4 含固定路径 `ext_dep`）**；本地 path crate 跨 `ws1->ws2` 仍为 `0.0%`，且 `proc-macro`/`build.rs`/`bin` 永远不可缓存。<br>**CoW mini-bench 实测（`CARGO_INCREMENTAL=0`，无 `sccache`，剥离 `incremental/`）**：`in_work_tree` `target/` 跨路径 `clonefile` 后离线 12-crate+`ext_dep` 达 **`13/13 = 100.0%` fresh（`68.32 ms`，`30.08×` vs 冷编，`1.47×` vs 同路径热编）**，真实 crates.io（`serde` + `serde_derive` + `serde_json` 等 18 产物/6 build script/`42.5 MiB`）达 **`18/18 = 100.0%` fresh（`70.03 ms`，`68.58×` vs 冷编，`1.50×` vs 同路径热编，`17/17` registry fresh）**；移至外部 `ephemeral/<node_id>/target/` 则跌至 `3/13 (23.08%)`（离线）与 `17/18 (94.44%)`（`serde_json`）。<br>**遗留边界**：仍须在 M2 用 200+ crate 大仓验证链接写放大（LayerFS 曾测 4.5–5 GB）；将 `OUT_DIR` / `CARGO_MANIFEST_DIR` 硬编码为运行时字符串的 `build.rs` 会保留构建底座路径，直至该 crate 重编。 |
+| **Rust** | `Cargo.toml` | 源码：`cow`；**`target/`：统一 `placement=in_work_tree`（`<work_dir>/target/`，Git 忽略）**；M1/默认 `seed_mode=empty`；**M2 优先为 `fork` 启用同树安全的 `seed_mode=cow_from_parent` 作为默认**；opt-in `warm_target_cow`（`seed_mode=cow_from_warm_base`）**必须剥离 `target/**/incremental`，且仅允许按 `(B0 tree SHA, Cargo.lock, toolchain)` 作键匹配时播种，或在播种后对差异文件强制刷新 mtime**（或退而仅播种 registry 依赖，见 17/17 fresh 实测） | `CARGO_HOME=<cache>/cargo-home`<br>`CARGO_INCREMENTAL=0`<br>`CARGO_BUILD_JOBS=<jobs>`<br>（主路径**不**注入 `sccache`；M0 实测其在独立 `CARGO_TARGET_DIR` 下跨路径命中率为 `0.0%`） | **硬性陷阱 1（M0 实测更正）**：`CARGO_INCREMENTAL=1` 在 `sccache 0.15.0` 下**直接硬失败（`rc=101`: `incremental compilation is prohibited`）**，不是静默跳过；`CARGO_INCREMENTAL` 默认强制置 `0`。<br>**硬性陷阱 2（M0 实测否定原假设）**：独立 `CARGO_TARGET_DIR` 下 `sccache 0.15.0` + `rustc 1.95.0` 跨路径命中率为 **`0.0%`（0/9 本地 crate，0/4 含固定路径 `ext_dep`）**；本地 path crate 跨 `ws1->ws2` 仍为 `0.0%`，且 `proc-macro`/`build.rs`/`bin` 永远不可缓存。<br>**CoW mini-bench 实测（`CARGO_INCREMENTAL=0`，无 `sccache`，剥离 `incremental/`，同树 + 更新 mtime）**：`in_work_tree` `target/` 跨路径 `clonefile` 后离线 12-crate+`ext_dep` 达 **`13/13 = 100.0%` fresh（`68.32 ms`，`30.08×` vs 冷编，`1.47×` vs 同路径热编）**，真实 crates.io（`serde` + `serde_derive` + `serde_json` 等 18 产物/6 build script/`42.5 MiB`）达 **`18/18 = 100.0%` fresh（`70.03 ms`，`68.58×` vs 冷编，`1.50×` vs 同路径热编，`17/17` registry fresh）**；移至外部 `ephemeral/<node_id>/target/` 则跌至 `3/13 (23.08%)`（离线）与 `17/18 (94.44%)`（`serde_json`）。<br>**防陈旧二进制与 M2 门槛**：mini-bench 仅覆盖“底座源码相同 + 事后编辑 mtime 更新”，未覆盖错配树/更旧 mtime 风险。**禁止**从任意未校验底座直接 `clonefile` `target/`：必须按 `(B0 tree SHA, Cargo.lock, toolchain)` 作键（失配则跳过）**或**对差异文件刷新 mtime。将默认改为开启前，**必须先在 M2 完成对抗性错配树 + 更旧 mtime 反例基准**与 200+ crate 链接写放大验证；`build.rs` 若硬编码 `OUT_DIR` / `CARGO_MANIFEST_DIR` 到运行时字符串，仍会在对应 crate 重编前保留底座路径。 |
 | **Zig** | `build.zig`、`build.zig.zon` | 源码：`cow`；**`.zig-cache/`：`placement=in_work_tree`（`<work_dir>/.zig-cache/`）**，推荐 `seed_mode=cow_from_parent \| cow_from_warm_base`；`zig-out/`：`empty` | `ZIG_GLOBAL_CACHE_DIR=<cache>/zig-global`<br>`ZIG_LOCAL_CACHE_DIR=<work_dir>/.zig-cache` | **M0 + CoW mini-bench 实测真相**：`ZIG_GLOBAL_CACHE_DIR` 仅共享 stdlib/运行时/已拉取包（`o=1`, `43.44 MiB`），项目自身 Zig/C 对象（`o=4`, `~20–22 MiB`）全在 `ZIG_LOCAL_CACHE_DIR`；隔离空缓存跨路径仅 `1.40× (Debug)` / `1.19× (ReleaseSafe)`。经 APFS `clonefile` 跨路径播种 `.zig-cache/` 后，原有 `4/4` `o/` 对象目录全部复用，但因路径敏感入口产物重建仍新增 `+2` 个 `o/`：`Debug` **`2,019.82 ms`（`4.76×` vs 冷编 / `3.93×` vs 空缓存 / `10.54×` vs 同路径热编 `191.62 ms`）**，`ReleaseSafe` **`8,428.63 ms`（`1.82×` vs 冷编 / `1.61×` vs 空缓存 / `38.62×` vs 同路径热编 `218.25 ms`）**。勿承诺 Zig 跨路径 `1.5×` 热编等价。 |
 
 > **工具缺失降级规则**：若本机未安装 `ccache` 或 `sccache`，`metafs exec` 不硬失败，仅跳过对应 wrapper 注入并在 `metafs doctor` / JSON `warnings` 中显式报告性能降级；用户也可通过 `metafs exec --strict-cache` 要求缺失时直接退出非零。
@@ -776,7 +780,7 @@ pub const LanguageAdapter = struct {
 | **宿主机并发编辑的非原子读窗口** | 克隆当前工作目录不具备 FS 级全局写冻结 | 极小概率在克隆瞬间读到半写入文件 | 仅影响单次 `create`；基线 `B0` 从克隆副本冻结，后续彻底隔离；若 `status` 发现异常，支持 `rm --force` 后重克隆 |
 | **Rust 链接器 / `sccache` 跨路径失效与 `OUT_DIR` 固化** | `sccache 0.15.0` 在独立 `CARGO_TARGET_DIR` 下对 Rust 跨路径 0% 命中，且 `CARGO_INCREMENTAL=1` 硬失败（`rc=101`）；`build.rs` 若将 `OUT_DIR`/`CARGO_MANIFEST_DIR` 写入运行时字符串会固化底座路径 | 新 `target/` 首次编译耗时；少数 `build.rs` 产物含底座路径 | 强制 `CARGO_INCREMENTAL=0`；将 `warm_target_cow`（`in_work_tree` `target/`，剥离 `target/**/incremental`）提升至 v1/M2 范围（mini-bench 已验证 `100%` fresh），待 M2 200+ crate 大仓校准链接写放大与默认开关 |
 | **C/C++ `ccache` 跨路径位置陷阱** | `CCACHE_BASEDIR` 在兄弟 `ephemeral/<node_id>/build/` 下改写为 `../ws1/src/...` vs `../ws2/src/...` | `ccache` 命中率从 `100%` 暴跌至 `0%` | 硬性锁定 CMake `build/` 为 `placement=in_work_tree`（`<work_dir>/build/`，克隆与 Git 排除）；`sccache` 兜底须设 `SCCACHE_DIRECT=false` 并去掉变动 prefix-map |
-| **Method B 索引标志/racy-git 漏检** | 复制宿主 `.git/index` 若带入 `assume-unchanged`/`skip-worktree`/`splitIndex` 或丢失 `mtime` | `B0` 静默漏记录改动，回滚销毁宿主改动 | 强制执行 `ls-files -v -t -u` 与扩展头准入检查 + `-c core.fsmonitor=false -c core.splitIndex=false` + `clonefile` 复制 index；不满足即回退 Method A，并设 `tree(A)==tree(B)` 对抗测试 |
+| **Method B 索引标志/竞态/racy-git 漏检** | 复制宿主 `.git/index` 若带入 `assume-unchanged`/`skip-worktree`/`splitIndex`/`160000` gitlink、检查与复制间被替换，或丢失 `mtime`；`core.checkStat=minimal` 亦不比对亚秒时间戳与 inode | `B0` 静默漏记录改动，回滚销毁宿主改动 | 强制 copy-then-validate 顺序（先复制再对不可变候选副本校验 flags/扩展头/`160000`）、`--from` 禁用 Method B、拒绝嵌套 `.git`、保留候选 index `mtime`；不满足即回退 Method A，并注明早于 index 的同秒等字节改需内容校验 / Method A |
 | **路径级删除 TOCTOU 符号链接竞态** | 先 canonicalize 再按绝对路径删除存在并发替换窗口 | 可能误删工作区外文件 | `removeSubtree` 全程 FD 锚定（`openat` + `O_NOFOLLOW` + `unlinkat`）；macOS 区分 `CLONE_NOFOLLOW_ANY`；全错误路径关闭 FD |
 | **陈旧二进制（等时间戳/未来产物/删头文件）** | 单纯 `mtime=now()` 无法覆盖粗粒度时间戳、时钟调整、删除输入文件或重叠构建 | 回滚后构建产出陈旧代码 | 节点级 `flock` 互斥活跃构建 + `mtime = max(now(), artifact_max_mtime + 1s)` + `build_generation` 递增 + 适配器局部清理兜底 |
 | **SQLite 与 Git 跨库 GC 崩溃窗口** | SQLite 回滚不能撤销 Git ref 删除 | ref 被删而 DB 仍留无保护行 | 强制 `Db.openFile()` 内 PRAGMA 初始化 + `BEGIN IMMEDIATE` 检查 3 类引用闭包 + 先写 `op_journal` 意图再 `update-ref -d <ref> <old_sha>` CAS + `doctor` 幂等重放 |
@@ -798,7 +802,7 @@ pub const LanguageAdapter = struct {
 | --- | --- | --- |
 | **M0：原语实测与骨架** | 初始化 Zig 0.16.0 项目骨架（`build.zig` + `build.zig.zon` + `.zigversion` + `vendor/sqlite3/sqlite3.c` + `ZIG_CONVENTIONS.md`）；编写 macOS/Linux 基准脚本实测 `clonefile`/`FICLONE`、外置 index `diff`、`ccache`/`sccache`/`zig` 跨路径命中率与磁盘占用 | 拿到真实本机数据，确认是否需要调整 Rust `warm_target_cow` 优先级 |
 | **M1：核心闭环（状态树 + CoW + Git）** | 完成 `src/core` / `src/store`（v1.1 5-state DDL + 连接内 PRAGMA + `op_journal` 部分唯一索引 + 崩溃安全 GC 协议）/ `src/cow`（FD 锚定安全遍历与删除 + `EXDEV`/`EOPNOTSUPP` 分离）/ `src/git`（带守卫 Method B `B0` + Method A 对抗等价测试、自动 checkpoint 实时 `fork`、`mtime` + `build_generation` `rollback`、压平至 `public_base_sha` 的 `commit`）/ `src/cli` 基础命令 | `zig build test` 全量通过且 `std.testing.allocator` 0 泄漏；`tree(A)==tree(B)` 对抗矩阵全绿；10+ 并发创建、3 层递归 `fork`、删父留子墓碑与种子回退、零主仓污染 |
-| **M2：语言适配器与并发治理** | 完成 `src/adapter`（C/C++ `ccache` + 工作区内 `build/`、Rust `sccache` + opt-in `warm_target_cow`、Zig + 正交 `placement`/`seed_mode` + `.metafs.json`）、`build_slot_leases` + `flock` + PID 活性回收、`metafs exec` / `env` / `doctor --repair` | MetaFS 自身（Zig）及真实 C++/Rust（200+ crate crates.io）样例仓跑通 10 并发编译验收，校准 `warm_target_cow` 默认值 |
+| **M2：语言适配器与并发治理** | 完成 `src/adapter`（C/C++ `ccache` + 工作区内 `build/`、Rust `CARGO_INCREMENTAL=0` + `fork` 优先默认 `cow_from_parent` + 按 `(B0 tree SHA, Cargo.lock, toolchain)` 作键或刷新差异文件 `mtime` 的 opt-in `warm_target_cow`、Zig + 正交 `placement`/`seed_mode` + `.metafs.json`）、`build_slot_leases` + `flock` + PID 活性回收、`metafs exec` / `env` / `doctor --repair`（`sccache` 跨路径实测 0%，不再作为 Rust 主路径） | MetaFS 自身（Zig）及真实 C++/Rust（200+ crate crates.io）样例仓跑通 10 并发编译验收；**完成 M2 对抗性错配树 + 更旧 mtime 反例基准（0 陈旧产物）**后，再决定是否默认开启 `warm_target_cow` |
 | **M3：可靠性加固、Linux 池与交叉发布** | 补齐崩溃注入恢复测试（含 GC Step 2–4 中断重放）、`metafs pool init`（Linux ext4 loopback + 显式入池拷贝）、`gc --purge-tombstones` 压力验证、macOS→Linux `musl` 交叉编译静态发布产物、可选 `libmetafs` C-ABI 导出与 `--json` 契约冻结 | 全部 M3 验收门槛通过 |
 
 ### 9.2 量化验收目标（Goals，已按 M0 实测校准）

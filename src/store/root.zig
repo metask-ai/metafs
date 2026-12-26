@@ -94,6 +94,7 @@ pub const insertNode = node.insertNode;
 pub const getNodeById = node.getNodeById;
 pub const getNodeByName = node.getNodeByName;
 pub const listNodes = node.listNodes;
+pub const listStuckNodes = node.listStuckNodes;
 pub const transitionNodeState = node.transitionNodeState;
 pub const updateNodeReady = node.updateNodeReady;
 pub const updateNodeExport = node.updateNodeExport;
@@ -115,6 +116,11 @@ pub const listCheckpoints = checkpoint.listCheckpoints;
 
 // Locking, op_journal, build leases
 pub const NodeLock = lock.NodeLock;
+pub const isPidAlive = lock.isPidAlive;
+pub const dead_holder_error_message = lock.dead_holder_error_message;
+pub const getPendingOpForNode = lock.getPendingOpForNode;
+pub const markOpStatus = lock.markOpStatus;
+pub const reclaimDeadPendingOp = lock.reclaimDeadPendingOp;
 pub const beginOp = lock.beginOp;
 pub const updateOpStep = lock.updateOpStep;
 pub const finishOp = lock.finishOp;
@@ -1013,4 +1019,201 @@ test "10-thread concurrent WAL stress test creates nodes and checkpoints with 0 
     defer freeRecords(CloneNodeRecord, gpa, nodes);
     try std.testing.expectEqual(expected_nodes, nodes.len);
     try std.testing.expectEqual(expected_ckpts, try main_db.queryInt("SELECT COUNT(*) FROM checkpoints;"));
+}
+
+test "isPidAlive, reclaimDeadPendingOp, getPendingOpForNode, and markOpStatus" {
+    const gpa = std.testing.allocator;
+    const my_pid: i64 = @intCast(std.c.getpid());
+    const dead_pid: i64 = 999_999_999;
+
+    try std.testing.expect(isPidAlive(my_pid));
+    try std.testing.expect(!isPidAlive(dead_pid));
+    try std.testing.expect(!isPidAlive(0));
+    try std.testing.expect(!isPidAlive(-1));
+    try std.testing.expect(!isPidAlive(std.math.maxInt(i64)));
+
+    var db = try Db.openMemory();
+    defer db.close();
+    const repo_id = try setupTestRepoAndRoot(&db);
+
+    try insertNode(&db, .{
+        .node_id = "n_dead",
+        .repo_id = &repo_id,
+        .name = "ws-dead",
+        .node_kind = .workspace,
+        .parent_node_id = "n_root",
+        .depth = 1,
+        .state = .ready,
+        .backend_used = .apfs_clonefile,
+        .work_path = "/ws/dead/work",
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+    try insertNode(&db, .{
+        .node_id = "n_live",
+        .repo_id = &repo_id,
+        .name = "ws-live",
+        .node_kind = .workspace,
+        .parent_node_id = "n_root",
+        .depth = 1,
+        .state = .ready,
+        .backend_used = .apfs_clonefile,
+        .work_path = "/ws/live/work",
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+
+    // No pending op yet.
+    try std.testing.expect((try getPendingOpForNode(gpa, &db, "n_dead")) == null);
+    try std.testing.expect((try reclaimDeadPendingOp(gpa, &db, "n_dead", 10)) == null);
+
+    // Dead PID pending op blocks beginOp until reclaimed to needs_doctor.
+    try beginOp(&db, "op_dead", &repo_id, "n_dead", .checkpoint, "write_ref", "{\"seq\":1}", dead_pid, 10);
+    try std.testing.expectError(
+        error.PendingOpExists,
+        beginOp(&db, "op_dead_2", &repo_id, "n_dead", .checkpoint, "init", "{}", my_pid, 11),
+    );
+
+    var found_dead = (try getPendingOpForNode(gpa, &db, "n_dead")).?;
+    defer found_dead.deinit(gpa);
+    try std.testing.expectEqualStrings("op_dead", found_dead.op_id);
+    try std.testing.expectEqual(OpStatus.pending, found_dead.status);
+
+    var reclaimed = (try reclaimDeadPendingOp(gpa, &db, "n_dead", 12)).?;
+    defer reclaimed.deinit(gpa);
+    try std.testing.expectEqualStrings("op_dead", reclaimed.op_id);
+    try std.testing.expectEqual(OpStatus.needs_doctor, reclaimed.status);
+    try std.testing.expectEqualStrings(dead_holder_error_message, reclaimed.error_message.?);
+    try std.testing.expectEqual(@as(i64, 12), reclaimed.updated_at_ms);
+
+    // Subsequent reclaim sees no pending op; new beginOp for n_dead is now unblocked.
+    try std.testing.expect((try getPendingOpForNode(gpa, &db, "n_dead")) == null);
+    try std.testing.expect((try reclaimDeadPendingOp(gpa, &db, "n_dead", 13)) == null);
+    try beginOp(&db, "op_dead_2", &repo_id, "n_dead", .checkpoint, "init", "{}", my_pid, 14);
+
+    // markOpStatus transitions op_dead to committed and rejects duplicate pending / missing IDs.
+    try markOpStatus(&db, "op_dead", .committed, null, 15);
+    try std.testing.expectError(error.PendingOpExists, markOpStatus(&db, "op_dead", .pending, null, 16));
+    try std.testing.expectError(error.NotFound, markOpStatus(&db, "op_missing", .aborted, "nope", 16));
+    try markOpStatus(&db, "op_dead_2", .aborted, "rolled back", 17);
+    try std.testing.expect((try getPendingOpForNode(gpa, &db, "n_dead")) == null);
+
+    // Live PID pending op must NOT be stolen by reclaimDeadPendingOp.
+    try beginOp(&db, "op_live", &repo_id, "n_live", .rollback, "restore", "{}", my_pid, 20);
+    try std.testing.expect((try reclaimDeadPendingOp(gpa, &db, "n_live", 21)) == null);
+    var still_live = (try getPendingOpForNode(gpa, &db, "n_live")).?;
+    defer still_live.deinit(gpa);
+    try std.testing.expectEqualStrings("op_live", still_live.op_id);
+    try std.testing.expectEqual(OpStatus.pending, still_live.status);
+    try std.testing.expectError(
+        error.PendingOpExists,
+        beginOp(&db, "op_live_2", &repo_id, "n_live", .rm, "init", "{}", my_pid, 22),
+    );
+}
+
+test "listStuckNodes and 2-step creating -> corrupted -> pruning -> pruned recovery tx" {
+    const gpa = std.testing.allocator;
+    var db = try Db.openMemory();
+    defer db.close();
+    const repo_id = try setupTestRepoAndRoot(&db);
+
+    const other_repo = computeRepoId("/abs/other/repo");
+    try insertRepo(&db, .{
+        .repo_id = &other_repo,
+        .host_root_path = "/abs/other/repo",
+        .git_dir_path = "/abs/other/repo/.git",
+        .ws_root_path = "/home/u/.metafs/other",
+        .fs_type = .apfs,
+        .cow_capability = .apfs_clonefile,
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+
+    try insertNode(&db, .{
+        .node_id = "n_creating",
+        .repo_id = &repo_id,
+        .name = "ws-creating",
+        .node_kind = .workspace,
+        .parent_node_id = "n_root",
+        .depth = 1,
+        .state = .creating,
+        .backend_used = .apfs_clonefile,
+        .work_path = "/ws/creating/work",
+        .created_at_ms = 1,
+        .updated_at_ms = 10,
+    });
+    try insertNode(&db, .{
+        .node_id = "n_pruning",
+        .repo_id = &repo_id,
+        .name = "ws-pruning",
+        .node_kind = .workspace,
+        .parent_node_id = "n_root",
+        .depth = 1,
+        .state = .pruning,
+        .backend_used = .apfs_clonefile,
+        .work_path = "/ws/pruning/work",
+        .created_at_ms = 1,
+        .updated_at_ms = 20,
+    });
+    try insertNode(&db, .{
+        .node_id = "n_corrupted",
+        .repo_id = &repo_id,
+        .name = "ws-corrupted",
+        .node_kind = .workspace,
+        .parent_node_id = "n_root",
+        .depth = 1,
+        .state = .corrupted,
+        .backend_used = .apfs_clonefile,
+        .work_path = "/ws/corrupted/work",
+        .created_at_ms = 1,
+        .updated_at_ms = 5,
+    });
+    try insertNode(&db, .{
+        .node_id = "n_pruned",
+        .repo_id = &repo_id,
+        .name = "ws-pruned",
+        .node_kind = .workspace,
+        .parent_node_id = "n_root",
+        .depth = 1,
+        .state = .pruned,
+        .backend_used = .apfs_clonefile,
+        .work_path = "/ws/pruned/work",
+        .created_at_ms = 1,
+        .updated_at_ms = 6,
+        .pruned_at_ms = 6,
+    });
+    try insertNode(&db, .{
+        .node_id = "n_other_repo",
+        .repo_id = &other_repo,
+        .name = "host_root",
+        .node_kind = .host_root,
+        .depth = 0,
+        .state = .creating,
+        .backend_used = .host_direct,
+        .work_path = "/abs/other/repo",
+        .created_at_ms = 1,
+        .updated_at_ms = 7,
+    });
+
+    const stuck = try listStuckNodes(gpa, &db, &repo_id);
+    defer freeRecords(CloneNodeRecord, gpa, stuck);
+    try std.testing.expectEqual(@as(usize, 2), stuck.len);
+    try std.testing.expectEqualStrings("n_creating", stuck[0].node_id);
+    try std.testing.expectEqual(core.NodeState.creating, stuck[0].state);
+    try std.testing.expectEqualStrings("n_pruning", stuck[1].node_id);
+    try std.testing.expectEqual(core.NodeState.pruning, stuck[1].state);
+
+    // rm --force recovery on stuck 'creating' node: 2-step transition inside one tx.
+    try db.beginImmediate();
+    errdefer db.rollback();
+    try transitionNodeState(&db, "n_creating", .creating, .corrupted, null, 30);
+    try transitionNodeState(&db, "n_creating", .corrupted, .pruning, null, 30);
+    try db.commit();
+
+    try transitionNodeState(&db, "n_creating", .pruning, .pruned, 31, 31);
+
+    const stuck_after = try listStuckNodes(gpa, &db, &repo_id);
+    defer freeRecords(CloneNodeRecord, gpa, stuck_after);
+    try std.testing.expectEqual(@as(usize, 1), stuck_after.len);
+    try std.testing.expectEqualStrings("n_pruning", stuck_after[0].node_id);
 }
