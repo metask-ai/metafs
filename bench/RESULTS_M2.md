@@ -45,7 +45,7 @@ Each agent modified a distinct TU (`tu_00.cpp`..`tu_07.cpp`, genuine constant ch
 
 | Arm | Prep 8× (ms) | Build wall (ms) | Agent P50 / P95 / Max (ms) | Speedup (build) | Fresh / total | Peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Cold naive** (8× fresh `CARGO_TARGET_DIR`) | 140.60 | **12,383.87** | 12,285.97 / 12,378.29 / 12,378.43 | 1.00× | 0/18 | **6,511.09** |
+| **Cold naive** (8× fresh `CARGO_TARGET_DIR`) | 140.63 | **12,383.87** | 12,285.97 / 12,378.29 / 12,378.43 | 1.00× | 0/18 | **6,511.09** |
 | **Warm CoW (no remap, unedited single)** | — | 52.80 | — | — | **18/18 (100.0%)** | — |
 | **Warm CoW (no remap, 8× 1-line edit)** | 3,397.78 *(med `423.82`, P95 `437.35`)* | **551.07** | 523.09 / 536.03 / 540.34 | **22.47×** | **17/18 (94.4%)** | **647.78** *(10.05× less)* |
 | **Bug proof: unmodified `metafs exec`** (`ws-0` clean) | — | — | — | — | **0/18 (0.0%)** *(wrapper=`sccache`)* | — |
@@ -105,3 +105,70 @@ Tree X warm `target/` was built at `T1 = 1798285161.764` (`TREE_X_OLD`). Tree Y 
 - **Cleanup & Post-Flight Zero-Pollution Assertions**:
   - After `metafs rm --force` on all 9 workspaces (`ws-0-child` before `ws-0`) and `metafs gc --purge-tombstones`, **`2` refs lingered in `metacodes/.git`**: `refs/metafs/nodes/n_1b20b288da9c58a1/base` and `refs/metafs/nodes/n_1b20b288da9c58a1/ckpt-1` (cleaned by script fallback so final state is spotless).
   - Final `metacodes` check: `HEAD = 4cf1b35ffe54257104ddf70942ba73f766e48693` (unchanged), `git status --short == ""`, `git for-each-ref refs/metafs == ""`, top-level directory listing unchanged (`zero_pollution_ok = true`).
+
+---
+
+## 4. Wave 3D Fair Re-Benchmark & Before/After (`ffc01cc167fb025071d136f6dc90d92dfd183893`)
+
+- **Script**: [run_w3d_bench.py](file:///Users/david/prj/Metafs/bench/run_w3d_bench.py)
+- **Raw dataset**: [results_m2_w3d.json](file:///Users/david/prj/Metafs/bench/results_m2_w3d.json)
+- **ReleaseSafe binary**: `/private/tmp/metafs-w3d-bench/rel-out/bin/metafs` (`3,093,944` B / `2.95 MiB`, deleted on exit)
+- **Pre-suite host load**: `loadavg_1m = 11.23`; free disk `269.2 GiB` (`>= 40 GiB` -> naive 8× `metacodes` baseline executed)
+
+### 4.1 Before/After Closure Table (Wave 3C `7f20c73` vs Wave 3D `ffc01cc`)
+
+| Defect / Gate Item | Wave 3C (`7f20c73`) | Wave 3D (`ffc01cc`) | Status |
+| --- | --- | --- | --- |
+| **Rust `warm_target_cow` end-to-end (`metafs warm` + `exec`)** | Bypassed `metafs exec` (`exec` gave **`0/18`** fresh, `wrapper=sccache`) | **`metafs warm` (`200.06 ms`) + `metafs exec`**: **`18/18` clean (`170.12 ms`)**, **`17/18` across 5×8 edited rounds**, `env(wrap=False, rf=False, home=False)` | **CLOSED** |
+| **Rust `RUSTFLAGS` mismatch guard** | Untested (`rust.zig` always injected varying remap flag) | `RUSTFLAGS="-C debuginfo=1"` on Tree X: `cache miss` (`3168fdc14890`), `seeded=False`, `0/18` fresh | **CLOSED** |
+| **`metacodes` tracked `build/*.zig` w/o override** | Failed `rc=2` (`build/eval.zig: FileNotFound`; needed `seed_include`) | `init --adapters zig --exclude .claude` only: **`build/eval.zig=True`** on `probe-ws` and all `24/24` round workspaces | **CLOSED** |
+| **`metacodes` pre-clone nested `.git` scan** | `0/8` post-clone failure (`35.37 s × 8`) | `probe-ws` created in **`2,650.25 ms`** (ignored `evals/runs` & `tests/e2e/runs` skipped by scan) | **CLOSED** *(note: `cloneTree` still copies ignored dirs)* |
+| **Single `metafs gc --purge-tombstones`** | Left **`2` refs** in `metacodes/.git` (needed fallback) | **`checkpoints_deleted=2`, `tombstones_purged=26`, `refs=[]` (`native_gc_zero_refs_without_fallback: true`)** | **CLOSED** |
+| **`--no-slot` lease tracking** | Untracked (`leases_peak=0`) | Tracked as **`unpooled`** (`peak_unpooled=8`, `peak_pooled=0/0`, `leaked=0`) | **CLOSED** |
+| **`init --exclude` persistence** | Warning (not persisted) | Persisted (`default_excludes: [".claude"]`, `warnings: []`, `.claude` absent from all workspaces) | **CLOSED** |
+
+### 4.2 Exp 1 — Fair `n=5` Rounds, 8-Agent C++ (25-TU Template CMake+Ninja, `ccache 4.14.4`)
+
+| Arm (`n=5` rounds) | Cold pop (ms) | Prep med / P95 (ms) | Build med / P95 (ms) | Total med / P95 (ms) | Peak RSS med / P95 (MiB) | `ccache` hits (r0 / r1–r4) | Pooled / Unpooled / Leaked | APFS med (MiB)* |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| **A: Naive** (`cp -R`, `-j10`, no `ccache`) | — | 380.31 / 475.88 | **33,220.80** / 36,892.40 | 33,717.39 / 37,221.55 | **9,551.75** / 9,719.57 | N/A | N/A | 188.96 |
+| **A2: Fair Naive** (`cp -R` + `ccache`, `-j10`) | 6,051.59 | 484.23 / 769.08 | **1,866.35** / 4,052.25 | **2,281.58** / 4,702.85 | 495.53 / 1,191.82 | `96.3%` (`208/216`) / `100.0%` | N/A | 273.80 |
+| **B: MetaFS CoW + `ccache`** (`--no-slot --jobs 10`) | 6,499.52 | 3,355.62 / 4,898.59 | **1,903.33** / 3,638.81 | 5,255.06 / 7,603.93 | 423.16 / 1,176.96 | `96.3%` / `100.0%` | `0/0` / `8` / **`0`** | 219.10 |
+| **C: MetaFS CoW + `ccache` + slots** (`--jobs 2`) | 8,237.33 | 3,626.55 / 5,079.97 | **3,751.94** / 9,536.96 | 7,378.49 / 14,463.85 | **241.47** / 534.76 | `96.3%` / `100.0%` | `≤5/7` / `0` / **`0`** | 378.80 |
+
+*Fair interpretation*: On this 26-TU fixture, **`ccache` drives the `17.8×` build speedup** (Arm A `33.22 s` -> Arm A2 `1.87 s`). MetaFS Arm B adds **`+37 ms` (`1.02×`)** on median build time (with lower P95 `3.64 s` vs `4.05 s`), plus **`+2.87 s`** total workspace-create overhead (`8×` git/SQLite/clonefile). Arm C trades `2.0×` median build latency vs A2 to cut median peak RSS in half (**`241.47 MiB` vs `495.53 MiB`**, **`39.6×` less than Arm A**). Note Rounds 1–4 hit `100.0%` in A2/B/C because Round 0 populated the 8 edited TUs into `ccache`.
+
+### 4.3 Exp 2a — Fair `n=5` Rounds, 8-Agent Rust (100% Production Path `metafs warm` + `exec`)
+
+`warm_seed_build_ms = 4,378.71 ms`, `metafs warm` = **`200.06 ms`**, `warm_key = d360b870a6c0...` (`b0_tree = 1973276be4a6...`, `warnings: []` across all 5×8 creates). Single unedited `metafs exec` = **`170.12 ms` (`18/18 = 100.0%` fresh, `17/17` registry)**. Injected env keys omit `RUSTC_WRAPPER`, `CARGO_ENCODED_RUSTFLAGS`, and `CARGO_HOME`.
+
+| Arm (`n=5` rounds) | Prep med / P95 (ms) | Build med / P95 (ms) | Total med / P95 (ms) | Fresh / agent | Peak RSS med (MiB) | Pooled / Leaked | APFS med (MiB)* |
+| --- | ---: | ---: | ---: | --- | ---: | --- | ---: |
+| **Cold naive** (8× fresh `CARGO_TARGET_DIR`) | 168.50 / 194.39 | **15,754.09** / 20,624.71 | 15,954.19 / 20,791.55 | `0/18` | 6,329.50 | N/A | 316.11 |
+| **Warm naive** (8× `cp -cR` pre-built `target/`) | 379.33 / 385.22 | **703.40** / 752.20 | **1,083.92** / 1,129.60 | `17/18` | 1,010.94 | N/A | 10.50 |
+| **MetaFS product path** (`create` + `exec --jobs 2`) | 4,519.94 / 5,925.59 | **1,559.38** / 2,195.66 | 6,398.74 / 7,468.27 | **`17/18`** *(all 40/40)* | **578.39** *(1.75× less vs warm naive)* | `≤4/7` / **`0`** | **10.45** *(30.25× less vs cold)* |
+
+*Note*: MetaFS `build` is **`10.10×` faster** than cold naive and `2.22×` slower than unpooled `warm naive` because `pooled ≤ 7` serializes agents (cutting peak RSS from `1,010.94 -> 578.39 MiB`). *`statvfs` APFS noise*: system-wide background reclaim caused negative single-round deltas (`Arm C` min `-491.79 MiB`; Rust product min `-365.73 MiB`, max `620.84 MiB`), so medians and `warm naive`'s steady `10.50 MiB` are the reliable anchor.
+
+### 4.4 Exp 2b — Anti-Stale Regression + `RUSTFLAGS` Mismatch
+
+- **Raw unguarded `clonefile(X/target -> Y)`** (`src/main.rs` backdated `T1 - 120s`): `18/18` fresh, stdout **`TREE_X_OLD {"id":7,"tag":"TREE_X_OLD","vals":[1,2,3]}`** (`stale_hazard_reproduced: true`).
+- **Guarded MetaFS (`metafs create` + `metafs exec` on Tree Y)**: `cache miss` warning for `bf2f8c3199be`, `target_seeded_after_create: false`, stdout **`TREE_Y_NEW {"id":7,"tag":"TREE_Y_NEW","vals":[1,2,3]}`** (`is_fresh_tree_y: true`).
+- **`RUSTFLAGS="-C debuginfo=1"` mismatch on SAME Tree X**: `cache miss` warning for `3168fdc14890`, `target_seeded_after_create: false`, `0/18` fresh (`exec_fresh_info.fresh = 0`).
+
+### 4.5 Exp 3 — `metacodes` W3D Dogfooding (`init --adapters zig --exclude .claude` only)
+
+- **`init`**: `133.53 ms`, `default_excludes: [".claude"]`, `warnings: []`, `metacodes_top_level_unchanged: true`.
+- **Cold `probe-ws`** (deleted + `zig-global` wiped before `r0`): `create = 2,650.25 ms`, **`build/eval.zig = true`**, `.claude = absent`, `exec_rc = 0`, `solo = 28,864.96 ms`, `metacodes-fs-helper = 223,888 B`, `.zig-cache = 40.72 MiB`. *(Non-blocking note from #96 confirmed: `ignored_evals_runs_copied_note = true`, `ignored_tests_e2e_runs_copied_note = true`, explaining `create` `8.85 s` vs `1.69 s` in Wave 3C when those dirs were excluded.)*
+
+| Run / Round | Cache state | Create wall (ms) | Create APFS (MiB) | Exec wall (ms) | Agent P50 / P95 / Max (ms) | Total `create + exec` (s) | Pooled / Leaked | Peak RSS (MiB) | Exec APFS (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| **Naive 8× `cp -R`** *(excl. `.git/.zig-cache/.claude/zig-out`, `-j2`)* | cold | **299,961.46** | **13,817.82** | **40,394.77** | 40,271.91 / — / — | **340.36 s** | N/A | **6,595.66** | 360.22 |
+| **MetaFS `r0`** (`8/8`, `build/eval.zig=True`) | cold | **8,977.67** | **197.19** | 55,067.75 | 42,657.93 / 55,048.50 / 55,048.70 | **64.05 s** *(5.31× faster)* | `4/8` / `0` | 4,529.55 | 406.20 |
+| **MetaFS `r1`** (`8/8`, `build/eval.zig=True`) | warm | **8,422.53** | **331.97** | 49,558.11 | 36,820.15 / 49,314.97 / 49,547.69 | **57.98 s** *(5.87× faster)* | `4/8` / `0` | 4,169.09 | 445.01 |
+| **MetaFS `r2`** (`8/8`, `build/eval.zig=True`) | warm | **8,852.98** | **204.80** | 115,188.00* | 73,118.98 / 114,921.96 / 115,173.94 | **124.04 s** *(2.74× faster)* | `4/8` / `0` | 3,652.72 | 852.62 |
+
+*\*`r2` outlier*: `iostat` spiked to `462.58 MB/s` / `4,223.35 MB` total (vs `r1` `113.05 MB/s` / `870.19 MB`) under concurrent host activity; `create` stayed rock-steady (`8.42–8.98 s`, **33.4–35.6× faster** and **41.6–70.1× less physical disk** than `naive 8× cp -R`'s `300.0 s` / `13.49 GiB`!).
+- **Lifecycle (`r2` `ws-0`)**: `fork --copy-build-cache` `rc=0` (`1,641.76 ms`, `copied_build_dirs=[".zig-cache", "zig-out"]`, child rebuild `rc=0` in `44,831.17 ms`), `diff` `rc=0` (`1 file, +2`), `checkpoint` `rc=0` (`seq=1, unchanged=true`), `rollback` `rc=0` (`content_reverted=true`, `post_rollback_rebuild_rc=0`), `commit --dry-run` `rc=0` (`onto="head"`), `doctor` `rc=0` (`healthy=true`).
+- **Single GC & Zero-Pollution**: after `rm --force` on all live workspaces, **one** `metafs gc --purge-tombstones` deleted `2` checkpoints + `26` tombstones with **`refs_after_single_gc: []` (`native_gc_zero_refs_without_fallback: true`)**; `metacodes` post-flight `zero_pollution_ok: true` (`HEAD=4cf1b35ffe54257104ddf70942ba73f766e48693`, `git status --short=""`, `refs/metafs=""`, top-level unchanged).
+- **Remaining non-blocking note (#96)**: tracked `target/` combined with `warm_target_cow=true` (`src/cli/commands.zig:1289-1350`) was not exercised by these fixtures; ignored dirs containing nested `.git` are still copied by `cloneTree` unless explicitly excluded (causing `8.85 s` vs `1.69 s` create).
