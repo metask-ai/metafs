@@ -303,9 +303,22 @@ pub fn runHostGit(
     args: []const []const u8,
     optional_locks_zero: bool,
 ) !RunResult {
+    return runHostGitWithEnv(allocator, io, host_root, git_dir, args, optional_locks_zero, null);
+}
+
+/// Runs `git` against the host repository with an optional parent environment map.
+pub fn runHostGitWithEnv(
+    allocator: std.mem.Allocator,
+    io: Io,
+    host_root: []const u8,
+    git_dir: []const u8,
+    args: []const []const u8,
+    optional_locks_zero: bool,
+    base_environ: ?*const std.process.Environ.Map,
+) !RunResult {
     var env_map = try buildEnvironMap(
         allocator,
-        null,
+        base_environ,
         git_dir,
         host_root,
         null,

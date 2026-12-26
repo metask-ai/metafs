@@ -31,6 +31,9 @@ pub const deinitAdapterIds = env_types.deinitAdapterIds;
 
 pub const findToolInPath = tool_discovery.findToolInPath;
 pub const computeRustWarmKey = rust.computeRustWarmKey;
+pub const RustWarmKeyInput = rust.RustWarmKeyInput;
+pub const computeRustWarmKeyV2 = rust.computeRustWarmKeyV2;
+pub const extractEffectiveRustflags = rust.extractEffectiveRustflags;
 
 pub const known_adapter_ids = registry.known_adapter_ids;
 pub const isKnownAdapter = registry.isKnownAdapter;

@@ -1315,3 +1315,130 @@ test "detectNestedGitDirs finds nested .git dir and submodule .git file without 
     try std.testing.expect(saw_clone and saw_submod);
 }
 
+fn containsStr(items: []const []u8, needle: []const u8) bool {
+    for (items) |s| {
+        if (std.mem.eql(u8, s, needle)) return true;
+    }
+    return false;
+}
+
+test "listTrackedFiles, listTreeFiles, and listIgnoredDirs handle NUL output and filter properly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, ".gitignore", ".env.local\ntarget/\nsub/cache/\n");
+    try repo.writeHostFile(gpa, io, "README.md", "hello\n");
+    try repo.writeHostFile(gpa, io, "src/main.zig", "pub fn main() void {}\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", ".gitignore", "README.md", "src/main.zig" });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "init" });
+
+    var head_res = try git.runHostGit(gpa, io, repo.host_path, repo.git_dir, &.{ "rev-parse", "HEAD" }, true);
+    defer head_res.deinit(gpa);
+    const commit_sha = git.parseShaHex(head_res.stdout).?;
+    const tree_sha = try git.resolveTreeSha(gpa, io, repo.git_dir, commit_sha, null);
+
+    // Add untracked file, ignored file, ignored directories, and an uncommitted tracked file.
+    try repo.writeHostFile(gpa, io, "untracked.txt", "temp\n");
+    try repo.writeHostFile(gpa, io, ".env.local", "SECRET=1\n");
+    try repo.writeHostFile(gpa, io, "target/debug/app", "bin\n");
+    try repo.writeHostFile(gpa, io, "sub/cache/item.o", "obj\n");
+    try repo.writeHostFile(gpa, io, "staged_only.txt", "staged\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "staged_only.txt" });
+
+    // listTrackedFiles includes staged_only.txt and excludes untracked / ignored.
+    const tracked = try git.listTrackedFiles(gpa, io, repo.host_path, repo.git_dir, null);
+    defer git.freeStringSlice(gpa, tracked);
+    try std.testing.expectEqual(@as(usize, 4), tracked.len);
+    try std.testing.expect(containsStr(tracked, ".gitignore"));
+    try std.testing.expect(containsStr(tracked, "README.md"));
+    try std.testing.expect(containsStr(tracked, "src/main.zig"));
+    try std.testing.expect(containsStr(tracked, "staged_only.txt"));
+    try std.testing.expect(!containsStr(tracked, "untracked.txt"));
+    try std.testing.expect(!containsStr(tracked, ".env.local"));
+
+    // listTreeFiles on commit SHA and tree SHA excludes staged_only.txt and untracked/ignored.
+    const by_commit = try git.listTreeFiles(gpa, io, repo.git_dir, &commit_sha, null);
+    defer git.freeStringSlice(gpa, by_commit);
+    try std.testing.expectEqual(@as(usize, 3), by_commit.len);
+    try std.testing.expect(containsStr(by_commit, ".gitignore"));
+    try std.testing.expect(containsStr(by_commit, "README.md"));
+    try std.testing.expect(containsStr(by_commit, "src/main.zig"));
+    try std.testing.expect(!containsStr(by_commit, "staged_only.txt"));
+
+    const by_tree = try git.listTreeFiles(gpa, io, repo.git_dir, &tree_sha, null);
+    defer git.freeStringSlice(gpa, by_tree);
+    try std.testing.expectEqual(@as(usize, 3), by_tree.len);
+    try std.testing.expect(containsStr(by_tree, "src/main.zig"));
+
+    try std.testing.expectError(error.InvalidSha, git.listTreeFiles(gpa, io, repo.git_dir, "", null));
+    try std.testing.expectError(error.InvalidSha, git.listTreeFiles(gpa, io, repo.git_dir, "-r", null));
+
+    // listIgnoredDirs returns only directory entries with trailing '/' stripped (skips .env.local).
+    // Note: Git's `--others --ignored --exclude-standard --directory` also emits `sub/` when
+    // `sub/` contains exclusively ignored entries (such as `sub/cache/`).
+    const ignored_dirs = try git.listIgnoredDirs(gpa, io, repo.host_path, repo.git_dir, null);
+    defer git.freeStringSlice(gpa, ignored_dirs);
+    try std.testing.expectEqual(@as(usize, 3), ignored_dirs.len);
+    try std.testing.expect(containsStr(ignored_dirs, "target"));
+    try std.testing.expect(containsStr(ignored_dirs, "sub"));
+    try std.testing.expect(containsStr(ignored_dirs, "sub/cache"));
+    try std.testing.expect(!containsStr(ignored_dirs, ".env.local"));
+}
+
+test "detectNestedGitDirsFiltered skips ignored and exact dirs on segment boundaries" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Should be skipped by skip_fn.
+    try tmp.dir.createDirPath(io, "ws/ignored_dir/.git");
+    try tmp.dir.createDirPath(io, "ws/ignored_parent/child/.git");
+
+    // Should be skipped by skip_exact_dirs.
+    try tmp.dir.createDirPath(io, "ws/target/.git");
+    try tmp.dir.createDirPath(io, "ws/target/nested/.git");
+    try tmp.dir.createDirPath(io, "ws/vendor/cached/.git");
+
+    // Must NOT be skipped (segment boundary check + unignored nested repos).
+    try tmp.dir.createDirPath(io, "ws/target_keep/.git");
+    try tmp.dir.createDirPath(io, "ws/agent_clone/.git");
+    try tmp.dir.createDirPath(io, "ws/vendor/submod");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/vendor/submod/.git", .data = "gitdir: ../../.git/modules/submod\n" });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+    const ws_abs = try Dir.path.join(gpa, &.{ root_abs, "ws" });
+    defer gpa.free(ws_abs);
+
+    const SkipCtx = struct {
+        dirs: []const []const u8,
+        fn shouldSkip(ctx_ptr: *const anyopaque, rel_dir: []const u8) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx_ptr));
+            for (self.dirs) |d| {
+                if (std.mem.eql(u8, rel_dir, d)) return true;
+            }
+            return false;
+        }
+    };
+    const skip_ctx: SkipCtx = .{ .dirs = &.{ "ignored_dir", "ignored_parent" } };
+    const skip_exact = [_][]const u8{ "target/", "./vendor/cached/" };
+
+    const nested = try git.detectNestedGitDirsFiltered(gpa, io, ws_abs, SkipCtx.shouldSkip, &skip_ctx, &skip_exact);
+    defer git.freeStringSlice(gpa, nested);
+
+    try std.testing.expectEqual(@as(usize, 3), nested.len);
+    try std.testing.expect(containsStr(nested, "target_keep"));
+    try std.testing.expect(containsStr(nested, "agent_clone"));
+    try std.testing.expect(containsStr(nested, "vendor/submod"));
+    try std.testing.expect(!containsStr(nested, "ignored_dir"));
+    try std.testing.expect(!containsStr(nested, "ignored_parent/child"));
+    try std.testing.expect(!containsStr(nested, "target"));
+    try std.testing.expect(!containsStr(nested, "target/nested"));
+    try std.testing.expect(!containsStr(nested, "vendor/cached"));
+}
+

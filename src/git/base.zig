@@ -613,9 +613,129 @@ pub fn freezeBaseWithOptions(
     };
 }
 
+pub fn freeStringSlice(allocator: std.mem.Allocator, items: [][]u8) void {
+    for (items) |item| allocator.free(item);
+    allocator.free(items);
+}
+
 pub fn freeNestedGitDirs(allocator: std.mem.Allocator, dirs: [][]u8) void {
-    for (dirs) |d| allocator.free(d);
-    allocator.free(dirs);
+    freeStringSlice(allocator, dirs);
+}
+
+fn splitNulEntries(allocator: std.mem.Allocator, bytes: []const u8, only_dirs: bool) ![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |p| allocator.free(p);
+        out.deinit(allocator);
+    }
+
+    var it = std.mem.splitScalar(u8, bytes, 0);
+    while (it.next()) |raw| {
+        if (raw.len == 0) continue;
+        if (only_dirs and raw[raw.len - 1] != '/') continue;
+        const normalized = if (only_dirs) runner.normalizeRelPath(raw) else raw;
+        if (normalized.len == 0) continue;
+        const copy = try allocator.dupe(u8, normalized);
+        errdefer allocator.free(copy);
+        try out.append(allocator, copy);
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+/// Lists tracked relative file paths in the host repository (`git ls-files -z`).
+pub fn listTrackedFiles(
+    allocator: std.mem.Allocator,
+    io: Io,
+    host_root: []const u8,
+    git_dir: []const u8,
+    base_environ: ?*const std.process.Environ.Map,
+) ![][]u8 {
+    var res = try runner.runHostGitWithEnv(
+        allocator,
+        io,
+        host_root,
+        git_dir,
+        &.{ "ls-files", "-z" },
+        true,
+        base_environ,
+    );
+    defer res.deinit(allocator);
+    if (res.exit_code != 0) return error.GitFailed;
+    return splitNulEntries(allocator, res.stdout, false);
+}
+
+/// Lists relative file paths in a commit or tree object (`git ls-tree -r --name-only -z <sha>`).
+pub fn listTreeFiles(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    commit_or_tree_sha: []const u8,
+    base_environ: ?*const std.process.Environ.Map,
+) ![][]u8 {
+    if (commit_or_tree_sha.len == 0 or commit_or_tree_sha[0] == '-') return error.InvalidSha;
+    var res = try runner.runBareGit(
+        allocator,
+        io,
+        git_dir,
+        &.{ "ls-tree", "-r", "--name-only", "-z", commit_or_tree_sha },
+        true,
+        base_environ,
+    );
+    defer res.deinit(allocator);
+    if (res.exit_code != 0) return error.GitFailed;
+    return splitNulEntries(allocator, res.stdout, false);
+}
+
+/// Lists git-ignored directory paths relative to `host_root` with trailing `/` stripped
+/// (`git ls-files --others --ignored --exclude-standard --directory -z`).
+/// Regular ignored files are skipped (only entries ending in `/` are returned).
+pub fn listIgnoredDirs(
+    allocator: std.mem.Allocator,
+    io: Io,
+    host_root: []const u8,
+    git_dir: []const u8,
+    base_environ: ?*const std.process.Environ.Map,
+) ![][]u8 {
+    var res = try runner.runHostGitWithEnv(
+        allocator,
+        io,
+        host_root,
+        git_dir,
+        &.{ "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z" },
+        true,
+        base_environ,
+    );
+    defer res.deinit(allocator);
+    if (res.exit_code != 0) return error.GitFailed;
+    return splitNulEntries(allocator, res.stdout, true);
+}
+
+pub const SkipDirFn = *const fn (ctx: *const anyopaque, rel_dir: []const u8) bool;
+
+fn shouldSkipDir(
+    rel_dir: []const u8,
+    skip_fn: ?SkipDirFn,
+    skip_ctx: ?*const anyopaque,
+    skip_exact_dirs: []const []const u8,
+) bool {
+    if (skip_fn) |f| {
+        if (skip_ctx) |c| {
+            if (f(c, rel_dir)) return true;
+        }
+    }
+    for (skip_exact_dirs) |raw| {
+        const norm = runner.normalizeRelPath(raw);
+        if (norm.len == 0) continue;
+        if (std.mem.eql(u8, rel_dir, norm)) return true;
+        if (rel_dir.len > norm.len and
+            std.mem.startsWith(u8, rel_dir, norm) and
+            rel_dir[norm.len] == '/')
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn scanNestedGitRecursive(
@@ -623,6 +743,9 @@ fn scanNestedGitRecursive(
     io: Io,
     dir: Dir,
     rel_dir: []const u8,
+    skip_fn: ?SkipDirFn,
+    skip_ctx: ?*const anyopaque,
+    skip_exact_dirs: []const []const u8,
     out: *std.ArrayList([]u8),
 ) !void {
     if (rel_dir.len > 0) {
@@ -651,29 +774,35 @@ fn scanNestedGitRecursive(
         };
         if (!is_dir) continue;
 
-        var sub = dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir, error.SymLinkLoop, error.AccessDenied => continue,
-            else => return err,
-        };
-        defer sub.close(io);
-
         const child_rel = if (rel_dir.len == 0)
             try allocator.dupe(u8, entry.name)
         else
             try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_dir, entry.name });
         defer allocator.free(child_rel);
 
-        try scanNestedGitRecursive(allocator, io, sub, child_rel, out);
+        if (shouldSkipDir(child_rel, skip_fn, skip_ctx, skip_exact_dirs)) continue;
+
+        var sub = dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.SymLinkLoop, error.AccessDenied => continue,
+            else => return err,
+        };
+        defer sub.close(io);
+
+        try scanNestedGitRecursive(allocator, io, sub, child_rel, skip_fn, skip_ctx, skip_exact_dirs, out);
     }
 }
 
 /// Detects nested `.git` directories or `.git` files (submodules / agent `git clone`/`git init`)
-/// beneath `work_tree` without following symlinks. Returns repo-relative parent paths (e.g.
+/// beneath `work_tree` without following symlinks, skipping directories matched by `skip_fn`
+/// or `skip_exact_dirs` (segment-boundary match). Returns repo-relative parent paths (e.g.
 /// `"vendor/submod"`). Ignores any `.git` at the root of `work_tree` itself.
-pub fn detectNestedGitDirs(
+pub fn detectNestedGitDirsFiltered(
     allocator: std.mem.Allocator,
     io: Io,
     work_tree: []const u8,
+    skip_fn: ?SkipDirFn,
+    skip_ctx: ?*const anyopaque,
+    skip_exact_dirs: []const []const u8,
 ) ![][]u8 {
     var root_dir = try Dir.cwd().openDir(io, work_tree, .{ .iterate = true, .follow_symlinks = false });
     defer root_dir.close(io);
@@ -684,6 +813,17 @@ pub fn detectNestedGitDirs(
         out.deinit(allocator);
     }
 
-    try scanNestedGitRecursive(allocator, io, root_dir, "", &out);
+    try scanNestedGitRecursive(allocator, io, root_dir, "", skip_fn, skip_ctx, skip_exact_dirs, &out);
     return out.toOwnedSlice(allocator);
+}
+
+/// Detects nested `.git` directories or `.git` files (submodules / agent `git clone`/`git init`)
+/// beneath `work_tree` without following symlinks. Returns repo-relative parent paths (e.g.
+/// `"vendor/submod"`). Ignores any `.git` at the root of `work_tree` itself.
+pub fn detectNestedGitDirs(
+    allocator: std.mem.Allocator,
+    io: Io,
+    work_tree: []const u8,
+) ![][]u8 {
+    return detectNestedGitDirsFiltered(allocator, io, work_tree, null, null, &.{});
 }

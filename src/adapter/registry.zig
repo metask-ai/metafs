@@ -648,3 +648,87 @@ test "checkAllHealth reports missing and present tools cleanly" {
     try std.testing.expectEqualStrings("zig", reports[2].adapter_id);
     try std.testing.expect(reports[2].ok);
 }
+
+test "composePolicyRules, composeEnvPlan, and formatEnv have no double-free or leak under OOM" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var f = try tmp.dir.createFile(io, "sccache", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "#!/bin/sh\nexit 0\n");
+        if (std.Io.File.Permissions.has_executable_bit) {
+            try f.setPermissions(io, .fromMode(0o755));
+        }
+    }
+    const bin_abs = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", gpa);
+    defer gpa.free(bin_abs);
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", bin_abs);
+
+    const policy_fn = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const cfg: core.MetafsConfig = .{
+                .adapters = .{ .rust = .{ .warm_target_cow = true } },
+                .paths = .{
+                    .seed_include = &.{ ".env.local", "config/local.yaml" },
+                    .ephemeral_exclude = &.{ "out/temp-bench", ".git" },
+                },
+            };
+            const enabled = [_][]const u8{ "cpp", "rust", "zig" };
+            const extra_excludes = [_][]const u8{ ".claude", "out/temp-bench" };
+            var composed = try composePolicyRules(allocator, &enabled, &cfg, &extra_excludes);
+            defer composed.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 11), composed.rules.len);
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(gpa, policy_fn, .{});
+
+    const env_fn = struct {
+        fn run(allocator: std.mem.Allocator, io_arg: std.Io, env_arg: *const std.process.Environ.Map) !void {
+            const cfg: core.AdapterConfig = .{ .rust = .{ .warm_target_cow = false } };
+            const ctx: types.AdapterContext = .{
+                .repo_root = "/repo",
+                .work_dir = "/ws/oom/work",
+                .ephemeral_dir = "/ws/oom/eph",
+                .cache_root = "/cache",
+                .build_jobs = 4,
+                .config = &cfg,
+            };
+            const meta: types.MetafsMetaEnv = .{
+                .node_id = "n_oom",
+                .node_name = "agent-oom",
+                .work_dir = "/ws/oom/work",
+                .base_commit = "abc123",
+                .git_head = "def456",
+                .ephemeral_dir = "/ws/oom/eph",
+                .build_jobs = 4,
+            };
+            const enabled = [_][]const u8{ "cpp", "rust", "zig" };
+            var plan = try composeEnvPlan(allocator, io_arg, &ctx, &enabled, env_arg, meta);
+            defer plan.deinit(allocator);
+            try std.testing.expect(plan.get("SCCACHE_DIR") != null);
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(gpa, env_fn, .{ io, &env });
+
+    const format_fn = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const entries = [_]core.EnvEntry{
+                .{ .key = "PLAIN", .value = "ok_123" },
+                .{ .key = "TRICKY", .value = "it's $HOME `id` \"quoted\" \\\n line2" },
+            };
+            const formats = [_]types.EnvFormat{ .dotenv, .sh, .json };
+            for (formats) |fmt| {
+                const out = try formatEnv(allocator, &entries, fmt);
+                defer allocator.free(out);
+                try std.testing.expect(out.len > 0);
+            }
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(gpa, format_fn, .{});
+}
