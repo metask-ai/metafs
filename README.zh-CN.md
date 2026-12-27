@@ -54,7 +54,7 @@
 | --- | --- | --- | --- |
 | `10k` 文件 `create`（Method B） | **274.60–317.55 ms P95** | 目标 `< 1,000 ms`（**PASS**） | `274.60 ms`（`loadavg_1m=9.03`，独立运行）；`317.55 ms`（`loadavg_1m=4.57`，与发布构建并行） |
 | `10×` 并发 `10k create` | **1.61–2.13 s 总耗时**，**1.01–1.20× APFS**，**`0 SQLITE_BUSY`** | 目标 `< 1.5×` 物理占用（**PASS**） | `10/10 ok`，全部走 Method B |
-| `50k` 文件 `diff --stat` / `checkpoint` | **`53.39 ms` / `84.92 ms` P95**（`loadavg_1m=9.65`） | `< 60 ms` / `< 150 ms`（**PASS**） | 纯 Zig `index_fast` + Darwin `getattrlistbulk` + Tier 0/1/2 修补 + 回滚 `TREE` 重建；较此前 `78.56–100.48 ms` / `182.84–250.25 ms` 大幅下降（`load=15.05` 尖峰下为 `63.59 ms` / `98.66 ms`） |
+| `50k` 文件 `diff --stat` / `checkpoint` | **`53.39 ms` / `84.92 ms` P95**（`17a64b7`，`loadavg_1m=9.65`） | `< 60 ms` / `< 150 ms`（视负载；仅测 macOS APFS） | 纯 Zig `index_fast` + Darwin `getattrlistbulk` + Tier 0/1/2（`0dfd679` `5/5` `tier1_inplace`）。高负载下 `diff --stat` P95 会超过 `60 ms`（`17a64b7` `load=15.05`：`63.59/98.66 ms`；同机配对复测：`0dfd679` `74.72/78.56 ms` 与 `136.19/140.23 ms` 优于 `17a64b7` `79.76/92.26 ms` 与 `136.79/166.20 ms`）。Linux `statx` 尚未测 `50k`。 |
 | 大型 Zig 单仓（约 `1.6 GiB`，8 Agent） | **`6.10 s` 创建** · **`250.65 MiB` APFS** · **`4,402 MiB` 峰值 RSS** | `cp -cR`：`129.89 s`（`6,881 MiB` RSS）· `cp -R`：`299.96 s`（`13,818 MiB`） | **创建比 `cp -cR` 快 `21.3×`、比 `cp -R` 快 `49.2×`**，**磁盘比 `cp -R` 省 `55.1×`**，**峰值 RSS 低 `36.0%`**，`0 SQLITE_BUSY`，`0` 残留 ref，`0` 宿主污染 |
 | 3 语言防陈旧矩阵 | **`12/12 PASS`（100%）** | C++ / Rust / Zig × 4 用例 | 等时间戳、`+120 s` 未来产物、删除头文件/模块、中断构建 |
 | Linux 原生 `btrfs` / `xfs (reflink=1)` | **`12/12 PASS`**（各 `6/6`）· 顺序 `10k`：`btrfs` **`286.39 ms`**（`1.42×`）、`xfs` **`111.24 ms`**（`2.14×`） | 真 `FICLONE` + `pool init` + `10×` 并发 | `5×40 MiB` 随机块：`btrfs` `0.006×`、`xfs` `0.0038×` · `10×` 并发 `10k`：`0 SQLITE_BUSY`，`btrfs` `Data +8.85 MB`（`0.1733×`、`Metadata DUP +53.62 MB × 2`、原始 `statvfs 2.2737×`、`filefrag 20/20 shared`、`2.41 s`），`xfs` 原始 `statvfs 68.67 MB`（`1.3448× < 1.5×`，loopback 下耗时 `5.74 s`）· 详见 [RESULTS_M3_LINUX.md](bench/RESULTS_M3_LINUX.md) |
@@ -145,7 +145,7 @@ metafs gc --purge-tombstones --purge-warm-cache
 
 ## 已知限制与路线图
 
-- **`50k` 适用边界与回滚耗时：** `50k` 性能目标（`diff --stat` P95 `< 60 ms`、`checkpoint` P95 `< 150 ms`）仅在 **macOS APFS（`getattrlistbulk`）** 上实测验证；Linux `statx` 路径**尚未**进行 `50k` 压测。在 macOS `17a64b7`（`loadavg_1m=9.65`）下，`50k diff --stat` P95 为 `53.39 ms`、`checkpoint` P95 为 `84.92 ms`（`loadavg_1m=15.05` 尖峰下 `diff --stat` P95 为 `63.59 ms`、`checkpoint` P95 为 `98.66 ms`；`v0.2.0` 复测见 [bench/RESULTS_M3_SCALE.md](bench/RESULTS_M3_SCALE.md)）。`50k rollback --to base` 仍约 `1.8–2.1 s`。
+- **`50k` 适用边界与回滚耗时：** `50k` 性能目标（`diff --stat` P95 `< 60 ms`、`checkpoint` P95 `< 150 ms`）仅在 **macOS APFS（`getattrlistbulk`）** 上实测验证；Linux `statx` 路径**尚未**进行 `50k` 压测。在 macOS `17a64b7`（`loadavg_1m=9.65`）下，`50k diff --stat` P95 为 `53.39 ms`、`checkpoint` P95 为 `84.92 ms`；高负载下 `diff --stat` P95 会超过 `60 ms`（`17a64b7` `load=15.05`：`63.59 ms`；`0dfd679` `loadavg 5.52/13.54/19.31`：`78.71 ms`，同机配对复测 `78.56 ms` 优于 `17a64b7` `92.26 ms`，`5/5` 命中 `tier1_inplace`；详见 [bench/RESULTS_M3_SCALE.md](bench/RESULTS_M3_SCALE.md)）。`50k rollback --to base` 视负载约 `1.8–3.1 s`。
 - **Zig `0.16.0` 跨路径 `.zig-cache`：** 不同绝对路径工作区之间仍会触发部分对象重编。
 - **后续路线图：**
   - 支持 `metafs create --ref <branch|tag|sha>` 直接从任意 Git 引用创建工作区。
