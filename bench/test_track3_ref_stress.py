@@ -138,8 +138,12 @@ def main() -> int:
             if cp.returncode != 0:
                 raise RuntimeError(f"ctrl-50 checkpoint {seq} failed: {cp.stdout} {cp.stderr}")
         ctrl_refs = list_refs(repo_dir, f"refs/metafs/nodes/{ctrl_id}", env)
-        if len(ctrl_refs) > 2:
-            raise RuntimeError(f"Expected <= 2 refs for ctrl-50, got {len(ctrl_refs)}: {ctrl_refs}")
+        expected_ctrl_refs = {
+            f"refs/metafs/nodes/{ctrl_id}/base",
+            f"refs/metafs/nodes/{ctrl_id}/head",
+        }
+        if set(ctrl_refs) != expected_ctrl_refs:
+            raise RuntimeError(f"Expected exact refs {sorted(expected_ctrl_refs)} for ctrl-50, got {sorted(ctrl_refs)}")
 
         stop_gc = threading.Event()
         gc_runs = 0
@@ -173,6 +177,7 @@ def main() -> int:
             p, data = run_metafs(bin_path, ["create", ws_name], repo_dir, env)
             if p.returncode != 0:
                 raise RuntimeError(f"create {ws_name} failed: {p.stdout} {p.stderr}")
+            node_id = data["data"]["node_id"]
             work = Path(data["data"]["work_path"])
             history: dict[int, str] = {0: "v0\n"}
             fork_checks: list[tuple[str, Path, str]] = []
@@ -216,7 +221,7 @@ def main() -> int:
                     created_nodes.append(fn)
                     expected_contents[fn] = (fw, exp)
 
-            return {"ws": ws_name, "divergences": divergences, "removed": removed_self, "forks": len(fork_checks)}
+            return {"ws": ws_name, "node_id": node_id, "divergences": divergences, "removed": removed_self, "forks": len(fork_checks)}
 
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.nodes) as pool:
@@ -252,9 +257,44 @@ def main() -> int:
         non_committed_gc = con.execute(
             "SELECT COUNT(*) FROM op_journal WHERE op_type = 'gc' AND status != 'committed'"
         ).fetchone()[0]
+        live_ckpt_shas = [
+            row[0]
+            for row in con.execute(
+                """
+                SELECT DISTINCT c.git_commit_sha
+                FROM checkpoints c
+                JOIN clone_nodes n ON n.node_id = c.node_id
+                WHERE n.state != 'pruned'
+                UNION
+                SELECT DISTINCT c.git_commit_sha
+                FROM clone_nodes n
+                JOIN checkpoints c ON c.checkpoint_id = n.origin_checkpoint_id
+                WHERE n.state != 'pruned' AND n.origin_checkpoint_id IS NOT NULL
+                """
+            ).fetchall()
+            if row[0]
+        ]
         con.close()
         if non_committed_gc != 0:
             raise RuntimeError(f"Expected 0 non-committed gc ops after stress run, got {non_committed_gc}")
+        if not live_ckpt_shas:
+            raise RuntimeError("Expected at least one live checkpoint SHA in state.db")
+        for sha in live_ckpt_shas:
+            chk = run_cmd(["git", "cat-file", "-e", sha], repo_dir, env)
+            if chk.returncode != 0:
+                raise RuntimeError(f"Live checkpoint commit {sha} missing after git gc --prune=now: {chk.stderr}")
+
+        for r in results:
+            if r["removed"]:
+                continue
+            nid = r["node_id"]
+            nrefs = list_refs(repo_dir, f"refs/metafs/nodes/{nid}", env)
+            req_refs = {f"refs/metafs/nodes/{nid}/base", f"refs/metafs/nodes/{nid}/head"}
+            if not req_refs.issubset(set(nrefs)):
+                raise RuntimeError(f"Surviving node {r['ws']} ({nid}) missing base/head refs: {nrefs}")
+            max_allowed = 2 + r["divergences"]
+            if not (2 <= len(nrefs) <= max_allowed):
+                raise RuntimeError(f"Surviving node {r['ws']} ({nid}) ref count {len(nrefs)} outside [2, {max_allowed}]: {nrefs}")
 
         head_after = run_cmd(["git", "rev-parse", "HEAD"], repo_dir, env).stdout.strip()
         status_after = run_cmd(["git", "status", "--porcelain"], repo_dir, env).stdout
@@ -290,6 +330,7 @@ def main() -> int:
             "nodes": args.nodes,
             "checkpoints_per_node": args.checkpoints,
             "ctrl_50_refs": len(ctrl_refs),
+            "verified_live_checkpoints": len(live_ckpt_shas),
             "total_divergences": total_divergences,
             "total_forks": total_forks,
             "host_gc_runs": gc_runs,
