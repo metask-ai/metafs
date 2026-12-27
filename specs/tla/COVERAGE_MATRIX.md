@@ -1,11 +1,12 @@
 # MetaFS TLA+ Verification & State-Branch Coverage Matrix
 
-This document maps MetaFS's six formal TLA+ specifications (`specs/tla/*.tla`) to concrete Zig unit/end-to-end tests and Node.js plugin adversarial tests so that every protocol invariant, state transition, crash-recovery path, concurrency guard, Git/`git worktree`/storage-substrate edge case, and Antigravity `PreToolUse` Path-Jail guarantee is verified both **at the model level (TLC)** and **against the real implementation**.
+This document maps MetaFS's seven formal TLA+ specifications (`specs/tla/*.tla`) to concrete Zig unit/end-to-end tests and Node.js plugin adversarial tests so that every protocol invariant, state transition, crash-recovery path, concurrency guard, Git/`git worktree`/storage-substrate edge case, Antigravity `PreToolUse` Path-Jail guarantee, and two-plane `<repo>/.metafs/` ↔ `~/.metafs/resources.db` resource ledger protocol is verified both **at the model level (TLC)** and **against the real implementation**.
 
-> **Authoritative vs. Legacy/Companion Specs (`v1.0.0`)**:
+> **Authoritative vs. Legacy/Companion Specs (`v1.0.0`+)**:
 > - **Authoritative `v1.0.0` node lifecycle model**: [`MetaFSNodeLifecycleV2.tla`](MetaFSNodeLifecycleV2.tla) (tombstone-free 4-state `workspaces` + `deleted_workspaces` + `cursor`/`cursor-next`, `PRAGMA user_version = 4`; §4 below).
 > - **Companion `v1.0.0` Git storage-substrate model**: [`MetaFSGitStorage.tla`](MetaFSGitStorage.tla) (two-layer `files` ref backend under `git pack-refs --all` + `.git/objects/<xx>/` fanout dir under `git gc`; §5 below).
-> - **Companion Antigravity plugin `PreToolUse` Path-Jail model**: [`MetaFSPreToolJail.tla`](MetaFSPreToolJail.tla) (harness-layer conversation jail discovery, monotonic cache, fail-closed deletion, strict write-root & symlink checks, `mcp_agy-fast`/shell/wrapper/control-plane blocking; §6 below).
+> - **Companion Antigravity plugin `PreToolUse` Path-Jail model**: [`MetaFSPreToolJail.tla`](MetaFSPreToolJail.tla) (harness-layer conversation jail discovery, monotonic cache, fail-closed deletion, strict write-root & symlink checks, `mcp_agy-fast`/shell/wrapper/control-plane blocking, and `<host>/.metafs/**` isolation; §6 below).
+> - **Companion two-plane resource ledger model**: [`MetaFSResourceLedger.tla`](MetaFSResourceLedger.tla) (project-local `<repo>/.metafs/state.db` + pure host-global `~/.metafs/resources.db` keyed by opaque `owner_token`, crash-safe `create`/`rm`/`exec`/`doctor`; §7 below).
 > - **Legacy `v0.3.0` tombstone model (retained for historical/regression coverage)**: [`MetaFSNodeLifecycle.tla`](MetaFSNodeLifecycle.tla) (§3.1; documents the superseded `v0.3.0` 5-state `pruned` tombstone model and deleted `v1` GC helpers).
 > - **Companion `v0.3.0` models still enforced in `v1.0.0`**: [`MetaFSBuildSlots.tla`](MetaFSBuildSlots.tla) (§3.2; build-slot lease lock hierarchy & liveness) and [`MetaFSGitWorktree.tla`](MetaFSGitWorktree.tla) (§3.3; linked `git worktree` & export branch protection).
 >
@@ -254,13 +255,13 @@ Formal verification of the harness-layer `PreToolUse` Path-Jail protocol for `in
 
 | Specification | Config | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
 | --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
-| **`MetaFSPreToolJail.tla`** | All 7 safety toggles `TRUE` (`MaxSessionStart = 4`, `OldNegCacheThreshold = 4`) | **14,961** | **540** | **34/34 (5 revisit-only)** | **14** | **0 errors, deadlock-free** | **02s** |
+| **`MetaFSPreToolJail.tla`** | All 8 safety toggles `TRUE` (`MaxSessionStart = 4`, `OldNegCacheThreshold = 4`) | **17,301** | **540** | **34/34 (5 revisit-only)** | **14** | **0 errors, deadlock-free** | **01s** |
 
-*(Note: All 6/6 specs in `./scripts/check_tla.sh` passed with `0` errors and 100% top-level action coverage: `MetaFSNodeLifecycle` 63/63, `MetaFSBuildSlots` 48/48, `MetaFSGitWorktree` 46/46, `MetaFSNodeLifecycleV2` 71/71, `MetaFSGitStorage` 45/45, and `MetaFSPreToolJail` 34/34.)*
+*(Note: All 7/7 specs in `./scripts/check_tla.sh` passed with `0` errors and 100% top-level action coverage: `MetaFSNodeLifecycle` 63/63, `MetaFSBuildSlots` 48/48, `MetaFSGitWorktree` 46/46, `MetaFSNodeLifecycleV2` 71/71, `MetaFSGitStorage` 45/45, `MetaFSPreToolJail` 34/34, and `MetaFSResourceLedger` 20/20.)*
 
 ### 6.2 Red-Phase Counterexamples Reproduced (Pre-Hardening Toggle Verification)
 
-Each of the 7 safety toggles was flipped individually to `FALSE` via `tlc2.TLC -workers 1` using temporary scratch `.cfg` files (removed immediately after):
+Each of the 8 safety toggles was flipped individually to `FALSE` via `tlc2.TLC -workers 1` using temporary scratch `.cfg` files (removed immediately after):
 
 | # | Toggle Override (`= FALSE`) | Invariant Violated | Depth | TLC Search Stats | Shortest Counterexample Trace |
 | --- | --- | --- | ---: | --- | --- |
@@ -271,6 +272,7 @@ Each of the 7 safety toggles was flipped individually to `FALSE` via `tlc2.TLC -
 | 5 | `GuardAgyFast` | `NoHostMutationFromJailed` | **4** | 78 generated, 39 distinct, 23 left | `Initial -> SubDeliverBirthMarker -> SubStartModelTurn -> SubAgyFastOp` |
 | 6 | `GuardShell` | `NoHostMutationFromJailed` | **4** | 85 generated, 39 distinct, 23 left | `Initial -> SubDeliverBirthMarker -> SubStartModelTurn -> SubShellCmd` |
 | 7 | `BlockControlPlane` | `NoNestedJailbreak` | **4** | 92 generated, 39 distinct, 23 left | `Initial -> SubDeliverBirthMarker -> SubStartModelTurn -> SubControlPlaneCall` |
+| 8 | `BlockHostMetafsInternal` | `NoControlPlaneTamper` | **4** | 72 generated, 39 distinct, 23 left | `Initial -> SubDeliverBirthMarker -> SubStartModelTurn -> SubFileWrite` |
 
 ### 6.3 Safety Invariants (10/10 Verified) & Threat-Model Scope Boundary
 
@@ -287,3 +289,36 @@ Each of the 7 safety toggles was flipped individually to `FALSE` via `tlc2.TLC -
 
 - **Honest threat-model boundary**: `MetaFSPreToolJail.tla` and `PreToolUse` enforce **harness-layer tool mediation** against LLM path slips, symlink/dangling-symlink escapes, `mcp_agy-fast` shell bypasses, recursive unjailed spawns, wrapper/downgrade/nested `metafs` escapes, and premature/stale cache failures. They do **not** model an OS kernel sandbox: arbitrary scripts executing inside `sh` (e.g., dynamically constructed paths in `python3`) and Antigravity's user-hook crash/timeout fail-open behavior remain outside harness-layer guarantees. Use `metafs exec <ws> --no-slot --git-shim=readonly -- agy|claude` for OS-level containment.
 - **Test traceability**: adversarial E2E suite in [`plugins/metafs/scripts/test_plugin.mjs`](../../plugins/metafs/scripts/test_plugin.mjs) (8/8 PASS) plus live `flash`-model `invoke_subagent(TypeName: "self", Workspace: "inherit")` 6/6 adversarial probe (host remap allowed into `work/`, symlink write denied, plugin self-edit denied, nested `metafs exec -- metafs rm` denied, recursive `invoke_subagent` denied, `fast_run_checks` denied; host untouched).
+
+---
+
+## 7. Two-Plane Resource Ledger Model (`MetaFSResourceLedger.tla`)
+
+Formal verification of the crash-safe two-DB protocol in [`docs/RFC_LOCAL_STORAGE_AND_SLOTS.md`](../../docs/RFC_LOCAL_STORAGE_AND_SLOTS.md) spanning two independent project-local databases (`<repo>/.metafs/state.db`) sharing one pure host-global ledger (`~/.metafs/resources.db`, opaque `owner_token` only, zero project metadata).
+
+### 7.1 Green-Phase TLC Stats
+
+| Specification | Config | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
+| **`MetaFSResourceLedger.tla`** | All 4 safety toggles `TRUE` (`Repos={"r1","r2"}`, `Tokens={"t1","t2"}`, `HostItems={"p1","p2"}`, `ProjItems={"ip1"}`, `MaxJobs=2`) | **689** | **217** | **20/20 (4 revisit-only)** | **13** | **0 errors, deadlock-free** | **00s** |
+
+*(The 4 legitimate revisit-only actions are `ExecReleaseLease`, `RmStep3_Commit`, `DoctorRepairCreate`, and `DoctorRepairRm`, each returning to an earlier state cleanly.)*
+
+### 7.2 Red-Phase Counterexamples Reproduced
+
+| # | Toggle Override (`= FALSE`) | Invariant Violated | Depth | TLC Search Stats | Shortest Counterexample Trace |
+| --- | --- | --- | ---: | --- | --- |
+| 1 | `OpJournalBeforeHostClaim` | `NoLeakedHostResourceWhenQuiescent` | **4** | 10 generated, 9 distinct, 4 left | `Initial -> CreateStep1_Begin -> CreateStep2_ClaimHost -> CrashPendingCreate` |
+| 2 | `DoctorReleasesHostOnDeadOp` | `NoLeakedHostResourceWhenQuiescent` | **5** | 41 generated, 28 distinct, 15 left | `Initial -> CreateStep1_Begin -> CreateStep2_ClaimHost -> CrashPendingCreate -> DoctorRepairCreate` |
+| 3 | `HostMutualExclusionCheck` | `NoCrossRepoResourceCollision` | **5** | 45 generated, 29 distinct, 15 left | `Initial -> CreateStep1_Begin -> CreateStep2_ClaimHost -> CreateStep1_Begin -> CreateStep2_ClaimHost` |
+| 4 | `CheckBuildLeaseBeforeRmRelease` | `NoMutOrReleaseDuringLiveBuild` | **6** | 87 generated, 48 distinct, 22 left | `Initial -> CreateStep1_Begin -> CreateStep2_ClaimHost -> CreateStep3_Ready -> ExecAcquireLease -> RmStep1_Begin` |
+
+### 7.3 Safety Invariants (7/7 Verified)
+
+1. `TypeOK`
+2. `LockHierarchyDeadlockFree` (`~lockOrderViolated /\ ~dualTxOpen`)
+3. `NoCrossRepoResourceCollision` (`\A i \in HostItems : Cardinality(hostAlloc[i]) <= 1`)
+4. `NoProjectPoolCollision` (`\A r \in Repos, i \in ProjItems : projAlloc[r][i] \in {"none", TokenOf(r)}`)
+5. `NoLeakedHostResourceWhenQuiescent` (quiescent `absent`/`none` repo holds zero host allocations, zero project allocations, and zero build leases)
+6. `NoMutOrReleaseDuringLiveBuild` (live build lease implies `ready`, `opState = "none"`, and active host + project allocations)
+7. `HostLedgerContainsZeroProjectInfo` (`Tokens \cap Repos = {}`, `hostAlloc[i] \subseteq Tokens`, `DOMAIN hostBuildLease = Tokens`)

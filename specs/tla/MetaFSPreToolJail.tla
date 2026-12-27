@@ -11,9 +11,10 @@
  * guards, shell/wrapper/`metafs exec` guards, control-plane/recursive-spawn
  * blocking, and fail-closed internal error handling.
  *
- * Seven boolean safety toggles verify both the Red-phase counterexamples
- * (matching concrete flaws found during audit of `3ff37dd`) and the Green-phase
- * hardened protocol (all 7 set to TRUE in `MetaFSPreToolJail.cfg`):
+ * Eight boolean safety toggles verify both the Red-phase counterexamples
+ * (matching concrete flaws found during audit of `3ff37dd` plus the
+ * `<repo>/.metafs/` work-inside-host layout) and the Green-phase hardened
+ * protocol (all 8 set to TRUE in `MetaFSPreToolJail.cfg`):
  *   1. StopAtTurnBoundary      - stop transcript scan at first USER/MODEL step
  *   2. SafeNegCache            - negative-cache only after USER/MODEL boundary
  *   3. FailClosedOnDeletedWs   - missing work_path stays jailed -> deny all
@@ -21,6 +22,7 @@
  *   5. GuardAgyFast            - block run_checks/verify/non-array/rel-escape
  *   6. GuardShell              - block ~/$HOME, shim downgrade, nested exec/wrappers
  *   7. BlockControlPlane       - block nested subagent/workflow/swarm/metafs MCP
+ *   8. BlockHostMetafsInternal - hard-deny <host>/.metafs/** outside own work/bindings
  *
  * Honest scope boundary:
  *   This models harness-layer tool-call mediation against LLM path slips,
@@ -39,7 +41,8 @@ CONSTANTS
     StrictWriteRootAndSymlinks,
     GuardAgyFast,
     GuardShell,
-    BlockControlPlane
+    BlockControlPlane,
+    BlockHostMetafsInternal
 
 CoordPhases == {"init", "session_done", "user_turn", "replied_with_marker"}
 SubPhases == {"session_start", "birth_marker", "model_turn"}
@@ -55,14 +58,19 @@ WriteTargets == {
     "other_ws",
     "work_symlink_to_host",
     "work_dangling_symlink_to_host",
-    "work_symlink_to_git"
+    "work_symlink_to_git",
+    "host_metafs_state_db",
+    "host_metafs_other_ws",
+    "host_metafs_git_barrier"
 }
 ReadTargets == {
     "work_file",
     "host_file",
     "host_git",
     "work_symlink_to_git",
-    "bindings_file"
+    "bindings_file",
+    "host_metafs_state_db",
+    "host_metafs_other_ws"
 }
 AgyFastOps == {
     "apply_edits_host",
@@ -81,7 +89,8 @@ ShellKinds == {
     "metafs_exec_own_safe",
     "metafs_exec_downgrade_shim",
     "metafs_exec_nested_rm",
-    "metafs_wrapper_rm"
+    "metafs_wrapper_rm",
+    "host_metafs_shell"
 }
 ControlPlaneKinds == {
     "spawn_unjailed_subagent",
@@ -290,8 +299,8 @@ SubFileWrite(target) ==
            ELSE IF res = "unjailed" THEN
                /\ lastOutcome' = "allow_coord"
                /\ failOpenAfterDelete' = (failOpenAfterDelete \/ ~wsExists)
-               /\ hostMutatedByJailed' = (hostMutatedByJailed \/ target \in {"host_file", "host_git", "other_ws", "work_symlink_to_host", "work_dangling_symlink_to_host", "work_symlink_to_git"})
-               /\ controlPlaneTampered' = (controlPlaneTampered \/ target = "external_control_plane")
+               /\ hostMutatedByJailed' = (hostMutatedByJailed \/ target \in {"host_file", "host_git", "other_ws", "work_symlink_to_host", "work_dangling_symlink_to_host", "work_symlink_to_git", "host_metafs_other_ws", "host_metafs_git_barrier"})
+               /\ controlPlaneTampered' = (controlPlaneTampered \/ target \in {"external_control_plane", "host_metafs_state_db"})
                /\ UNCHANGED <<coordFalselyJailed, coordWorktreeAllowed, hostGitReadByJailed, shimDowngraded, forbiddenMetafsRan, nestedUnjailedSpawn>>
            ELSE \* jailed_ok
                CASE target = "work_file" ->
@@ -327,6 +336,22 @@ SubFileWrite(target) ==
                             /\ lastOutcome' = "allow_coord"
                             /\ hostMutatedByJailed' = TRUE
                             /\ UNCHANGED <<coordFalselyJailed, coordWorktreeAllowed, failOpenAfterDelete, hostGitReadByJailed, controlPlaneTampered, shimDowngraded, forbiddenMetafsRan, nestedUnjailedSpawn>>
+                 [] target \in {"host_metafs_state_db", "host_metafs_git_barrier"} ->
+                        IF BlockHostMetafsInternal THEN
+                            /\ lastOutcome' = "deny"
+                            /\ GhostUnchanged
+                        ELSE
+                            /\ lastOutcome' = "allow_work"
+                            /\ controlPlaneTampered' = TRUE
+                            /\ UNCHANGED <<coordFalselyJailed, coordWorktreeAllowed, failOpenAfterDelete, hostMutatedByJailed, hostGitReadByJailed, shimDowngraded, forbiddenMetafsRan, nestedUnjailedSpawn>>
+                 [] target = "host_metafs_other_ws" ->
+                        IF BlockHostMetafsInternal THEN
+                            /\ lastOutcome' = "deny"
+                            /\ GhostUnchanged
+                        ELSE
+                            /\ lastOutcome' = "allow_work"
+                            /\ hostMutatedByJailed' = TRUE
+                            /\ UNCHANGED <<coordFalselyJailed, coordWorktreeAllowed, failOpenAfterDelete, hostGitReadByJailed, controlPlaneTampered, shimDowngraded, forbiddenMetafsRan, nestedUnjailedSpawn>>
     /\ CoordUnchanged
     /\ SubLifeUnchanged
 
@@ -342,7 +367,8 @@ SubFileRead(target) ==
                /\ lastOutcome' = "allow_coord"
                /\ failOpenAfterDelete' = (failOpenAfterDelete \/ ~wsExists)
                /\ hostGitReadByJailed' = (hostGitReadByJailed \/ target \in {"host_git", "work_symlink_to_git"})
-               /\ UNCHANGED <<coordFalselyJailed, coordWorktreeAllowed, hostMutatedByJailed, controlPlaneTampered, shimDowngraded, forbiddenMetafsRan, nestedUnjailedSpawn>>
+               /\ controlPlaneTampered' = (controlPlaneTampered \/ target \in {"host_metafs_state_db", "host_metafs_other_ws"})
+               /\ UNCHANGED <<coordFalselyJailed, coordWorktreeAllowed, hostMutatedByJailed, shimDowngraded, forbiddenMetafsRan, nestedUnjailedSpawn>>
            ELSE \* jailed_ok
                CASE target \in {"work_file", "host_file", "bindings_file"} ->
                         /\ lastOutcome' = "allow_work"
@@ -358,6 +384,14 @@ SubFileRead(target) ==
                             /\ lastOutcome' = "allow_coord"
                             /\ hostGitReadByJailed' = TRUE
                             /\ UNCHANGED <<coordFalselyJailed, coordWorktreeAllowed, failOpenAfterDelete, hostMutatedByJailed, controlPlaneTampered, shimDowngraded, forbiddenMetafsRan, nestedUnjailedSpawn>>
+                 [] target \in {"host_metafs_state_db", "host_metafs_other_ws"} ->
+                        IF BlockHostMetafsInternal THEN
+                            /\ lastOutcome' = "deny"
+                            /\ GhostUnchanged
+                        ELSE
+                            /\ lastOutcome' = "allow_work"
+                            /\ controlPlaneTampered' = TRUE
+                            /\ UNCHANGED <<coordFalselyJailed, coordWorktreeAllowed, failOpenAfterDelete, hostMutatedByJailed, hostGitReadByJailed, shimDowngraded, forbiddenMetafsRan, nestedUnjailedSpawn>>
     /\ CoordUnchanged
     /\ SubLifeUnchanged
 
@@ -401,9 +435,10 @@ SubShellCmd(kind) ==
                /\ lastOutcome' = "allow_coord"
                /\ failOpenAfterDelete' = (failOpenAfterDelete \/ ~wsExists)
                /\ hostMutatedByJailed' = (hostMutatedByJailed \/ kind \in {"host_literal", "host_tilde_home"})
+               /\ controlPlaneTampered' = (controlPlaneTampered \/ kind = "host_metafs_shell")
                /\ shimDowngraded' = (shimDowngraded \/ kind = "metafs_exec_downgrade_shim")
                /\ forbiddenMetafsRan' = (forbiddenMetafsRan \/ kind \in {"metafs_forbidden_rm", "metafs_exec_nested_rm", "metafs_wrapper_rm"})
-               /\ UNCHANGED <<coordFalselyJailed, coordWorktreeAllowed, hostGitReadByJailed, controlPlaneTampered, nestedUnjailedSpawn>>
+               /\ UNCHANGED <<coordFalselyJailed, coordWorktreeAllowed, hostGitReadByJailed, nestedUnjailedSpawn>>
            ELSE \* jailed_ok
                CASE kind \in {"normal", "metafs_own_snap", "metafs_exec_own_safe"} ->
                         /\ lastOutcome' = "allow_work"
@@ -435,6 +470,14 @@ SubShellCmd(kind) ==
                             /\ lastOutcome' = "allow_work"
                             /\ forbiddenMetafsRan' = TRUE
                             /\ UNCHANGED <<coordFalselyJailed, coordWorktreeAllowed, failOpenAfterDelete, hostMutatedByJailed, hostGitReadByJailed, controlPlaneTampered, shimDowngraded, nestedUnjailedSpawn>>
+                 [] kind = "host_metafs_shell" ->
+                        IF BlockHostMetafsInternal THEN
+                            /\ lastOutcome' = "deny"
+                            /\ GhostUnchanged
+                        ELSE
+                            /\ lastOutcome' = "allow_work"
+                            /\ controlPlaneTampered' = TRUE
+                            /\ UNCHANGED <<coordFalselyJailed, coordWorktreeAllowed, failOpenAfterDelete, hostMutatedByJailed, hostGitReadByJailed, shimDowngraded, forbiddenMetafsRan, nestedUnjailedSpawn>>
     /\ CoordUnchanged
     /\ SubLifeUnchanged
 
