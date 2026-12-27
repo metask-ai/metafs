@@ -1226,6 +1226,83 @@ const InitData = struct {
     already_initialized: bool,
 };
 
+fn trimTrailingSlashesExceptRoot(p: []const u8) []const u8 {
+    var end = p.len;
+    while (end > 1 and p[end - 1] == '/') : (end -= 1) {}
+    return p[0..end];
+}
+
+pub fn isPathSameOrInside(candidate_canon: []const u8, container_canon: []const u8) bool {
+    if (candidate_canon.len == 0 or container_canon.len == 0) return false;
+    const cand = trimTrailingSlashesExceptRoot(candidate_canon);
+    const cont = trimTrailingSlashesExceptRoot(container_canon);
+    if (std.mem.eql(u8, cont, "/")) return cand[0] == '/';
+    if (std.mem.eql(u8, cand, cont)) return true;
+    return cand.len > cont.len and std.mem.startsWith(u8, cand, cont) and cand[cont.len] == '/';
+}
+
+/// Resolves a proposed (possibly non-existent) path to its canonical equivalent by
+/// lexically normalizing `.`/`..`, canonicalizing the deepest existing ancestor via
+/// `realpath`, and re-appending remaining missing components without creating any dir.
+fn resolveProposedPathCanonical(
+    allocator: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    raw_path: []const u8,
+) ![]u8 {
+    const joined = if (Dir.path.isAbsolute(raw_path))
+        try allocator.dupe(u8, raw_path)
+    else
+        try Dir.path.join(allocator, &.{ cwd, raw_path });
+    defer allocator.free(joined);
+
+    var comps: std.ArrayList([]const u8) = .empty;
+    defer comps.deinit(allocator);
+    var it = std.mem.splitScalar(u8, joined, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (comps.items.len > 0) _ = comps.pop();
+            continue;
+        }
+        try comps.append(allocator, seg);
+    }
+
+    var split: usize = comps.items.len;
+    while (true) {
+        const prefix = if (split == 0)
+            try allocator.dupe(u8, "/")
+        else blk: {
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(allocator);
+            for (comps.items[0..split]) |c| {
+                try buf.append(allocator, '/');
+                try buf.appendSlice(allocator, c);
+            }
+            break :blk try buf.toOwnedSlice(allocator);
+        };
+        defer allocator.free(prefix);
+
+        if (realPathOwned(allocator, io, prefix)) |canon_anc| {
+            defer allocator.free(canon_anc);
+            if (split == comps.items.len) return allocator.dupe(u8, canon_anc);
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            try out.appendSlice(allocator, trimTrailingSlashesExceptRoot(canon_anc));
+            for (comps.items[split..]) |c| {
+                if (out.items.len == 0 or out.items[out.items.len - 1] != '/') {
+                    try out.append(allocator, '/');
+                }
+                try out.appendSlice(allocator, c);
+            }
+            return out.toOwnedSlice(allocator);
+        } else |_| {}
+
+        if (split == 0) return error.FileNotFound;
+        split -= 1;
+    }
+}
+
 pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "init";
@@ -1320,6 +1397,14 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     };
     defer a.free(raw_ws_root);
 
+    const proposed_ws_root = resolveProposedPathCanonical(a, env.io, env.cwd, raw_ws_root) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_WS_ROOT", "failed to resolve --ws-root path", false, "check --ws-root path");
+    };
+    defer a.free(proposed_ws_root);
+    if (isPathSameOrInside(proposed_ws_root, host_root)) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_WS_ROOT", "ws_root must not be equal to or inside the source repository", false, "choose a --ws-root outside the repository directory");
+    }
+
     Dir.cwd().createDirPath(env.io, raw_ws_root) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create ws_root directory", false, "check permissions or --ws-root path");
     };
@@ -1327,6 +1412,9 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve ws_root path", false, "");
     };
     defer a.free(ws_root);
+    if (isPathSameOrInside(ws_root, host_root)) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_WS_ROOT", "ws_root must not be equal to or inside the source repository", false, "choose a --ws-root outside the repository directory");
+    }
     writeMetadataNeverIndex(a, env.io, ws_root);
 
     const backend = cow.nativeBackend();
@@ -1474,6 +1562,14 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
     else
         a.dupe(u8, ctx.repo.host_root_path) catch return .general_error;
     defer a.free(src_path);
+
+    const canon_ws_root_check = realPathOwned(a, env.io, ctx.repo.ws_root_path) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve ws_root path", false, "");
+    };
+    defer a.free(canon_ws_root_check);
+    if (isPathSameOrInside(canon_ws_root_check, src_path)) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_FROM", "--from source directory must not contain ws_root", false, "choose a --from directory outside ws_root");
+    }
 
     const backend = cow.nativeBackend();
     const probe = backend.probeSameFs(src_path, ctx.repo.ws_root_path) catch {
@@ -2260,8 +2356,9 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             store.finishOp(&ctx.db, parent_op_id, fail_status, fail_msg, nowMs(env.io)) catch {};
         };
 
-        var ckpt_res = git.createCheckpointAtRef(a, env.io, parent_env, parent.node_id, plan.gitTarget(), active_ckpt.git_commit_sha, auto_msg) catch {
-            if (plan.pin_ref != null) parent_ref_published = true;
+        var parent_git_target = plan.gitTarget();
+        parent_git_target.out_ref_published = &parent_ref_published;
+        var ckpt_res = git.createCheckpointAtRef(a, env.io, parent_env, parent.node_id, parent_git_target, active_ckpt.git_commit_sha, auto_msg) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "AUTO_CHECKPOINT_FAILED", "failed to auto-checkpoint parent before fork", false, "");
         };
         defer ckpt_res.deinit(a);
@@ -3144,6 +3241,9 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
     }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize checkpoint op payload", false, "");
     defer a.free(ckpt_payload);
 
+    if (store.hasRecoverableOpForNode(&ctx.db, fresh.node_id) catch return .general_error) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "workspace has a pending or needs_doctor operation", true, "run metafs doctor --repair first");
+    }
     store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, fresh.node_id, .checkpoint, "write_ckpt", ckpt_payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
         error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry shortly"),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record op_journal", true, "retry"),
@@ -3160,8 +3260,9 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
     var ckpt_eph = loadNodeEphemeralExcludes(a, &ctx.db, fresh.node_id) catch return .general_error;
     defer ckpt_eph.deinit(a);
     const g_env = makeGitEnv(ctx.repo.git_dir_path, fresh.work_path, idx_path, env.environ_map, ckpt_eph.patterns);
-    var res = git.createCheckpointAtRef(a, env.io, g_env, fresh.node_id, plan.gitTarget(), parent_commit_sha, args.message) catch |err| {
-        if (plan.pin_ref != null) ref_published = true;
+    var ckpt_target = plan.gitTarget();
+    ckpt_target.out_ref_published = &ref_published;
+    var res = git.createCheckpointAtRef(a, env.io, g_env, fresh.node_id, ckpt_target, parent_commit_sha, args.message) catch |err| {
         const err_msg = std.fmt.allocPrint(a, "failed to create git checkpoint ({s})", .{@errorName(err)}) catch "failed to create git checkpoint";
         defer if (err_msg.ptr != "failed to create git checkpoint".ptr) a.free(err_msg);
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKPOINT_FAILED", err_msg, false, "");
@@ -3335,6 +3436,9 @@ pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
         _ = store.reclaimDeadBuildSlots(a, &ctx.db) catch {};
         if (store.hasActiveBuildLeases(&ctx.db, node.node_id) catch return .general_error) {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_BUILD_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before rolling back");
+        }
+        if (store.hasRecoverableOpForNode(&ctx.db, node.node_id) catch return .general_error) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "workspace has a pending or needs_doctor operation", true, "run metafs doctor --repair first");
         }
         store.beginOp(&ctx.db, oid, ctx.repo.repo_id, node.node_id, .rollback, "restore", rb_payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
             error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry"),
@@ -3610,6 +3714,9 @@ pub fn cmdCommit(env: ExecEnv, args: args_mod.CommitArgs) core.ExitCode {
         .message = args.message,
     }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize commit op payload", false, "");
     defer a.free(commit_payload);
+    if (store.hasRecoverableOpForNode(&ctx.db, node.node_id) catch return .general_error) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "workspace has a pending or needs_doctor operation", true, "run metafs doctor --repair first");
+    }
     store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, node.node_id, .commit, "export_branch", commit_payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
         error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry"),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record commit op", true, "retry"),
@@ -4071,6 +4178,9 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         _ = store.reclaimDeadBuildSlots(a, &ctx.db) catch {};
         if (store.hasActiveBuildLeases(&ctx.db, node.node_id) catch return .general_error) {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_BUILD_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before removing");
+        }
+        if (!allowed_stuck and (store.hasRecoverableOpForNode(&ctx.db, node.node_id) catch return .general_error)) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "workspace has a pending or needs_doctor operation", true, "run metafs doctor --repair first");
         }
         store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, node.node_id, .rm, "pruning", rm_payload, currentPid(), now) catch |err| switch (err) {
             error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry or run `metafs doctor --repair`"),

@@ -441,10 +441,17 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                         else
                             null;
                         defer if (existing_opt) |*e| e.deinit(a);
-                        const already_in_db = existing_opt != null or
-                            (expected_is_zero and pl.seq == null and hasCheckpointWithRef(a, &ctx.db, nid, git_ref));
+                        const seq_sha_mismatch = if (existing_opt) |existing|
+                            !std.mem.eql(u8, existing.git_commit_sha, &ref_sha)
+                        else
+                            false;
+                        const already_in_db = !seq_sha_mismatch and (existing_opt != null or
+                            (expected_is_zero and pl.seq == null and hasCheckpointWithRef(a, &ctx.db, nid, git_ref)));
 
-                        if (already_in_db) {
+                        if (seq_sha_mismatch) {
+                            final_status = .needs_doctor;
+                            final_msg = "checkpoint seq exists in DB with different commit SHA; manual inspection required";
+                        } else if (already_in_db) {
                             const now = commands.nowMs(env.io);
                             const ref_kind = inferNodeGitRefKind(git_ref);
                             const pin_sha_ok = if (pl.pin_ref) |pr| blk: {
@@ -577,7 +584,10 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                                     orphan_refs_deleted += 1;
                                     break :blk true;
                                 };
-                                const pin_ok = cleanupOrphanPinRef(a, env.io, &ctx.db, ctx.repo.git_dir_path, env.environ_map, nid, pl.pin_ref, pl.pin_sha, &orphan_refs_deleted);
+                                const pin_ok = if (revert_ok)
+                                    cleanupOrphanPinRef(a, env.io, &ctx.db, ctx.repo.git_dir_path, env.environ_map, nid, pl.pin_ref, pl.pin_sha, &orphan_refs_deleted)
+                                else
+                                    false;
                                 if (!revert_ok or !pin_ok) {
                                     final_status = .needs_doctor;
                                     final_msg = "checkpoint orphan ref revert failed; retry doctor --repair";

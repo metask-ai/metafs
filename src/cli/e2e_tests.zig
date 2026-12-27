@@ -4914,3 +4914,229 @@ test "E2E 32: git-shim adversarial security matrix blocks mutations/escapes with
     defer host_after.deinit(gpa);
     try host_before.expectEqual(host_after);
 }
+
+test "E2E 33: Item C regression - needs_doctor blocks writes, pre-ref fail aborts, doctor checks SHA and revert_ok" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var ws_id: []u8 = undefined;
+    var ws_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "ws-c", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        ws_id = try gpa.dupe(u8, d.get("node_id").?.string);
+        ws_work = try gpa.dupe(u8, d.get("work_path").?.string);
+    }
+    defer gpa.free(ws_id);
+    defer gpa.free(ws_work);
+
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    defer repo_rec.deinit(gpa);
+    var node_rec = (try store.getNodeById(gpa, &db, ws_id)).?;
+    defer node_rec.deinit(gpa);
+
+    // Build ckpt-1 -> ckpt-2, rollback to ckpt-1 so workspace is divergent (pin_ref != null on next ckpt).
+    try h.writeFile(ws_work, "src.txt", "c1\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "checkpoint", "ws-c", "-m", "c1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    try h.writeFile(ws_work, "src.txt", "c2\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "checkpoint", "ws-c", "-m", "c2", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "rollback", "ws-c", "--to", "ckpt-1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // 1. Insert needs_doctor op: checkpoint, rollback, commit, rm MUST all fail with NODE_BUSY.
+    try store.beginOp(&db, "op_nd_block", repo_rec.repo_id, ws_id, .checkpoint, "write_ckpt", "{}", 999_999_999, 10);
+    try store.finishOp(&db, "op_nd_block", .needs_doctor, "blocked", 11);
+    for ([_][]const [:0]const u8{
+        &.{ "metafs", "checkpoint", "ws-c", "-m", "x", "--json" },
+        &.{ "metafs", "rollback", "ws-c", "--to", "base", "--json" },
+        &.{ "metafs", "commit", "ws-c", "--branch", "metafs/blk", "-m", "blocked", "--json" },
+        &.{ "metafs", "rm", "ws-c", "--force", "--json" },
+    }) |argv| {
+        const r = try h.runCli(argv);
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.state_conflict, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "NODE_BUSY") != null);
+    }
+    try store.finishOp(&db, "op_nd_block", .aborted, "cleared", 12);
+
+    // 2. Pre-ref-publish checkpoint error on divergent workspace MUST mark op `aborted`, NOT `needs_doctor`.
+    const orig_idx = try Dir.cwd().readFileAlloc(h.io, node_rec.index_path.?, gpa, .limited(1024 * 1024));
+    defer gpa.free(orig_idx);
+    try Dir.cwd().writeFile(h.io, .{ .sub_path = node_rec.index_path.?, .data = "NOPE_CORRUPT_INDEX" });
+    try h.writeFile(ws_work, "src.txt", "c3-fail\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "checkpoint", "ws-c", "-m", "fail-pre-ref", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expect(r.code != .ok);
+    }
+    {
+        const st_fail = (try db.queryTextAlloc(gpa, "SELECT status FROM op_journal WHERE op_type='checkpoint' ORDER BY started_at_ms DESC LIMIT 1;")).?;
+        defer gpa.free(st_fail);
+        try std.testing.expectEqualStrings("aborted", st_fail);
+    }
+    try Dir.cwd().writeFile(h.io, .{ .sub_path = node_rec.index_path.?, .data = orig_idx });
+
+    // 3. Doctor already_in_db MUST verify git_commit_sha matches ref_sha (must NOT overwrite seq=5 with mismatched SHA).
+    var head_ref_rec = (try store.getNodeHeadRef(gpa, &db, ws_id)).?;
+    defer head_ref_rec.deinit(gpa);
+    const c1_rec = (try store.getCheckpointBySeq(gpa, &db, ws_id, 1)).?;
+    var c1_mut = c1_rec;
+    defer c1_mut.deinit(gpa);
+    const fake_sha = "1111111111111111111111111111111111111111";
+    try store.insertCheckpoint(&db, .{
+        .checkpoint_id = "ckpt_seq5_mismatch",
+        .node_id = ws_id,
+        .seq = 5,
+        .kind = .checkpoint,
+        .git_commit_sha = fake_sha,
+        .git_ref = head_ref_rec.ref_name,
+        .created_at_ms = 20,
+    });
+    const mm_pl = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":5,\"git_ref\":\"{s}\",\"expected_old_sha\":\"{s}\"}}",
+        .{ head_ref_rec.ref_name, c1_mut.git_commit_sha },
+    );
+    defer gpa.free(mm_pl);
+    try store.beginOp(&db, "op_seq5_mm", repo_rec.repo_id, ws_id, .checkpoint, "write_ckpt", mm_pl, 999_999_999, 21);
+    try store.finishOp(&db, "op_seq5_mm", .needs_doctor, "sha-mm", 22);
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const st_mm = (try db.queryTextAlloc(gpa, "SELECT status FROM op_journal WHERE op_id='op_seq5_mm';")).?;
+        defer gpa.free(st_mm);
+        try std.testing.expectEqualStrings("needs_doctor", st_mm);
+        var head_after = (try store.getNodeHeadRef(gpa, &db, ws_id)).?;
+        defer head_after.deinit(gpa);
+        try std.testing.expectEqualStrings(head_ref_rec.tip_commit_sha, head_after.tip_commit_sha);
+    }
+
+    // 4. Doctor revert_ok == false MUST preserve pin ref and keep op `needs_doctor`.
+    try store.finishOp(&db, "op_seq5_mm", .aborted, "done", 23);
+    try store.transitionNodeState(&db, ws_id, .ready, .corrupted, null, 24);
+    const pin98 = try git.formatHiddenPinRef(gpa, ws_id, 98);
+    defer gpa.free(pin98);
+    const head_sha_arr = git.parseShaHex(head_ref_rec.tip_commit_sha).?;
+    try git.updateRefCas(gpa, h.io, repo_rec.git_dir_path, pin98, head_sha_arr, git.zero_sha, &h.env_map);
+    const rv_pl = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":6,\"git_ref\":\"{s}\",\"expected_old_sha\":\"{s}\",\"pin_ref\":\"{s}\",\"pin_sha\":\"{s}\"}}",
+        .{ head_ref_rec.ref_name, c1_mut.git_commit_sha, pin98, head_ref_rec.tip_commit_sha },
+    );
+    defer gpa.free(rv_pl);
+    try store.beginOp(&db, "op_rv_fail", repo_rec.repo_id, ws_id, .checkpoint, "write_ckpt", rv_pl, 999_999_999, 25);
+    try store.finishOp(&db, "op_rv_fail", .needs_doctor, "rv-fail", 26);
+    // Lock `head` ref so `updateRefCas` fails (revert_ok == false).
+    const head_lock = try std.fmt.allocPrint(gpa, "{s}/{s}.lock", .{ repo_rec.git_dir_path, head_ref_rec.ref_name });
+    defer gpa.free(head_lock);
+    if (Dir.path.dirname(head_lock)) |d| try Dir.cwd().createDirPath(h.io, d);
+    try Dir.cwd().writeFile(h.io, .{ .sub_path = head_lock, .data = "" });
+    defer Dir.cwd().deleteFile(h.io, head_lock) catch {};
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        var pcheck = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "rev-parse", "--verify", "-q", pin98 }, true, &h.env_map);
+        defer pcheck.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), pcheck.exit_code);
+        const st_rv = (try db.queryTextAlloc(gpa, "SELECT status FROM op_journal WHERE op_id='op_rv_fail';")).?;
+        defer gpa.free(st_rv);
+        try std.testing.expectEqualStrings("needs_doctor", st_rv);
+    }
+}
+
+test "E2E 34: Item D regression - reject ws_root inside/equal to repo and --from containing ws_root" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    // 1. init --ws-root <repo>/ws must fail with INVALID_WS_ROOT and create zero directory.
+    const nested_ws = try Dir.path.join(gpa, &.{ h.repo_root, "ws" });
+    defer gpa.free(nested_ws);
+    const nested_ws_z = try gpa.dupeZ(u8, nested_ws);
+    defer gpa.free(nested_ws_z);
+    const repo_root_z = try gpa.dupeZ(u8, h.repo_root);
+    defer gpa.free(repo_root_z);
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--ws-root", nested_ws_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "INVALID_WS_ROOT") != null);
+        try std.testing.expect(!h.fileExists(h.repo_root, "ws"));
+    }
+
+    // 2. init --ws-root <repo> must fail with INVALID_WS_ROOT.
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--ws-root", repo_root_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "INVALID_WS_ROOT") != null);
+    }
+
+    // 3. Valid init with external ws_root, then `create --from <parent_of_ws_root>` must fail with INVALID_FROM.
+    const ws_parent = try Dir.path.join(gpa, &.{ h.metafs_home, "parent_ws" });
+    defer gpa.free(ws_parent);
+    const ws_parent_z = try gpa.dupeZ(u8, ws_parent);
+    defer gpa.free(ws_parent_z);
+    const ext_ws = try Dir.path.join(gpa, &.{ ws_parent, "ws" });
+    defer gpa.free(ext_ws);
+    const ext_ws_z = try gpa.dupeZ(u8, ext_ws);
+    defer gpa.free(ext_ws_z);
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--ws-root", ext_ws_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "bad-self", "--from", ws_parent_z, "--allow-cross-fs-copy", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "INVALID_FROM") != null);
+    }
+}

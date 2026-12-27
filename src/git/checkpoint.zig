@@ -46,6 +46,7 @@ pub const CheckpointRefTarget = struct {
     expected_old_sha: [40]u8 = runner.zero_sha,
     pin_ref: ?[]const u8 = null,
     pin_sha: ?[40]u8 = null,
+    out_ref_published: ?*bool = null,
 };
 
 pub const CheckpointResult = struct {
@@ -904,11 +905,23 @@ fn finalizeCheckpointCommit(
                 const existing_sha = runner.parseShaHex(check.stdout) orelse return error.CasMismatch;
                 if (!std.mem.eql(u8, &existing_sha, &pin_sha)) return error.CasMismatch;
             },
-            else => return err,
+            error.ObjectPruned => return err,
+            else => {
+                if (target.out_ref_published) |p| p.* = true;
+                return err;
+            },
         };
+        if (target.out_ref_published) |p| p.* = true;
     }
 
-    try runner.updateRefCas(allocator, io, env.git_dir, git_ref, commit_sha, target.expected_old_sha, env.base_environ);
+    runner.updateRefCas(allocator, io, env.git_dir, git_ref, commit_sha, target.expected_old_sha, env.base_environ) catch |err| switch (err) {
+        error.CasMismatch, error.ObjectPruned => return err,
+        else => {
+            if (target.out_ref_published) |p| p.* = true;
+            return err;
+        },
+    };
+    if (target.out_ref_published) |p| p.* = true;
 
     return .{
         .commit_sha = commit_sha,
