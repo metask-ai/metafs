@@ -667,7 +667,7 @@ test "legacy schema migration drops UNIQUE(git_ref), backfills node_git_refs, an
     }));
 }
 
-test "Item H regression: atomic idempotent v0.1.0 -> v0.2.0 migration with PRAGMA user_version = 2" {
+test "Item H regression: atomic idempotent v0.1.0 -> v0.3.0 migration with PRAGMA user_version = 3" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1254,4 +1254,260 @@ test "v2 -> v3 migration adds slot without resurrecting node_git_refs, plus slot
     defer gpa.free(be);
     try std.testing.expectEqualStrings("/mh/repos/repo_v2/runtime/n_s0/bindings.env", be);
     try std.testing.expectError(error.InvalidInput, store.nodeRuntimeDir(gpa, "/mh", "repo_v2", "../escape"));
+}
+
+test "isOpHolderAlive and classifyLeaseLiveness share start-time and PGID semantics" {
+    const io = std.testing.io;
+    const my_pid = store.currentPid();
+    const my_start = store.getProcessStartTimeMs(my_pid) orelse return error.TestUnexpectedResult;
+
+    try std.testing.expect(store.isOpHolderAlive(my_pid, my_start));
+    try std.testing.expect(store.isOpHolderAlive(my_pid, my_start + 1500));
+    try std.testing.expect(store.isOpHolderAlive(my_pid, 0));
+    try std.testing.expect(!store.isOpHolderAlive(my_pid, my_start + 60_000));
+    try std.testing.expect(!store.isOpHolderAlive(999_999_999, 0));
+    try std.testing.expect(!store.isOpHolderAlive(0, 0));
+    try std.testing.expect(!store.isOpHolderAlive(-1, 0));
+
+    try std.testing.expectEqual(store.LeaseAliveStatus.alive, store.classifyLeaseLiveness(my_pid, my_start, 0, 0));
+    try std.testing.expectEqual(store.LeaseAliveStatus.dead, store.classifyLeaseLiveness(my_pid, my_start + 60_000, 0, 0));
+    try std.testing.expectEqual(store.LeaseAliveStatus.dead, store.classifyLeaseLiveness(999_999_999, 1000, 0, 0));
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    var reaped = false;
+    defer if (!reaped) child.kill(io);
+    const child_pgid: i64 = @intCast(child.id orelse return error.TestUnexpectedResult);
+    const child_start = store.getProcessStartTimeMs(child_pgid) orelse return error.TestUnexpectedResult;
+
+    try std.testing.expectEqual(store.LeaseAliveStatus.alive, store.classifyLeaseLiveness(999_999_999, 1000, child_pgid, child_start));
+    try std.testing.expectEqual(store.LeaseAliveStatus.dead, store.classifyLeaseLiveness(999_999_999, 1000, child_pgid, child_start + 60_000));
+    child.kill(io);
+    reaped = true;
+    try std.testing.expectEqual(store.LeaseAliveStatus.dead, store.classifyLeaseLiveness(999_999_999, 1000, child_pgid, child_start));
+}
+
+test "inspectRecoverableOpForNode classifies live, dead, reused-PID, and needs_doctor while keeping writes fail-closed" {
+    const gpa = std.testing.allocator;
+    var db = try Db.openMemory();
+    defer db.close();
+    const repo_id = try setupMatrixRepo(&db);
+    try insertWsInState(&db, &repo_id, "n_insp", "ws-insp", .ready, "n_root", 1, null, null);
+
+    const my_pid = store.currentPid();
+    const my_start = store.getProcessStartTimeMs(my_pid) orelse return error.TestUnexpectedResult;
+
+    try std.testing.expectEqual(store.NodeOpStatus.clear, try store.inspectRecoverableOpForNode(&db, "n_insp"));
+    try std.testing.expect(!try store.hasRecoverableOpForNode(&db, "n_insp"));
+
+    // Live pending op (auto-populated pid_start_time_ms via beginOp).
+    try store.beginOp(&db, "op_insp_live", &repo_id, "n_insp", .checkpoint, "write", "{}", my_pid, 1);
+    var live_rec = (try store.getPendingOpForNode(gpa, &db, "n_insp")).?;
+    defer live_rec.deinit(gpa);
+    try std.testing.expectEqual(my_start, live_rec.pid_start_time_ms);
+    try std.testing.expectEqual(store.NodeOpStatus.live_pending, try store.inspectRecoverableOpForNode(&db, "n_insp"));
+    try std.testing.expect(try store.hasRecoverableOpForNode(&db, "n_insp"));
+    try store.finishOp(&db, "op_insp_live", .committed, null, 2);
+
+    // Dead pending op (PID reused: live PID + stale start time) must still return true from hasRecoverableOpForNode!
+    try store.beginOpWithStartTime(&db, "op_insp_reused", &repo_id, "n_insp", .checkpoint, "write", "{}", my_pid, my_start + 60_000, 3);
+    try std.testing.expectEqual(store.NodeOpStatus.dead_pending, try store.inspectRecoverableOpForNode(&db, "n_insp"));
+    try std.testing.expect(try store.hasRecoverableOpForNode(&db, "n_insp"));
+
+    // reclaimDeadPendingOp uses unified isOpHolderAlive and reclaims reused-PID pending op.
+    var reclaimed = (try store.reclaimDeadPendingOp(gpa, &db, "n_insp", 4)).?;
+    defer reclaimed.deinit(gpa);
+    try std.testing.expectEqual(store.OpStatus.needs_doctor, reclaimed.status);
+    try std.testing.expectEqual(store.NodeOpStatus.needs_doctor, try store.inspectRecoverableOpForNode(&db, "n_insp"));
+    try std.testing.expect(try store.hasRecoverableOpForNode(&db, "n_insp"));
+
+    // Coexisting needs_doctor + live pending prefers needs_doctor.
+    try store.beginOp(&db, "op_insp_live2", &repo_id, "n_insp", .rm, "step", "{}", my_pid, 5);
+    try std.testing.expectEqual(store.NodeOpStatus.needs_doctor, try store.inspectRecoverableOpForNode(&db, "n_insp"));
+    try store.finishOp(&db, "op_insp_live2", .aborted, "done", 6);
+    try store.markOpStatus(&db, "op_insp_reused", .aborted, "repaired", 7);
+    try std.testing.expectEqual(store.NodeOpStatus.clear, try store.inspectRecoverableOpForNode(&db, "n_insp"));
+    try std.testing.expect(!try store.hasRecoverableOpForNode(&db, "n_insp"));
+}
+
+test "revokeBuildSlotLocked removes matching lease and returns null when absent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var locks_buf: [128]u8 = undefined;
+    const locks_path = try std.fmt.bufPrint(&locks_buf, ".zig-cache/tmp/{s}/locks", .{&tmp.sub_path});
+
+    var db = try Db.openMemory();
+    defer db.close();
+    const repo_id = try setupMatrixRepo(&db);
+    try insertWsInState(&db, &repo_id, "n_rev", "ws-rev", .ready, "n_root", 1, null, null);
+
+    try std.testing.expect((try store.revokeBuildSlotLocked(gpa, io, &db, locks_path, 999)) == null);
+
+    const s1 = try store.acquireBuildSlot(gpa, io, &db, locks_path, .{
+        .node_id = "n_rev",
+        .adapter = "zig",
+        .requested_jobs = 1,
+        .command = "rev-1",
+        .global_max_jobs_override = 4,
+    });
+    const s2 = try store.acquireBuildSlot(gpa, io, &db, locks_path, .{
+        .node_id = "n_rev",
+        .adapter = "rust",
+        .requested_jobs = 2,
+        .command = "rev-2",
+        .global_max_jobs_override = 4,
+        .lease_mode = .unpooled,
+    });
+
+    var revoked = (try store.revokeBuildSlotLocked(gpa, io, &db, locks_path, s1.slot_id)).?;
+    defer revoked.deinit(gpa);
+    try std.testing.expectEqual(s1.slot_id, revoked.slot_id);
+    try std.testing.expectEqualStrings("n_rev", revoked.node_id.?);
+    try std.testing.expectEqualStrings("zig", revoked.adapter);
+    try std.testing.expectEqualStrings("rev-1", revoked.command);
+    try std.testing.expectEqual(store.LeaseMode.pooled, revoked.lease_mode);
+
+    // Second revoke of the same slot_id returns null.
+    try std.testing.expect((try store.revokeBuildSlotLocked(gpa, io, &db, locks_path, s1.slot_id)) == null);
+
+    // Unrelated lease remains intact.
+    const active = try store.listActiveBuildSlots(gpa, &db);
+    defer store.freeRecords(store.BuildSlotLeaseRecord, gpa, active);
+    try std.testing.expectEqual(@as(usize, 1), active.len);
+    try std.testing.expectEqual(s2.slot_id, active[0].slot_id);
+}
+
+test "v2 -> v3 migration adds op_journal.pid_start_time_ms without resurrecting deleted node_git_refs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const db_path = try std.fmt.allocPrint(gpa, "{s}/state_v2.db", .{dir_path});
+    defer gpa.free(db_path);
+    const db_z = try gpa.dupeZ(u8, db_path);
+    defer gpa.free(db_z);
+
+    var db = try Db.openFile(db_z);
+    defer db.close();
+
+    try db.exec(
+        \\CREATE TABLE repos (
+        \\    repo_id          TEXT PRIMARY KEY,
+        \\    host_root_path   TEXT NOT NULL UNIQUE,
+        \\    git_dir_path     TEXT NOT NULL,
+        \\    ws_root_path     TEXT NOT NULL,
+        \\    fs_type          TEXT NOT NULL,
+        \\    cow_capability   TEXT NOT NULL,
+        \\    default_adapters TEXT NOT NULL DEFAULT '[]',
+        \\    default_excludes TEXT NOT NULL DEFAULT '[]',
+        \\    created_at_ms    INTEGER NOT NULL,
+        \\    updated_at_ms    INTEGER NOT NULL
+        \\);
+        \\CREATE TABLE clone_nodes (
+        \\    node_id              TEXT PRIMARY KEY,
+        \\    repo_id              TEXT NOT NULL REFERENCES repos(repo_id) ON DELETE RESTRICT,
+        \\    name                 TEXT NOT NULL,
+        \\    node_kind            TEXT NOT NULL,
+        \\    parent_node_id       TEXT REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
+        \\    origin_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
+        \\    depth                INTEGER NOT NULL,
+        \\    state                TEXT NOT NULL,
+        \\    backend_used         TEXT NOT NULL,
+        \\    work_path            TEXT NOT NULL,
+        \\    ephemeral_root_path  TEXT,
+        \\    index_path           TEXT,
+        \\    base_commit_sha      TEXT,
+        \\    host_head_sha        TEXT,
+        \\    public_base_sha      TEXT,
+        \\    host_dirty_state     TEXT NOT NULL DEFAULT 'clean',
+        \\    active_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE SET NULL,
+        \\    last_export_ref      TEXT,
+        \\    last_export_sha      TEXT,
+        \\    last_export_tree_sha TEXT,
+        \\    build_generation     INTEGER NOT NULL DEFAULT 0,
+        \\    created_at_ms        INTEGER NOT NULL,
+        \\    updated_at_ms        INTEGER NOT NULL,
+        \\    pruned_at_ms         INTEGER,
+        \\    metadata_json        TEXT NOT NULL DEFAULT '{}'
+        \\);
+        \\CREATE TABLE checkpoints (
+        \\    checkpoint_id        TEXT PRIMARY KEY,
+        \\    node_id              TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
+        \\    seq                  INTEGER NOT NULL CHECK (seq >= 0),
+        \\    kind                 TEXT NOT NULL CHECK (kind IN ('base', 'checkpoint', 'export')),
+        \\    git_commit_sha       TEXT NOT NULL,
+        \\    git_ref              TEXT NOT NULL,
+        \\    parent_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
+        \\    message              TEXT NOT NULL DEFAULT '',
+        \\    files_changed        INTEGER NOT NULL DEFAULT 0 CHECK (files_changed >= 0),
+        \\    pinned_for_fork      INTEGER NOT NULL DEFAULT 0 CHECK (pinned_for_fork >= 0),
+        \\    created_at_ms        INTEGER NOT NULL,
+        \\    UNIQUE (node_id, seq)
+        \\);
+        \\CREATE TABLE node_git_refs (
+        \\    ref_name          TEXT PRIMARY KEY,
+        \\    node_id           TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
+        \\    ref_kind          TEXT NOT NULL CHECK (ref_kind IN ('base', 'head', 'pin', 'legacy_ckpt')),
+        \\    tip_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
+        \\    tip_commit_sha    TEXT NOT NULL,
+        \\    created_at_ms     INTEGER NOT NULL,
+        \\    updated_at_ms     INTEGER NOT NULL
+        \\);
+        \\CREATE TABLE op_journal (
+        \\    op_id         TEXT PRIMARY KEY,
+        \\    repo_id       TEXT NOT NULL REFERENCES repos(repo_id) ON DELETE RESTRICT,
+        \\    node_id       TEXT REFERENCES clone_nodes(node_id) ON DELETE SET NULL,
+        \\    op_type       TEXT NOT NULL CHECK (op_type IN ('init', 'create', 'fork', 'checkpoint', 'rollback', 'commit', 'rm', 'gc')),
+        \\    step          TEXT NOT NULL,
+        \\    status        TEXT NOT NULL CHECK (status IN ('pending', 'committed', 'aborted', 'needs_doctor')),
+        \\    payload_json  TEXT NOT NULL DEFAULT '{}',
+        \\    pid           INTEGER NOT NULL,
+        \\    started_at_ms INTEGER NOT NULL,
+        \\    updated_at_ms INTEGER NOT NULL,
+        \\    error_message TEXT
+        \\);
+        \\INSERT INTO repos (repo_id, host_root_path, git_dir_path, ws_root_path, fs_type, cow_capability, created_at_ms, updated_at_ms)
+        \\VALUES ('repo_v2', '/v2', '/v2/.git', '/v2-ws', 'apfs', 'clonefile', 1, 1);
+        \\INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, depth, state, backend_used, work_path, created_at_ms, updated_at_ms)
+        \\VALUES ('n_v2_root', 'repo_v2', 'host_root', 'host_root', 0, 'ready', 'host_direct', '/v2', 1, 1);
+        \\INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, parent_node_id, depth, state, backend_used, work_path, created_at_ms, updated_at_ms)
+        \\VALUES ('n_v2_ws', 'repo_v2', 'ws2', 'workspace', 'n_v2_root', 1, 'ready', 'clonefile', '/v2-ws/n_v2_ws/work', 2, 2);
+        \\INSERT INTO checkpoints (checkpoint_id, node_id, seq, kind, git_commit_sha, git_ref, created_at_ms)
+        \\VALUES ('cv2_0', 'n_v2_ws', 0, 'base', '0000000000000000000000000000000000000000', 'refs/metafs/nodes/n_v2_ws/base', 10);
+        \\INSERT INTO checkpoints (checkpoint_id, node_id, seq, kind, git_commit_sha, git_ref, parent_checkpoint_id, created_at_ms)
+        \\VALUES ('cv2_1', 'n_v2_ws', 1, 'checkpoint', '1111111111111111111111111111111111111111', 'refs/metafs/nodes/n_v2_ws/head', 'cv2_0', 11);
+        \\-- Only base remains in node_git_refs; head was deleted by GC before upgrading to v3.
+        \\INSERT INTO node_git_refs (ref_name, node_id, ref_kind, tip_checkpoint_id, tip_commit_sha, created_at_ms, updated_at_ms)
+        \\VALUES ('refs/metafs/nodes/n_v2_ws/base', 'n_v2_ws', 'base', 'cv2_0', '0000000000000000000000000000000000000000', 10, 10);
+        \\INSERT INTO op_journal (op_id, repo_id, node_id, op_type, step, status, payload_json, pid, started_at_ms, updated_at_ms)
+        \\VALUES ('op_v2', 'repo_v2', 'n_v2_ws', 'checkpoint', 'write', 'pending', '{}', 999999999, 12, 12);
+        \\PRAGMA user_version = 2;
+    );
+
+    try db.initSchemaV1();
+    try std.testing.expectEqual(@as(i64, 3), try db.getUserVersion());
+
+    // op_journal row survived migration with default pid_start_time_ms = 0.
+    var op = (try store.getPendingOpForNode(gpa, &db, "n_v2_ws")).?;
+    defer op.deinit(gpa);
+    try std.testing.expectEqualStrings("op_v2", op.op_id);
+    try std.testing.expectEqual(@as(i64, 0), op.pid_start_time_ms);
+
+    // Deleted `.../head` row in node_git_refs MUST NOT be resurrected!
+    const refs = try store.listNodeGitRefs(gpa, &db, "n_v2_ws");
+    defer store.freeRecords(store.NodeGitRefRecord, gpa, refs);
+    try std.testing.expectEqual(@as(usize, 1), refs.len);
+    try std.testing.expectEqual(store.NodeGitRefKind.base, refs[0].ref_kind);
+    try std.testing.expect((try store.getNodeHeadRef(gpa, &db, "n_v2_ws")) == null);
 }

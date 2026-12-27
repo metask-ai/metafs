@@ -879,6 +879,25 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
         return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "exec requires a ready workspace node", false, ""));
     }
 
+    const lease_mode: store.LeaseMode = if (args.no_slot) .unpooled else .pooled;
+    if (lease_mode == .pooled) {
+        if (env.environ_map.get("METAFS_LEASE_MODE")) |parent_mode| {
+            if (std.mem.eql(u8, parent_mode, "pooled")) {
+                return @intFromEnum(json_mod.emitError(
+                    env.stdout,
+                    env.stderr,
+                    env.json,
+                    .state_conflict,
+                    t_cmd,
+                    "NESTED_POOLED_EXEC",
+                    "refusing nested pooled `metafs exec` inside an active pooled lease",
+                    false,
+                    "use `metafs exec --no-slot` for outer long-lived sessions and reserve pooled leases for leaf build/test commands",
+                ));
+            }
+        }
+    }
+
     var eff = loadEffectiveNodeState(a, env.io, &ctx.repo, &node) catch |err| switch (err) {
         error.InvalidConfig => return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json", false, "")),
         error.UnknownAdapter => return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNKNOWN_ADAPTER", "unknown adapter configured for repository", false, "")),
@@ -969,7 +988,6 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
     if (!env.dry_run) {
         const primary_adapter: []const u8 = if (eff.enabled.len > 0) eff.enabled[0] else "generic";
         const timeout_ms = std.math.mul(u64, args.slot_wait_timeout_s, 1000) catch std.math.maxInt(u64);
-        const lease_mode: store.LeaseMode = if (args.no_slot) .unpooled else .pooled;
         const slot = store.acquireBuildSlot(a, env.io, &ctx.db, ctx.locks_dir, .{
             .node_id = node.node_id,
             .adapter = primary_adapter,
@@ -1092,6 +1110,12 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
     for (final_entries) |entry| {
         child_env.put(entry.key, entry.value) catch return @intFromEnum(core.ExitCode.general_error);
     }
+    if (acquired_opt) |slot| {
+        var slot_id_buf: [32]u8 = undefined;
+        const slot_id_str = std.fmt.bufPrint(&slot_id_buf, "{d}", .{slot.slot_id}) catch return @intFromEnum(core.ExitCode.general_error);
+        child_env.put("METAFS_LEASE_MODE", lease_mode.dbName()) catch return @intFromEnum(core.ExitCode.general_error);
+        child_env.put("METAFS_LEASE_ID", slot_id_str) catch return @intFromEnum(core.ExitCode.general_error);
+    }
 
     const install_signals = !builtin.is_test;
     var bind_ctx: SlotBindCtx = undefined;
@@ -1134,6 +1158,123 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
     };
     child_pgid = res.child_pgid;
     return res.exit_code;
+}
+
+/// Read-only inspection of global `build_slot_leases` rows across `$METAFS_HOME/state.db`.
+/// Never creates directories, never creates `state.db`, and never mutates or reclaims leases.
+pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode {
+    _ = args;
+    const a = env.allocator;
+    const t_cmd = "leases";
+
+    const LeaseJson = struct {
+        slot_id: i64,
+        node_id: ?[]const u8,
+        holder_pid: i64,
+        holder_pgid: i64,
+        jobs_granted: u32,
+        lease_mode: []const u8,
+        acquired_at_ms: i64,
+        alive_status: []const u8,
+        command: []const u8,
+    };
+
+    const metafs_home = store.resolveMetafsHome(a, env.environ_map) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "METAFS_HOME_MISSING", "could not resolve METAFS_HOME or HOME", false, "set METAFS_HOME or HOME");
+    };
+    defer a.free(metafs_home);
+
+    const db_plain = store.stateDbPath(a, metafs_home) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "out of memory", false, "");
+    };
+    defer a.free(db_plain);
+
+    const global_max_jobs = store.computeGlobalMaxJobs(store.probeHostResources(), (core.BuildConfig{}).mem_per_job_mb);
+
+    const exists = blk: {
+        _ = Dir.cwd().statFile(env.io, db_plain, .{ .follow_symlinks = true }) catch |err| switch (err) {
+            error.FileNotFound => break :blk false,
+            else => {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to stat METAFS_HOME/state.db", false, "check METAFS_HOME permissions");
+            },
+        };
+        break :blk true;
+    };
+
+    if (!exists) {
+        if (env.json) {
+            json_mod.writeOk(env.stdout, t_cmd, .{
+                .global_max_jobs = global_max_jobs,
+                .used_pooled_jobs = @as(u64, 0),
+                .leases = &[_]LeaseJson{},
+            }, &.{}) catch return .general_error;
+        } else {
+            env.stdout.writeAll("(no active or zombie leases)\n") catch return .general_error;
+        }
+        return .ok;
+    }
+
+    const db_path = a.dupeZ(u8, db_plain) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "out of memory", false, "");
+    };
+    defer a.free(db_path);
+
+    var db = store.Db.openFile(db_path) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open METAFS_HOME/state.db", false, "check METAFS_HOME permissions");
+    };
+    defer db.close();
+
+    const rows = store.listActiveBuildSlots(a, &db) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
+    };
+    defer store.freeRecords(store.BuildSlotLeaseRecord, a, rows);
+
+    var items: std.ArrayList(LeaseJson) = .empty;
+    defer items.deinit(a);
+    var used_pooled_jobs: u64 = 0;
+
+    for (rows) |s| {
+        const status = store.classifyLeaseLiveness(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms);
+        if (s.lease_mode == .pooled) used_pooled_jobs += s.jobs_granted;
+        items.append(a, .{
+            .slot_id = s.slot_id,
+            .node_id = s.node_id,
+            .holder_pid = s.holder_pid,
+            .holder_pgid = s.holder_pgid,
+            .jobs_granted = s.jobs_granted,
+            .lease_mode = s.lease_mode.dbName(),
+            .acquired_at_ms = s.acquired_at_ms,
+            .alive_status = status.asString(),
+            .command = s.command,
+        }) catch return .general_error;
+    }
+
+    if (env.json) {
+        json_mod.writeOk(env.stdout, t_cmd, .{
+            .global_max_jobs = global_max_jobs,
+            .used_pooled_jobs = used_pooled_jobs,
+            .leases = items.items,
+        }, &.{}) catch return .general_error;
+    } else if (items.items.len == 0) {
+        env.stdout.writeAll("(no active or zombie leases)\n") catch return .general_error;
+    } else {
+        env.stdout.print("global_max_jobs={d} used_pooled_jobs={d}\n", .{ global_max_jobs, used_pooled_jobs }) catch return .general_error;
+        env.stdout.writeAll("SLOT\tNODE\tPID\tPGID\tJOBS\tMODE\tSTATUS\tACQUIRED_MS\tCOMMAND\n") catch return .general_error;
+        for (items.items) |it| {
+            env.stdout.print("{d}\t{s}\t{d}\t{d}\t{d}\t{s}\t{s}\t{d}\t{s}\n", .{
+                it.slot_id,
+                it.node_id orelse "-",
+                it.holder_pid,
+                it.holder_pgid,
+                it.jobs_granted,
+                it.lease_mode,
+                it.alive_status,
+                it.acquired_at_ms,
+                it.command,
+            }) catch return .general_error;
+        }
+    }
+    return .ok;
 }
 
 /// Builds a clean-B0 Rust `target/` inside an isolated CoW snapshot of `<ws>/work`

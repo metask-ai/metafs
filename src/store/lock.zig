@@ -5,9 +5,31 @@ const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const layout = @import("layout.zig");
 const types = @import("types.zig");
+const liveness = @import("liveness.zig");
 
 pub const Error = sqlite.Error;
 pub const Db = sqlite.Db;
+
+pub const start_time_tolerance_ms = liveness.start_time_tolerance_ms;
+pub const LeaseAliveStatus = liveness.LeaseAliveStatus;
+pub const currentPid = liveness.currentPid;
+pub const isPidAlive = liveness.isPidAlive;
+pub const isProcessGroupAlive = liveness.isProcessGroupAlive;
+pub const getProcessStartTimeMs = liveness.getProcessStartTimeMs;
+pub const startTimeMatches = liveness.startTimeMatches;
+pub const isProcessAlive = liveness.isProcessAlive;
+pub const isHolderPgidAlive = liveness.isHolderPgidAlive;
+pub const classifyLeaseLiveness = liveness.classifyLeaseLiveness;
+pub const isLeaseRecordAlive = liveness.isLeaseRecordAlive;
+pub const isLeaseHolderAlive = liveness.isLeaseHolderAlive;
+pub const isOpHolderAlive = liveness.isOpHolderAlive;
+
+pub const NodeOpStatus = enum {
+    clear,
+    live_pending,
+    dead_pending,
+    needs_doctor,
+};
 
 /// Advisory exclusive file lock backed by POSIX `flock(LOCK_EX)` via `std.Io.File`.
 /// Contends across both separate processes and separate open handles in one process.
@@ -63,7 +85,7 @@ pub const NodeLock = struct {
 
 const op_select_cols =
     "op_id, repo_id, node_id, op_type, step, status, payload_json, " ++
-    "pid, started_at_ms, updated_at_ms, error_message";
+    "pid, pid_start_time_ms, started_at_ms, updated_at_ms, error_message";
 
 fn readOpRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!types.OpJournalRecord {
     const op_id = try stmt.columnTextDupe(allocator, 0);
@@ -78,7 +100,7 @@ fn readOpRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!types
     const status = try types.OpStatus.fromDbName(stmt.columnText(5));
     const payload_json = try stmt.columnTextDupe(allocator, 6);
     errdefer allocator.free(payload_json);
-    const error_message = try stmt.columnOptTextDupe(allocator, 10);
+    const error_message = try stmt.columnOptTextDupe(allocator, 11);
     errdefer if (error_message) |s| allocator.free(s);
 
     return .{
@@ -90,39 +112,10 @@ fn readOpRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!types
         .status = status,
         .payload_json = payload_json,
         .pid = stmt.columnInt64(7),
-        .started_at_ms = stmt.columnInt64(8),
-        .updated_at_ms = stmt.columnInt64(9),
+        .pid_start_time_ms = stmt.columnInt64(8),
+        .started_at_ms = stmt.columnInt64(9),
+        .updated_at_ms = stmt.columnInt64(10),
         .error_message = error_message,
-    };
-}
-
-/// Cross-platform POSIX PID liveness check via `kill(pid, 0)`.
-/// Returns `false` for invalid PIDs (`<= 0` or exceeding `pid_t`) or `ESRCH`.
-/// Returns `true` on `0` or `EPERM` (process exists, owned by another user).
-/// Fails safe (`true`) on unexpected errno so live holders are not stolen.
-pub fn isPidAlive(pid: i64) bool {
-    if (pid <= 0) return false;
-    if (pid > std.math.maxInt(std.c.pid_t)) return false;
-    const target: std.c.pid_t = @intCast(pid);
-    return switch (std.c.errno(std.c.kill(target, @enumFromInt(0)))) {
-        .SUCCESS, .PERM => true,
-        .SRCH => false,
-        else => true,
-    };
-}
-
-/// Cross-platform POSIX process-group liveness check via `kill(-pgid, 0)`.
-/// Returns `false` for invalid PGIDs (`<= 0` or exceeding `pid_t`) or `ESRCH`.
-/// Returns `true` on `0` or `EPERM` (at least one process in the group exists).
-/// Fails safe (`true`) on unexpected errno so live groups are not reclaimed.
-pub fn isProcessGroupAlive(pgid: i64) bool {
-    if (pgid <= 0) return false;
-    if (pgid > std.math.maxInt(std.c.pid_t)) return false;
-    const target: std.c.pid_t = -@as(std.c.pid_t, @intCast(pgid));
-    return switch (std.c.errno(std.c.kill(target, @enumFromInt(0)))) {
-        .SUCCESS, .PERM => true,
-        .SRCH => false,
-        else => true,
     };
 }
 
@@ -176,14 +169,13 @@ pub fn markOpStatus(
     if (db.changes() != 1) return error.NotFound;
 }
 
-/// Inspects any `pending` `op_journal` row holding `node_id`. If `!isPidAlive(existing.pid)`,
+/// Inspects any `pending` `op_journal` row holding `node_id`. If
+/// `!liveness.isOpHolderAlive(existing.pid, existing.pid_start_time_ms)`,
 /// atomically marks that row `needs_doctor` (`dead_holder_error_message`) using a single
 /// conditional `UPDATE` (avoiding WAL deferred-read snapshot upgrade conflicts) and returns
 /// the updated record so callers or `doctor --repair` can reconcile external state and
 /// unblock a subsequent `beginOp`. Returns `null` when no pending op exists, the holder PID
-/// is still alive, or another caller concurrently updated the row.
-///
-/// Note: `op_journal` records `pid` only (no start time), so liveness checks POSIX existence.
+/// is still alive (or indeterminate), or another caller concurrently updated the row.
 pub fn reclaimDeadPendingOp(
     allocator: std.mem.Allocator,
     db: *Db,
@@ -193,7 +185,7 @@ pub fn reclaimDeadPendingOp(
     var existing = (try getPendingOpForNode(allocator, db, node_id)) orelse return null;
     errdefer existing.deinit(allocator);
 
-    if (isPidAlive(existing.pid)) {
+    if (liveness.isOpHolderAlive(existing.pid, existing.pid_start_time_ms)) {
         existing.deinit(allocator);
         return null;
     }
@@ -204,7 +196,7 @@ pub fn reclaimDeadPendingOp(
     var stmt = try db.prepare(
         \\UPDATE op_journal
         \\SET status = 'needs_doctor', error_message = ?, updated_at_ms = ?
-        \\WHERE op_id = ? AND status = 'pending' AND pid = ?;
+        \\WHERE op_id = ? AND status = 'pending' AND pid = ? AND pid_start_time_ms = ?;
     );
     defer stmt.deinit();
 
@@ -212,6 +204,7 @@ pub fn reclaimDeadPendingOp(
     try stmt.bindInt64(2, now_ms);
     try stmt.bindText(3, existing.op_id);
     try stmt.bindInt64(4, existing.pid);
+    try stmt.bindInt64(5, existing.pid_start_time_ms);
     try stmt.execDone();
 
     if (db.changes() != 1) {
@@ -227,8 +220,8 @@ pub fn reclaimDeadPendingOp(
     return existing;
 }
 
-/// Inserts a `pending` row into `op_journal`. Enforces `idx_op_journal_node_pending`,
-/// returning `error.PendingOpExists` if another pending op already holds `node_id_opt`.
+/// Inserts a `pending` row into `op_journal`. Auto-populates `pid_start_time_ms` when
+/// `pid == currentPid()` so crash/PID-reuse checks share liveness semantics with leases.
 pub fn beginOp(
     db: *Db,
     op_id: []const u8,
@@ -240,12 +233,44 @@ pub fn beginOp(
     pid: i64,
     now_ms: i64,
 ) Error!void {
+    const pid_start_time_ms: i64 = if (pid == liveness.currentPid())
+        (liveness.getProcessStartTimeMs(pid) orelse 0)
+    else
+        0;
+    return beginOpWithStartTime(
+        db,
+        op_id,
+        repo_id,
+        node_id_opt,
+        op_type,
+        step,
+        payload_json,
+        pid,
+        pid_start_time_ms,
+        now_ms,
+    );
+}
+
+/// Inserts a `pending` row into `op_journal` with an explicit `pid_start_time_ms`.
+/// Enforces `idx_op_journal_node_pending`, returning `error.PendingOpExists` on conflict.
+pub fn beginOpWithStartTime(
+    db: *Db,
+    op_id: []const u8,
+    repo_id: []const u8,
+    node_id_opt: ?[]const u8,
+    op_type: types.OpType,
+    step: []const u8,
+    payload_json: []const u8,
+    pid: i64,
+    pid_start_time_ms: i64,
+    now_ms: i64,
+) Error!void {
     if (op_id.len == 0 or repo_id.len == 0 or step.len == 0) return error.InvalidInput;
     var stmt = try db.prepare(
         \\INSERT INTO op_journal (
         \\    op_id, repo_id, node_id, op_type, step, status, payload_json,
-        \\    pid, started_at_ms, updated_at_ms, error_message
-        \\) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, NULL);
+        \\    pid, pid_start_time_ms, started_at_ms, updated_at_ms, error_message
+        \\) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, NULL);
     );
     defer stmt.deinit();
 
@@ -256,8 +281,9 @@ pub fn beginOp(
     try stmt.bindText(5, step);
     try stmt.bindText(6, payload_json);
     try stmt.bindInt64(7, pid);
-    try stmt.bindInt64(8, now_ms);
+    try stmt.bindInt64(8, pid_start_time_ms);
     try stmt.bindInt64(9, now_ms);
+    try stmt.bindInt64(10, now_ms);
     stmt.execDone() catch |err| {
         if (err == error.ConstraintViolation and db.extendedErrCode() == sqlite.SQLITE_CONSTRAINT_UNIQUE) {
             return error.PendingOpExists;
@@ -387,14 +413,42 @@ pub fn hasActiveBuildLeases(db: *Db, node_id: []const u8) Error!bool {
     return stmt.columnInt64(0) != 0;
 }
 
-/// Returns `true` if `op_journal` has any `pending` or `needs_doctor` row for `node_id`.
-pub fn hasRecoverableOpForNode(db: *Db, node_id: []const u8) Error!bool {
+/// Inspects `pending` and `needs_doctor` rows for `node_id` using unified op-holder liveness.
+/// Precedence: `needs_doctor` > `live_pending` > `dead_pending` > `clear`.
+pub fn inspectRecoverableOpForNode(db: *Db, node_id: []const u8) Error!NodeOpStatus {
     if (node_id.len == 0) return error.InvalidInput;
     var stmt = try db.prepare(
-        "SELECT EXISTS(SELECT 1 FROM op_journal WHERE node_id = ? AND status IN ('pending', 'needs_doctor'));",
+        "SELECT status, pid, pid_start_time_ms FROM op_journal " ++
+            "WHERE node_id = ? AND status IN ('pending', 'needs_doctor');",
     );
     defer stmt.deinit();
     try stmt.bindText(1, node_id);
-    if (!try stmt.step()) return error.StepFailed;
-    return stmt.columnInt64(0) != 0;
+
+    var saw_live_pending = false;
+    var saw_dead_pending = false;
+    while (try stmt.step()) {
+        const status = try types.OpStatus.fromDbName(stmt.columnText(0));
+        switch (status) {
+            .needs_doctor => return .needs_doctor,
+            .pending => {
+                const pid = stmt.columnInt64(1);
+                const start_ms = stmt.columnInt64(2);
+                if (liveness.isOpHolderAlive(pid, start_ms)) {
+                    saw_live_pending = true;
+                } else {
+                    saw_dead_pending = true;
+                }
+            },
+            .committed, .aborted => {},
+        }
+    }
+    if (saw_live_pending) return .live_pending;
+    if (saw_dead_pending) return .dead_pending;
+    return .clear;
+}
+
+/// Returns `true` if `op_journal` has any `pending` (live OR dead) or `needs_doctor` row
+/// for `node_id`, keeping writes fail-closed (`NODE_BUSY`) until `doctor --repair` reconciles it.
+pub fn hasRecoverableOpForNode(db: *Db, node_id: []const u8) Error!bool {
+    return (try inspectRecoverableOpForNode(db, node_id)) != .clear;
 }

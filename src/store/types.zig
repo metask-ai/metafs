@@ -448,6 +448,7 @@ pub const OpJournalRecord = struct {
     status: OpStatus,
     payload_json: []u8,
     pid: i64,
+    pid_start_time_ms: i64 = 0,
     started_at_ms: i64,
     updated_at_ms: i64,
     error_message: ?[]u8,

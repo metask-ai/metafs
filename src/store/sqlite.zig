@@ -270,9 +270,10 @@ pub const schema_v1_sql: [:0]const u8 =
     \\    op_type       TEXT NOT NULL CHECK (op_type IN ('init', 'create', 'fork', 'checkpoint', 'rollback', 'commit', 'rm', 'gc')),
     \\    step          TEXT NOT NULL,
     \\    status        TEXT NOT NULL CHECK (status IN ('pending', 'committed', 'aborted', 'needs_doctor')),
-    \\    payload_json  TEXT NOT NULL DEFAULT '{}',
-    \\    pid           INTEGER NOT NULL,
-    \\    started_at_ms INTEGER NOT NULL,
+    \\    payload_json      TEXT NOT NULL DEFAULT '{}',
+    \\    pid               INTEGER NOT NULL,
+    \\    pid_start_time_ms INTEGER NOT NULL DEFAULT 0,
+    \\    started_at_ms     INTEGER NOT NULL,
     \\    updated_at_ms INTEGER NOT NULL,
     \\    error_message TEXT
     \\);
@@ -748,10 +749,12 @@ pub const Db = struct {
         const has_node_git_refs = try self.hasTable("node_git_refs");
         const has_clone_nodes = try self.hasTable("clone_nodes");
         const has_slot_col = !has_clone_nodes or (try self.hasColumn("PRAGMA table_info(clone_nodes);", "slot"));
+        const has_op_journal = try self.hasTable("op_journal");
+        const has_op_start_col = !has_op_journal or (try self.hasColumn("PRAGMA table_info(op_journal);", "pid_start_time_ms"));
 
         // Already migrated to v3: do NOT backfill `node_git_refs`, or a deleted
         // `.../head` row could be resurrected while GC removes a pruned node's pins.
-        if (uv >= 3 and !has_legacy_unique and has_node_git_refs and has_slot_col) {
+        if (uv >= 3 and !has_legacy_unique and has_node_git_refs and has_slot_col and has_op_start_col) {
             try self.exec(schema_v1_sql);
             try self.exec(active_slot_index_sql);
             return;
@@ -781,6 +784,9 @@ pub const Db = struct {
                 "ALTER TABLE build_slot_leases ADD COLUMN lease_mode TEXT NOT NULL DEFAULT 'pooled' " ++
                     "CHECK (lease_mode IN ('pooled', 'unpooled'));",
             );
+        }
+        if (!try self.hasColumn("PRAGMA table_info(op_journal);", "pid_start_time_ms")) {
+            try self.exec("ALTER TABLE op_journal ADD COLUMN pid_start_time_ms INTEGER NOT NULL DEFAULT 0;");
         }
 
         // Only run v0/v1 -> v2 checkpoint rebuild and node_git_refs backfill when not already v2.

@@ -99,8 +99,12 @@ pub const GcArgs = struct {
     purge_warm_cache: bool = false,
 };
 
+pub const LeasesArgs = struct {};
+
 pub const DoctorArgs = struct {
     repair: bool = false,
+    revoke_lease: ?i64 = null,
+    ack_unsafe: bool = false,
 };
 
 pub const EnvArgs = struct {
@@ -173,6 +177,7 @@ pub const Command = union(enum) {
     rm: RmArgs,
     gc: GcArgs,
     doctor: DoctorArgs,
+    leases: LeasesArgs,
     env: EnvArgs,
     exec: ExecArgs,
     warm: WarmArgs,
@@ -262,6 +267,7 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     if (std.mem.eql(u8, cmd_name, "rm")) return parseRm(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "gc")) return parseGc(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "doctor")) return parseDoctor(rest, json, dry_run);
+    if (std.mem.eql(u8, cmd_name, "leases")) return parseLeases(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "env")) return parseEnv(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "exec")) return parseExec(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "warm")) return parseWarm(rest, json, dry_run);
@@ -695,22 +701,74 @@ fn parseGc(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult 
     return .{ .ok = .{ .command = .{ .gc = .{ .purge_tombstones = purge, .purge_warm_cache = purge_warm } }, .json = json, .dry_run = dry_run } };
 }
 
+fn parsePositiveSlotId(raw: []const u8) ?i64 {
+    if (raw.len == 0) return null;
+    for (raw) |ch| {
+        if (ch < '0' or ch > '9') return null;
+    }
+    const id = std.fmt.parseInt(i64, raw, 10) catch return null;
+    if (id <= 0) return null;
+    return id;
+}
+
 fn parseDoctor(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
+    const usage = "usage: metafs doctor [--repair] [--revoke-lease <slot_id> --ack-unsafe] [--dry-run] [--json]";
     var json = json_in;
     var dry_run = dry_in;
     var repair = false;
-    for (rest) |a| {
+    var revoke_lease: ?i64 = null;
+    var ack_unsafe = false;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const a = rest[i];
         if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
         } else if (std.mem.eql(u8, a, "--repair")) {
             repair = true;
+        } else if (std.mem.eql(u8, a, "--ack-unsafe")) {
+            ack_unsafe = true;
+        } else if (std.mem.startsWith(u8, a, "--revoke-lease=")) {
+            const raw = a["--revoke-lease=".len..];
+            revoke_lease = parsePositiveSlotId(raw) orelse {
+                return fail("doctor", raw, "expected positive integer slot_id for --revoke-lease");
+            };
+        } else if (std.mem.eql(u8, a, "--revoke-lease")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("doctor", "missing value for --revoke-lease", "pass --revoke-lease <slot_id>");
+            }
+            i += 1;
+            revoke_lease = parsePositiveSlotId(rest[i]) orelse {
+                return fail("doctor", rest[i], "expected positive integer slot_id for --revoke-lease");
+            };
         } else {
-            return fail("doctor", a, "usage: metafs doctor [--repair] [--dry-run] [--json]");
+            return fail("doctor", a, usage);
         }
     }
-    return .{ .ok = .{ .command = .{ .doctor = .{ .repair = repair } }, .json = json, .dry_run = dry_run } };
+    if (ack_unsafe and revoke_lease == null) {
+        return fail("doctor", "--ack-unsafe requires --revoke-lease <slot_id>", usage);
+    }
+    return .{ .ok = .{ .command = .{ .doctor = .{
+        .repair = repair,
+        .revoke_lease = revoke_lease,
+        .ack_unsafe = ack_unsafe,
+    } }, .json = json, .dry_run = dry_run } };
+}
+
+fn parseLeases(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
+    var json = json_in;
+    var dry_run = dry_in;
+    for (rest) |a| {
+        if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, a, "--dry-run")) {
+            dry_run = true;
+        } else {
+            return fail("leases", a, "usage: metafs leases [--json]");
+        }
+    }
+    return .{ .ok = .{ .command = .{ .leases = .{} }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseEnv(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {

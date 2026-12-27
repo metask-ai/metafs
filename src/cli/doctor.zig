@@ -186,6 +186,21 @@ fn scanAndRepairTempDirs(
 pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "doctor";
+
+    if (args.revoke_lease != null and !args.ack_unsafe) {
+        return json_mod.emitError(
+            env.stdout,
+            env.stderr,
+            env.json,
+            .usage_or_config,
+            t_cmd,
+            "ACK_UNSAFE_REQUIRED",
+            "refusing --revoke-lease without --ack-unsafe; force-revoking a live lease may race with running builds",
+            false,
+            "inspect `metafs leases` first, then pass `--revoke-lease <slot_id> --ack-unsafe` only if you accept racing live processes",
+        );
+    }
+
     var ctx = switch (commands.openRepoContextOrErr(env, t_cmd)) {
         .ok => |c| c,
         .exit_code => |code| return code,
@@ -200,11 +215,67 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
     var stuck_nodes_marked: usize = 0;
     var dead_stuck_found: usize = 0;
     var live_pending_ops: usize = 0;
+    var revoked_slot_id: ?i64 = null;
+    var lease_revoked = false;
 
     var issues: std.ArrayList([]u8) = .empty;
     defer {
         for (issues.items) |s| a.free(s);
         issues.deinit(a);
+    }
+    var warnings: std.ArrayList([]u8) = .empty;
+    defer {
+        for (warnings.items) |s| a.free(s);
+        warnings.deinit(a);
+    }
+
+    if (args.revoke_lease) |slot_id| {
+        if (env.dry_run) {
+            const slots_list = store.listActiveBuildSlots(a, &ctx.db) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
+            };
+            defer store.freeRecords(store.BuildSlotLeaseRecord, a, slots_list);
+            var matched: ?store.BuildSlotLeaseRecord = null;
+            for (slots_list) |s| {
+                if (s.slot_id == slot_id) {
+                    matched = s;
+                    break;
+                }
+            }
+            const rec = matched orelse {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "LEASE_NOT_FOUND", "build slot lease not found", false, "run `metafs leases` to inspect current slot IDs");
+            };
+            const alive_status = store.classifyLeaseLiveness(rec.holder_pid, rec.pid_start_time_ms, rec.holder_pgid, rec.pgid_start_time_ms);
+            appendIssueFmt(a, &warnings, "AUDIT (dry-run): would force-revoke build slot lease {d} (node={s}, pid={d}, pgid={d}, mode={s}, alive_status={s}, ack_unsafe=true); revoking a live lease may race with running builds", .{
+                rec.slot_id,
+                rec.node_id orelse "-",
+                rec.holder_pid,
+                rec.holder_pgid,
+                rec.lease_mode.dbName(),
+                alive_status.asString(),
+            });
+            revoked_slot_id = slot_id;
+            lease_revoked = false;
+        } else {
+            const revoked_opt = store.revokeBuildSlotLocked(a, env.io, &ctx.db, ctx.locks_dir, slot_id) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REVOKE_LEASE_FAILED", "failed to revoke build slot lease", true, "retry");
+            };
+            var rec = revoked_opt orelse {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "LEASE_NOT_FOUND", "build slot lease not found", false, "run `metafs leases` to inspect current slot IDs");
+            };
+            defer rec.deinit(a);
+            const alive_status = store.classifyLeaseLiveness(rec.holder_pid, rec.pid_start_time_ms, rec.holder_pgid, rec.pgid_start_time_ms);
+            appendIssueFmt(a, &warnings, "AUDIT: force-revoked build slot lease {d} (node={s}, pid={d}, pgid={d}, mode={s}, alive_status={s}, ack_unsafe=true); revoking a live lease may race with running builds", .{
+                rec.slot_id,
+                rec.node_id orelse "-",
+                rec.holder_pid,
+                rec.holder_pgid,
+                rec.lease_mode.dbName(),
+                alive_status.asString(),
+            });
+            revoked_slot_id = slot_id;
+            lease_revoked = true;
+        }
     }
 
     // 1. Reconcile recoverable (`pending` + `needs_doctor`) op_journal entries.
@@ -214,7 +285,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
     defer store.freeRecords(store.OpJournalRecord, a, ops);
 
     for (ops) |op| {
-        if (op.status == .pending and store.isPidAlive(op.pid)) {
+        if (op.status == .pending and store.isOpHolderAlive(op.pid, op.pid_start_time_ms)) {
             live_pending_ops += 1;
             continue;
         }
@@ -628,7 +699,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         if (pending_opt) |p_val| {
             var p = p_val;
             defer p.deinit(a);
-            if (store.isPidAlive(p.pid)) continue;
+            if (store.isOpHolderAlive(p.pid, p.pid_start_time_ms)) continue;
         }
         dead_stuck_found += 1;
         appendIssueFmt(a, &issues, "stuck node {s} ({s}, state={s})", .{
@@ -792,8 +863,13 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             .spotlight_markers_repaired = spotlight_repaired,
             .adapters = adapter_json_list.items,
             .issues = issues.items,
-        }, &.{}) catch return .general_error;
+            .revoked_slot_id = revoked_slot_id,
+            .lease_revoked = lease_revoked,
+        }, warnings.items) catch return .general_error;
     } else {
+        for (warnings.items) |w| {
+            env.stderr.print("warning: {s}\n", .{w}) catch {};
+        }
         env.stdout.print("doctor (repair={}, dry_run={}): healthy={} ops={d}/{d} refs_deleted={d} adopted={d} stuck={d}/{d} tmp={d}/{d} zombie_slots={d}/{d} spotlight={d}/{d}\n", .{
             args.repair, env.dry_run, healthy, ops_reconciled, ops.len, orphan_refs_deleted, checkpoints_adopted, stuck_nodes_marked, stuck.len, temp_removed, temp_found, zombie_slots_reclaimed, zombie_slots_found, spotlight_repaired, spotlight_missing,
         }) catch return .general_error;

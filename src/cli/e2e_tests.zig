@@ -5340,3 +5340,276 @@ test "E2E 37: Item F regression - locked orphan base ref fails cmdRm with REF_CL
     defer check.deinit(gpa);
     try std.testing.expectEqual(@as(u8, 0), check.exit_code);
 }
+
+test "E2E 38: leases inspection, --revoke-lease --ack-unsafe, nested pooled exec guard, and reused-PID op doctor" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    // 1. `metafs leases` before init MUST be read-only and not create METAFS_HOME or state.db.
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const base_dir = Dir.path.dirname(h.metafs_home).?;
+    const missing_home = try Dir.path.join(gpa, &.{ base_dir, "nonexistent-metafs-home" });
+    defer gpa.free(missing_home);
+    {
+        var ro_env = try h.env_map.clone(gpa);
+        defer ro_env.deinit();
+        try ro_env.put("METAFS_HOME", missing_home);
+
+        var out_buf: [4096]u8 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        var out_w: Io.Writer = .fixed(&out_buf);
+        var err_w: Io.Writer = .fixed(&err_buf);
+        const code = cli.runWithEnv(gpa, h.io, &ro_env, h.repo_root, &.{ "metafs", "leases", "--json" }, &out_w, &err_w);
+        try std.testing.expectEqual(core.ExitCode.ok, code);
+        var j = try parseJsonTree(gpa, out_w.buffered());
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("global_max_jobs").?.integer >= 1);
+        try std.testing.expectEqual(@as(i64, 0), data.get("used_pooled_jobs").?.integer);
+        try std.testing.expectEqual(@as(usize, 0), data.get("leases").?.array.items.len);
+        try std.testing.expect(!h.fileExists(missing_home, "state.db"));
+    }
+    {
+        var out_buf: [1024]u8 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        var out_w: Io.Writer = .fixed(&out_buf);
+        var err_w: Io.Writer = .fixed(&err_buf);
+        const code = cli.runWithEnv(gpa, h.io, &h.env_map, h.repo_root, &.{ "metafs", "leases" }, &out_w, &err_w);
+        try std.testing.expectEqual(core.ExitCode.ok, code);
+        try std.testing.expectEqualStrings("(no active or zombie leases)\n", out_w.buffered());
+        try std.testing.expect(!h.fileExists(h.metafs_home, "state.db"));
+    }
+
+    // Initialize repo and workspace.
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w-lease", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    defer repo_rec.deinit(gpa);
+    var ws_node = (try store.getNodeByName(gpa, &db, repo_rec.repo_id, "w-lease", false)).?;
+    defer ws_node.deinit(gpa);
+
+    // 2. CLI validation for --ack-unsafe and --revoke-lease.
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--ack-unsafe", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "INVALID_ARGUMENT") != null);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--revoke-lease=0", "--ack-unsafe", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "INVALID_ARGUMENT") != null);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--revoke-lease", "1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "ACK_UNSAFE_REQUIRED") != null);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--revoke-lease", "99999", "--ack-unsafe", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.state_conflict, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "LEASE_NOT_FOUND") != null);
+    }
+
+    // 3. Populate one live lease + one dead lease; verify `metafs leases --json` classifies both.
+    const my_pid = store.currentPid();
+    const my_start = store.getProcessStartTimeMs(my_pid) orelse return error.TestUnexpectedResult;
+    const locks_dir = try store.locksDir(gpa, h.metafs_home);
+    defer gpa.free(locks_dir);
+    const live_slot = try store.acquireBuildSlot(gpa, h.io, &db, locks_dir, .{
+        .node_id = ws_node.node_id,
+        .adapter = "zig",
+        .requested_jobs = 1,
+        .command = "live-cmd",
+        .global_max_jobs_override = 4,
+        .lease_mode = .pooled,
+    });
+    try db.exec(
+        "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command, lease_mode) " ++
+            "VALUES (999999999, 1000, 0, 0, NULL, 'rust', 2, 1800, 5, 5, 'dead-cmd', 'pooled');",
+    );
+    const dead_slot_id = db.lastInsertRowId();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "leases", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expectEqual(@as(i64, 3), data.get("used_pooled_jobs").?.integer);
+        const leases = data.get("leases").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), leases.len);
+        try std.testing.expectEqual(live_slot.slot_id, leases[0].object.get("slot_id").?.integer);
+        try std.testing.expectEqualStrings("alive", leases[0].object.get("alive_status").?.string);
+        try std.testing.expectEqualStrings("pooled", leases[0].object.get("lease_mode").?.string);
+        try std.testing.expectEqual(dead_slot_id, leases[1].object.get("slot_id").?.integer);
+        try std.testing.expectEqualStrings("dead", leases[1].object.get("alive_status").?.string);
+    }
+
+    // 4. --revoke-lease --ack-unsafe --dry-run preserves row and emits audit warning.
+    var live_id_buf: [32]u8 = undefined;
+    const live_id_z = try std.fmt.bufPrintZ(&live_id_buf, "{d}", .{live_slot.slot_id});
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--revoke-lease", live_id_z, "--ack-unsafe", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expectEqual(live_slot.slot_id, data.get("revoked_slot_id").?.integer);
+        try std.testing.expect(!data.get("lease_revoked").?.bool);
+        const warnings = j.value.object.get("warnings").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), warnings.len);
+        try std.testing.expect(std.mem.indexOf(u8, warnings[0].string, "AUDIT") != null);
+    }
+
+    // 5. Real --revoke-lease --ack-unsafe (using --revoke-lease=ID syntax) deletes row + emits audit warning to stderr in text mode.
+    var rev_eq_buf: [64]u8 = undefined;
+    const rev_eq_z = try std.fmt.bufPrintZ(&rev_eq_buf, "--revoke-lease={d}", .{live_slot.slot_id});
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", rev_eq_z, "--ack-unsafe" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stderr, "AUDIT: force-revoked build slot lease") != null);
+    }
+    // Re-revoking reports LEASE_NOT_FOUND.
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--revoke-lease", live_id_z, "--ack-unsafe", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.state_conflict, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "LEASE_NOT_FOUND") != null);
+    }
+    try db.exec("DELETE FROM build_slot_leases;");
+
+    // 6. `metafs exec` injects METAFS_LEASE_MODE and METAFS_LEASE_ID.
+    {
+        const out_file = try Dir.path.join(gpa, &.{ base_dir, "lease_env.txt" });
+        defer gpa.free(out_file);
+        const sh_cmd_plain = try std.fmt.allocPrint(gpa, "printf '%s|%s' \"$METAFS_LEASE_MODE\" \"$METAFS_LEASE_ID\" > '{s}'", .{out_file});
+        defer gpa.free(sh_cmd_plain);
+        const sh_cmd = try gpa.dupeZ(u8, sh_cmd_plain);
+        defer gpa.free(sh_cmd);
+        const r = try h.runCli(&.{ "metafs", "exec", "w-lease", "--", "sh", "-c", sh_cmd });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        const body = try Dir.cwd().readFileAlloc(h.io, out_file, gpa, .limited(256));
+        defer gpa.free(body);
+        try std.testing.expect(std.mem.startsWith(u8, body, "pooled|"));
+        try std.testing.expect(body.len > "pooled|".len);
+    }
+    {
+        const out_file = try Dir.path.join(gpa, &.{ base_dir, "lease_env_unpooled.txt" });
+        defer gpa.free(out_file);
+        const sh_cmd_plain = try std.fmt.allocPrint(gpa, "printf '%s|%s' \"$METAFS_LEASE_MODE\" \"$METAFS_LEASE_ID\" > '{s}'", .{out_file});
+        defer gpa.free(sh_cmd_plain);
+        const sh_cmd = try gpa.dupeZ(u8, sh_cmd_plain);
+        defer gpa.free(sh_cmd);
+        const r = try h.runCli(&.{ "metafs", "exec", "w-lease", "--no-slot", "--", "sh", "-c", sh_cmd });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        const body = try Dir.cwd().readFileAlloc(h.io, out_file, gpa, .limited(256));
+        defer gpa.free(body);
+        try std.testing.expect(std.mem.startsWith(u8, body, "unpooled|"));
+    }
+
+    // 7. Nested pooled exec fails closed (exit 3 NESTED_POOLED_EXEC) on real and --dry-run;
+    //    --no-slot inside pooled and pooled inside unpooled are permitted.
+    {
+        var pooled_env = try h.env_map.clone(gpa);
+        defer pooled_env.deinit();
+        try pooled_env.put("METAFS_LEASE_MODE", "pooled");
+        for (&[_]bool{ false, true }) |dry| {
+            var out_buf: [2048]u8 = undefined;
+            var err_buf: [1024]u8 = undefined;
+            var out_w: Io.Writer = .fixed(&out_buf);
+            var err_w: Io.Writer = .fixed(&err_buf);
+            const argv_real = [_][:0]const u8{ "metafs", "exec", "w-lease", "--json", "--", "true" };
+            const argv_dry = [_][:0]const u8{ "metafs", "exec", "w-lease", "--dry-run", "--json", "--", "true" };
+            const code = cli.runWithEnvCode(gpa, h.io, &pooled_env, h.repo_root, if (dry) &argv_dry else &argv_real, &out_w, &err_w);
+            try std.testing.expectEqual(@as(u8, 3), code);
+            var j = try parseJsonTree(gpa, out_w.buffered());
+            defer j.deinit();
+            try std.testing.expect(!j.value.object.get("ok").?.bool);
+            const err_obj = j.value.object.get("error").?.object;
+            try std.testing.expectEqualStrings("NESTED_POOLED_EXEC", err_obj.get("code").?.string);
+            try std.testing.expect(!err_obj.get("retryable").?.bool);
+        }
+        // --no-slot inside pooled succeeds.
+        var out_buf: [1024]u8 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        var out_w: Io.Writer = .fixed(&out_buf);
+        var err_w: Io.Writer = .fixed(&err_buf);
+        const code = cli.runWithEnvCode(gpa, h.io, &pooled_env, h.repo_root, &.{ "metafs", "exec", "w-lease", "--no-slot", "--dry-run", "--json", "--", "true" }, &out_w, &err_w);
+        try std.testing.expectEqual(@as(u8, 0), code);
+    }
+    {
+        var unpooled_env = try h.env_map.clone(gpa);
+        defer unpooled_env.deinit();
+        try unpooled_env.put("METAFS_LEASE_MODE", "unpooled");
+        var out_buf: [1024]u8 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        var out_w: Io.Writer = .fixed(&out_buf);
+        var err_w: Io.Writer = .fixed(&err_buf);
+        const code = cli.runWithEnvCode(gpa, h.io, &unpooled_env, h.repo_root, &.{ "metafs", "exec", "w-lease", "--dry-run", "--json", "--", "true" }, &out_w, &err_w);
+        try std.testing.expectEqual(@as(u8, 0), code);
+    }
+
+    // 8. doctor uses unified isOpHolderAlive: live PID with stale start time (PID reuse) is treated as dead!
+    try store.beginOpWithStartTime(&db, "op_reused_pid01", repo_rec.repo_id, ws_node.node_id, .checkpoint, "write_ckpt", "{}", my_pid, my_start + 60_000, 100);
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(!data.get("healthy").?.bool);
+        try std.testing.expectEqual(@as(i64, 0), data.get("live_pending_ops").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), data.get("ops_found").?.integer);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("healthy").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), data.get("ops_reconciled").?.integer);
+    }
+}

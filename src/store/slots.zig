@@ -6,9 +6,30 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sqlite = @import("sqlite.zig");
 const lock = @import("lock.zig");
+const liveness = @import("liveness.zig");
 
 pub const Db = sqlite.Db;
 pub const Error = sqlite.Error || error{ SlotTimeout, NodeNotReady, NodeBusy };
+
+pub const start_time_tolerance_ms = liveness.start_time_tolerance_ms;
+pub const LeaseAliveStatus = liveness.LeaseAliveStatus;
+pub const currentPid = liveness.currentPid;
+pub const isPidAlive = liveness.isPidAlive;
+pub const isProcessGroupAlive = liveness.isProcessGroupAlive;
+pub const getProcessStartTimeMs = liveness.getProcessStartTimeMs;
+pub const startTimeMatches = liveness.startTimeMatches;
+pub const isProcessAlive = liveness.isProcessAlive;
+pub const isHolderPgidAlive = liveness.isHolderPgidAlive;
+pub const classifyLeaseLiveness = liveness.classifyLeaseLiveness;
+pub const isLeaseRecordAlive = liveness.isLeaseRecordAlive;
+pub const isLeaseHolderAlive = liveness.isLeaseHolderAlive;
+pub const isOpHolderAlive = liveness.isOpHolderAlive;
+pub const parseProcStatStateAndPgrp = liveness.parseProcStatStateAndPgrp;
+pub const parseProcStatStartTicks = liveness.parseProcStatStartTicks;
+pub const parseProcStatBtimeLine = liveness.parseProcStatBtimeLine;
+pub const aggregateProcScan = liveness.aggregateProcScan;
+pub const isPidZombie = liveness.isPidZombie;
+pub const hasLiveNonZombieInPgid = liveness.hasLiveNonZombieInPgid;
 
 pub const LeaseMode = enum {
     pooled,
@@ -23,13 +44,8 @@ pub const LeaseMode = enum {
     }
 };
 
-/// Tolerance when comparing recorded `pid_start_time_ms` against OS-reported process start time.
-pub const start_time_tolerance_ms: i64 = 2000;
-
 const backoff_schedule_ms = [_]u64{ 20, 50, 100, 250 };
 const mib_bytes: u64 = 1024 * 1024;
-const default_linux_clk_tck: u64 = 100;
-const linux_sc_clk_tck: c_int = 2; // Verified in musl generic-musl/unistd.h.
 
 pub const HostResources = struct {
     total_cpus: u32,
@@ -121,8 +137,6 @@ const macos = if (builtin.os.tag == .macos) struct {
     const mach_port_t = u32;
     const HOST_VM_INFO64: c_int = 4;
     const HOST_VM_INFO64_REV1_COUNT: u32 = 38;
-    const PROC_PIDTBSDINFO: c_int = 3;
-    const MAXCOMLEN: usize = 16;
 
     // Matches macOS SDK `struct vm_statistics64` rev1 layout (152 bytes = 38 * u32).
     const VmStatistics64Rev1 = extern struct {
@@ -152,32 +166,6 @@ const macos = if (builtin.os.tag == .macos) struct {
         total_uncompressed_pages_in_compressor: u64,
     };
 
-    // Matches macOS SDK `struct proc_bsdinfo` layout (136 bytes).
-    const ProcBsdInfo = extern struct {
-        pbi_flags: u32,
-        pbi_status: u32,
-        pbi_xstatus: u32,
-        pbi_pid: u32,
-        pbi_ppid: u32,
-        pbi_uid: u32,
-        pbi_gid: u32,
-        pbi_ruid: u32,
-        pbi_rgid: u32,
-        pbi_svuid: u32,
-        pbi_svgid: u32,
-        rfu_1: u32,
-        pbi_comm: [MAXCOMLEN]u8,
-        pbi_name: [2 * MAXCOMLEN]u8,
-        pbi_nfiles: u32,
-        pbi_pgid: u32,
-        pbi_pjobc: u32,
-        e_tdev: u32,
-        e_tpgid: u32,
-        pbi_nice: i32,
-        pbi_start_tvsec: u64,
-        pbi_start_tvusec: u64,
-    };
-
     comptime {
         std.debug.assert(@sizeOf(VmStatistics64Rev1) == HOST_VM_INFO64_REV1_COUNT * 4);
         std.debug.assert(@offsetOf(VmStatistics64Rev1, "free_count") == 0);
@@ -185,10 +173,6 @@ const macos = if (builtin.os.tag == .macos) struct {
         std.debug.assert(@offsetOf(VmStatistics64Rev1, "purgeable_count") == 88);
         std.debug.assert(@offsetOf(VmStatistics64Rev1, "speculative_count") == 92);
         std.debug.assert(@offsetOf(VmStatistics64Rev1, "external_page_count") == 136);
-
-        std.debug.assert(@sizeOf(ProcBsdInfo) == 136);
-        std.debug.assert(@offsetOf(ProcBsdInfo, "pbi_start_tvsec") == 120);
-        std.debug.assert(@offsetOf(ProcBsdInfo, "pbi_start_tvusec") == 128);
     }
 
     extern "c" fn sysctlbyname(
@@ -206,13 +190,6 @@ const macos = if (builtin.os.tag == .macos) struct {
         flavor: c_int,
         host_info64_out: [*]u32,
         host_info64_out_cnt: *u32,
-    ) c_int;
-    extern "c" fn proc_pidinfo(
-        pid: c_int,
-        flavor: c_int,
-        arg: u64,
-        buffer: ?*anyopaque,
-        buffersize: c_int,
     ) c_int;
 
     fn sysctlValue(comptime T: type, name: [*:0]const u8) ?T {
@@ -278,95 +255,15 @@ const macos = if (builtin.os.tag == .macos) struct {
             .avail_ram_mb = @min(avail_ram_mb, total_ram_mb),
         };
     }
-
-    fn getProcessStartTimeMs(pid: i64) ?i64 {
-        if (pid <= 0 or pid > std.math.maxInt(c_int)) return null;
-        var info: ProcBsdInfo = undefined;
-        const rc = proc_pidinfo(
-            @intCast(pid),
-            PROC_PIDTBSDINFO,
-            0,
-            &info,
-            @sizeOf(ProcBsdInfo),
-        );
-        if (rc < @as(c_int, @sizeOf(ProcBsdInfo))) return null;
-        const ms_u128: u128 =
-            @as(u128, info.pbi_start_tvsec) * 1000 +
-            @as(u128, info.pbi_start_tvusec) / 1000;
-        return std.math.cast(i64, ms_u128);
-    }
 } else struct {};
 
 const linux = if (builtin.os.tag == .linux) struct {
-    fn openReadOnly(path: [*:0]const u8) ?std.os.linux.fd_t {
-        const rc = std.os.linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (std.os.linux.errno(rc) != .SUCCESS) return null;
-        return @intCast(rc);
-    }
-
-    fn readAllFixed(path: [*:0]const u8, buf: []u8) ?[]const u8 {
-        const fd = openReadOnly(path) orelse return null;
-        defer _ = std.os.linux.close(fd);
-
-        var total: usize = 0;
-        while (total < buf.len) {
-            const rc = std.os.linux.read(fd, buf[total..].ptr, buf.len - total);
-            const err = std.os.linux.errno(rc);
-            if (err == .INTR) continue;
-            if (err != .SUCCESS) return null;
-            if (rc == 0) break;
-            total += rc;
-        }
-        return buf[0..total];
-    }
-
-    fn readBootTimeSec() ?u64 {
-        const fd = openReadOnly("/proc/stat") orelse return null;
-        defer _ = std.os.linux.close(fd);
-
-        var buf: [4096]u8 = undefined;
-        var carry: usize = 0;
-        while (true) {
-            const rc = std.os.linux.read(fd, buf[carry..].ptr, buf.len - carry);
-            const err = std.os.linux.errno(rc);
-            if (err == .INTR) continue;
-            if (err != .SUCCESS) return null;
-            const n = rc;
-            const valid_len = carry + n;
-            const slice = buf[0..valid_len];
-
-            var start: usize = 0;
-            while (std.mem.indexOfScalarPos(u8, slice, start, '\n')) |nl| {
-                if (parseProcStatBtimeLine(slice[start..nl])) |btime| return btime;
-                start = nl + 1;
-            }
-            if (n == 0) {
-                if (start < valid_len) return parseProcStatBtimeLine(slice[start..valid_len]);
-                return null;
-            }
-            const rem = valid_len - start;
-            if (rem == buf.len) {
-                // Overlong single line cannot be `btime`; discard it.
-                carry = 0;
-            } else {
-                std.mem.copyForwards(u8, buf[0..rem], slice[start..valid_len]);
-                carry = rem;
-            }
-        }
-    }
-
-    fn getClkTck() u64 {
-        const raw = std.c.sysconf(linux_sc_clk_tck);
-        if (raw > 0) return @intCast(raw);
-        return default_linux_clk_tck;
-    }
-
     fn probeHostResources() HostResources {
         const cpu_raw = std.Thread.getCpuCount() catch 1;
         const cpus: u32 = @max(@as(u32, 1), @as(u32, @intCast(@min(cpu_raw, std.math.maxInt(u32)))));
 
         var buf: [8192]u8 = undefined;
-        if (readAllFixed("/proc/meminfo", &buf)) |content| {
+        if (liveness.linux.readAllFixed("/proc/meminfo", &buf)) |content| {
             const parsed = parseProcMeminfo(content);
             const total_mb = if (parsed.total_mb) |t| @max(@as(u64, 1), t) else 1024;
             const avail_raw = parsed.avail_mb orelse parsed.free_mb orelse (total_mb / 2);
@@ -381,134 +278,6 @@ const linux = if (builtin.os.tag == .linux) struct {
             .total_ram_mb = 1024,
             .avail_ram_mb = 512,
         };
-    }
-
-    const ReadStatResult = union(enum) {
-        ok: []const u8,
-        not_found,
-        failed,
-    };
-
-    fn readStatFile(path: [*:0]const u8, buf: []u8) ReadStatResult {
-        const open_rc = std.os.linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        const open_err = std.os.linux.errno(open_rc);
-        if (open_err == .NOENT) return .not_found;
-        if (open_err != .SUCCESS) return .failed;
-        const fd: std.os.linux.fd_t = @intCast(open_rc);
-        defer _ = std.os.linux.close(fd);
-
-        var total: usize = 0;
-        while (total < buf.len) {
-            const rc = std.os.linux.read(fd, buf[total..].ptr, buf.len - total);
-            const err = std.os.linux.errno(rc);
-            if (err == .INTR) continue;
-            if (err == .NOENT or err == .SRCH) return .not_found;
-            if (err != .SUCCESS) return .failed;
-            if (rc == 0) break;
-            total += rc;
-        }
-        return .{ .ok = buf[0..total] };
-    }
-
-    fn isAllAsciiDigits(name: []const u8) bool {
-        if (name.len == 0) return false;
-        for (name) |c| {
-            if (c < '0' or c > '9') return false;
-        }
-        return true;
-    }
-
-    fn isPidZombie(pid: i64) bool {
-        if (pid <= 0 or pid > std.math.maxInt(i32)) return false;
-        var path_buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/stat", .{pid}) catch return false;
-        var stat_buf: [4096]u8 = undefined;
-        const content = readAllFixed(path.ptr, &stat_buf) orelse return false;
-        const parsed = parseProcStatStateAndPgrp(content) orelse return false;
-        return parsed.state == 'Z' or parsed.state == 'X';
-    }
-
-    fn hasLiveNonZombieInPgid(pgid: i64) ?bool {
-        if (pgid <= 0 or pgid > std.math.maxInt(i32)) return false;
-        var path_buf: [64]u8 = undefined;
-        var stat_buf: [4096]u8 = undefined;
-        var saw_indeterminate = false;
-
-        // Fast path: inspect the process-group leader first.
-        const leader_path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/stat", .{pgid}) catch return null;
-        switch (readStatFile(leader_path.ptr, &stat_buf)) {
-            .ok => |content| {
-                if (parseProcStatStateAndPgrp(content)) |parsed| {
-                    if (parsed.pgrp == pgid and parsed.state != 'Z' and parsed.state != 'X') {
-                        return aggregateProcScan(true, saw_indeterminate);
-                    }
-                } else {
-                    saw_indeterminate = true;
-                }
-            },
-            .not_found => {},
-            .failed => return null,
-        }
-
-        // Slow path: leader is zombie/dead/missing or moved groups; scan numeric /proc entries via getdents64
-        // so directory-read errors are distinguishable from EOF and fail closed (return null).
-        const open_rc = std.os.linux.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-        if (std.os.linux.errno(open_rc) != .SUCCESS) return null;
-        const dir_fd: std.os.linux.fd_t = @intCast(open_rc);
-        defer _ = std.os.linux.close(dir_fd);
-
-        var dents_buf: [4096]u8 align(8) = undefined;
-        while (true) {
-            const rc = std.os.linux.getdents64(dir_fd, &dents_buf, dents_buf.len);
-            const err = std.os.linux.errno(rc);
-            if (err == .INTR) continue;
-            if (err != .SUCCESS) return null;
-            if (rc == 0) break;
-
-            var pos: usize = 0;
-            while (pos < rc) {
-                const d: *const std.os.linux.dirent64 = @ptrCast(@alignCast(&dents_buf[pos]));
-                const name_ptr: [*:0]const u8 = @ptrCast(&d.name);
-                const name = std.mem.span(name_ptr);
-                pos += d.reclen;
-                if (!isAllAsciiDigits(name)) continue;
-                const entry_path = std.fmt.bufPrintZ(&path_buf, "/proc/{s}/stat", .{name}) catch {
-                    saw_indeterminate = true;
-                    continue;
-                };
-                const content = switch (readStatFile(entry_path.ptr, &stat_buf)) {
-                    .ok => |c| c,
-                    .not_found => continue,
-                    .failed => {
-                        saw_indeterminate = true;
-                        continue;
-                    },
-                };
-                const parsed = parseProcStatStateAndPgrp(content) orelse {
-                    saw_indeterminate = true;
-                    continue;
-                };
-                if (parsed.pgrp == pgid and parsed.state != 'Z' and parsed.state != 'X') {
-                    return aggregateProcScan(true, saw_indeterminate);
-                }
-            }
-        }
-        return aggregateProcScan(false, saw_indeterminate);
-    }
-
-    fn getProcessStartTimeMs(pid: i64) ?i64 {
-        if (pid <= 0 or pid > std.math.maxInt(i32)) return null;
-        var path_buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/stat", .{pid}) catch return null;
-        var stat_buf: [4096]u8 = undefined;
-        const content = readAllFixed(path.ptr, &stat_buf) orelse return null;
-        const start_ticks = parseProcStatStartTicks(content) orelse return null;
-        const btime_sec = readBootTimeSec() orelse return null;
-        const clk_tck = getClkTck();
-        const ms_u128: u128 =
-            @as(u128, btime_sec) * 1000 +
-            (@as(u128, start_ticks) * 1000) / @as(u128, clk_tck);
-        return std.math.cast(i64, ms_u128);
     }
 } else struct {};
 
@@ -543,49 +312,6 @@ fn parseProcMeminfo(content: []const u8) ProcMeminfo {
     return out;
 }
 
-const ProcStatStateAndPgrp = struct {
-    state: u8,
-    pgrp: i64,
-};
-
-fn aggregateProcScan(saw_live: bool, saw_indeterminate: bool) ?bool {
-    if (saw_live) return true;
-    if (saw_indeterminate) return null;
-    return false;
-}
-
-fn parseProcStatStateAndPgrp(content: []const u8) ?ProcStatStateAndPgrp {
-    const close_idx = std.mem.lastIndexOfScalar(u8, content, ')') orelse return null;
-    if (close_idx + 1 >= content.len) return null;
-    var it = std.mem.tokenizeAny(u8, content[close_idx + 1 ..], " \t\r\n");
-    // Field 3 (`state`) is token 0; field 4 (`ppid`) is token 1; field 5 (`pgrp`) is token 2.
-    const state_tok = it.next() orelse return null;
-    if (state_tok.len == 0) return null;
-    _ = it.next() orelse return null;
-    const pgrp_tok = it.next() orelse return null;
-    const pgrp = std.fmt.parseInt(i64, pgrp_tok, 10) catch return null;
-    return .{ .state = state_tok[0], .pgrp = pgrp };
-}
-
-fn parseProcStatStartTicks(content: []const u8) ?u64 {
-    const close_idx = std.mem.lastIndexOfScalar(u8, content, ')') orelse return null;
-    if (close_idx + 1 >= content.len) return null;
-    var it = std.mem.tokenizeAny(u8, content[close_idx + 1 ..], " \t\r\n");
-    // Field 3 (`state`) is token 0; field 22 (`starttime`) is token 19.
-    var idx: usize = 0;
-    while (it.next()) |tok| : (idx += 1) {
-        if (idx == 19) return std.fmt.parseInt(u64, tok, 10) catch null;
-    }
-    return null;
-}
-
-fn parseProcStatBtimeLine(line: []const u8) ?u64 {
-    if (!std.mem.startsWith(u8, line, "btime ")) return null;
-    var it = std.mem.tokenizeAny(u8, line[6..], " \t\r");
-    const num = it.next() orelse return null;
-    return std.fmt.parseInt(u64, num, 10) catch null;
-}
-
 pub fn probeHostResources() HostResources {
     return switch (builtin.os.tag) {
         .macos => macos.probeHostResources(),
@@ -612,69 +338,6 @@ pub fn computeGlobalMaxJobs(res: HostResources, mem_per_job_mb: u32) u32 {
     const mem_jobs_u64: u64 = @max(@as(u64, 1), mem_cap / denom);
     const mem_jobs: u32 = @intCast(@min(mem_jobs_u64, std.math.maxInt(u32)));
     return @max(@as(u32, 1), @min(cpu_budget, mem_jobs));
-}
-
-pub fn currentPid() i64 {
-    return @intCast(std.c.getpid());
-}
-
-pub fn getProcessStartTimeMs(pid: i64) ?i64 {
-    return switch (builtin.os.tag) {
-        .macos => macos.getProcessStartTimeMs(pid),
-        .linux => linux.getProcessStartTimeMs(pid),
-        else => null,
-    };
-}
-
-fn startTimeMatches(actual_ms: i64, expected_ms: i64) bool {
-    const diff: i128 = @as(i128, actual_ms) - @as(i128, expected_ms);
-    const abs_diff: i128 = if (diff < 0) -diff else diff;
-    return abs_diff <= start_time_tolerance_ms;
-}
-
-fn isHolderPidAlive(holder_pid: i64, expected_start_ms: i64) bool {
-    if (holder_pid <= 0 or !lock.isPidAlive(holder_pid)) return false;
-    if (expected_start_ms > 0) {
-        if (getProcessStartTimeMs(holder_pid)) |actual_ms| {
-            if (!startTimeMatches(actual_ms, expected_start_ms)) return false;
-        }
-    }
-    if (builtin.os.tag == .linux) {
-        if (linux.isPidZombie(holder_pid)) return false;
-    }
-    return true;
-}
-
-fn isHolderPgidAlive(holder_pgid: i64, pgid_start_ms: i64) bool {
-    if (!lock.isProcessGroupAlive(holder_pgid)) return false;
-    if (pgid_start_ms > 0 and lock.isPidAlive(holder_pgid)) {
-        if (getProcessStartTimeMs(holder_pgid)) |actual_ms| {
-            if (!startTimeMatches(actual_ms, pgid_start_ms)) return false;
-        }
-    }
-    if (builtin.os.tag == .linux) {
-        return linux.hasLiveNonZombieInPgid(holder_pgid) orelse true;
-    }
-    return true;
-}
-
-/// Checks whether a `build_slot_leases` row is still live, returning `true` while
-/// EITHER the wrapper `holder_pid` OR the child `holder_pgid` (when bound) is alive.
-/// Transient start-time probe failures on a live PID/PGID fail safe (`true`).
-pub fn isLeaseRecordAlive(
-    holder_pid: i64,
-    expected_start_ms: i64,
-    holder_pgid: i64,
-    pgid_start_ms: i64,
-) bool {
-    if (isHolderPidAlive(holder_pid, expected_start_ms)) return true;
-    if (holder_pgid > 0 and isHolderPgidAlive(holder_pgid, pgid_start_ms)) return true;
-    return false;
-}
-
-/// Verifies both OS PID existence and process start time (2s tolerance) to defeat PID reuse.
-pub fn isLeaseHolderAlive(pid: i64, expected_start_time_ms: i64) bool {
-    return isLeaseRecordAlive(pid, expected_start_time_ms, 0, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -974,6 +637,80 @@ pub fn releaseBuildSlot(
     try db.commit();
 }
 
+fn readBuildSlotRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!BuildSlotLeaseRecord {
+    const lease_mode = try LeaseMode.fromDbName(stmt.columnText(12));
+    const node_id = try stmt.columnOptTextDupe(allocator, 5);
+    errdefer if (node_id) |s| allocator.free(s);
+    const adapter = try stmt.columnTextDupe(allocator, 6);
+    errdefer allocator.free(adapter);
+    const command = try stmt.columnTextDupe(allocator, 11);
+    errdefer allocator.free(command);
+
+    const jobs_raw = stmt.columnInt64(7);
+    const mem_raw = stmt.columnInt64(8);
+
+    return .{
+        .slot_id = stmt.columnInt64(0),
+        .holder_pid = stmt.columnInt64(1),
+        .pid_start_time_ms = stmt.columnInt64(2),
+        .holder_pgid = stmt.columnInt64(3),
+        .pgid_start_time_ms = stmt.columnInt64(4),
+        .node_id = node_id,
+        .adapter = adapter,
+        .jobs_granted = @intCast(@max(@as(i64, 1), @min(jobs_raw, std.math.maxInt(u32)))),
+        .mem_budget_mb = @intCast(@max(@as(i64, 0), mem_raw)),
+        .acquired_at_ms = stmt.columnInt64(9),
+        .heartbeat_at_ms = stmt.columnInt64(10),
+        .command = command,
+        .lease_mode = lease_mode,
+    };
+}
+
+/// Explicitly revokes a build slot lease under `BuildSlotsLock -> BEGIN IMMEDIATE`.
+/// Returns the deleted record if present, or `null` if no lease matched `slot_id`.
+pub fn revokeBuildSlotLocked(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    db: *Db,
+    locks_dir: []const u8,
+    slot_id: i64,
+) Error!?BuildSlotLeaseRecord {
+    var guard = try BuildSlotsLock.acquire(io, locks_dir);
+    defer guard.release();
+
+    try db.beginImmediate();
+    var tx_open = true;
+    errdefer if (tx_open) db.rollback();
+
+    var rec = blk: {
+        var sel = try db.prepare(
+            \\SELECT slot_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
+            \\       node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms,
+            \\       heartbeat_at_ms, command, lease_mode
+            \\FROM build_slot_leases
+            \\WHERE slot_id = ?;
+        );
+        defer sel.deinit();
+        try sel.bindInt64(1, slot_id);
+        if (!try sel.step()) {
+            db.rollback();
+            tx_open = false;
+            return null;
+        }
+        break :blk try readBuildSlotRow(allocator, &sel);
+    };
+    errdefer rec.deinit(allocator);
+
+    var del = try db.prepare("DELETE FROM build_slot_leases WHERE slot_id = ?;");
+    defer del.deinit();
+    try del.bindInt64(1, slot_id);
+    try del.execDone();
+
+    try db.commit();
+    tx_open = false;
+    return rec;
+}
+
 /// Lists all currently stored `build_slot_leases` rows ordered by `slot_id ASC`.
 pub fn listActiveBuildSlots(
     allocator: std.mem.Allocator,
@@ -995,32 +732,9 @@ pub fn listActiveBuildSlots(
     }
 
     while (try stmt.step()) {
-        const lease_mode = try LeaseMode.fromDbName(stmt.columnText(12));
-        const node_id = try stmt.columnOptTextDupe(allocator, 5);
-        errdefer if (node_id) |s| allocator.free(s);
-        const adapter = try stmt.columnTextDupe(allocator, 6);
-        errdefer allocator.free(adapter);
-        const command = try stmt.columnTextDupe(allocator, 11);
-        errdefer allocator.free(command);
-
-        const jobs_raw = stmt.columnInt64(7);
-        const mem_raw = stmt.columnInt64(8);
-
-        try out.append(allocator, .{
-            .slot_id = stmt.columnInt64(0),
-            .holder_pid = stmt.columnInt64(1),
-            .pid_start_time_ms = stmt.columnInt64(2),
-            .holder_pgid = stmt.columnInt64(3),
-            .pgid_start_time_ms = stmt.columnInt64(4),
-            .node_id = node_id,
-            .adapter = adapter,
-            .jobs_granted = @intCast(@max(@as(i64, 1), @min(jobs_raw, std.math.maxInt(u32)))),
-            .mem_budget_mb = @intCast(@max(@as(i64, 0), mem_raw)),
-            .acquired_at_ms = stmt.columnInt64(9),
-            .heartbeat_at_ms = stmt.columnInt64(10),
-            .command = command,
-            .lease_mode = lease_mode,
-        });
+        var rec = try readBuildSlotRow(allocator, &stmt);
+        errdefer rec.deinit(allocator);
+        try out.append(allocator, rec);
     }
 
     return try out.toOwnedSlice(allocator);

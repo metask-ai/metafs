@@ -50,8 +50,11 @@ const usage_text =
     \\  metafs commit <ws> --branch <name> -m <msg> [--onto head|base] [--force] [--allow-non-metafs-branch] [--dry-run] [--json]
     \\  metafs rm <ws> [--force] [--dry-run] [--json]
     \\  metafs gc [--purge-tombstones] [--purge-warm-cache] [--dry-run] [--json]
-    \\  metafs doctor [--repair] [--dry-run] [--json]
+    \\  metafs leases [--json]
+    \\  metafs doctor [--repair] [--revoke-lease <slot_id> --ack-unsafe] [--dry-run] [--json]
     \\  metafs pool init [--size <40G|512M|...>] [--fs <btrfs|xfs>] [--path <dir>] [--dry-run] [--json]
+    \\
+    \\Warning: `metafs doctor --revoke-lease <slot_id> --ack-unsafe` force-removes a lease and may race with live build processes.
     \\
 ;
 
@@ -216,6 +219,7 @@ pub fn runWithEnvCode(
                 .rm => |a| @intFromEnum(commands.cmdRm(env, a)),
                 .gc => |a| @intFromEnum(commands.cmdGc(env, a)),
                 .doctor => |a| @intFromEnum(doctor.cmdDoctor(env, a)),
+                .leases => |a| @intFromEnum(exec_env.cmdLeases(env, a)),
                 .env => |a| @intFromEnum(exec_env.cmdEnv(env, a)),
                 .exec => |a| exec_env.cmdExec(env, a),
                 .warm => |a| @intFromEnum(exec_env.cmdWarm(env, a)),

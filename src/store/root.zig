@@ -13,6 +13,7 @@ pub const checkpoint = @import("checkpoint.zig");
 pub const lock = @import("lock.zig");
 pub const gc = @import("gc.zig");
 pub const slots = @import("slots.zig");
+pub const liveness = @import("liveness.zig");
 
 // Core SQLite bindings & database handle
 pub const sqlite3 = sqlite.sqlite3;
@@ -135,18 +136,24 @@ pub const findCoveringRefForCheckpoint = checkpoint.findCoveringRefForCheckpoint
 
 // Locking, op_journal, build leases
 pub const NodeLock = lock.NodeLock;
-pub const isPidAlive = lock.isPidAlive;
-pub const isProcessGroupAlive = lock.isProcessGroupAlive;
+pub const NodeOpStatus = lock.NodeOpStatus;
+pub const LeaseAliveStatus = liveness.LeaseAliveStatus;
+pub const isPidAlive = liveness.isPidAlive;
+pub const isProcessGroupAlive = liveness.isProcessGroupAlive;
+pub const classifyLeaseLiveness = liveness.classifyLeaseLiveness;
+pub const isOpHolderAlive = liveness.isOpHolderAlive;
 pub const dead_holder_error_message = lock.dead_holder_error_message;
 pub const getPendingOpForNode = lock.getPendingOpForNode;
 pub const markOpStatus = lock.markOpStatus;
 pub const reclaimDeadPendingOp = lock.reclaimDeadPendingOp;
 pub const beginOp = lock.beginOp;
+pub const beginOpWithStartTime = lock.beginOpWithStartTime;
 pub const updateOpStep = lock.updateOpStep;
 pub const finishOp = lock.finishOp;
 pub const listPendingOps = lock.listPendingOps;
 pub const listRecoverableOps = lock.listRecoverableOps;
 pub const hasActiveBuildLeases = lock.hasActiveBuildLeases;
+pub const inspectRecoverableOpForNode = lock.inspectRecoverableOpForNode;
 pub const hasRecoverableOpForNode = lock.hasRecoverableOpForNode;
 
 // Crash-safe GC
@@ -175,9 +182,11 @@ pub const reclaimDeadBuildSlotsLocked = slots.reclaimDeadBuildSlotsLocked;
 pub const acquireBuildSlot = slots.acquireBuildSlot;
 pub const bindBuildSlotToChildPgid = slots.bindBuildSlotToChildPgid;
 pub const releaseBuildSlot = slots.releaseBuildSlot;
+pub const revokeBuildSlotLocked = slots.revokeBuildSlotLocked;
 pub const listActiveBuildSlots = slots.listActiveBuildSlots;
 
 test {
+    _ = liveness;
     _ = slots;
     _ = @import("state_matrix_tests.zig");
 }
