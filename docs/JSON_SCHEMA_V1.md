@@ -142,6 +142,7 @@ For all `--json` commands except non-`--dry-run` `metafs exec`, if a command ret
 - `deletions`: `integer`
 - `has_unmerged`: `boolean`
 - `patch`: `string`
+- `tier`: `string` *(additive optional field: `"index_fast_clean" | "index_fast_dirty" | "git_ls_fast" | "slow_fallback"`)*
 
 ### `checkpoint` (`metafs checkpoint <ws> -m <message> --json`)
 - `node_id`: `string`
@@ -151,6 +152,7 @@ For all `--json` commands except non-`--dry-run` `metafs exec`, if a command ret
 - `git_ref`: `string`
 - `files_changed`: `integer`
 - `unchanged`: `boolean`
+- `tier`: `string` *(additive optional field: `"tier0_clean" | "tier1_inplace" | "tier2_incremental" | "tier3_slow_fallback"`)*
 
 ### `rollback` (`metafs rollback <ws> --to base|ckpt-N [--clean-build] [--dry-run] --json`)
 - `node_id`: `string`

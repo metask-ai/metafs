@@ -3196,6 +3196,7 @@ pub fn cmdDiff(env: ExecEnv, args: args_mod.DiffArgs) core.ExitCode {
             .deletions = res.summary.deletions,
             .has_unmerged = res.summary.has_unmerged,
             .patch = res.patch,
+            .tier = @tagName(res.tier),
         }, &.{}) catch return .general_error;
     } else {
         env.stdout.writeAll(res.patch) catch return .general_error;
@@ -3313,6 +3314,7 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
                 .git_ref = if (parent_ckpt_opt) |c| c.git_ref else "",
                 .files_changed = @as(u64, 0),
                 .unchanged = true,
+                .tier = @tagName(res.tier),
             }, &.{}) catch return .general_error;
         } else {
             env.stdout.print("unchanged (active commit={s})\n", .{res.commit_sha[0..]}) catch return .general_error;
@@ -3389,6 +3391,7 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
             .git_ref = res.git_ref,
             .files_changed = res.files_changed,
             .unchanged = false,
+            .tier = @tagName(res.tier),
         }, &.{}) catch return .general_error;
     } else {
         env.stdout.print("checkpoint ckpt-{d} ({s}) files_changed={d}\n", .{ seq, res.commit_sha[0..], res.files_changed }) catch return .general_error;

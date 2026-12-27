@@ -452,8 +452,14 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
     diff_walls: List[float] = []
     ckpt_walls: List[float] = []
     rb_walls: List[float] = []
+    diff_tiers: List[str] = []
+    ckpt_tiers: List[str] = []
     iter_details: List[Dict[str, Any]] = []
     src_files = info["source_files"]
+    ver_info = m2.bin_info(bin_path).get("version_json") or {}
+    ver_data = ver_info.get("data") if isinstance(ver_info, dict) else {}
+    if not isinstance(ver_data, dict):
+        ver_data = {}
 
     for r in range(rounds):
         batch = src_files[r * 10 : (r + 1) * 10]
@@ -468,6 +474,7 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
         )
         assert dj is not None and dj.get("ok") is True, "diff failed: %s" % dp.stdout
         d_files_changed = dj["data"].get("files_changed")
+        d_tier = dj["data"].get("tier") or "unknown"
 
         c_ms, ckp, ckj = _run_metafs_timed(
             bin_path,
@@ -477,6 +484,7 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
         )
         assert ckj is not None and ckj.get("ok") is True, "checkpoint failed: %s" % ckp.stdout
         ckpt_data = ckj["data"]
+        c_tier = ckpt_data.get("tier") or "unknown"
 
         rb_ms, rbp, rbj = _run_metafs_timed(
             bin_path,
@@ -502,27 +510,33 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
         diff_walls.append(d_ms)
         ckpt_walls.append(c_ms)
         rb_walls.append(rb_ms)
+        diff_tiers.append(str(d_tier))
+        ckpt_tiers.append(str(c_tier))
         iter_details.append({
             "iter": r,
             "diff_wall_ms": round(d_ms, 2),
             "diff_files_changed": d_files_changed,
+            "diff_tier": d_tier,
             "ckpt_wall_ms": round(c_ms, 2),
             "ckpt_seq": ckpt_data.get("seq"),
             "ckpt_unchanged": ckpt_data.get("unchanged"),
             "ckpt_files_changed": ckpt_data.get("files_changed"),
+            "ckpt_tier": c_tier,
             "rollback_wall_ms": round(rb_ms, 2),
             "reverted_ok": reverted_ok,
             "post_rollback_files_changed": post_changed,
         })
         print(
-            "  iter %d: diff=%.2fms (changed=%s)  ckpt=%.2fms (seq=%s, unchanged=%s)  rb=%.2fms (reverted=%s, post_diff=%s)"
+            "  iter %d: diff=%.2fms (changed=%s, tier=%s)  ckpt=%.2fms (seq=%s, unchanged=%s, tier=%s)  rb=%.2fms (reverted=%s, post_diff=%s)"
             % (
                 r,
                 d_ms,
                 d_files_changed,
+                d_tier,
                 c_ms,
                 ckpt_data.get("seq"),
                 ckpt_data.get("unchanged"),
+                c_tier,
                 rb_ms,
                 reverted_ok,
                 post_changed,
@@ -530,11 +544,26 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
             flush=True,
         )
 
+    def _count_tiers(items: List[str]) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        for t in items:
+            counts[t] = counts.get(t, 0) + 1
+        return counts
+
+    diff_tier_counts = _count_tiers(diff_tiers)
+    ckpt_tier_counts = _count_tiers(ckpt_tiers)
+    ckpt_tier1_ratio = round(ckpt_tier_counts.get("tier1_inplace", 0) / max(1, len(ckpt_tiers)), 4)
+
     cleanup = _rm_all_and_gc(bin_path, home, repo, ["ws-50k"])
     _safe_rmtree(exp_dir)
     out: Dict[str, Any] = {
         "rounds": rounds,
         "modified_per_round": 10,
+        "binary_commit": ver_data.get("git_commit"),
+        "metafs_version": ver_data.get("version"),
+        "diff_tier_counts": diff_tier_counts,
+        "ckpt_tier_counts": ckpt_tier_counts,
+        "ckpt_tier1_ratio": ckpt_tier1_ratio,
         "repo_stats": {
             "src_count": info["src_count"],
             "src_logical_mib": round(info["src_logical_bytes"] / (1024 ** 2), 2),
@@ -1542,8 +1571,21 @@ def main() -> int:
         if "dogfood" in exps:
             payload["exp_dogfood_v010_round"] = exp_dogfood_v010_round(rel_bin)
 
+        def _redact_paths(obj: Any) -> Any:
+            if isinstance(obj, str):
+                home_dir = os.path.expanduser("~")
+                s = obj.replace(REPO_ROOT, "<repo>")
+                if home_dir:
+                    s = s.replace(home_dir, "<home>")
+                return s
+            if isinstance(obj, list):
+                return [_redact_paths(x) for x in obj]
+            if isinstance(obj, dict):
+                return {k: _redact_paths(v) for k, v in obj.items()}
+            return obj
+
         with open(args.json_out, "w") as f:
-            json.dump(payload, f, indent=2)
+            json.dump(_redact_paths(payload), f, indent=2)
         print("Saved M3 scale JSON results to %s" % args.json_out, flush=True)
     finally:
         if not args.keep_temp:
