@@ -32,6 +32,7 @@ jobs:
           zig build
           zig build test --summary all
           python3 bench/test_track3_ref_stress.py --bin zig-out/bin/metafs
+          METAFS_BIN="$PWD/zig-out/bin/metafs" node plugins/metafs/scripts/test_plugin.mjs
 
   test-linux:
     runs-on: ubuntu-latest
@@ -45,6 +46,7 @@ jobs:
           zig build
           zig build test --summary all
           python3 bench/test_track3_ref_stress.py --bin zig-out/bin/metafs
+          METAFS_BIN="$PWD/zig-out/bin/metafs" node plugins/metafs/scripts/test_plugin.mjs
           zig build -Dtarget=x86_64-linux-musl
           zig build -Dtarget=aarch64-linux-musl
 
