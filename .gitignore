@@ -1,6 +1,9 @@
 .zig-cache/
 zig-out/
 dist/
+!plugins/metafs/dist/
+!plugins/metafs/dist/studio.html
+plugins/metafs/studio-ui/node_modules/
 .cache/
 specs/tla/states/
 specs/tla/*_TTrace_*
