@@ -1249,7 +1249,7 @@ def test_5_sigkill_recovery(
         )
         run_metafs_timed(bin_path, home, repo, ["create", "ws-sig", "--json"], aug_path, expect_rc=0)
 
-        db_path = os.path.join(home, "state.db")
+        db_path = os.path.join(home, "resources.db")
         leader_f = os.path.join(t_dir, "leader.pid")
         grand_f = os.path.join(t_dir, "grand.pid")
         wrap = subprocess.Popen(
