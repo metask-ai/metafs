@@ -3,7 +3,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const core = @import("core");
-const policy_mod = @import("policy.zig");
+const parallel_walk = @import("parallel_walk.zig");
 const posix = @import("posix_fs.zig");
 const macos = if (builtin.os.tag == .macos) @import("macos.zig") else struct {};
 const linux = if (builtin.os.tag == .linux) @import("linux.zig") else struct {};
@@ -13,62 +13,13 @@ pub const CowCapability = core.CowCapability;
 pub const BackendUsed = core.BackendUsed;
 pub const CompiledPolicy = core.CompiledPolicy;
 
-pub const FallbackCloneStats = struct {
-    entries_cloned: u64 = 0,
-    entries_excluded: u64 = 0,
-    bytes_logical: u64 = 0,
-    fallback_copies: u64 = 0,
-};
-
-fn cloneDirRecursive(
-    allocator: std.mem.Allocator,
+fn fallbackCopyFileAt(
     src_dir_fd: posix.Fd,
     dst_dir_fd: posix.Fd,
-    rel_dir: []const u8,
-    policy: *const CompiledPolicy,
-    stats: *FallbackCloneStats,
-) CowError!void {
-    const entries = try posix.readDirEntriesAlloc(allocator, src_dir_fd);
-    defer posix.freeDirEntries(allocator, entries);
-
-    for (entries) |entry| {
-        const name_slice = entry.name[0..entry.name.len];
-        const rel_path = try posix.joinRelPath(allocator, rel_dir, name_slice);
-        defer allocator.free(rel_path);
-
-        if (policy_mod.isExcluded(rel_path, policy)) {
-            stats.entries_excluded += 1;
-            continue;
-        }
-
-        const kind = entry.kind orelse (try posix.statAtNoFollow(src_dir_fd, entry.name.ptr)).kind;
-        switch (kind) {
-            .symlink => {
-                try posix.copySymlinkAt(allocator, src_dir_fd, dst_dir_fd, entry.name.ptr);
-                stats.entries_cloned += 1;
-            },
-            .dir => {
-                const src_meta = try posix.statAtNoFollow(src_dir_fd, entry.name.ptr);
-                if (src_meta.kind != .dir) return CowError.SymlinkEscape;
-
-                try posix.mkdirAt(dst_dir_fd, entry.name.ptr, src_meta.mode);
-                const src_sub_fd = try posix.openDirNoFollow(src_dir_fd, entry.name.ptr);
-                defer posix.closeFd(src_sub_fd);
-                const dst_sub_fd = try posix.openDirNoFollow(dst_dir_fd, entry.name.ptr);
-                defer posix.closeFd(dst_sub_fd);
-
-                try cloneDirRecursive(allocator, src_sub_fd, dst_sub_fd, rel_path, policy, stats);
-                stats.entries_cloned += 1;
-            },
-            .file => {
-                const copied = try posix.copyFileFallbackAt(src_dir_fd, dst_dir_fd, entry.name.ptr);
-                stats.entries_cloned += 1;
-                stats.fallback_copies += 1;
-                stats.bytes_logical += copied;
-            },
-            .other => continue,
-        }
-    }
+    name_z: [*:0]const u8,
+) CowError!parallel_walk.FileCloneOutcome {
+    const copied = try posix.copyFileFallbackAt(src_dir_fd, dst_dir_fd, name_z);
+    return .{ .bytes_logical = copied, .was_fallback = true };
 }
 
 pub fn probeSameFsFallback(src: []const u8, dst_parent: []const u8) CowError!struct {
@@ -126,8 +77,14 @@ pub fn cloneTreeFallbackAt(
         posix.removeEntryAt(dst_parent_fd, staging.name.ptr) catch {};
     };
 
-    var stats: FallbackCloneStats = .{};
-    try cloneDirRecursive(allocator, src_fd, staging.fd, "", policy, &stats);
+    const stats = try parallel_walk.cloneTreeParallel(
+        allocator,
+        src_fd,
+        staging.fd,
+        policy,
+        fallbackCopyFileAt,
+        null,
+    );
 
     posix.closeFd(staging.fd);
     staging_fd_open = false;

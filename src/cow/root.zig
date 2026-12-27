@@ -734,3 +734,96 @@ test "linux fsInfoFromMagic and selectBackendUsed report fallback accurately" {
     try std.testing.expectEqual(BackendUsed.copy_fallback, linux_mod.selectBackendUsed(0, .copy_fallback));
     try std.testing.expectEqual(BackendUsed.copy_fallback, linux_mod.selectBackendUsed(2, .copy_fallback));
 }
+
+test "cloneTree and removeSubtree handle read-only 0o555 directories and 0o444 files" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src/ro_outer/ro_inner");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/ro_outer/ro_inner/readonly.txt", .data = "immutable-data\n" });
+
+    const base_abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base_abs);
+    const src_abs = try std.Io.Dir.path.join(allocator, &.{ base_abs, "src" });
+    defer allocator.free(src_abs);
+    const dst_native_abs = try std.Io.Dir.path.join(allocator, &.{ base_abs, "dst_native" });
+    defer allocator.free(dst_native_abs);
+    const dst_fallback_abs = try std.Io.Dir.path.join(allocator, &.{ base_abs, "dst_fallback" });
+    defer allocator.free(dst_fallback_abs);
+
+    // Lock down permissions on file and nested dirs to 0o444 / 0o555, and restore on defer so tmp.cleanup() succeeds.
+    const ro_outer_path = try std.Io.Dir.path.join(allocator, &.{ src_abs, "ro_outer" });
+    defer allocator.free(ro_outer_path);
+    const ro_inner_path = try std.Io.Dir.path.join(allocator, &.{ ro_outer_path, "ro_inner" });
+    defer allocator.free(ro_inner_path);
+
+    const outer_fd = try posix.openDirPathNoFollow(ro_outer_path);
+    defer {
+        posix.fchmodFd(outer_fd, 0o755) catch {};
+        posix.closeFd(outer_fd);
+    }
+    const sub_fd = try posix.openDirPathNoFollow(ro_inner_path);
+    defer {
+        posix.fchmodFd(sub_fd, 0o755) catch {};
+        posix.closeFd(sub_fd);
+    }
+    const file_fd = try posix.openFileReadNoFollow(sub_fd, "readonly.txt");
+    defer posix.closeFd(file_fd);
+    try posix.fchmodFd(file_fd, 0o444);
+    try posix.fchmodFd(sub_fd, 0o555);
+    try posix.fchmodFd(outer_fd, 0o555);
+
+    const empty_policy: CompiledPolicy = .{ .rules = &.{} };
+    const walk_rules = [_]core.PolicyRule{
+        .{ .rel_pattern = "ro_outer/ignored_ephemeral", .policy = .ephemeral, .source_rule = "test" },
+    };
+    const walk_policy: CompiledPolicy = .{ .rules = &walk_rules };
+
+    const dst_native_walk_abs = try std.Io.Dir.path.join(allocator, &.{ base_abs, "dst_native_walk" });
+    defer allocator.free(dst_native_walk_abs);
+
+    const native = nativeBackend();
+    const native_report = try native.cloneTree(allocator, src_abs, dst_native_abs, &empty_policy);
+    try std.testing.expect(native_report.entries_cloned >= 1);
+
+    const native_walk_report = try native.cloneTree(allocator, src_abs, dst_native_walk_abs, &walk_policy);
+    try std.testing.expect(native_walk_report.entries_cloned >= 1);
+
+    const fb = CopyFallbackBackend.backend();
+    const fb_report = try fb.cloneTree(allocator, src_abs, dst_fallback_abs, &empty_policy);
+    try std.testing.expect(fb_report.entries_cloned >= 1);
+
+    const content_native = try tmp.dir.readFileAlloc(io, "dst_native/ro_outer/ro_inner/readonly.txt", allocator, .limited(64));
+    defer allocator.free(content_native);
+    try std.testing.expectEqualStrings("immutable-data\n", content_native);
+
+    const content_walk = try tmp.dir.readFileAlloc(io, "dst_native_walk/ro_outer/ro_inner/readonly.txt", allocator, .limited(64));
+    defer allocator.free(content_walk);
+    try std.testing.expectEqualStrings("immutable-data\n", content_walk);
+
+    const content_fb = try tmp.dir.readFileAlloc(io, "dst_fallback/ro_outer/ro_inner/readonly.txt", allocator, .limited(64));
+    defer allocator.free(content_fb);
+    try std.testing.expectEqualStrings("immutable-data\n", content_fb);
+
+    // Verify original 0o555 directory permissions are restored on both walk-cloned and fallback-cloned trees.
+    for ([_][]const u8{
+        "dst_native_walk/ro_outer",
+        "dst_native_walk/ro_outer/ro_inner",
+        "dst_fallback/ro_outer",
+        "dst_fallback/ro_outer/ro_inner",
+    }) |rel| {
+        const st = try tmp.dir.statFile(io, rel, .{ .follow_symlinks = false });
+        try std.testing.expectEqual(@as(u32, 0o555), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+    }
+
+    // All cloned trees (even with restored 0o555 dirs) must delete cleanly via removeSubtree.
+    try removeSubtree(base_abs, "dst_native");
+    try removeSubtree(base_abs, "dst_native_walk");
+    try removeSubtree(base_abs, "dst_fallback");
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "dst_native", .{ .follow_symlinks = false }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "dst_native_walk", .{ .follow_symlinks = false }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "dst_fallback", .{ .follow_symlinks = false }));
+}

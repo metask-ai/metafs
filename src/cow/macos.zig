@@ -242,13 +242,16 @@ fn cloneDirRecursive(
                 const src_meta = try posix.statAtNoFollow(src_dir_fd, entry.name.ptr);
                 if (src_meta.kind != .dir) return CowError.SymlinkEscape;
 
-                try posix.mkdirAt(dst_dir_fd, entry.name.ptr, src_meta.mode);
+                try posix.mkdirAt(dst_dir_fd, entry.name.ptr, src_meta.mode | 0o700);
                 const src_sub_fd = try posix.openDirNoFollow(src_dir_fd, entry.name.ptr);
                 defer posix.closeFd(src_sub_fd);
                 const dst_sub_fd = try posix.openDirNoFollow(dst_dir_fd, entry.name.ptr);
                 defer posix.closeFd(dst_sub_fd);
 
                 try cloneDirRecursive(allocator, src_sub_fd, dst_sub_fd, rel_path, policy, stats);
+                if ((src_meta.mode & 0o700) != 0o700) {
+                    try posix.fchmodFd(dst_sub_fd, src_meta.mode & 0o777);
+                }
                 stats.entries_cloned += 1;
             },
             .file => {

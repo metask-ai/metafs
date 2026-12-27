@@ -158,9 +158,54 @@ const FileFanoutCtx = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
 };
 
+const DirModeRestore = struct {
+    rel_path: []u8,
+    mode: u32,
+};
+
+fn freeModeRestores(safe_alloc: std.mem.Allocator, list: *std.ArrayList(DirModeRestore)) void {
+    for (list.items) |item| safe_alloc.free(item.rel_path);
+    list.deinit(safe_alloc);
+}
+
+fn mergeModeRestoresMove(
+    safe_alloc: std.mem.Allocator,
+    dst: *std.ArrayList(DirModeRestore),
+    src: *std.ArrayList(DirModeRestore),
+) CowError!void {
+    if (src.items.len == 0) return;
+    dst.ensureUnusedCapacity(safe_alloc, src.items.len) catch return CowError.OutOfMemory;
+    dst.appendSliceAssumeCapacity(src.items);
+    src.clearRetainingCapacity();
+}
+
+fn countPathDepth(rel_path: []const u8) usize {
+    if (rel_path.len == 0) return 0;
+    var depth: usize = 1;
+    for (rel_path) |ch| {
+        if (ch == '/') depth += 1;
+    }
+    return depth;
+}
+
+fn recordModeRestore(
+    safe_alloc: std.mem.Allocator,
+    list: *std.ArrayList(DirModeRestore),
+    rel_path: []const u8,
+    src_mode: u32,
+) CowError!void {
+    if ((src_mode & 0o700) == 0o700) return;
+    const copy = safe_alloc.dupe(u8, rel_path) catch return CowError.OutOfMemory;
+    list.append(safe_alloc, .{ .rel_path = copy, .mode = src_mode & 0o777 }) catch {
+        safe_alloc.free(copy);
+        return CowError.OutOfMemory;
+    };
+}
+
 const DirWorkerSlot = struct {
     stats: CloneStats = .{},
     next_dirs: std.ArrayList([]u8) = .empty,
+    mode_restores: std.ArrayList(DirModeRestore) = .empty,
     err: ?CowError = null,
 };
 
@@ -258,6 +303,7 @@ fn processDirInline(
     clone_file_fn: CloneFileFn,
     cancelled: *const std.atomic.Value(bool),
     out_next_dirs: *std.ArrayList([]u8),
+    out_mode_restores: *std.ArrayList(DirModeRestore),
     out_stats: *CloneStats,
 ) CowError!void {
     const src_dir = try openRelDirNoFollow(src_root_fd, rel_dir);
@@ -288,7 +334,8 @@ fn processDirInline(
             .dir => {
                 const src_meta = try posix.statAtNoFollow(src_dir.fd, entry.name.ptr);
                 if (src_meta.kind != .dir) return CowError.SymlinkEscape;
-                try posix.mkdirAt(dst_dir.fd, entry.name.ptr, src_meta.mode);
+                try posix.mkdirAt(dst_dir.fd, entry.name.ptr, src_meta.mode | 0o700);
+                try recordModeRestore(safe_alloc, out_mode_restores, rel_path, src_meta.mode);
                 out_next_dirs.append(safe_alloc, rel_path) catch return CowError.OutOfMemory;
                 rel_path_owned = false;
                 out_stats.entries_cloned += 1;
@@ -327,6 +374,7 @@ fn drainDirs(ctx: *DirFanoutCtx, slot: *DirWorkerSlot) void {
             ctx.clone_file_fn,
             &ctx.cancelled,
             &slot.next_dirs,
+            &slot.mode_restores,
             &slot.stats,
         ) catch |err| {
             recordWorkerError(&ctx.cancelled, &slot.err, err);
@@ -348,6 +396,7 @@ fn processSingleDirWave(
     clone_file_fn: CloneFileFn,
     max_workers: usize,
     next_dirs: *std.ArrayList([]u8),
+    mode_restores: *std.ArrayList(DirModeRestore),
     stats: *CloneStats,
 ) CowError!void {
     const src_dir = try openRelDirNoFollow(src_root_fd, rel_dir);
@@ -380,7 +429,8 @@ fn processSingleDirWave(
             .dir => {
                 const src_meta = try posix.statAtNoFollow(src_dir.fd, entry.name.ptr);
                 if (src_meta.kind != .dir) return CowError.SymlinkEscape;
-                try posix.mkdirAt(dst_dir.fd, entry.name.ptr, src_meta.mode);
+                try posix.mkdirAt(dst_dir.fd, entry.name.ptr, src_meta.mode | 0o700);
+                try recordModeRestore(safe_alloc, mode_restores, rel_path, src_meta.mode);
                 next_dirs.append(safe_alloc, rel_path) catch return CowError.OutOfMemory;
                 rel_path_owned = false;
                 stats.entries_cloned += 1;
@@ -464,6 +514,7 @@ fn processMultiDirWave(
     clone_file_fn: CloneFileFn,
     max_workers: usize,
     next_dirs: *std.ArrayList([]u8),
+    mode_restores: *std.ArrayList(DirModeRestore),
     stats: *CloneStats,
 ) CowError!void {
     const worker_count: usize = @min(max_workers, current_dirs.len);
@@ -471,7 +522,10 @@ fn processMultiDirWave(
     defer safe_alloc.free(slots);
     for (slots) |*s| s.* = .{};
     defer {
-        for (slots) |*s| freeStringList(safe_alloc, &s.next_dirs);
+        for (slots) |*s| {
+            freeStringList(safe_alloc, &s.next_dirs);
+            freeModeRestores(safe_alloc, &s.mode_restores);
+        }
     }
 
     const threads = safe_alloc.alloc(std.Thread, worker_count) catch return CowError.OutOfMemory;
@@ -493,7 +547,10 @@ fn processMultiDirWave(
     for (threads[0..spawned]) |t| t.join();
 
     var inline_slot: DirWorkerSlot = .{};
-    defer freeStringList(safe_alloc, &inline_slot.next_dirs);
+    defer {
+        freeStringList(safe_alloc, &inline_slot.next_dirs);
+        freeModeRestores(safe_alloc, &inline_slot.mode_restores);
+    }
     if (spawned < worker_count and !dctx.cancelled.load(.acquire)) {
         drainDirs(&dctx, &inline_slot);
     }
@@ -507,9 +564,11 @@ fn processMultiDirWave(
 
     for (slots[0..spawned]) |*s| {
         try mergeStringListMove(safe_alloc, next_dirs, &s.next_dirs);
+        try mergeModeRestoresMove(safe_alloc, mode_restores, &s.mode_restores);
         stats.merge(s.stats);
     }
     try mergeStringListMove(safe_alloc, next_dirs, &inline_slot.next_dirs);
+    try mergeModeRestoresMove(safe_alloc, mode_restores, &inline_slot.mode_restores);
     stats.merge(inline_slot.stats);
 }
 
@@ -543,6 +602,8 @@ pub fn cloneTreeParallel(
     };
 
     var stats: CloneStats = .{};
+    var mode_restores: std.ArrayList(DirModeRestore) = .empty;
+    defer freeModeRestores(safe_alloc, &mode_restores);
     const never_cancelled: std.atomic.Value(bool) = .init(false);
 
     while (current_dirs.items.len > 0) {
@@ -559,6 +620,7 @@ pub fn cloneTreeParallel(
                 clone_file_fn,
                 max_workers,
                 &next_dirs,
+                &mode_restores,
                 &stats,
             );
         } else if (max_workers > 1) {
@@ -571,6 +633,7 @@ pub fn cloneTreeParallel(
                 clone_file_fn,
                 max_workers,
                 &next_dirs,
+                &mode_restores,
                 &stats,
             );
         } else {
@@ -584,6 +647,7 @@ pub fn cloneTreeParallel(
                     clone_file_fn,
                     &never_cancelled,
                     &next_dirs,
+                    &mode_restores,
                     &stats,
                 );
             }
@@ -591,6 +655,24 @@ pub fn cloneTreeParallel(
 
         freeStringList(safe_alloc, &current_dirs);
         current_dirs = next_dirs;
+    }
+
+    // Restore original directory modes deepest-first so parent dirs remain writable while children are fchmod'd.
+    if (mode_restores.items.len > 0) {
+        const SortCtx = struct {
+            fn lessThan(_: void, a: DirModeRestore, b: DirModeRestore) bool {
+                const da = countPathDepth(a.rel_path);
+                const db = countPathDepth(b.rel_path);
+                if (da != db) return da > db;
+                return std.mem.order(u8, a.rel_path, b.rel_path) == .lt;
+            }
+        };
+        std.mem.sortUnstable(DirModeRestore, mode_restores.items, {}, SortCtx.lessThan);
+        for (mode_restores.items) |item| {
+            const d = try openRelDirNoFollow(dst_root_fd, item.rel_path);
+            defer if (d.owned) posix.closeFd(d.fd);
+            try posix.fchmodFd(d.fd, item.mode);
+        }
     }
 
     return stats;

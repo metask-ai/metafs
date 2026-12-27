@@ -774,6 +774,14 @@ pub fn freeDirEntries(allocator: std.mem.Allocator, entries: []OwnedDirEntry) vo
 /// Never follows symlinks; returns `CowError.SymlinkEscape` if any directory turns into a symlink.
 pub fn removeDirRecursiveAt(parent_fd: Fd, name_z: [*:0]const u8) CowError!void {
     const dir_fd = try openDirNoFollow(parent_fd, name_z);
+    // Ensure owner rwx on the already-opened, O_NOFOLLOW-verified directory FD so
+    // read-only directories (e.g. 0o555 Go/Bazel/Nix dirs preserved by APFS clonefile)
+    // can have their children unlinked without EACCES.
+    if (statFd(dir_fd)) |meta| {
+        if ((meta.mode & 0o700) != 0o700) {
+            fchmodFd(dir_fd, (meta.mode & 0o777) | 0o700) catch {};
+        }
+    } else |_| {}
 
     if (is_linux) {
         defer closeFd(dir_fd);
