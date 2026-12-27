@@ -2,7 +2,7 @@
 
 **CoW multi-workspace orchestrator for AI coding agents on C++, Rust, and Zig repositories — real directories, zero FUSE, zero host repo pollution.**
 
-[简体中文](README.zh-CN.md) · **Status:** `v0.1.0` · macOS `aarch64` (APFS) & Linux `btrfs`/`xfs` (reflink) Ready · Linux `ext4`/`overlay` Preview · MIT License
+[简体中文](README.zh-CN.md) · **Status:** `v0.2.0` · macOS `aarch64` (APFS) & Linux `btrfs`/`xfs` (reflink) Ready · Linux `ext4`/`overlay` Preview · MIT License
 
 ---
 
@@ -79,7 +79,11 @@ Tools like Claude Code, Codex CLI, Cursor, and Aider often run `git status` or `
 - **Read-only allowlist without mutating index or host `.git`.** Scrubs incoming `GIT_*`, `METAFS_GIT_SHIM_*`, and pager/viewer vars (`PAGER`, `MANPAGER`, `BROWSER`, `LESSOPEN`, `LESSCLOSE`), enforces `cwd` inside `work/`, injects `--no-pager`, `GIT_OPTIONAL_LOCKS=0`, read-only `-c` overrides (`core.pager=cat`, `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `gc.auto=0`, `maintenance.auto=false`), `--no-ext-diff` + `--no-textconv` (for `diff`/`log`/`show`/`diff-tree`), and `--no-textconv` (for `blame`), and allows `status` (without `-v`/`--verbose`), `diff`, `log`, `show`, `diff-tree`, `rev-parse`, `rev-list`, `merge-base`, `describe`, `shortlog`, `ls-files`, `ls-tree`, `cat-file` (without `--textconv`/`--filters`), `show-ref`, `for-each-ref`, `check-ignore`, `blame`, `grep`, and read-only `branch` forms (`--show-current`, `--list`, `-a`/`-r`/`-v`, etc.; positionals require `--list`).
 - **Fail-closed rejection (exit `126`).** Blocks write/mutating commands (`commit`, `checkout`, `switch`, `reset`, `clean`, `push`, `pull`, `merge`, `rebase`, `stash`, `add`, `rm`, `tag`, `config`, `worktree`, etc.), mutating `branch` forms, dangerous flags and their `parse-options` prefix abbreviations (`--output` and `--help` on any subcommand, `status -v`/`--verbose`, `--ext-diff`, `--textconv`, `cat-file --t*`/`--filters`, `diff`/`grep --no-ind*`, `grep` `-O`/bundled `-*O*`/`--op*`), and global escape flags (`-C`, `--git-dir`, `--work-tree`, `-c`, `--config-env`, etc.) with guidance toward `metafs checkpoint`, `rollback`, `fork`, and `commit`.
 
-*Honest note:* This shim is read-only by design and opt-in (`"off"` by default); it does not emulate Git writes inside `work/`. Pre-configured host/global `filter.<driver>.clean`/`.smudge` drivers matched by `.gitattributes` are not dynamically rewritten on `status`/`diff`/`blame` (only explicit `cat-file --filters` / `--textconv` are blocked).
+*Honest note & architecture boundaries:*
+- `--git-shim=readonly` is a **guardrail against accidental AI Agent mutations**, **not** an OS-level security sandbox: inside the same UID, the real `git` binary and host `GIT_DIR` remain reachable if explicitly bypassed. Pre-configured host/global `filter.<driver>.clean`/`.smudge` drivers matched by `.gitattributes` are not dynamically rewritten on `status`/`diff`/`blame` (only explicit `cat-file --filters` / `--textconv` are blocked). Under `-c diff.autoRefreshIndex=false`, `git diff --stat` via the shim may report `Bin N -> N bytes` for a touched-but-identical binary file (while keeping the index untouched).
+- Shim `HEAD` currently reflects the host repository's `HEAD`; a workspace-scoped virtual read-only `gitdir` is deferred to `v0.2.1`.
+- Do **not** manually run `git gc --prune=now` on the host repository while active MetaFS workspaces exist.
+- `metafs exec` is for **non-interactive commands** only (no `tcsetpgrp` interactive TTY job control).
 
 ## Platform Support Matrix
 
@@ -97,8 +101,8 @@ Download the archive for your target (`aarch64-macos`, `x86_64-linux-musl`, or `
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf metafs-0.1.0-<target>.tar.gz
-sudo install -m 0755 metafs-0.1.0-<target>/metafs /usr/local/bin/metafs
+tar -xzf metafs-0.2.0-<target>.tar.gz
+sudo install -m 0755 metafs-0.2.0-<target>/metafs /usr/local/bin/metafs
 metafs --version --json
 ```
 
@@ -141,7 +145,7 @@ metafs gc --purge-tombstones --purge-warm-cache
 
 ## Known Limitations & Roadmap
 
-- **`50k` latency under heavy load & rollback cost:** On `17a64b7` (`loadavg_1m=9.65`), `50k diff --stat` P95 is **`53.39 ms`** (`< 60 ms`) and `50k checkpoint` P95 is **`84.92 ms`** (`< 150 ms`), meeting `DESIGN.md §9.2` (under a `loadavg_1m=15.05` spike, `diff --stat` P95 reached `63.59 ms` while `checkpoint` P95 was `98.66 ms`). `50k rollback --to base` remains `~1.8–2.1 s`. Linux `50k` uses pure-Zig `statx` (no `getattrlistbulk`) and has not yet been re-benchmarked.
+- **`50k` latency scope & rollback cost:** `50k` latency targets (`< 60 ms` `diff --stat` P95 / `< 150 ms` `checkpoint` P95) are verified on **macOS APFS (`getattrlistbulk`) only**; Linux `statx` has **not** yet been benchmarked at `50k`. On macOS `17a64b7` (`loadavg_1m=9.65`), `50k diff --stat` P95 was `53.39 ms` and `checkpoint` P95 was `84.92 ms` (under a `loadavg_1m=15.05` spike, `diff --stat` P95 reached `63.59 ms` while `checkpoint` P95 was `98.66 ms`; see [bench/RESULTS_M3_SCALE.md](bench/RESULTS_M3_SCALE.md) for the `v0.2.0` re-check). `50k rollback --to base` remains `~1.8–2.1 s`.
 - **Zig `0.16.0` cross-path `.zig-cache`:** Distinct absolute workspace paths still cause partial object rebuilds.
 - **Roadmap:**
   - `metafs create --ref <branch|tag|sha>` to create workspaces directly from arbitrary Git refs.

@@ -9,7 +9,8 @@
  *   - op_journal (partial unique index: <= 1 pending op per node)
  *   - create / fork (live auto-ckpt & historical --at) / checkpoint (linear & divergent) /
  *     rollback / commit / rm / GC (Fast-Delete & Fast-Rewind)
- *   - crash injection at every non-atomic boundary + doctor --repair reconciliation
+ *   - crash injection at modeled non-atomic boundaries (single-leaf GC delete/rewind;
+ *     bounded CkptIds={1,2,3}) + doctor --repair reconciliation
  *
  * Mirrors:
  *   src/core/root.zig       (NodeState.canTransitionTo)

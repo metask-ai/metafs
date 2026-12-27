@@ -4,7 +4,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 
-pub const app_version: []const u8 = "0.1.0";
+pub const app_version: []const u8 = "0.2.0";
 pub const git_commit: []const u8 = build_options.git_commit;
 pub const schema_version: u32 = 1;
 

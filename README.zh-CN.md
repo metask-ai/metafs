@@ -2,7 +2,7 @@
 
 **面向 C++、Rust、Zig 仓库的 AI Coding Agent 写时复制（CoW）多工作区编排器——真实目录、无 FUSE 开销、零污染宿主仓库。**
 
-[English](README.md) · **状态：** `v0.1.0` · macOS `aarch64` (APFS) 与 Linux `btrfs`/`xfs` (reflink) 可用 · Linux `ext4`/`overlay` 预览版 · MIT License
+[English](README.md) · **状态：** `v0.2.0` · macOS `aarch64` (APFS) 与 Linux `btrfs`/`xfs` (reflink) 可用 · Linux `ext4`/`overlay` 预览版 · MIT License
 
 ---
 
@@ -79,7 +79,11 @@ Claude Code、Codex CLI、Cursor、Aider 等工具常会执行 `git status` 或 
 - **白名单只读查询，零污染索引与宿主 `.git`。** 启动前清空传入的 `GIT_*`、`METAFS_GIT_SHIM_*` 及分页/外部查看器变量（`PAGER`、`MANPAGER`、`BROWSER`、`LESSOPEN`、`LESSCLOSE`），校验 `cwd` 位于 `work/` 内，注入 `--no-pager`、`GIT_OPTIONAL_LOCKS=0`、只读 `-c` 覆写（`core.pager=cat`、`core.fsmonitor=false`、`core.hooksPath=/dev/null`、`gc.auto=0`、`maintenance.auto=false`）、`--no-ext-diff` + `--no-textconv`（用于 `diff`/`log`/`show`/`diff-tree`）及 `--no-textconv`（用于 `blame`），仅放行 `status`（禁 `-v`/`--verbose`）、`diff`、`log`、`show`、`diff-tree`、`rev-parse`、`rev-list`、`merge-base`、`describe`、`shortlog`、`ls-files`、`ls-tree`、`cat-file`（禁 `--textconv`/`--filters`）、`show-ref`、`for-each-ref`、`check-ignore`、`blame`、`grep` 及只读 `branch` 形式（`--show-current`、`--list`、`-a`/`-r`/`-v` 等；位置参数必须显式带 `--list`）。
 - **Fail-closed 拒绝（退出码 `126`）。** 拦截所有写/变更命令（`commit`、`checkout`、`switch`、`reset`、`clean`、`push`、`pull`、`merge`、`rebase`、`stash`、`add`、`rm`、`tag`、`config`、`worktree` 等）、变更型 `branch` 用法、危险参数及其 `parse-options` 前缀缩写（任意子命令的 `--output`/`--help`、`status -v`/`--verbose`、`--ext-diff`、`--textconv`、`cat-file --t*`/`--filters`、`diff`/`grep --no-ind*`、`grep` `-O`/组合 `-*O*`/`--op*`）以及全局逃逸参数（`-C`、`--git-dir`、`--work-tree`、`-c`、`--config-env` 等），并在 `stderr` 提示改用 `metafs checkpoint`、`rollback`、`fork`、`commit`。
 
-*诚实说明：* 该 shim 默认关闭且仅提供只读兼容，不在 `work/` 内模拟任何 Git 写操作。对于宿主/全局 gitconfig 中预先配置的 `filter.<driver>.clean`/`.smudge` 驱动，shim 不会在 `status`/`diff`/`blame` 时动态重写（仅拦截显式的 `cat-file --filters` 与 `--textconv`）。
+*诚实说明与架构边界：*
+- `--git-shim=readonly` 是防止 AI Agent 误操作的**护栏**，而**不是** OS 级安全沙箱：同一 UID 下若显式绕过 `PATH`，仍可直接访问真实 `git` 和宿主 `GIT_DIR`。宿主/全局 gitconfig 中预先配置的 `filter.<driver>.clean`/`.smudge` 驱动不会在 `status`/`diff`/`blame` 时动态重写（仅拦截显式的 `cat-file --filters` 与 `--textconv`）。在 `-c diff.autoRefreshIndex=false` 下，经 shim 对“仅 `touch` 未改内容”的二进制文件执行 `git diff --stat` 可能显示 `Bin N -> N bytes`（但 index 文件保持零改动）。
+- 当前 shim 中的 `HEAD` 指向宿主机当前 `HEAD`；工作区专属虚拟只读 `gitdir` 计划在 `v0.2.1` 提供。
+- 存在活跃工作区时，请**勿**对宿主仓库手动执行 `git gc --prune=now`。
+- `metafs exec` 仅支持**非交互式命令**（不支持 `tcsetpgrp` 交互式 TTY 作业控制）。
 
 ## 平台支持矩阵
 
@@ -97,8 +101,8 @@ Claude Code、Codex CLI、Cursor、Aider 等工具常会执行 `git status` 或 
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf metafs-0.1.0-<target>.tar.gz
-sudo install -m 0755 metafs-0.1.0-<target>/metafs /usr/local/bin/metafs
+tar -xzf metafs-0.2.0-<target>.tar.gz
+sudo install -m 0755 metafs-0.2.0-<target>/metafs /usr/local/bin/metafs
 metafs --version --json
 ```
 
@@ -141,7 +145,7 @@ metafs gc --purge-tombstones --purge-warm-cache
 
 ## 已知限制与路线图
 
-- **高负载下 `50k` 延迟波动与回滚耗时：** 在 `17a64b7`（`loadavg_1m=9.65`）下，`50k diff --stat` P95 为 **`53.39 ms`**（`< 60 ms`），`50k checkpoint` P95 为 **`84.92 ms`**（`< 150 ms`），已达成 `DESIGN.md §9.2`（`loadavg_1m=15.05` 尖峰下 `diff --stat` P95 为 `63.59 ms`、`checkpoint` P95 为 `98.66 ms`）。`50k rollback --to base` 仍约 `1.8–2.1 s`；Linux `50k` 走纯 Zig `statx` 并发遍历，尚未单独复测。
+- **`50k` 适用边界与回滚耗时：** `50k` 性能目标（`diff --stat` P95 `< 60 ms`、`checkpoint` P95 `< 150 ms`）仅在 **macOS APFS（`getattrlistbulk`）** 上实测验证；Linux `statx` 路径**尚未**进行 `50k` 压测。在 macOS `17a64b7`（`loadavg_1m=9.65`）下，`50k diff --stat` P95 为 `53.39 ms`、`checkpoint` P95 为 `84.92 ms`（`loadavg_1m=15.05` 尖峰下 `diff --stat` P95 为 `63.59 ms`、`checkpoint` P95 为 `98.66 ms`；`v0.2.0` 复测见 [bench/RESULTS_M3_SCALE.md](bench/RESULTS_M3_SCALE.md)）。`50k rollback --to base` 仍约 `1.8–2.1 s`。
 - **Zig `0.16.0` 跨路径 `.zig-cache`：** 不同绝对路径工作区之间仍会触发部分对象重编。
 - **后续路线图：**
   - 支持 `metafs create --ref <branch|tag|sha>` 直接从任意 Git 引用创建工作区。

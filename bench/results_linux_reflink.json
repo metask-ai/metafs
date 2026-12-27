@@ -2,7 +2,7 @@
   "env": {
     "platform": "Linux-6.8.0-101-generic-x86_64-with-glibc2.35",
     "python": "3.10.12",
-    "uname": "Linux vm-ubuntu4 6.8.0-101-generic #101~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Feb 11 13:19:54 UTC  x86_64 x86_64 x86_64 GNU/Linux",
+    "uname": "Linux linux-x86_64-host 6.8.0-101-generic #101~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Feb 11 13:19:54 UTC  x86_64 x86_64 x86_64 GNU/Linux",
     "cpus": 8,
     "euid": 1000,
     "git": "git version 2.34.1",
@@ -15,8 +15,8 @@
       "zig_version": "0.15.2"
     }
   },
-  "bin_path": "/home/shuzuan/metafs-linux-test/metafs-new",
-  "baseline_bin": "/home/shuzuan/metafs-linux-test/metafs-baseline",
+  "bin_path": "<linux-test-dir>/metafs-new",
+  "baseline_bin": "<linux-test-dir>/metafs-baseline",
   "filesystems_requested": [
     "btrfs",
     "xfs"
@@ -119,7 +119,7 @@
           "du_alloc_sum_bytes": 209715200,
           "du_caveat": "du sums per-directory apparent/block counts and overcounts shared FICLONE extents; physical delta uses statvfs after sync.",
           "btrfs_filesystem_df": "Data, single: total=120.00MiB, used=80.20MiB\nSystem, DUP: total=8.00MiB, used=16.00KiB\nMetadata, DUP: total=51.19MiB, used=448.00KiB\nGlobalReserve, single: total=5.50MiB, used=0.00B",
-          "filefrag_sample": "Filesystem type is: 9123683e\nFile size of /home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t3_space/nodes/n_a73acd5e0b933cb3/work/blob_00.bin is 1048576 (256 blocks of 4096 bytes)\n ext:     logical_offset:        physical_offset: length:   expected: flags:\n   0:        0..     255:      20528..     20783:    256:             last,shared,eof\n/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t3_space/nodes/n_a73acd5e0b933cb3/work/blob_00.bin: 1 extent found",
+          "filefrag_sample": "Filesystem type is: 9123683e\nFile size of <linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t3_space/nodes/n_a73acd5e0b933cb3/work/blob_00.bin is 1048576 (256 blocks of 4096 bytes)\n ext:     logical_offset:        physical_offset: length:   expected: flags:\n   0:        0..     255:      20528..     20783:    256:             last,shared,eof\n<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t3_space/nodes/n_a73acd5e0b933cb3/work/blob_00.bin: 1 extent found",
           "cleanup": {
             "rm_count": 5,
             "all_rm_ok": true,
@@ -303,7 +303,7 @@
             "cloned_logical_bytes": 51061100
           },
           "baseline_sequential": {
-            "bin_path": "/home/shuzuan/metafs-linux-test/metafs-baseline",
+            "bin_path": "<linux-test-dir>/metafs-baseline",
             "rounds": 5,
             "wall_ms": {
               "n": 5,
@@ -352,7 +352,7 @@
             }
           },
           "candidate_sequential": {
-            "bin_path": "/home/shuzuan/metafs-linux-test/metafs-new",
+            "bin_path": "<linux-test-dir>/metafs-new",
             "rounds": 5,
             "wall_ms": {
               "n": 5,
@@ -470,7 +470,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_f7e7d19f9c189df7/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_f7e7d19f9c189df7/work",
                 "wall_ms": 2296.17,
                 "internal_duration_ms": 2294,
                 "sqlite_busy": false,
@@ -482,7 +482,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_007c6fad55131d72/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_007c6fad55131d72/work",
                 "wall_ms": 2374.23,
                 "internal_duration_ms": 2372,
                 "sqlite_busy": false,
@@ -494,7 +494,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_b311c5ac38941cb7/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_b311c5ac38941cb7/work",
                 "wall_ms": 2367.09,
                 "internal_duration_ms": 2366,
                 "sqlite_busy": false,
@@ -506,7 +506,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_4a01a40baad59d87/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_4a01a40baad59d87/work",
                 "wall_ms": 2381.34,
                 "internal_duration_ms": 2381,
                 "sqlite_busy": false,
@@ -518,7 +518,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_89cb23b1c0abf726/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_89cb23b1c0abf726/work",
                 "wall_ms": 2369.0,
                 "internal_duration_ms": 2368,
                 "sqlite_busy": false,
@@ -530,7 +530,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_84dc968cb63421ec/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_84dc968cb63421ec/work",
                 "wall_ms": 2387.95,
                 "internal_duration_ms": 2387,
                 "sqlite_busy": false,
@@ -542,7 +542,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_c837549d52e3840d/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_c837549d52e3840d/work",
                 "wall_ms": 2384.29,
                 "internal_duration_ms": 2383,
                 "sqlite_busy": false,
@@ -554,7 +554,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_97efa2abc8c2a1c7/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_97efa2abc8c2a1c7/work",
                 "wall_ms": 2365.76,
                 "internal_duration_ms": 2365,
                 "sqlite_busy": false,
@@ -566,7 +566,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_7a52e4f59a0b2f98/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_7a52e4f59a0b2f98/work",
                 "wall_ms": 2398.09,
                 "internal_duration_ms": 2395,
                 "sqlite_busy": false,
@@ -578,7 +578,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_b32bf5c8be62d939/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt/t6_10k/nodes/n_b32bf5c8be62d939/work",
                 "wall_ms": 2384.98,
                 "internal_duration_ms": 2382,
                 "sqlite_busy": false,
@@ -619,8 +619,8 @@
         }
       },
       "pass": true,
-      "image_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/btrfs.img",
-      "mount_point": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt"
+      "image_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/btrfs.img",
+      "mount_point": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_btrfs/mnt"
     },
     "xfs": {
       "fs": "xfs",
@@ -717,7 +717,7 @@
           "du_alloc_sum_bytes": 209735680,
           "du_caveat": "du sums per-directory apparent/block counts and overcounts shared FICLONE extents; physical delta uses statvfs after sync.",
           "btrfs_filesystem_df": null,
-          "filefrag_sample": "Filesystem type is: 58465342\nFile size of /home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t3_space/nodes/n_6879447741279163/work/blob_00.bin is 1048576 (256 blocks of 4096 bytes)\n ext:     logical_offset:        physical_offset: length:   expected: flags:\n   0:        0..     255:         40..       295:    256:             last,shared,eof\n/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t3_space/nodes/n_6879447741279163/work/blob_00.bin: 1 extent found",
+          "filefrag_sample": "Filesystem type is: 58465342\nFile size of <linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t3_space/nodes/n_6879447741279163/work/blob_00.bin is 1048576 (256 blocks of 4096 bytes)\n ext:     logical_offset:        physical_offset: length:   expected: flags:\n   0:        0..     255:         40..       295:    256:             last,shared,eof\n<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t3_space/nodes/n_6879447741279163/work/blob_00.bin: 1 extent found",
           "cleanup": {
             "rm_count": 5,
             "all_rm_ok": true,
@@ -901,7 +901,7 @@
             "cloned_logical_bytes": 51061100
           },
           "baseline_sequential": {
-            "bin_path": "/home/shuzuan/metafs-linux-test/metafs-baseline",
+            "bin_path": "<linux-test-dir>/metafs-baseline",
             "rounds": 5,
             "wall_ms": {
               "n": 5,
@@ -950,7 +950,7 @@
             }
           },
           "candidate_sequential": {
-            "bin_path": "/home/shuzuan/metafs-linux-test/metafs-new",
+            "bin_path": "<linux-test-dir>/metafs-new",
             "rounds": 5,
             "wall_ms": {
               "n": 5,
@@ -1068,7 +1068,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_ec4c85020217644f/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_ec4c85020217644f/work",
                 "wall_ms": 5729.16,
                 "internal_duration_ms": 5727,
                 "sqlite_busy": false,
@@ -1080,7 +1080,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_bdbf43caf3fa2ad2/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_bdbf43caf3fa2ad2/work",
                 "wall_ms": 5482.9,
                 "internal_duration_ms": 5482,
                 "sqlite_busy": false,
@@ -1092,7 +1092,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_1472f3fd3726aa94/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_1472f3fd3726aa94/work",
                 "wall_ms": 5742.0,
                 "internal_duration_ms": 5736,
                 "sqlite_busy": false,
@@ -1104,7 +1104,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_04487764adcc57c3/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_04487764adcc57c3/work",
                 "wall_ms": 5721.49,
                 "internal_duration_ms": 5721,
                 "sqlite_busy": false,
@@ -1116,7 +1116,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_c2b55dcaeae72522/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_c2b55dcaeae72522/work",
                 "wall_ms": 5728.51,
                 "internal_duration_ms": 5727,
                 "sqlite_busy": false,
@@ -1128,7 +1128,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_93ddd08d3b50af17/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_93ddd08d3b50af17/work",
                 "wall_ms": 5718.25,
                 "internal_duration_ms": 5718,
                 "sqlite_busy": false,
@@ -1140,7 +1140,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_d45ff58dd67c491b/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_d45ff58dd67c491b/work",
                 "wall_ms": 5733.96,
                 "internal_duration_ms": 5731,
                 "sqlite_busy": false,
@@ -1152,7 +1152,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_231c07fe387cfe95/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_231c07fe387cfe95/work",
                 "wall_ms": 5728.52,
                 "internal_duration_ms": 5728,
                 "sqlite_busy": false,
@@ -1164,7 +1164,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_985db7f3dd8e3be5/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_985db7f3dd8e3be5/work",
                 "wall_ms": 5730.32,
                 "internal_duration_ms": 5727,
                 "sqlite_busy": false,
@@ -1176,7 +1176,7 @@
                 "ok": true,
                 "backend_used": "ficlone",
                 "used_method_b": true,
-                "work_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_b336ea5d324c0259/work",
+                "work_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt/t6_10k/nodes/n_b336ea5d324c0259/work",
                 "wall_ms": 5708.22,
                 "internal_duration_ms": 5707,
                 "sqlite_busy": false,
@@ -1188,8 +1188,8 @@
         }
       },
       "pass": true,
-      "image_path": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/xfs.img",
-      "mount_point": "/home/shuzuan/metafs-linux-test/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt"
+      "image_path": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/xfs.img",
+      "mount_point": "<linux-test-dir>/work/metafs_reflink_run_wpt7tgpk/loop_xfs/mnt"
     }
   },
   "warnings": [],

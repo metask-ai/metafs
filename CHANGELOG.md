@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.2.0 (2026-12-27)
+
+Tracks 1–4 production hardening release (macOS `aarch64` / APFS & Linux `btrfs`/`xfs (reflink=1)` Ready; Linux `ext4`/`overlay` Preview).
+
+### Added
+- **Track 1 — Linux `btrfs` / `xfs (reflink=1)` (`FICLONE`) Production-Ready**: Parallel FD-anchored `copy_fallback`/reflink directory walk (`src/cow/parallel_walk.zig`) with `fchmod` deepest-first mode restoration for read-only directories (`0o555`); native Linux verification (`12/12 PASS`, `6/6` each) covering `pool init`, physical block sharing, `cpp`/`rust` anti-stale rollback, `SIGKILL` zombie PGID reclaim, and `10k` concurrency benchmarks; CI `linux-reflink-smoke` coverage for both `btrfs` and `xfs -m reflink=1`.
+- **Track 2 — Pure-Zig `index_fast` & Tier 0/1/2 Checkpoints**: Zero-libc `src/git/index_fast.zig` (Darwin `getattrlistbulk`, Linux `statx` fallback, recursive `TREE` cache-tree parsing with `max_tree_ext_depth = 256`, racy-git and stat-dirty same-size SHA-1 checking, Tier 1 in-place blob/tree/index patching), pathspec-scoped `GIT_LITERAL_PATHSPECS=1` diff/checkpoint, post-rollback `TREE` rebuild, and additive optional `tier` field on `diff` / `checkpoint` JSON responses.
+- **Track 3 — O(1) Per-Node Hidden Git Refs & Crash-Safe GC**: Single mutable `head` ref + immutable `base` ref + on-demand `pin-<seq>` created strictly before `head` advances on rollback divergence; `node_git_refs` projection table; Fast-Delete / Fast-Rewind GC; TLA+ model updated (`63/63`, `40/40`, `46/46` top-level actions fired, 0 errors); `bench/test_track3_ref_stress.py` strengthened with per-checkpoint `git cat-file -e` verification for all live nodes and exact `{base, head}` ref checks.
+- **Track 4 — Opt-In Read-Only `git` Shim (`--git-shim=readonly`)**: Multi-call `git` symlink in `$METAFS_HOME/shims/readonly` (zero `.git` inside `work/`), strict fail-closed read-only allowlist (exit `126` on writes/escapes), ambient `GIT_*` and pager/viewer env scrubbing, `metafs env --git-shim=readonly`, and repo config `"git_shim": "readonly"`.
+
+### Fixed & Hardened
+- **Tier 1 `hash -> stat` race (Item A)**: Captures FD-anchored `stat_before` before `hash-object`, compares `stat_after` (`size`, `mtime` sec+nsec, `mode`), rejects concurrent mutations to safe fallback, and writes `stat_before` into the index.
+- **Tier 1 pruned-object safety & `TREE` depth cap (Item B)**: Defers Tier 1 index rename until after ref CAS succeeds, gates Tier 1 on `pre_root_matches_parent` (rebuilding from `parent` via `read-tree` on mismatch), matches Git `2.54.0` `write-tree` stderr (`"invalid object "` / `"error building trees"`), and caps `parseTreeExtNode` recursion at `256`.
+- **`needs_doctor` write blocking & doctor guards (Item C)**: Accurate `out_ref_published` tracking (pre-ref errors mark `aborted`), `NODE_BUSY` enforcement on `checkpoint`/`rollback`/`commit`/`rm` (allowing `--force` stuck `creating`/`pruning` recovery), `doctor` `already_in_db` SHA match verification, and orphan `pin` cleanup gated on `revert_ok`.
+- **Self-contained `ws_root` / `--from` rejection (Item D)**: Rejects `init --ws-root` equal to or inside repo root (`INVALID_WS_ROOT`) and `create --from` containing `ws_root` (`INVALID_FROM`).
+- **`git-shim` full-token scan & index-preserving `diff` (Item E)**: Removed `--` early breaks in all dangerous-option scanners, moved `describe`/`rev-list`/`shortlog` out of pure allowlist (`describe --dirty`/`--di`/`--broken`/`--b` blocked; `cat-file --filter=<spec>` preserved), added `-c diff.autoRefreshIndex=false` to shim and read-only `checkpoint.zig` `diff` calls (verified empirically on Git `2.54.0`, where `GIT_OPTIONAL_LOCKS=0 git diff` still rewrites `.git/index`), and replaced `diff --quiet` with `--numstat -z` (+ patch check for binary-only) in `isWorkTreeCleanAgainst`.
+- **Unconditional self-exe/shim skipping & non-silent `deleteRefCas` (Item F)**: `runner.zig` resolves real `git` unconditionally skipping self exe/shim even when `METAFS_GIT_SHIM_*` is unset or `base_environ` is null; eliminated silent `deleteRefCas ... catch {}` in `cmdCreate`, `cmdFork`, and `cmdRm` (`REF_CLEANUP_FAILED` / `needs_doctor`).
+- **Atomic idempotent SQLite `v0.1.0 -> v0.2.0` migration (Item H)**: Single `BEGIN IMMEDIATE ... COMMIT` migration transaction guarded by `PRAGMA user_version = 2` with idempotent `node_git_refs` backfill on incomplete upgrades.
+- **Additional hardening**: Prioritized `.lock` over `"expected"` in `classifyRefUpdateFailure` (tightened CAS match to `"but expected"`), switched loose object temp files to `tmp_obj_metafs_` for `git prune` cleanup, and fell back to `git ls-files --no-empty-directory` in `isWorkTreeCleanAgainst` on non-ignored untracked directories.
+- **Release & CI hygiene**: `.github/workflows/release.yml` now gates releases on `tla-model-check` and `test-linux`; TLC invoked with `-noGenerateSpecTE` and `specs/tla/*_TTrace_*` ignored; redacted internal hostnames and local paths from benchmark docs/JSON.
+
+### Known Limitations
+- **`--git-shim=readonly` boundary**: Guardrail against AI Agent accidental writes, **not** an OS-level security sandbox (real `git` and `GIT_DIR` remain reachable in the same UID). Pre-configured `.gitattributes` `filter.*` drivers remain outside dynamic rewrite. Under `-c diff.autoRefreshIndex=false`, `git diff --stat` via the shim may report `Bin N -> N bytes` for a touched-but-identical binary file (index stays untouched).
+- **Shim `HEAD`**: Currently reflects host `HEAD`; workspace-scoped virtual read-only `gitdir` is deferred to `v0.2.1`.
+- **Host `git gc --prune=now`**: Do not manually run `git gc --prune=now` on the host repo while active workspaces exist.
+- **`50k` scope**: `50k` latency targets are verified on macOS APFS (`getattrlistbulk`) only; Linux `statx` has not yet been benchmarked at `50k`. `50k rollback --to base` remains `~1.8–2.1 s`.
+- **Deferred hardening items**: XFS real `FICLONE` probe in `cmdInit` (beyond `statfs` magic), `fork --at` directory-seed policy rebase, `op_journal.pid_start_time_ms` PID-reuse guard, XFS `10×` concurrent `10k` baseline vs `10×8` thread-oversubscription check, and interactive TTY (`tcsetpgrp`) job control in `metafs exec` (non-interactive commands only).
+- **Zig `0.16.0` `.zig-cache`**: Distinct absolute workspace paths remain sensitive and trigger partial object rebuilds.
+
 ## v0.1.0 (2026-12-26)
 
 Initial release of MetaFS (macOS `aarch64` / APFS production-ready; Linux preview-only).

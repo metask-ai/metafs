@@ -128,7 +128,7 @@ Stored under `final_commit_verification` in [results_m3_scale.json](results_m3_s
 
 ## 6. Track 2: Pure-Zig `index_fast`, Tier 0/1/2 Checkpoint & Rollback `TREE` Rebuild (`17a64b7`)
 
-Raw datasets saved to [results_m3_scale_track2.json](results_m3_scale_track2.json) (both the full `loadavg_1m=15.05` run and the `loadavg_1m=9.65` `50k` re-check). Binary: ReleaseSafe `/Users/david/prj/Metafs/zig-out/bin/metafs` (`3,489,544` B / `3.33 MiB`, `git_commit: "17a64b734a0a"`, Mach-O `arm64`, built with Zig `0.16.0` + SQLite `3.55.0`).
+Raw datasets saved to [results_m3_scale_track2.json](results_m3_scale_track2.json) (both the full `loadavg_1m=15.05` run and the `loadavg_1m=9.65` `50k` re-check). Binary: ReleaseSafe `<repo>/zig-out/bin/metafs` (`3,489,544` B / `3.33 MiB`, `git_commit: "17a64b734a0a"`, Mach-O `arm64`, built with Zig `0.16.0` + SQLite `3.55.0`).
 
 Changes: added pure-Zig zero-libc `src/git/index_fast.zig` (parallel FD-anchored scan with comptime-gated Darwin `getattrlistbulk` and Linux `statx` fallback, recursive `TREE` cache-tree parsing, `S_IXUSR` `0o100` exec-bit check, racy-git re-hash, loose commit reader, overlapped trailer SHA-1 verification, Tier 1 in-place blob/tree/index patching), pathspec-scoped `GIT_LITERAL_PATHSPECS=1` `diffWorkspace` / Tier 0–2 `createCheckpoint` (parallel `check-ignore` & `hash-object`), and post-rollback best-effort `update-index` + `write-tree` `TREE` rebuild strictly after `bumped_mtime_ns`.
 

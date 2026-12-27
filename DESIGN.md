@@ -1,6 +1,6 @@
 # MetaFS v1 架构设计文档
 
-> **状态**：v1.1（已完成 M0 实测与架构校准）  
+> **状态**：v0.2.0（已完成 Tracks 1–4 架构落地与发布前系统性加固）  
 > **实现技术栈**：Zig 0.16.0（锁定单一版本、单静态二进制、内置编译 SQLite3 C 源码）  
 > **目标平台**：macOS（APFS）+ Linux（Btrfs / XFS reflink / bcachefs / ext4 降级 + 可选 loopback 池）  
 > **核心定位**：面向自研可控 AI Coding Agent 的**宿主机原生块级 CoW 工作区引擎 + 双层克隆状态树 + 外置 Git Plumbing 层 + 编译器缓存协同层**
@@ -35,7 +35,7 @@ MetaFS v1 **刻意不做**以下事情：
 - 不实现用户态文件系统（FUSE / NFSv3 / FSKit）。
 - 不自建内容寻址对象数据库（CAS / CDC / Delta Pack）来取代 Git；**Git 对象库是唯一持久历史**。
 - 不内置容器 / MicroVM / 远程 SSH / 跨机器调度器；沙箱隔离作为可选外挂由上层执行。
-- 不在工作区内维护 `.git` 目录，不追求直接兼容强依赖在目录内执行 `git` 命令的外部闭源 Agent。
+- 不在工作区内维护 `.git` 目录（仅提供默认关闭、需显式开启的只读 `git` 兼容垫片 `--git-shim=readonly`，用于降低外部 Agent 误操作门槛；非 OS 级安全沙箱）。
 - 不负责将 Agent 分支自动 `merge` / `rebase` 进 `main` 或解决三方代码冲突；MetaFS 的出口严格止步于生成干净的独立分支 `refs/heads/metafs/<task>`。
 - 不对运行中的宿主机主目录提供操作系统级读写快照（克隆瞬间存在有界非原子读窗口，见第 8 节）。
 
@@ -398,6 +398,12 @@ ORDER BY c.depth, c.name;
 ```
 
 传入 `--all` 时直接查询 `WHERE repo_id = :repo_id ORDER BY depth, name`（含无存活后代的叶子墓碑）。
+
+- **Track 1–4 与 `v0.2.0` 加固摘要**：
+  - **并行克隆遍历（`src/cow/parallel_walk.zig`）**：FD 锚定 `openat(O_NOFOLLOW)` 并行拷贝/reflink 遍历，对只读目录（`0o555`）按最深优先 `fchmod` 恢复原权限；Linux `btrfs`/`xfs (reflink=1)` 原生内核验证 `12/12 PASS`。
+  - **纯 Zig `index_fast` 与 Tier 0/1/2 检查点（`src/git/index_fast.zig`、`src/git/checkpoint.zig`）**：零 libc 并发扫描（macOS `getattrlistbulk` / Linux `statx`），`TREE` 递归深度上限 `256`；Tier 1 哈希前捕获 `stat_before`、完成后核对 `stat_after`，延迟 index rename 至 ref CAS 成功之后，并以 `pre_root_matches_parent` 门禁防止引用已被回收对象；只读 `git diff` 显式注入 `-c diff.autoRefreshIndex=false`（`index_fast` 对 stat-dirty 同大小文件做 SHA-1 复核；`isWorkTreeCleanAgainst` 使用 `--numstat -z` 并对纯二进制回退 patch 检查，对未忽略空目录回退慢路径）；`tmp_obj_metafs_` 前缀配合 `git prune`。
+  - **O(1) 隐藏引用收敛与原子迁移（`src/store/sqlite.zig`、`src/store/gc.zig`、`src/cli/doctor.zig`）**：每节点维护 `base` + 单条前进 `head` + 回滚分叉按需创建的 `pin-<seq>`，并由 `node_git_refs` 投影表追踪与 Fast-Delete / Fast-Rewind GC 回收；`v0.1.0 -> v0.2.0` SQLite 迁移收敛为单事务 `BEGIN IMMEDIATE ... COMMIT` + `PRAGMA user_version = 2` 幂等回填；写操作统一在 `beginOp` 前用 `hasRecoverableOpForNode` 阻塞 `pending`/`needs_doctor`（允许 `rm --force` 清理卡死 `creating`/`pruning`），`doctor` 校验 `git_commit_sha == ref_sha` 且仅在 `revert_ok` 时清理 `pin`。
+  - **可选只读 `git` Shim（`src/cli/git_shim.zig`）**：`$METAFS_HOME/shims/readonly/git` multi-call 符号链接（`work/` 零 `.git`），全 token 危险选项扫描（不在 `--` 处提前中断），拦截 `describe --dirty/--di/--broken/--b` 等写/逃逸选项与环境（exit `126`）；`runner.zig` 无条件跳过自身可执行文件与 shim 符号链接（不依赖 `METAFS_GIT_SHIM_*` 环境变量）；非静默处理 `deleteRefCas` 错误。
 
 **崩溃安全 GC 协议（解决 SQLite 与 Git 无法跨库原子回滚）**：
 绝不信任缓存列 `pinned_for_fork` 作为删除依据。`metafs gc` 回收任意隐藏 `checkpoint` ref 或 `pruned` 墓碑行必须严格走 4 步：

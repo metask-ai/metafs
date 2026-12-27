@@ -56,6 +56,7 @@ run_spec() {
     -workers auto \
     -coverage 1 \
     -cleanup \
+    -noGenerateSpecTE \
     -metadir "$tmp_meta" \
     -config "$cfg_file" \
     "$spec_file" | tee "$out_file"

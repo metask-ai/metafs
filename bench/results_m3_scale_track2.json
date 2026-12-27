@@ -1,7 +1,7 @@
 {
   "commit": "17a64b734a0af52a085cfeb0c41a33fc1a405a2e",
   "release_safe_bin": {
-    "path": "/Users/david/prj/Metafs/zig-out/bin/metafs",
+    "path": "<repo>/zig-out/bin/metafs",
     "size_bytes": 3489544,
     "size_mib": 3.33,
     "version_rc": 0,
@@ -26,7 +26,7 @@
     "logical_cpus": 10,
     "ram_bytes": 34359738368,
     "ram_gib": 32.0,
-    "repo_root": "/Users/david/prj/Metafs",
+    "repo_root": "<repo>",
     "repo_st_dev": 16777234,
     "bench_base_dir": "/private/tmp/metafs-m3-bench",
     "bench_st_dev": 16777234,

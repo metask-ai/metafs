@@ -1,7 +1,7 @@
 # MetaFS Linux (`aarch64-linux-musl`) E2E & Release Packaging Report
 
 > **Linux Support Status: `btrfs` / `xfs (reflink=1)` Production-ready (native kernel verified on Ubuntu 22.04 `x86_64`) · `ext4`/`overlay` Preview (`copy_fallback`)**
-> Native `btrfs` and `xfs (reflink=1)` `FICLONE` block-level CoW, real loopback `metafs pool init`, physical space sharing, anti-stale rollback (`cpp` & `rust`), `SIGKILL` zombie PGID reclaim, and `10k` BEFORE/AFTER concurrency benchmarks all passed **`12/12` (`6/6` each)** on `vm-ubuntu4` (`kunshan`, kernel `6.8.0-101-generic`). `ext4`/`overlay` `copy_fallback` mode remains **Preview** (verified `12/12` in `linux/arm64` Docker with both `--init` and non-`--init` PID 1). `btrfs_subvol` and `bcachefs` remain unverified.
+> Native `btrfs` and `xfs (reflink=1)` `FICLONE` block-level CoW, real loopback `metafs pool init`, physical space sharing, anti-stale rollback (`cpp` & `rust`), `SIGKILL` zombie PGID reclaim, and `10k` BEFORE/AFTER concurrency benchmarks all passed **`12/12` (`6/6` each)** on `linux-x86_64-host` (`linux-x86_64-host`, kernel `6.8.0-101-generic`). `ext4`/`overlay` `copy_fallback` mode remains **Preview** (verified `12/12` in `linux/arm64` Docker with both `--init` and non-`--init` PID 1). `btrfs_subvol` and `bcachefs` remain unverified.
 
 - **Commit tested**: `fb2e333646a698e292105b10302fd1a0b8cb34ab` (`main`, `git_commit` embedded as `fb2e333646a6`)
 - **Reproduce**:
@@ -45,11 +45,11 @@ All three targets built cleanly in `ReleaseSafe` with `-Dgit-commit=fb2e333646a6
 | `sigkill_pgid_survival_and_proc_stat` | **PASS** | **PASS** | `isLeaseRecordAlive` (`isHolderPidAlive` OR `isHolderPgidAlive`) + `getdents64` `/proc` scan + `diff_ms=0` both runs; live grandchild keeps `alive_zombie_found=0` and blocks `rm --force` (`rc=3`); after grandchild killed: `--init` (`leader_pid=107`, `leader_state_after="gone"`) and non-`--init` (`leader_pid=106`, `leader_state_after="Z"` confirmed via `/proc/106/stat`) both reclaim cleanly (`repaired_zombies=1, repaired_healthy=true`), subsequent `rm --force` returns `rc=0` |
 | `doctor_orphan_and_single_gc` | **PASS** | **PASS** | `.work.tmp.orphan-check` removed (`orphan_temp_dirs_removed=1`); single `gc --purge-tombstones --purge-warm-cache --json` returns `purge_warm_cache: true`, `tombstones_purged: 2`, `warm_caches_purged: 0`, `checkpoints_deleted: 2`, `refs/metafs` empty (`""`) |
 
-## 3. Native Linux `btrfs` & `xfs (reflink=1)` Verification (`kunshan`, `12/12 PASS`)
+## 3. Native Linux `btrfs` & `xfs (reflink=1)` Verification (`linux-x86_64-host`, `12/12 PASS`)
 
 - **Commits tested**: baseline `0bec2dd` vs candidate `0770ef1` (`src/` unchanged through `a71aed4`); harness `a71aed4` (from `f3eb95b`)
 - **Local & Docker re-verification on `0770ef1`**: `zig build test --summary all` **`19/19` steps, `138/138` tests PASS** (`0` leaks, `E2E 12` clean); Docker `aarch64` `bench/run_linux_e2e.py` **`12/12 PASS`** (`--init` and non-`--init`).
-- **Host / Kernel / Tools**: `vm-ubuntu4` (`kunshan`), Ubuntu 22.04 `x86_64`, `Linux 6.8.0-101-generic`, `8` CPUs, `31 GiB` RAM, `git version 2.34.1`, `btrfs-progs v5.16.2`, `mkfs.xfs version 5.13.0`, `/usr/bin/g++`, `rust` (`cargo`/`rustc`), `zig 0.15.2` (skipped; MetaFS anti-stale check requires exact `0.16.0`)
+- **Host / Kernel / Tools**: `linux-x86_64-host` (`linux-x86_64-host`), Ubuntu 22.04 `x86_64`, `Linux 6.8.0-101-generic`, `8` CPUs, `31 GiB` RAM, `git version 2.34.1`, `btrfs-progs v5.16.2`, `mkfs.xfs version 5.13.0`, `/usr/bin/g++`, `rust` (`cargo`/`rustc`), `zig 0.15.2` (skipped; MetaFS anti-stale check requires exact `0.16.0`)
 - **Raw dataset**: [results_linux_reflink.json](results_linux_reflink.json) (`all_passed: true`, `warnings: []`, `NO_LEAKED_MOUNTS`, `NO_LEAKED_LOOPS`)
 - **Script**: [run_linux_reflink_e2e.py](run_linux_reflink_e2e.py) (stdlib-only Python 3.9+, `--fs btrfs,xfs --rounds 5`)
 - **Reproduce**:
@@ -89,4 +89,4 @@ Synthetic repo: `100` subdirs × `100` files (`src_count=10,000`, `cloned_count=
 
 - **`ext4` / `overlay` (`copy_fallback`)** remains **Preview** — no block-level CoW; verified `12/12` in Docker (`--init` and non-`--init`).
 - **`btrfs_subvol` and `bcachefs`** capability paths remain **unverified** on native kernels.
-- **Zig anti-stale on `kunshan`** was skipped because `kunshan` has Zig `0.15.2` installed (MetaFS requires exact `0.16.0`); macOS `zig 0.16.0` anti-stale is covered in [RESULTS_M3_SCALE.md](RESULTS_M3_SCALE.md).
+- **Zig anti-stale on `linux-x86_64-host`** was skipped because `linux-x86_64-host` has Zig `0.15.2` installed (MetaFS requires exact `0.16.0`); macOS `zig 0.16.0` anti-stale is covered in [RESULTS_M3_SCALE.md](RESULTS_M3_SCALE.md).
