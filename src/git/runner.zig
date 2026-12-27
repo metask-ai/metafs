@@ -1298,9 +1298,14 @@ pub fn isObjectPrunedStderr(stderr: []const u8) bool {
 }
 
 /// Detects transient Git object-write failures caused by background `git gc` (`prune-packed`)
-/// removing an empty `.git/objects/<xx>/` fanout directory mid-write.
+/// removing an empty `.git/objects/<xx>/` fanout directory mid-write (POSIX `ENOENT`, or
+/// APFS/XNU `EINVAL` / `Invalid argument`).
 pub fn isTransientObjectWriteStderr(stderr: []const u8) bool {
-    if (std.mem.indexOf(u8, stderr, "No such file or directory") == null) return false;
+    if (std.mem.indexOf(u8, stderr, "No such file or directory") == null and
+        std.mem.indexOf(u8, stderr, "Invalid argument") == null)
+    {
+        return false;
+    }
     return std.mem.indexOf(u8, stderr, "unable to create temporary file") != null or
         std.mem.indexOf(u8, stderr, "Unable to create temporary file") != null or
         std.mem.indexOf(u8, stderr, "unable to write sha1 filename") != null or
@@ -1339,17 +1344,20 @@ pub fn classifyRefUpdateFailure(stderr: []const u8) RefUpdateFailure {
         (std.mem.indexOf(u8, stderr, "lock") != null or
             std.mem.indexOf(u8, stderr, "Unable to create") != null or
             std.mem.indexOf(u8, stderr, "No such file or directory") != null or
-            std.mem.indexOf(u8, stderr, "File exists") != null))
+            std.mem.indexOf(u8, stderr, "File exists") != null or
+            std.mem.indexOf(u8, stderr, "Invalid argument") != null))
     {
         return .transient_lock;
     }
-    // Note: bare `unable to resolve reference '<ref>'` (without ENOENT) is emitted by Git
+    // Note: bare `unable to resolve reference '<ref>'` (without ENOENT/EINVAL) is emitted by Git
     // for genuinely absent refs on CAS update/delete and must fall through to `.cas_mismatch`.
     if (has_cannot_lock_ref and
         (std.mem.indexOf(u8, stderr, "No such file or directory") != null or
             std.mem.indexOf(u8, stderr, "File exists") != null or
             std.mem.indexOf(u8, stderr, "Directory not empty") != null or
-            std.mem.indexOf(u8, stderr, "Another git process") != null))
+            std.mem.indexOf(u8, stderr, "Another git process") != null or
+            std.mem.indexOf(u8, stderr, "unable to create directory for") != null or
+            std.mem.indexOf(u8, stderr, "Invalid argument") != null))
     {
         return .transient_lock;
     }

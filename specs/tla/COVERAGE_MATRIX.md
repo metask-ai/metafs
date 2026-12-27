@@ -21,7 +21,7 @@ Reproduce locally or in CI with `./scripts/check_tla.sh` (pinned `tla2tools.jar 
 | Specification | Role | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
 | --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
 | **`MetaFSNodeLifecycleV2.tla`** | **Authoritative `v1.0.0` (`user_version = 4`)** | **5,577,299** | **825,702** | **71/71 (6 revisit-only)** | **38** | **0 errors, deadlock-free** | **48s** |
-| **`MetaFSGitStorage.tla`** | **Companion `v1.0.0` (Git storage substrate)** | **2,719** | **1,381** | **41/41 (1 revisit-only)** | **27** | **0 errors, deadlock-free** | **00s** |
+| **`MetaFSGitStorage.tla`** | **Companion `v1.0.0` (Git storage substrate)** | **6,162** | **3,201** | **45/45 (1 revisit-only)** | **32** | **0 errors, deadlock-free** | **00s** |
 
 ### 1.2 Legacy & Companion `v0.3.0` Specifications
 
@@ -148,7 +148,7 @@ Authoritative formal verification of the tombstone-free orthogonal v2 domain mod
 | `MetaFSBuildSlots.tla` *(v0.3.0)* | 387,081 | 58,284 | 48/48 (6 revisit-only) | 30 | 0 errors, deadlock-free | 01s |
 | `MetaFSGitWorktree.tla` *(v0.3.0)* | 5,182,501 | 831,396 | 46/46 (0 revisit-only) | 29 | 0 errors, deadlock-free | 10s |
 | **`MetaFSNodeLifecycleV2.tla` *(v2)*** | **5,577,299** | **825,702** | **71/71 (6 revisit-only)** | **38** | **0 errors, deadlock-free** | **48s** |
-| **`MetaFSGitStorage.tla` *(v1.0.0 substrate)*** | **2,719** | **1,381** | **41/41 (1 revisit-only)** | **27** | **0 errors, deadlock-free** | **00s** |
+| **`MetaFSGitStorage.tla` *(v1.0.0 substrate)*** | **6,162** | **3,201** | **45/45 (1 revisit-only)** | **32** | **0 errors, deadlock-free** | **00s** |
 
 *(The 6 legitimate revisit-only actions in `MetaFSNodeLifecycleV2.tla` are `CreateFromWsAbortSrc` (`0:32,664`), `RestoreInternalAbort` (`0:191,684`), `DoctorRebuildCacheFromGit` (`0:115,930`), `DoctorRepairSnapAbort` (`0:9,527`), `DoctorRepairSnapAdopt` (`0:10,930`), and `DoctorRepairRestoreAbort` (`0:175,949`), each restoring or matching a previously visited state. Note: the 3 `v0.3.0` rows in §1 retain their original baseline CI runtimes; the table above records the exact sequential macOS run from `./scripts/check_tla.sh` on 2026-12-27.)*
 
@@ -204,28 +204,29 @@ Authoritative formal verification of the tombstone-free orthogonal v2 domain mod
 
 ## 5. Companion `v1.0.0` Git Storage-Substrate Model (`MetaFSGitStorage.tla`)
 
-Formal verification of the two non-atomic Git storage substrates behind the `bench/test_track3_ref_stress.py` failures reproduced on commit `3f6b793`:
+Formal verification of the two non-atomic Git storage substrates behind the `bench/test_track3_ref_stress.py` failures reproduced on commits `3f6b793` and `ec498f0`:
 
-1. **Two-layer `files` ref backend (`looseRef` + `packedRef`)**: concurrent `git pack-refs --all` atomically replaces `packed-refs` (bumping `packedVer`) and then locks/verifies/unlinks each loose ref one by one, while `readRefIfExists` / `listMetafsRefs` (`git for-each-ref`) scans `packed-refs` and loose refs non-atomically.
-2. **Loose object fanout directory (`.git/objects/<xx>/`)**: concurrent `git gc` (`prune-packed`) removes an empty fanout shard directory between directory creation (`SnapObjEnsureDir`) and `tmp_obj_*` creation (`SnapObjCreateTmp`) in `commit-tree` / `write-tree` / `hash-object` / `add` / `update-index`.
+1. **Two-layer `files` ref backend (`looseRef` + `packedRef`) and empty ref-dir pruning**: concurrent `git pack-refs --all --prune` atomically replaces `packed-refs` (bumping `packedVer`), locks/verifies/unlinks each loose ref one by one, and removes the empty `refs/metafs/nodes/<node_id>/` parent directory (`try_remove_empty_parents`, triggering `cannot lock ref '...': unable to create directory for ...` / `Invalid argument` on concurrent `update-ref`), while `readRefIfExists` / `listMetafsRefs` (`git for-each-ref`) scans `packed-refs` and loose refs non-atomically.
+2. **Loose object fanout directory (`.git/objects/<xx>/`)**: concurrent `git gc` (`prune-packed`) removes an empty fanout shard directory between directory creation (`SnapObjEnsureDir`) and `tmp_obj_*` creation (`SnapObjCreateTmp`) in `commit-tree` / `write-tree` / `hash-object` / `add` / `update-index`. On macOS/APFS/XNU this race surfaces as `EINVAL` (`Invalid argument` in `git` stderr / `error.BadPathName` in Zig 0.16.0) as well as POSIX `ENOENT` (`No such file or directory` / `error.FileNotFound`).
 
 ### 5.1 Green-Phase TLC Stats (Exact `./scripts/check_tla.sh` Run)
 
 | Specification | Config | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
 | --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
-| **`MetaFSGitStorage.tla`** | `SeqlockEnabled = TRUE`, `ObjRetryEnabled = TRUE` | **2,719** | **1,381** | **41/41 (1 revisit-only)** | **27** | **0 errors, deadlock-free** | **00s** |
+| **`MetaFSGitStorage.tla`** | `SeqlockEnabled = TRUE`, `ObjRetryEnabled = TRUE`, `RefDirRetryEnabled = TRUE` | **6,162** | **3,201** | **45/45 (1 revisit-only)** | **32** | **0 errors, deadlock-free** | **00s** |
 
-*(Note: TLC's `-coverage 1` report parsed by `scripts/check_tla.sh` reports `41/41` entries covering the 22 variable lines, `Init`, and 18 `Next` actions. The single revisit-only action is `ResetNode` (`0:96`), which cycles a cleanly deleted node back to the initial state to prevent terminal deadlock. Inner retry-path coverage confirmed in TLC output: `SnapScanFinish` 7 seqlock retries / 12 clean scans; `RmScanFinish` 34 seqlock retries / 69 clean scans; `RmVerifyFinish` 32 seqlock retries / 64 clean zero-ref checks; `SnapObjCreateTmp` 38 `ENOENT` retries / 57 writes; `SnapUpdateRefLockContention` `51:54`; `RmDeleteLockContention` `103:216`.)*
+*(Note: TLC's `-coverage 1` report parsed by `scripts/check_tla.sh` reports `45/45` entries covering the 24 variable lines, `Init`, and 20 `Next` actions. The single revisit-only action is `ResetNode` (`0:264`), which cycles a cleanly deleted node back to the initial state to prevent terminal deadlock. Inner retry-path coverage confirmed in TLC output: `SnapScanFinish` 11 seqlock retries / 17 clean scans; `RmScanFinish` 68 seqlock retries / 131 clean scans; `RmVerifyFinish` 73 seqlock retries / 191 clean zero-ref checks; `SnapObjCreateTmp` 56 `ENOENT`/`EINVAL` retries / 84 writes; `SnapUpdateRefEnsureDir` `177:183`; `GitPackRefsRmdirEmptyRefDir` `500:920`; `SnapUpdateRefLockContention` `53:54`; `SnapUpdateRefCas` 99 ref-dir retries / 273 CAS commits; `RmDeleteLockContention` `136:288`.)*
 
 ### 5.2 Red-Phase Counterexamples Reproduced (Pre-Fix Toggle Verification)
 
-All three counterexamples were reproduced deterministically via `tlc2.TLC -workers 1` against [`MetaFSGitStorage.tla`](MetaFSGitStorage.tla) using temporary scratch `.cfg` files (not committed):
+All counterexamples were reproduced deterministically via `tlc2.TLC -workers 1` against [`MetaFSGitStorage.tla`](MetaFSGitStorage.tla) using temporary scratch `.cfg` files under `/tmp/` (not committed):
 
 | # | Toggle Override | Invariant Violated | Counterexample Depth | TLC Search Stats | Shortest Trace Summary |
 | --- | --- | --- | ---: | --- | --- |
-| 1 | `SeqlockEnabled = FALSE`, `ObjRetryEnabled = TRUE` | `NoFalseCasOnOwnedRef` | **9** | 313 generated, 183 distinct, 55 left on queue (`00s`) | `Init -> SnapBegin -> SnapScanStart -> GitPackRefsWritePacked -> GitPackRefsPruneOne("head") -> SnapScanFinish` (phantom `0`) `-> SnapObjEnsureDir -> SnapObjCreateTmp -> SnapUpdateRefCas` (`0 # 1` -> `snapCasMismatch`) |
-| 2 | `SeqlockEnabled = FALSE`, `ObjRetryEnabled = TRUE` | `RmLeavesZeroRefs` | **7** | 148 generated, 93 distinct, 34 left on queue (`00s`) | `Init -> RmBegin -> RmScanStart -> GitPackRefsWritePacked -> GitPackRefsPruneOne("base") -> RmScanFinish` (misses `"base"`) `-> RmDeleteBatch` (`rmDone = TRUE` with `packedRef["base"] = 1`) |
-| 3 | `SeqlockEnabled = TRUE`, `ObjRetryEnabled = FALSE` | `NoTransientObjWriteFailure` | **7** | 152 generated, 96 distinct, 36 left on queue (`00s`) | `Init -> SnapBegin -> SnapScanStart -> SnapScanFinish -> SnapObjEnsureDir -> GitGcRmdirEmptyObjDir -> SnapObjCreateTmp` (`ENOENT` -> `objWriteFailed`) |
+| 1 | `SeqlockEnabled = FALSE`, `ObjRetryEnabled = TRUE` *(pre-`RefDirRetryEnabled` baseline)* | `NoFalseCasOnOwnedRef` | **9** | 313 generated, 183 distinct, 55 left on queue (`00s`) | `Init -> SnapBegin -> SnapScanStart -> GitPackRefsWritePacked -> GitPackRefsPruneOne("head") -> SnapScanFinish` (phantom `0`) `-> SnapObjEnsureDir -> SnapObjCreateTmp -> SnapUpdateRefCas` (`0 # 1` -> `snapCasMismatch`) |
+| 2 | `SeqlockEnabled = FALSE`, `ObjRetryEnabled = TRUE`, `RefDirRetryEnabled = TRUE` | `RmLeavesZeroRefs` | **7** | 169 generated, 105 distinct, 42 left on queue (`00s`) | `Init -> RmBegin -> RmScanStart -> GitPackRefsWritePacked -> GitPackRefsPruneOne("base") -> RmScanFinish` (misses `"base"`) `-> RmDeleteBatch` (`rmDone = TRUE` with `packedRef["base"] = 1`) |
+| 3 | `SeqlockEnabled = TRUE`, `ObjRetryEnabled = FALSE`, `RefDirRetryEnabled = TRUE` | `NoTransientObjWriteFailure` | **7** | 172 generated, 107 distinct, 43 left on queue (`00s`) | `Init -> SnapBegin -> SnapScanStart -> SnapScanFinish -> SnapObjEnsureDir -> GitGcRmdirEmptyObjDir -> SnapObjCreateTmp` (`ENOENT`/`EINVAL` -> `objWriteFailed`) |
+| 4 | `SeqlockEnabled = TRUE`, `ObjRetryEnabled = TRUE`, `RefDirRetryEnabled = FALSE` | `NoFalseCasOnOwnedRef` | **12** | 941 generated, 508 distinct, 112 left on queue (`00s`) | `Init -> GitPackRefsWritePacked -> GitPackRefsPruneOne("base") -> GitPackRefsPruneOne("head") -> SnapBegin -> SnapScanStart -> SnapScanFinish -> SnapObjEnsureDir -> SnapObjCreateTmp -> SnapUpdateRefEnsureDir -> GitPackRefsRmdirEmptyRefDir` (`refDirExists = FALSE`) `-> SnapUpdateRefCas` (`snapCasMismatch = TRUE`) |
 
 ### 5.3 Safety Invariants (8/8 Verified) & Scope Notes
 
@@ -238,6 +239,6 @@ All three counterexamples were reproduced deterministically via `tlc2.TLC -worke
 7. `SnapUpdatesHead` (`snapDone /\ ~rmDone /\ ownerPhase \notin {"rm_verify_start", "rm_verify_finish"} => EffectiveRef("head") = 2`)
 8. `ObjWrittenDisjointFromFailure` (`~(objWritten /\ objWriteFailed)`)
 
-- **Model constants (`MetaFSGitStorage.cfg`)**: `Refs = {"base", "head"}`, `Vals = {1, 2}`, `MaxPackRuns = 2`, `MaxRetries = 2`, `SeqlockEnabled = TRUE`, `ObjRetryEnabled = TRUE`.
-- **Finite-bound honesty note**: `MaxPackRuns = MaxRetries` and `gcRmdirBudget` starts at `MaxRetries`, bounding concurrent `git pack-refs` / `git gc` rmdir interference per operation to `<= MaxRetries`. Beyond `MaxRetries`, the production implementation must fail closed with a transient error (`GitFailed`) rather than issuing a false `CasMismatch` or marking `rm` complete with remaining refs.
-- **Code traceability**: `src/git/refs.zig` (`readRefIfExists`, `listMetafsRefs`, `deleteNodeRefsAtomic`), `src/git/runner.zig` (`updateRefCas`, `classifyRefUpdateFailure`, object-writing helpers `commit-tree`/`write-tree`/`hash-object`/`add`/`update-index`), regression suite `bench/test_track3_ref_stress.py`.
+- **Model constants (`MetaFSGitStorage.cfg`)**: `Refs = {"base", "head"}`, `Vals = {1, 2}`, `MaxPackRuns = 2`, `MaxRetries = 2`, `SeqlockEnabled = TRUE`, `ObjRetryEnabled = TRUE`, `RefDirRetryEnabled = TRUE`.
+- **Finite-bound honesty note**: `MaxPackRuns = MaxRetries`, `gcRmdirBudget` starts at `MaxRetries`, and `refDirRmdirBudget` starts at `MaxRetries`, bounding concurrent `git pack-refs` / `git gc` rmdir interference per operation to `<= MaxRetries` (with `SnapUpdateRefLockContention` and `GitPackRefsRmdirEmptyRefDir` sharing the unified `casRetries` budget during `snap_update_ref`, matching `updateRefCas`). Beyond `MaxRetries`, the production implementation fails closed with a transient error (`GitFailed`) rather than issuing a false `CasMismatch` or marking `rm` complete with remaining refs.
+- **Code traceability**: `src/git/refs.zig` (`readRefIfExists`, `listMetafsRefs`, `deleteNodeRefsAtomic`), `src/git/runner.zig` (`updateRefCas`, `classifyRefUpdateFailure` incl. `unable to create directory for` / `Invalid argument`, `isTransientObjectWriteStderr` incl. `ENOENT` / `EINVAL`, object-writing helpers `commit-tree`/`write-tree`/`hash-object`/`add`/`update-index`), `src/git/index_fast.zig` (`writeLooseObject` retrying `error.FileNotFound` / `error.BadPathName`), regression tests in `src/git/tests.zig` and `bench/test_track3_ref_stress.py`.

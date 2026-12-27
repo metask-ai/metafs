@@ -2,45 +2,62 @@
 (*
  * Formal TLA+ specification of MetaFS <-> Git non-atomic storage substrates:
  *   1. Two-layer `files` ref backend (`looseRef` + `packedRef`) under concurrent
- *      `git pack-refs --all` vs `for-each-ref` scans and CAS updates/deletes.
+ *      `git pack-refs --all --prune` vs `for-each-ref` scans, CAS updates/deletes,
+ *      and empty ref-directory removal (`try_remove_empty_parents` clearing
+ *      `refs/metafs/nodes/<node_id>/` -> `unable to create directory for`).
  *   2. Loose object fanout directory (`.git/objects/<xx>/`) under concurrent
  *      `git gc` (`prune-packed`) rmdir of an empty fanout dir between dir creation
  *      and `tmp_obj_*` creation (`commit-tree`/`write-tree`/`hash-object`/`add`/`update-index`).
+ *      On macOS/APFS/XNU this race can surface as `EINVAL` (`Invalid argument` in
+ *      `git` stderr / `error.BadPathName` in Zig 0.16.0) as well as POSIX `ENOENT`
+ *      (`No such file or directory` / `error.FileNotFound`).
  *
- * Real failures modeled (reproduced on 3f6b793 in bench/test_track3_ref_stress.py):
- *   - Repro 1 (`commit-tree`): ENOENT creating `tmp_obj_*` after `git gc` rmdirs
- *     the empty `.git/objects/<xx>/` fanout dir.
+ * Real failures modeled (reproduced on 3f6b793 & ec498f0 in bench/test_track3_ref_stress.py):
+ *   - Repro 1 (`commit-tree`): ENOENT / APFS EINVAL (`Invalid argument`, Zig
+ *     `error.BadPathName`) creating `tmp_obj_*` after `git gc` rmdirs the empty
+ *     `.git/objects/<xx>/` fanout dir.
  *   - Repro 2 (`snap` / `rm`): non-atomic `for-each-ref` reads `packed-refs` then
  *     loose refs while `git pack-refs --all` moves refs into `packed-refs` and
  *     unlinks loose files, yielding a phantom `null` read -> false `CasMismatch`
  *     (on a node protected by `NodeLock`) or missed ref in `deleteNodeRefsAtomic`
  *     (leaking an orphan ref after `rm`).
+ *   - Repro 3 (`update-ref`): `git pack-refs --all --prune` removes the empty
+ *     `refs/metafs/nodes/<node_id>/` directory (`try_remove_empty_parents`) after
+ *     all loose refs are pruned, causing `cannot lock ref '...': unable to create
+ *     directory for ...` (or `Invalid argument`), previously misclassified as
+ *     `CasMismatch` with 0 retries.
  *
- * Fixed protocol verified when `SeqlockEnabled = TRUE` and `ObjRetryEnabled = TRUE`:
+ * Fixed protocol verified when `SeqlockEnabled = TRUE`, `ObjRetryEnabled = TRUE`,
+ * and `RefDirRetryEnabled = TRUE`:
  *   - Seqlock around `for-each-ref`: capture `packedVer` before reading `packed-refs`
  *     and re-check after reading loose refs; retry on mismatch instead of trusting
  *     a torn scan.
- *   - Transient `.lock` contention retry on `update-ref` / `update-ref --stdin`
- *     (never misclassified as `CasMismatch`).
+ *   - Transient `.lock` contention and `unable to create directory for` / `EINVAL`
+ *     retry on `update-ref` / `update-ref --stdin` (never misclassified as `CasMismatch`).
  *   - `rm` re-scans via seqlock-protected scan after `deleteNodeRefsAtomic` to verify
  *     zero refs remain before marking `rm` complete.
- *   - Retry loose-object writes on transient fanout-dir `ENOENT` from `ObjWriteEnsureDir`.
+ *   - Retry loose-object writes on transient fanout-dir `ENOENT` or APFS `EINVAL`
+ *     (`Invalid argument` / `error.BadPathName`) from `ObjWriteEnsureDir`.
  *
  * Finite-model scope note:
- *   `MaxPackRuns = MaxRetries` and `gcRmdirBudget` starts at `MaxRetries`, bounding
- *   adversarial interference per operation to `<= MaxRetries`. Beyond `MaxRetries`,
- *   real MetaFS fails closed with transient `GitFailed` rather than issuing a false
- *   `CasMismatch` or marking `rm` complete with remaining refs.
+ *   `MaxPackRuns = MaxRetries`, `gcRmdirBudget` starts at `MaxRetries`, and
+ *   `refDirRmdirBudget` starts at `MaxRetries`, bounding adversarial interference
+ *   per operation to `<= MaxRetries` (with `SnapUpdateRefLockContention` and
+ *   `GitPackRefsRmdirEmptyRefDir` sharing the single `casRetries` budget during
+ *   `snap_update_ref`, matching `updateRefCas`'s unified retry loop). Beyond
+ *   `MaxRetries`, real MetaFS fails closed with transient `GitFailed` rather than
+ *   issuing a false `CasMismatch` or marking `rm` complete with remaining refs.
  *)
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS
-    Refs,             \* e.g. {"base", "head"}
-    Vals,             \* e.g. {1, 2} (0 = absent)
-    MaxPackRuns,      \* e.g. 2 (bounds packedVer in 0..MaxPackRuns)
-    MaxRetries,       \* e.g. 2
-    SeqlockEnabled,   \* TRUE in fixed protocol; FALSE reproduces Red counterexamples
-    ObjRetryEnabled   \* TRUE in fixed protocol; FALSE reproduces Red counterexample
+    Refs,               \* e.g. {"base", "head"}
+    Vals,               \* e.g. {1, 2} (0 = absent)
+    MaxPackRuns,        \* e.g. 2 (bounds packedVer in 0..MaxPackRuns)
+    MaxRetries,         \* e.g. 2
+    SeqlockEnabled,     \* TRUE in fixed protocol; FALSE reproduces Red counterexamples
+    ObjRetryEnabled,    \* TRUE in fixed protocol; FALSE reproduces Red counterexample
+    RefDirRetryEnabled  \* TRUE in fixed protocol; FALSE reproduces Red counterexample
 
 OwnerPhases == {
     "idle",
@@ -48,6 +65,7 @@ OwnerPhases == {
     "snap_scan_finish",
     "snap_obj_ensure_dir",
     "snap_obj_create_tmp",
+    "snap_update_ref_ensure_dir",
     "snap_update_ref",
     "rm_scan_start",
     "rm_scan_finish",
@@ -66,6 +84,8 @@ VARIABLES
     packedVer,
     packPhase,
     packToPrune,
+    refDirExists,
+    refDirRmdirBudget,
     \* Ghost ground-truth ref map (mutated only by MetaFS owner CAS ops)
     logicalRef,
     \* Non-atomic for-each-ref scan state (owned by NodeLock holder)
@@ -90,6 +110,7 @@ VARIABLES
 
 vars == <<
     looseRef, packedRef, packedVer, packPhase, packToPrune,
+    refDirExists, refDirRmdirBudget,
     logicalRef,
     scanPackedSnap, scanVerBefore, scanRetries,
     objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
@@ -118,6 +139,8 @@ Init ==
     /\ packedVer = 0
     /\ packPhase = "idle"
     /\ packToPrune = {}
+    /\ refDirExists = TRUE
+    /\ refDirRmdirBudget = MaxRetries
     /\ logicalRef = InitRefMap
     /\ scanPackedSnap = ZeroRefMap
     /\ scanVerBefore = 0
@@ -153,7 +176,7 @@ GitPackRefsWritePacked ==
        /\ packedVer' = packedVer + 1
        /\ packToPrune' = toPrune
        /\ packPhase' = IF toPrune = {} THEN "idle" ELSE "packed_written"
-    /\ UNCHANGED <<looseRef, logicalRef,
+    /\ UNCHANGED <<looseRef, refDirExists, refDirRmdirBudget, logicalRef,
                    scanPackedSnap, scanVerBefore, scanRetries,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    ownerPhase, snapExpectedOld, snapCasMismatch, snapDone,
@@ -171,7 +194,28 @@ GitPackRefsPruneOne(r) ==
     /\ LET rem == packToPrune \ {r} IN
        /\ packToPrune' = rem
        /\ packPhase' = IF rem = {} THEN "idle" ELSE "packed_written"
-    /\ UNCHANGED <<packedRef, packedVer, logicalRef,
+    /\ UNCHANGED <<packedRef, packedVer, refDirExists, refDirRmdirBudget, logicalRef,
+                   scanPackedSnap, scanVerBefore, scanRetries,
+                   objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
+                   ownerPhase, snapExpectedOld, snapCasMismatch, snapDone,
+                   rmScanVals, rmCasMismatch, rmDone, casRetries>>
+
+(*
+ * `git pack-refs --all --prune` (`try_remove_empty_parents`) removes the empty
+ * `refs/metafs/nodes/<node_id>/` directory once all loose refs are pruned.
+ * During `snap_update_ref`, shares the unified `casRetries` bound with
+ * `SnapUpdateRefLockContention` so total adversarial faults per `update-ref`
+ * call remain `<= MaxRetries`.
+ *)
+GitPackRefsRmdirEmptyRefDir ==
+    /\ refDirExists
+    /\ \A r \in Refs : looseRef[r] = 0
+    /\ refDirRmdirBudget > 0
+    /\ ownerPhase = "snap_update_ref" => casRetries < MaxRetries
+    /\ refDirExists' = FALSE
+    /\ refDirRmdirBudget' = refDirRmdirBudget - 1
+    /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
+                   logicalRef,
                    scanPackedSnap, scanVerBefore, scanRetries,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    ownerPhase, snapExpectedOld, snapCasMismatch, snapDone,
@@ -188,7 +232,7 @@ GitGcRmdirEmptyObjDir ==
     /\ objDirExists' = FALSE
     /\ gcRmdirBudget' = gcRmdirBudget - 1
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanPackedSnap, scanVerBefore, scanRetries,
                    objWritten, objRetries, objWriteFailed,
                    ownerPhase, snapExpectedOld, snapCasMismatch, snapDone,
@@ -206,7 +250,7 @@ SnapBegin ==
     /\ objRetries' = 0
     /\ casRetries' = 0
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanPackedSnap, scanVerBefore,
                    objDirExists, objWritten, gcRmdirBudget, objWriteFailed,
                    snapExpectedOld, snapCasMismatch, snapDone,
@@ -218,7 +262,7 @@ SnapScanStart ==
     /\ scanVerBefore' = packedVer
     /\ ownerPhase' = "snap_scan_finish"
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanRetries,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    snapExpectedOld, snapCasMismatch, snapDone,
@@ -235,7 +279,7 @@ SnapScanFinish ==
             /\ ownerPhase' = "snap_obj_ensure_dir"
             /\ UNCHANGED scanRetries
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanPackedSnap, scanVerBefore,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    snapCasMismatch, snapDone,
@@ -246,7 +290,7 @@ SnapObjEnsureDir ==
     /\ objDirExists' = TRUE
     /\ ownerPhase' = "snap_obj_create_tmp"
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanPackedSnap, scanVerBefore, scanRetries,
                    objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    snapExpectedOld, snapCasMismatch, snapDone,
@@ -256,7 +300,7 @@ SnapObjCreateTmp ==
     /\ ownerPhase = "snap_obj_create_tmp"
     /\ IF objDirExists
        THEN /\ objWritten' = TRUE
-            /\ ownerPhase' = "snap_update_ref"
+            /\ ownerPhase' = "snap_update_ref_ensure_dir"
             /\ UNCHANGED <<objRetries, objWriteFailed>>
        ELSE IF ObjRetryEnabled /\ objRetries < MaxRetries
             THEN /\ objRetries' = objRetries + 1
@@ -266,9 +310,20 @@ SnapObjCreateTmp ==
                  /\ ownerPhase' = "failed"
                  /\ UNCHANGED <<objWritten, objRetries>>
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanPackedSnap, scanVerBefore, scanRetries,
                    objDirExists, gcRmdirBudget,
+                   snapExpectedOld, snapCasMismatch, snapDone,
+                   rmScanVals, rmCasMismatch, rmDone, casRetries>>
+
+SnapUpdateRefEnsureDir ==
+    /\ ownerPhase = "snap_update_ref_ensure_dir"
+    /\ refDirExists' = TRUE
+    /\ ownerPhase' = "snap_update_ref"
+    /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
+                   refDirRmdirBudget, logicalRef,
+                   scanPackedSnap, scanVerBefore, scanRetries,
+                   objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    snapExpectedOld, snapCasMismatch, snapDone,
                    rmScanVals, rmCasMismatch, rmDone, casRetries>>
 
@@ -278,11 +333,12 @@ SnapObjCreateTmp ==
  *)
 SnapUpdateRefLockContention ==
     /\ ownerPhase = "snap_update_ref"
+    /\ refDirExists
     /\ packPhase = "packed_written"
     /\ casRetries < MaxRetries
     /\ casRetries' = casRetries + 1
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanPackedSnap, scanVerBefore, scanRetries,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    ownerPhase, snapExpectedOld, snapCasMismatch, snapDone,
@@ -290,20 +346,29 @@ SnapUpdateRefLockContention ==
 
 SnapUpdateRefCas ==
     /\ ownerPhase = "snap_update_ref"
-    /\ IF snapExpectedOld = EffectiveRef("head")
-       THEN /\ looseRef' = [looseRef EXCEPT !["head"] = 2]
-            /\ logicalRef' = [logicalRef EXCEPT !["head"] = 2]
-            /\ snapDone' = TRUE
-            /\ ownerPhase' = "idle"
-            /\ UNCHANGED snapCasMismatch
-       ELSE /\ snapCasMismatch' = TRUE
-            /\ ownerPhase' = "failed"
-            /\ UNCHANGED <<looseRef, logicalRef, snapDone>>
+    /\ IF ~refDirExists
+       THEN IF RefDirRetryEnabled /\ casRetries < MaxRetries
+            THEN /\ casRetries' = casRetries + 1
+                 /\ ownerPhase' = "snap_update_ref_ensure_dir"
+                 /\ UNCHANGED <<looseRef, logicalRef, snapCasMismatch, snapDone>>
+            ELSE /\ snapCasMismatch' = TRUE
+                 /\ ownerPhase' = "failed"
+                 /\ UNCHANGED <<looseRef, logicalRef, snapDone, casRetries>>
+       ELSE IF snapExpectedOld = EffectiveRef("head")
+            THEN /\ looseRef' = [looseRef EXCEPT !["head"] = 2]
+                 /\ logicalRef' = [logicalRef EXCEPT !["head"] = 2]
+                 /\ snapDone' = TRUE
+                 /\ ownerPhase' = "idle"
+                 /\ UNCHANGED <<snapCasMismatch, casRetries>>
+            ELSE /\ snapCasMismatch' = TRUE
+                 /\ ownerPhase' = "failed"
+                 /\ UNCHANGED <<looseRef, logicalRef, snapDone, casRetries>>
     /\ UNCHANGED <<packedRef, packedVer, packPhase, packToPrune,
+                   refDirExists, refDirRmdirBudget,
                    scanPackedSnap, scanVerBefore, scanRetries,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    snapExpectedOld,
-                   rmScanVals, rmCasMismatch, rmDone, casRetries>>
+                   rmScanVals, rmCasMismatch, rmDone>>
 
 -----------------------------------------------------------------------------
 (* MetaFS `rm` under exclusive NodeLock *)
@@ -315,7 +380,7 @@ RmBegin ==
     /\ scanRetries' = 0
     /\ casRetries' = 0
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanPackedSnap, scanVerBefore,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    snapExpectedOld, snapCasMismatch, snapDone,
@@ -327,7 +392,7 @@ RmScanStart ==
     /\ scanVerBefore' = packedVer
     /\ ownerPhase' = "rm_scan_finish"
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanRetries,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    snapExpectedOld, snapCasMismatch, snapDone,
@@ -344,7 +409,7 @@ RmScanFinish ==
             /\ ownerPhase' = "rm_delete"
             /\ UNCHANGED scanRetries
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanPackedSnap, scanVerBefore,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    snapExpectedOld, snapCasMismatch, snapDone,
@@ -357,7 +422,7 @@ RmDeleteLockContention ==
     /\ casRetries < MaxRetries
     /\ casRetries' = casRetries + 1
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanPackedSnap, scanVerBefore, scanRetries,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    ownerPhase, snapExpectedOld, snapCasMismatch, snapDone,
@@ -388,7 +453,7 @@ RmDeleteBatch ==
        ELSE /\ rmCasMismatch' = TRUE
             /\ ownerPhase' = "failed"
             /\ UNCHANGED <<looseRef, packedRef, logicalRef, packToPrune, packPhase, rmDone>>
-    /\ UNCHANGED <<packedVer,
+    /\ UNCHANGED <<packedVer, refDirExists, refDirRmdirBudget,
                    scanPackedSnap, scanVerBefore, scanRetries,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    snapExpectedOld, snapCasMismatch, snapDone,
@@ -400,7 +465,7 @@ RmVerifyStart ==
     /\ scanVerBefore' = packedVer
     /\ ownerPhase' = "rm_verify_finish"
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanRetries,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    snapExpectedOld, snapCasMismatch, snapDone,
@@ -422,7 +487,7 @@ RmVerifyFinish ==
                  /\ ownerPhase' = "idle"
                  /\ UNCHANGED <<scanRetries, rmScanVals>>
     /\ UNCHANGED <<looseRef, packedRef, packedVer, packPhase, packToPrune,
-                   logicalRef,
+                   refDirExists, refDirRmdirBudget, logicalRef,
                    scanPackedSnap, scanVerBefore,
                    objDirExists, objWritten, gcRmdirBudget, objRetries, objWriteFailed,
                    snapExpectedOld, snapCasMismatch, snapDone,
@@ -439,6 +504,8 @@ ResetNode ==
     /\ packedRef' = ZeroRefMap
     /\ packedVer' = 0
     /\ packToPrune' = {}
+    /\ refDirExists' = TRUE
+    /\ refDirRmdirBudget' = MaxRetries
     /\ logicalRef' = InitRefMap
     /\ scanPackedSnap' = ZeroRefMap
     /\ scanVerBefore' = 0
@@ -464,12 +531,14 @@ ResetNode ==
 Next ==
     \/ GitPackRefsWritePacked
     \/ \E r \in Refs : GitPackRefsPruneOne(r)
+    \/ GitPackRefsRmdirEmptyRefDir
     \/ GitGcRmdirEmptyObjDir
     \/ SnapBegin
     \/ SnapScanStart
     \/ SnapScanFinish
     \/ SnapObjEnsureDir
     \/ SnapObjCreateTmp
+    \/ SnapUpdateRefEnsureDir
     \/ SnapUpdateRefLockContention
     \/ SnapUpdateRefCas
     \/ RmBegin
@@ -492,6 +561,8 @@ TypeOK ==
     /\ packedVer \in 0..MaxPackRuns
     /\ packPhase \in PackPhases
     /\ packToPrune \subseteq Refs
+    /\ refDirExists \in BOOLEAN
+    /\ refDirRmdirBudget \in 0..MaxRetries
     /\ logicalRef \in [Refs -> Vals \cup {0}]
     /\ scanPackedSnap \in [Refs -> Vals \cup {0}]
     /\ scanVerBefore \in 0..MaxPackRuns

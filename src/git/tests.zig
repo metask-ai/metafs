@@ -4291,10 +4291,12 @@ test "v1.0: commit-tree respects repo and env identity and falls back to MetaFS 
     }
 }
 
-test "isTransientObjectWriteStderr matches only gc ENOENT object-write diagnostics" {
+test "isTransientObjectWriteStderr matches only gc ENOENT/EINVAL object-write diagnostics" {
     try std.testing.expect(git.runner.isTransientObjectWriteStderr("error: unable to create temporary file: No such file or directory\n"));
+    try std.testing.expect(git.runner.isTransientObjectWriteStderr("error: unable to create temporary file: Invalid argument\n"));
     try std.testing.expect(git.runner.isTransientObjectWriteStderr("fatal: Unable to create temporary file: No such file or directory\n"));
     try std.testing.expect(git.runner.isTransientObjectWriteStderr("error: unable to write sha1 filename .git/objects/ab/cdef: No such file or directory\n"));
+    try std.testing.expect(git.runner.isTransientObjectWriteStderr("error: unable to write sha1 filename .git/objects/ab/cdef: Invalid argument\n"));
     try std.testing.expect(git.runner.isTransientObjectWriteStderr("error: unable to write object: No such file or directory\n"));
     try std.testing.expect(git.runner.isTransientObjectWriteStderr("error: unable to move '.git/objects/ab/tmp_obj_x' to '.git/objects/ab/cdef': No such file or directory\n"));
 
@@ -4303,6 +4305,7 @@ test "isTransientObjectWriteStderr matches only gc ENOENT object-write diagnosti
     try std.testing.expect(!git.runner.isTransientObjectWriteStderr("error: unable to create temporary file: No space left on device\n"));
     try std.testing.expect(!git.runner.isTransientObjectWriteStderr("error: unable to create temporary file: Read-only file system\n"));
     try std.testing.expect(!git.runner.isTransientObjectWriteStderr("fatal: No such file or directory\n"));
+    try std.testing.expect(!git.runner.isTransientObjectWriteStderr("fatal: Invalid argument\n"));
     try std.testing.expect(!git.runner.isTransientObjectWriteStderr("error: unable to write sha1 filename: Permission denied\n"));
 }
 
@@ -4316,9 +4319,13 @@ test "classifyRefUpdateFailure handles non-.lock transient lock variants and CAS
     try expectEqual(F.transient_lock, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': File exists"));
     try expectEqual(F.transient_lock, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': Directory not empty"));
     try expectEqual(F.transient_lock, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': Another git process seems to be running in this repository"));
+    try expectEqual(F.transient_lock, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': Invalid argument"));
+    try expectEqual(F.transient_lock, classify("fatal: update_ref failed for ref 'refs/metafs/nodes/ws_70f66a4c2bfc6d06/branch/15': cannot lock ref 'refs/metafs/nodes/ws_70f66a4c2bfc6d06/branch/15': unable to create directory for /private/var/folders/d2/zk1z8g150s12k9hddl7j8q580000gn/T/metafs-t3-stress-ney6_kpz/repo/.git/refs/metafs/nodes/ws_70f66a4c2bfc6d06/branch/15\n"));
+    try expectEqual(F.transient_lock, classify("fatal: update_ref failed for ref 'refs/metafs/nodes/ws_f73190cc5f0d9667/head': cannot lock ref 'refs/metafs/nodes/ws_f73190cc5f0d9667/head': unable to create directory for /private/var/folders/d2/zk1z8g150s12k9hddl7j8q580000gn/T/metafs-t3-stress-cimh284z/repo/.git/refs/metafs/nodes/ws_f73190cc5f0d9667/head\n"));
     try expectEqual(F.transient_lock, classify("fatal: Unable to create '/repo/.git/packed-refs.lock': File exists."));
     try expectEqual(F.transient_lock, classify("error: packed-refs: No such file or directory"));
     try expectEqual(F.transient_lock, classify("error: packed-refs: File exists"));
+    try expectEqual(F.transient_lock, classify("error: packed-refs: Invalid argument"));
     try expectEqual(F.transient_lock, classify("fatal: unable to lock '/repo/.git/refs/heads/main.lock'"));
     try expectEqual(F.transient_lock, classify("fatal: unable to lock packed-refs"));
 
@@ -4326,6 +4333,7 @@ test "classifyRefUpdateFailure handles non-.lock transient lock variants and CAS
     try expectEqual(F.cas_mismatch, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': reference already exists"));
     try expectEqual(F.cas_mismatch, classify("fatal: multiple updates for ref 'refs/metafs/nodes/n1/head' not allowed"));
     try expectEqual(F.cas_mismatch, classify("error: cannot lock ref 'refs/metafs/nodes/ws_a/pin-1': unable to resolve reference 'refs/metafs/nodes/ws_a/pin-1'"));
+    try expectEqual(F.cas_mismatch, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/branch/1': 'refs/metafs/nodes/n1/branch' exists; cannot create 'refs/metafs/nodes/n1/branch/1'"));
     try expectEqual(F.cas_mismatch, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': unknown reason"));
 
     try expectEqual(F.object_pruned, classify("fatal: bad object 1111111111111111111111111111111111111111"));

@@ -1522,6 +1522,12 @@ pub fn writeLooseObject(
 
         Dir.cwd().createDirPath(io, subdir) catch |err| switch (err) {
             error.PathAlreadyExists => {},
+            error.BadPathName => {
+                if (runner.pathExistsNoFollow(io, final_path)) return;
+                if (attempt >= delays.len) return err;
+                io.sleep(Io.Duration.fromMilliseconds(@intCast(delays[attempt])), .awake) catch {};
+                continue;
+            },
             else => return err,
         };
 
@@ -1538,7 +1544,7 @@ pub fn writeLooseObject(
             .truncate = true,
             .permissions = perms,
         }) catch |err| switch (err) {
-            error.FileNotFound => {
+            error.FileNotFound, error.BadPathName => {
                 Dir.cwd().deleteFile(io, tmp_path) catch {};
                 if (runner.pathExistsNoFollow(io, final_path)) return;
                 if (attempt >= delays.len) return err;
@@ -1559,7 +1565,7 @@ pub fn writeLooseObject(
         Dir.rename(Dir.cwd(), tmp_path, Dir.cwd(), final_path, io) catch |err| {
             Dir.cwd().deleteFile(io, tmp_path) catch {};
             switch (err) {
-                error.FileNotFound => {
+                error.FileNotFound, error.BadPathName => {
                     if (runner.pathExistsNoFollow(io, final_path)) return;
                     if (attempt >= delays.len) return err;
                     io.sleep(Io.Duration.fromMilliseconds(@intCast(delays[attempt])), .awake) catch {};
