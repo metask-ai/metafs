@@ -340,6 +340,22 @@ async function main() {
       assert.ok(realData.worker_brief.includes("--git-shim=readonly"), "worker_brief missing --git-shim=readonly");
       assert.ok(realData.worker_brief.includes(multilineScope), "worker_brief missing multiline owner_scope");
       assert.ok(realData.worker_brief.includes(multilineDone), "worker_brief missing multiline done_criteria");
+      assert.ok(realData.worker_brief.includes("Reply directly to the caller"), "default subagent mode handoff missing");
+
+      const prepSwarm = await client.request("tools/call", {
+        name: "metafs_prepare_worker",
+        arguments: {
+          cwd: repoDir,
+          name: "w-swarm-dry",
+          owner_scope: "scope",
+          done_criteria: "done",
+          mode: "swarm",
+          dry_run: true,
+        },
+      });
+      assert.equal(prepSwarm.result.isError, false);
+      const swarmData = JSON.parse(prepSwarm.result.content[0].text);
+      assert.ok(swarmData.worker_brief.includes("@coordinator [done]"), "swarm mode handoff missing");
 
       const ov2 = await client.request("tools/call", {
         name: "metafs_overview",
@@ -883,6 +899,120 @@ async function main() {
         assert.equal(lowerCmdRes.decision, "allow");
         assert.ok(lowerCmdRes.overwrite?.command?.startsWith(`metafs exec ${advWs} --git-shim=readonly -- sh -c`));
         assert.equal(lowerCmdRes.overwrite?.CommandLine, undefined, "must overwrite matching `command` key, not CommandLine");
+
+        // (10) work_inside_host `<host>/.metafs/**` hard-deny (BlockHostMetafsInternal), own runtime RO, resources.db deny, and slots rendering.
+        const wihTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "metafs-wih-jail-"));
+        try {
+          const wihHost = path.join(wihTmpDir, "repo");
+          const wihMeta = path.join(wihHost, ".metafs");
+          const wihWork = path.join(wihMeta, "nodes", "ws_self", "work");
+          const wihOtherWork = path.join(wihMeta, "nodes", "ws_other", "work");
+          const wihRuntimeOwn = path.join(wihMeta, "runtime", "ws_self");
+          const wihHome = path.join(wihTmpDir, "home");
+          const wihMetafsHome = path.join(wihHome, ".metafs");
+          const wihCache = path.join(wihTmpDir, "cache");
+          fs.mkdirSync(wihWork, { recursive: true });
+          fs.mkdirSync(wihOtherWork, { recursive: true });
+          fs.mkdirSync(wihRuntimeOwn, { recursive: true });
+          fs.mkdirSync(path.join(wihMeta, "locks"), { recursive: true });
+          fs.mkdirSync(path.join(wihMeta, ".git"), { recursive: true });
+          fs.mkdirSync(path.join(wihMeta, "warm"), { recursive: true });
+          fs.mkdirSync(path.join(wihHost, ".git"), { recursive: true });
+          fs.mkdirSync(wihMetafsHome, { recursive: true });
+          fs.writeFileSync(path.join(wihHost, "app.txt"), "host\n");
+          fs.writeFileSync(path.join(wihWork, "app.txt"), "work\n");
+          fs.writeFileSync(path.join(wihOtherWork, "other.txt"), "secret\n");
+          fs.writeFileSync(path.join(wihRuntimeOwn, "bindings.json"), "{\"slot\":0}\n");
+          fs.writeFileSync(path.join(wihMeta, "state.db"), "db\n");
+          fs.writeFileSync(path.join(wihMeta, "state.db-wal"), "wal\n");
+          fs.writeFileSync(path.join(wihMeta, "locks", "store.lock"), "");
+          fs.writeFileSync(path.join(wihMeta, "nodes", ".git"), "barrier\n");
+          fs.writeFileSync(path.join(wihMeta, ".git", "HEAD"), "ref: refs/heads/shield\n");
+          fs.writeFileSync(path.join(wihMeta, "warm", "entry"), "warm\n");
+          fs.writeFileSync(path.join(wihMetafsHome, "resources.db"), "rdb\n");
+
+          const wihMarker = `[metafs-jail v1 ws=wih-ws node=ws_self shim=readonly host=${encodeURIComponent(wihHost)} work=${encodeURIComponent(wihWork)}]`;
+          const wihTranscript = path.join(wihTmpDir, "wih-sub.jsonl");
+          fs.writeFileSync(
+            wihTranscript,
+            `${JSON.stringify({
+              source: "SYSTEM",
+              type: "SYSTEM_MESSAGE",
+              content: `[Message] timestamp=2026-12-27T00:00:00Z sender=coord content=${wihMarker}`,
+            })}\n`,
+            "utf8"
+          );
+          const wihEnv = { ...testEnv, HOME: wihHome, METAFS_HOME: wihMetafsHome, METAFS_JAIL_CACHE_DIR: wihCache };
+          const runWih = (toolCall) =>
+            runHook(
+              "pre-tool-use.mjs",
+              { cwd: wihHost, conversationId: "conv-wih-sub", transcriptPath: wihTranscript, toolCall },
+              wihEnv
+            );
+
+          // Host file still remaps into `<host>/.metafs/nodes/ws_self/work/`.
+          const remapRes = runWih({ name: "edit_file", args: { Path: path.join(wihHost, "app.txt") } });
+          assert.equal(remapRes.decision, "allow");
+          assert.equal(remapRes.overwrite?.Path, path.join(wihWork, "app.txt"));
+
+          // Every `<host>/.metafs/**` internal (other than own work & RO own runtime) hard-denies read & write.
+          for (const [label, target] of [
+            ["state.db", path.join(wihMeta, "state.db")],
+            ["state.db-wal", path.join(wihMeta, "state.db-wal")],
+            ["locks/store.lock", path.join(wihMeta, "locks", "store.lock")],
+            ["nodes/ws_other/work/other.txt", path.join(wihOtherWork, "other.txt")],
+            ["nodes/.git", path.join(wihMeta, "nodes", ".git")],
+            [".metafs/.git/HEAD", path.join(wihMeta, ".git", "HEAD")],
+            ["warm/entry", path.join(wihMeta, "warm", "entry")],
+          ]) {
+            assert.equal(runWih({ name: "read_file", args: { Path: target } }).decision, "deny", `wih read must deny ${label}`);
+            assert.equal(runWih({ name: "write_file", args: { Path: target } }).decision, "deny", `wih write must deny ${label}`);
+          }
+          // Own runtime is read-only allowed, write-denied.
+          assert.equal(runWih({ name: "read_file", args: { Path: path.join(wihRuntimeOwn, "bindings.json") } }).decision, "allow");
+          assert.equal(runWih({ name: "write_file", args: { Path: path.join(wihRuntimeOwn, "bindings.json") } }).decision, "deny");
+          // Host resources.db read-denied.
+          assert.equal(runWih({ name: "read_file", args: { Path: path.join(wihMetafsHome, "resources.db") } }).decision, "deny");
+          // Shell bypass checks.
+          for (const [label, cmd] of [
+            ["cat .metafs/state.db", "cat .metafs/state.db"],
+            ["cat ../../state.db", "cat ../../state.db"],
+            ["sqlite3 .metafs/state.db", "sqlite3 .metafs/state.db"],
+            ["cat ro-gitdir/HEAD", "cat ro-gitdir/HEAD"],
+            ["cat resources.db", "cat resources.db"],
+          ]) {
+            assert.equal(runWih({ name: "run_command", args: { CommandLine: cmd } }).decision, "deny", `wih shell must deny ${label}`);
+          }
+          // Normal relative shell command wraps cleanly in `metafs exec`.
+          const okShell = runWih({ name: "run_command", args: { CommandLine: "echo ok" } });
+          assert.equal(okShell.decision, "allow");
+          assert.ok(okShell.overwrite?.CommandLine?.startsWith("metafs exec wih-ws --git-shim=readonly -- sh -c"));
+
+          // Verify slots KV rendering in buildWorkerBrief.
+          const { buildWorkerBrief } = await import("./metafs-lib.mjs");
+          const slotBrief = buildWorkerBrief({
+            name: "wih-ws",
+            nodeId: "ws_self",
+            hostRoot: wihHost,
+            workPath: wihWork,
+            bindings: {
+              slot: 0,
+              namespace: "ws_0",
+              port_base: 20000,
+              port_pool: { base: 20000, stride: 16 },
+              bindings_file: path.join(wihRuntimeOwn, "bindings.json"),
+              slots: { region: "us-east", "server.ip": "10.0.1.10" },
+            },
+            ownerScope: "src/",
+            doneCriteria: "pass tests",
+            mode: "subagent",
+          });
+          assert.ok(slotBrief.includes("region=us-east"), "worker_brief missing slot KV region");
+          assert.ok(slotBrief.includes("server.ip=10.0.1.10"), "worker_brief missing flattened slot KV server.ip");
+          assert.ok(slotBrief.includes("Reply directly to the caller"), "subagent handoff missing");
+        } finally {
+          fs.rmSync(wihTmpDir, { recursive: true, force: true });
+        }
 
         // (4) Deleted workspace fails closed across edit/read/run_command.
         fs.rmSync(advWork, { recursive: true, force: true });

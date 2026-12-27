@@ -97,6 +97,11 @@ const TOOLS = [
           enum: ["readonly", "off"],
           description: "Git shim mode embedded in the generated worker `metafs exec` instructions (default: `readonly`).",
         },
+        mode: {
+          type: "string",
+          enum: ["subagent", "swarm"],
+          description: "Orchestration handoff mode for `worker_brief` (default: `subagent`).",
+        },
         no_snap_source: {
           type: "boolean",
           description: "Pass `--no-snap-source` to reject dirty source workspaces.",
@@ -424,6 +429,7 @@ async function handleOverview(args) {
       next_seq: w.next_seq,
       unexported_changes: typeof w.export_fresh === "boolean" ? !w.export_fresh : Boolean(w.unexported_changes),
       ports: w.bindings?.ports || null,
+      slots: w.slots || null,
     })),
     deleted,
     pins,
@@ -804,6 +810,7 @@ async function handlePrepareWorker(args) {
   }
 
   const gitShim = args.git_shim === "off" ? "off" : "readonly";
+  const mode = args.mode === "swarm" ? "swarm" : "subagent";
 
   const cliArgs = ["create", name, "--from", from];
   if (seeds !== null) {
@@ -840,6 +847,7 @@ async function handlePrepareWorker(args) {
     ownerScope,
     doneCriteria,
     gitShim,
+    mode,
     metafsBin: "metafs",
   });
 

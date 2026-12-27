@@ -259,10 +259,12 @@ export function buildWorkerBrief({
   ownerScope,
   doneCriteria,
   gitShim = "readonly",
+  mode = "subagent",
   metafsBin = "metafs",
 }) {
   const shimMode = gitShim === "off" ? "off" : "readonly";
   const shimFlag = shimMode === "off" ? "--git-shim=off" : "--git-shim=readonly";
+  const briefMode = mode === "swarm" ? "swarm" : "subagent";
   const jailMarker = `[metafs-jail v1 ws=${name} node=${nodeId || ""} shim=${shimMode} host=${encodeURIComponent(hostRoot)} work=${encodeURIComponent(workPath)}]`;
   const bindingLines = [];
   if (bindings && typeof bindings === "object") {
@@ -284,9 +286,19 @@ export function buildWorkerBrief({
       const formatted = portEntries.map(([k, v]) => `${k}=${v?.value ?? v}`).join(", ");
       bindingLines.push(`- Allocated ports: ${formatted}`);
     }
+    const slotEntries = bindings.slots && typeof bindings.slots === "object" ? Object.entries(bindings.slots) : [];
+    if (slotEntries.length > 0) {
+      const formatted = slotEntries.map(([k, v]) => `${k}=${v}`).join(", ");
+      bindingLines.push(`- Workspace slots (METAFS_SLOT_*): ${formatted}`);
+    }
   } else {
     bindingLines.push("- Bindings: none (legacy slot=null)");
   }
+
+  const handoffLine =
+    briefMode === "swarm"
+      ? `3. Post \`@coordinator [done] ws=${name} snap=<seq/sha> <concise summary + verification results>\` to the board.`
+      : `3. Reply directly to the caller with: \`[done] ws=${name} snap=<seq/sha> <concise summary + verification results>\`.`;
 
   const lines = [
     jailMarker,
@@ -294,13 +306,14 @@ export function buildWorkerBrief({
     "",
     "### Workspace Isolation Rules (STRICT)",
     `- **Your workspace root**: \`${workPath}\``,
-    `- **Host repo redline**: NEVER read, search, edit, write, or run mutating commands against \`${hostRoot}\`. Every file path passed to \`read_file\` / \`edit_file\` / \`write_file\` MUST start with \`${workPath}/\`.`,
+    `- **Host repo redline**: NEVER read, search, edit, write, or run mutating commands against \`${hostRoot}\` or \`${hostRoot}/.metafs/\` internals (except your own \`bindings_file\`). Every file path passed to \`read_file\` / \`edit_file\` / \`write_file\` MUST start with \`${workPath}/\`.`,
     `- **No nested \`.git\`**: \`${workPath}\` intentionally has no \`.git\` directory; never run \`git init\`.`,
     `- **Shell execution**: Run all builds, tests, and tools inside MetaFS via:`,
     `  \`${metafsBin} exec ${name} ${shimFlag} -- <cmd...>\``,
     `  (Use \`--no-slot\` ONLY for long-lived shells/dev servers; keep default pooled \`exec\` for leaf builds/tests. Under \`--git-shim=readonly\`, mutating \`git\` commands exit 126.)`,
+    `- **Inspect state instead of guessing**: Run \`${metafsBin} status ${name} --json\` (or read \`$METAFS_BINDINGS_FILE\`) to verify ports, slots, and dirty files — never run \`lsof | xargs kill -9\`.`,
     ...bindingLines,
-    "- Override any hardcoded repo ports/DB schemas via CLI flags or env vars from bindings; never write allocated ports/slots into tracked files.",
+    "- Override any hardcoded repo ports/DB schemas via CLI flags or env vars from bindings/`METAFS_SLOT_*`; never write allocated ports/slots into tracked files.",
     "",
     "### Ownership",
     ownerScope,
@@ -310,7 +323,7 @@ export function buildWorkerBrief({
     `1. When finished and verified, snapshot your workspace cleanly:`,
     `   \`${metafsBin} snap ${name} -m "<concise summary>" --json\``,
     `2. Do NOT export, merge, push, or touch \`${hostRoot}\`.`,
-    `3. Post \`@coordinator [done] ws=${name} snap=<seq/sha> <concise summary + verification results>\` to the board.`,
+    handoffLine,
   ];
   return lines.join("\n");
 }
@@ -458,6 +471,8 @@ function computeJailRoots(jail) {
   const workReal = safeRealOrResolved(workRoot);
   const hostGitRoot = path.join(hostRoot, ".git");
   const hostGitReal = path.join(hostReal, ".git");
+  const hostMetafsRoot = path.join(hostRoot, ".metafs");
+  const hostMetafsReal = safeRealOrResolved(hostMetafsRoot);
   const homeDir = process.env.HOME || os.homedir();
   const homeReal = homeDir ? safeRealOrResolved(homeDir) : "";
   const metafsHome = path.resolve(process.env.METAFS_HOME || path.join(homeDir || os.homedir(), ".metafs"));
@@ -465,7 +480,19 @@ function computeJailRoots(jail) {
 
   // Derive sibling `nodes/` dir and own `runtime/<node_id>` dir when layout matches MetaFS default.
   let nodesDirReal = null;
+  let runtimeOwnRoot = null;
   let runtimeOwnReal = null;
+  if (path.basename(workRoot) === "work") {
+    const nodeDirRoot = path.dirname(workRoot);
+    const maybeNodesRoot = path.dirname(nodeDirRoot);
+    if (path.basename(maybeNodesRoot) === "nodes") {
+      const repoMetaDirRoot = path.dirname(maybeNodesRoot);
+      const nodeSegRoot = jail.node || path.basename(nodeDirRoot);
+      if (nodeSegRoot && SAFE_NODE_ID_RE.test(nodeSegRoot) && !nodeSegRoot.includes("..")) {
+        runtimeOwnRoot = path.join(repoMetaDirRoot, "runtime", nodeSegRoot);
+      }
+    }
+  }
   if (path.basename(workReal) === "work") {
     const nodeDir = path.dirname(workReal);
     const maybeNodes = path.dirname(nodeDir);
@@ -486,11 +513,14 @@ function computeJailRoots(jail) {
     workReal,
     hostGitRoot,
     hostGitReal,
+    hostMetafsRoot,
+    hostMetafsReal,
     homeDir: homeDir ? path.resolve(homeDir) : "",
     homeReal,
     metafsHome,
     metafsHomeReal,
     nodesDirReal,
+    runtimeOwnRoot,
     runtimeOwnReal,
   };
 }
@@ -662,7 +692,7 @@ export function resolveConversationJail(conversationId, transcriptPath) {
 function isProtectedStateDb(realPath, roots) {
   if (!isInside(realPath, roots.metafsHomeReal)) return false;
   const base = path.basename(realPath);
-  return base === "state.db" || base.startsWith("state.db-");
+  return base === "state.db" || base.startsWith("state.db-") || base === "resources.db" || base.startsWith("resources.db-");
 }
 
 function evaluatePath(raw, jail, roots, { writeMode = false, baseDir = roots.hostRoot } = {}) {
@@ -673,6 +703,7 @@ function evaluatePath(raw, jail, roots, { writeMode = false, baseDir = roots.hos
     return { deny: "MetaFS jail: NUL byte in path (fail-closed)." };
   }
   const lexicalCand = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseDir, raw);
+  // 1. Host `.git` (lexical and symlink-resolved) -> DENY.
   if (isInside(lexicalCand, roots.hostGitRoot)) {
     return { deny: "MetaFS jail: direct access to host .git is forbidden." };
   }
@@ -685,17 +716,36 @@ function evaluatePath(raw, jail, roots, { writeMode = false, baseDir = roots.hos
     return { deny: "MetaFS jail: access to host .git (including via symlink) is forbidden." };
   }
 
+  // 2. Own `work_path` -> ALLOW (symlinks escaping `workReal` -> DENY).
   if (isInside(lexicalCand, roots.workRoot)) {
     if (!isInside(candReal, roots.workReal)) {
       return { deny: "MetaFS jail: symlink resolves outside workspace work_path." };
     }
     return { unchanged: true, effective: lexicalCand };
   }
-
   if (isInside(candReal, roots.workReal)) {
     return { unchanged: true, effective: lexicalCand };
   }
 
+  // 3. Own `runtime/<node_id>` -> read-only ALLOW, write DENY (symlinks escaping `runtimeOwnReal` -> DENY).
+  const inOwnRuntimeLex = Boolean(roots.runtimeOwnRoot && isInside(lexicalCand, roots.runtimeOwnRoot));
+  const inOwnRuntimeReal = Boolean(roots.runtimeOwnReal && isInside(candReal, roots.runtimeOwnReal));
+  if (inOwnRuntimeLex || inOwnRuntimeReal) {
+    if (writeMode) {
+      return { deny: "MetaFS jail: write/edit access to runtime bindings directory is forbidden." };
+    }
+    if (roots.runtimeOwnReal && !isInside(candReal, roots.runtimeOwnReal)) {
+      return { deny: "MetaFS jail: symlink resolves outside workspace runtime directory." };
+    }
+    return { unchanged: true, effective: lexicalCand };
+  }
+
+  // 4. Any other path inside `<host_root>/.metafs/**` -> HARD DENY (BlockHostMetafsInternal; never remap!).
+  if (isInside(lexicalCand, roots.hostMetafsRoot) || isInside(candReal, roots.hostMetafsReal)) {
+    return { deny: "MetaFS jail: direct access to host .metafs internals is forbidden." };
+  }
+
+  // 5. Remaining `host_root` paths -> remap to `workRoot` + post-remap symlink verification.
   if (isInside(lexicalCand, roots.hostRoot) || isInside(candReal, roots.hostReal)) {
     const rel = isInside(lexicalCand, roots.hostRoot)
       ? path.relative(roots.hostRoot, lexicalCand)
@@ -711,6 +761,7 @@ function evaluatePath(raw, jail, roots, { writeMode = false, baseDir = roots.hos
     return { remapped, effective: remapped };
   }
 
+  // 6. External paths -> deny writes; deny reads of sibling `nodes/` and `~/.metafs/{state,resources}.db*`.
   if (writeMode) {
     return { deny: "MetaFS jail: write/edit target must stay inside workspace work_path." };
   }
@@ -719,7 +770,7 @@ function evaluatePath(raw, jail, roots, { writeMode = false, baseDir = roots.hos
     return { deny: "MetaFS jail: read access to sibling workspaces or node internals is forbidden." };
   }
   if (isProtectedStateDb(candReal, roots)) {
-    return { deny: "MetaFS jail: read access to MetaFS state.db is forbidden." };
+    return { deny: "MetaFS jail: read access to MetaFS state/resources DB is forbidden." };
   }
   return { unchanged: true, effective: lexicalCand };
 }
@@ -762,7 +813,7 @@ function homePrefixedRelRe(rel) {
 function containsForbiddenShellPath(rawCmd, jail, roots) {
   if (typeof rawCmd !== "string" || !rawCmd) return false;
   let masked = rawCmd;
-  const allowMasks = [roots.workRoot, roots.workReal, roots.runtimeOwnReal]
+  const allowMasks = [roots.workRoot, roots.workReal, roots.runtimeOwnRoot, roots.runtimeOwnReal]
     .filter((p) => typeof p === "string" && p.length > 1)
     .sort((a, b) => b.length - a.length);
   for (const p of allowMasks) {
@@ -772,6 +823,8 @@ function containsForbiddenShellPath(rawCmd, jail, roots) {
   const forbiddenLiterals = [
     roots.hostRoot,
     roots.hostReal,
+    roots.hostMetafsRoot,
+    roots.hostMetafsReal,
     roots.metafsHome,
     roots.metafsHomeReal,
   ];
@@ -795,6 +848,9 @@ function containsForbiddenShellPath(rawCmd, jail, roots) {
   if (/\$METAFS_HOME\b|\$\{METAFS_HOME\}/.test(masked)) return true;
   if (homePrefixedRelRe(".metafs").test(masked)) return true;
   if (homePrefixedRelRe(".gemini/config/plugins").test(masked)) return true;
+  if (/(?:^|[\/\s'"=:,;&|(<])\.metafs(?:$|[\/\s'"&|;])/.test(masked)) return true;
+  if (/(?:^|[\/\s'"=:,;&|(<])(?:state\.db(?:-wal|-shm|-journal)?|resources\.db(?:-wal|-shm|-journal)?)(?:$|[\s'"&|;])/.test(masked)) return true;
+  if (/(?:^|[\/\s'"=:,;&|(<])ro-gitdir(?:$|[\/\s'"&|;])/.test(masked)) return true;
 
   for (const [base, target] of [
     [roots.homeDir, roots.hostRoot],
