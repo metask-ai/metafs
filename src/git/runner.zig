@@ -457,6 +457,45 @@ fn execGitWithStdin(
     };
 }
 
+fn execGitMaybeRetryObjWrite(
+    allocator: std.mem.Allocator,
+    io: Io,
+    argv: []const []const u8,
+    cwd: std.process.Child.Cwd,
+    env_map: *const std.process.Environ.Map,
+    retry_obj_write: bool,
+) !RunResult {
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        var res = try execGit(allocator, io, argv, cwd, env_map);
+        if (!retry_obj_write or res.exit_code == 0 or !isTransientObjectWriteStderr(res.stderr) or attempt >= obj_write_retry_delays_ms.len) {
+            return res;
+        }
+        res.deinit(allocator);
+        io.sleep(Io.Duration.fromMilliseconds(@intCast(obj_write_retry_delays_ms[attempt])), .awake) catch {};
+    }
+}
+
+fn execGitWithStdinMaybeRetryObjWrite(
+    allocator: std.mem.Allocator,
+    io: Io,
+    argv: []const []const u8,
+    cwd: std.process.Child.Cwd,
+    env_map: *const std.process.Environ.Map,
+    stdin_data: []const u8,
+    retry_obj_write: bool,
+) !RunResult {
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        var res = try execGitWithStdin(allocator, io, argv, cwd, env_map, stdin_data);
+        if (!retry_obj_write or res.exit_code == 0 or !isTransientObjectWriteStderr(res.stderr) or attempt >= obj_write_retry_delays_ms.len) {
+            return res;
+        }
+        res.deinit(allocator);
+        io.sleep(Io.Duration.fromMilliseconds(@intCast(obj_write_retry_delays_ms[attempt])), .awake) catch {};
+    }
+}
+
 /// Runs `git` against an isolated external workspace (zero `.git` inside `env.work_tree`),
 /// feeding `stdin_data` to standard input.
 pub fn runExtGitWithStdin(
@@ -516,7 +555,7 @@ fn runExtGitWithStdinOpts(
     });
     try argv.appendSlice(allocator, args);
 
-    return execGitWithStdin(allocator, io, argv.items, .{ .path = env.work_tree }, &env_map, stdin_data);
+    return execGitWithStdinMaybeRetryObjWrite(allocator, io, argv.items, .{ .path = env.work_tree }, &env_map, stdin_data, isRetryableObjWriteCmd(args));
 }
 
 /// Runs `git` against an isolated external workspace (zero `.git` inside `env.work_tree`).
@@ -588,7 +627,7 @@ fn runExtGitOpts(
     });
     try argv.appendSlice(allocator, args);
 
-    return execGit(allocator, io, argv.items, .{ .path = env.work_tree }, &env_map);
+    return execGitMaybeRetryObjWrite(allocator, io, argv.items, .{ .path = env.work_tree }, &env_map, isRetryableObjWriteCmd(args));
 }
 
 pub const IgnoreCandidate = struct {
@@ -1105,7 +1144,7 @@ pub fn runBareGit(
     });
     try argv.appendSlice(allocator, args);
 
-    return execGit(allocator, io, argv.items, .inherit, &env_map);
+    return execGitMaybeRetryObjWrite(allocator, io, argv.items, .inherit, &env_map, isRetryableObjWriteCmd(args));
 }
 
 /// Runs `git` against `git_dir` without binding a working tree, feeding `stdin_data` to stdin.
@@ -1149,7 +1188,7 @@ pub fn runBareGitWithStdin(
     });
     try argv.appendSlice(allocator, args);
 
-    return execGitWithStdin(allocator, io, argv.items, .inherit, &env_map, stdin_data);
+    return execGitWithStdinMaybeRetryObjWrite(allocator, io, argv.items, .inherit, &env_map, stdin_data, isRetryableObjWriteCmd(args));
 }
 
 /// Runs `git` in `cwd` with repo-override `GIT_*` vars cleared (used by `discoverRepo`).
@@ -1258,32 +1297,87 @@ pub fn isObjectPrunedStderr(stderr: []const u8) bool {
         std.mem.indexOf(u8, stderr, "missing tree") != null;
 }
 
+/// Detects transient Git object-write failures caused by background `git gc` (`prune-packed`)
+/// removing an empty `.git/objects/<xx>/` fanout directory mid-write.
+pub fn isTransientObjectWriteStderr(stderr: []const u8) bool {
+    if (std.mem.indexOf(u8, stderr, "No such file or directory") == null) return false;
+    return std.mem.indexOf(u8, stderr, "unable to create temporary file") != null or
+        std.mem.indexOf(u8, stderr, "Unable to create temporary file") != null or
+        std.mem.indexOf(u8, stderr, "unable to write sha1 filename") != null or
+        std.mem.indexOf(u8, stderr, "unable to write object") != null or
+        std.mem.indexOf(u8, stderr, "unable to move ") != null;
+}
+
+fn isRetryableObjWriteCmd(args: []const []const u8) bool {
+    var i: usize = 0;
+    while (i < args.len) {
+        if (std.mem.eql(u8, args[i], "-c")) {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    if (i >= args.len) return false;
+    const cmd = args[i];
+    return std.mem.eql(u8, cmd, "commit-tree") or
+        std.mem.eql(u8, cmd, "write-tree") or
+        std.mem.eql(u8, cmd, "hash-object") or
+        std.mem.eql(u8, cmd, "add") or
+        std.mem.eql(u8, cmd, "update-index");
+}
+
 pub fn classifyRefUpdateFailure(stderr: []const u8) RefUpdateFailure {
-    // Transient `.lock` contention (checked BEFORE CAS so messages containing "expected"
-    // alongside a `.lock` path are still retried rather than misclassified as CAS mismatch).
-    if ((std.mem.indexOf(u8, stderr, "Unable to create") != null or
-        std.mem.indexOf(u8, stderr, "cannot lock ref") != null) and
+    // Transient lock / packed-refs contention (checked BEFORE CAS so messages containing
+    // "expected" alongside a `.lock` path are still retried rather than misclassified).
+    const has_cannot_lock_ref = std.mem.indexOf(u8, stderr, "cannot lock ref") != null;
+    if ((std.mem.indexOf(u8, stderr, "Unable to create") != null or has_cannot_lock_ref) and
         std.mem.indexOf(u8, stderr, ".lock") != null)
+    {
+        return .transient_lock;
+    }
+    if (std.mem.indexOf(u8, stderr, "packed-refs") != null and
+        (std.mem.indexOf(u8, stderr, "lock") != null or
+            std.mem.indexOf(u8, stderr, "Unable to create") != null or
+            std.mem.indexOf(u8, stderr, "No such file or directory") != null or
+            std.mem.indexOf(u8, stderr, "File exists") != null))
+    {
+        return .transient_lock;
+    }
+    // Note: bare `unable to resolve reference '<ref>'` (without ENOENT) is emitted by Git
+    // for genuinely absent refs on CAS update/delete and must fall through to `.cas_mismatch`.
+    if (has_cannot_lock_ref and
+        (std.mem.indexOf(u8, stderr, "No such file or directory") != null or
+            std.mem.indexOf(u8, stderr, "File exists") != null or
+            std.mem.indexOf(u8, stderr, "Directory not empty") != null or
+            std.mem.indexOf(u8, stderr, "Another git process") != null))
+    {
+        return .transient_lock;
+    }
+    if (std.mem.indexOf(u8, stderr, "unable to lock") != null and
+        (std.mem.indexOf(u8, stderr, ".lock") != null or
+            std.mem.indexOf(u8, stderr, "packed-refs") != null))
     {
         return .transient_lock;
     }
     // Genuine CAS mismatches fail immediately without retry.
     if (std.mem.indexOf(u8, stderr, "is at ") != null or
         std.mem.indexOf(u8, stderr, "but expected") != null or
-        std.mem.indexOf(u8, stderr, "reference already exists") != null)
+        std.mem.indexOf(u8, stderr, "reference already exists") != null or
+        std.mem.indexOf(u8, stderr, "multiple updates for ref") != null)
     {
         return .cas_mismatch;
     }
     if (isObjectPrunedStderr(stderr)) {
         return .object_pruned;
     }
-    if (std.mem.indexOf(u8, stderr, "cannot lock ref") != null) {
+    if (has_cannot_lock_ref) {
         return .cas_mismatch;
     }
     return .fatal;
 }
 
-const ref_lock_retry_delays_ms: []const u64 = &.{ 20, 40, 60, 80, 100 };
+pub const ref_lock_retry_delays_ms: []const u64 = &.{ 20, 40, 60, 80, 120, 180, 250 };
+const obj_write_retry_delays_ms: []const u64 = &.{ 10, 20, 40, 80, 120, 200 };
 
 /// Atomically updates `ref_name` from `expected_old_sha` to `new_sha` (`--no-deref`) with
 /// lock-timeout configs and bounded retry on transient `.lock` contention.

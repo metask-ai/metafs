@@ -1479,7 +1479,7 @@ fn baseNameCompare(a_name: []const u8, a_is_dir: bool, b_name: []const u8, b_is_
     return std.math.order(c_a, c_b);
 }
 
-fn writeLooseObject(
+pub fn writeLooseObject(
     allocator: std.mem.Allocator,
     io: Io,
     objects_dir: []const u8,
@@ -1495,54 +1495,85 @@ fn writeLooseObject(
 
     if (runner.pathExistsNoFollow(io, final_path)) return;
 
-    Dir.cwd().createDirPath(io, subdir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
-
-    const compressor = try allocator.create(flate.Compress);
-    defer allocator.destroy(compressor);
-    const comp_buf = try allocator.alloc(u8, flate.max_window_len);
-    defer allocator.free(comp_buf);
-
     var out: Io.Writer.Allocating = try .initCapacity(allocator, @max(payload.len + 64, 512));
     defer out.deinit();
+    {
+        const compressor = try allocator.create(flate.Compress);
+        defer allocator.destroy(compressor);
+        const comp_buf = try allocator.alloc(u8, flate.max_window_len);
+        defer allocator.free(comp_buf);
 
-    compressor.* = try flate.Compress.init(&out.writer, comp_buf, .zlib, .default);
-    try compressor.writer.writeAll(header);
-    try compressor.writer.writeAll(payload);
-    try compressor.finish();
-    try out.writer.flush();
-
-    const seq = tmp_obj_counter.fetchAdd(1, .monotonic);
-    const now_ns: u128 = @bitCast(@as(i128, Io.Clock.real.now(io).toNanoseconds()));
-    var rnd: [4]u8 = undefined;
-    io.random(&rnd);
-    const rnd_hex = std.fmt.bytesToHex(rnd, .lower);
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}/tmp_obj_metafs_{x}_{x}_{s}", .{ subdir, now_ns, seq, &rnd_hex });
-    defer allocator.free(tmp_path);
+        compressor.* = try flate.Compress.init(&out.writer, comp_buf, .zlib, .default);
+        try compressor.writer.writeAll(header);
+        try compressor.writer.writeAll(payload);
+        try compressor.finish();
+        try out.writer.flush();
+    }
 
     const perms: File.Permissions = if (comptime builtin.os.tag == .windows)
         .default_file
     else
         .fromMode(0o444);
 
-    {
-        const f = try Dir.cwd().createFile(io, tmp_path, .{
+    const delays: []const u64 = &.{ 10, 20, 40, 80, 120, 200 };
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        if (runner.pathExistsNoFollow(io, final_path)) return;
+
+        Dir.cwd().createDirPath(io, subdir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+
+        const seq = tmp_obj_counter.fetchAdd(1, .monotonic);
+        const now_ns: u128 = @bitCast(@as(i128, Io.Clock.real.now(io).toNanoseconds()));
+        var rnd: [4]u8 = undefined;
+        io.random(&rnd);
+        const rnd_hex = std.fmt.bytesToHex(rnd, .lower);
+        const tmp_path = try std.fmt.allocPrint(allocator, "{s}/tmp_obj_metafs_{x}_{x}_{s}", .{ subdir, now_ns, seq, &rnd_hex });
+        defer allocator.free(tmp_path);
+
+        const f = Dir.cwd().createFile(io, tmp_path, .{
             .exclusive = true,
             .truncate = true,
             .permissions = perms,
-        });
-        errdefer {
+        }) catch |err| switch (err) {
+            error.FileNotFound => {
+                Dir.cwd().deleteFile(io, tmp_path) catch {};
+                if (runner.pathExistsNoFollow(io, final_path)) return;
+                if (attempt >= delays.len) return err;
+                io.sleep(Io.Duration.fromMilliseconds(@intCast(delays[attempt])), .awake) catch {};
+                continue;
+            },
+            else => return err,
+        };
+        {
+            errdefer {
+                f.close(io);
+                Dir.cwd().deleteFile(io, tmp_path) catch {};
+            }
+            try f.writeStreamingAll(io, out.written());
             f.close(io);
-            Dir.cwd().deleteFile(io, tmp_path) catch {};
         }
-        try f.writeStreamingAll(io, out.written());
-        f.close(io);
-    }
-    errdefer Dir.cwd().deleteFile(io, tmp_path) catch {};
 
-    try Dir.rename(Dir.cwd(), tmp_path, Dir.cwd(), final_path, io);
+        Dir.rename(Dir.cwd(), tmp_path, Dir.cwd(), final_path, io) catch |err| {
+            Dir.cwd().deleteFile(io, tmp_path) catch {};
+            switch (err) {
+                error.FileNotFound => {
+                    if (runner.pathExistsNoFollow(io, final_path)) return;
+                    if (attempt >= delays.len) return err;
+                    io.sleep(Io.Duration.fromMilliseconds(@intCast(delays[attempt])), .awake) catch {};
+                    continue;
+                },
+                error.AccessDenied => {
+                    if (runner.pathExistsNoFollow(io, final_path)) return;
+                    return err;
+                },
+                else => return err,
+            }
+        };
+        return;
+    }
 }
 
 fn nsToU32Pair(ns: i96) ?struct { sec: u32, nsec: u32 } {

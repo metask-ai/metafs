@@ -6,10 +6,65 @@
 const std = @import("std");
 const core = @import("core");
 const runner = @import("runner.zig");
+const base = @import("base.zig");
 const Io = std.Io;
 
-const ref_lock_retry_delays_ms: []const u64 = &.{ 20, 40, 60, 80, 100 };
+const ref_scan_retry_delays_ms: []const u64 = &.{ 10, 20, 40, 60, 80, 120, 160, 200 };
 const max_batch_object_bytes: usize = 16 * 1024 * 1024;
+
+const PackedRefsToken = struct {
+    exists: bool,
+    lock_exists: bool,
+    inode: Io.File.INode,
+    size: u64,
+    mtime_ns: i96,
+
+    fn captureBefore(io: Io, packed_refs_path: []const u8, packed_refs_lock_path: []const u8) PackedRefsToken {
+        const st_opt = Io.Dir.cwd().statFile(io, packed_refs_path, .{ .follow_symlinks = false }) catch null;
+        const lock_exists = runner.pathExistsNoFollow(io, packed_refs_lock_path);
+        const st = st_opt orelse return .{
+            .exists = false,
+            .lock_exists = lock_exists,
+            .inode = 0,
+            .size = 0,
+            .mtime_ns = 0,
+        };
+        return .{
+            .exists = true,
+            .lock_exists = lock_exists,
+            .inode = st.inode,
+            .size = st.size,
+            .mtime_ns = st.mtime.toNanoseconds(),
+        };
+    }
+
+    fn captureAfter(io: Io, packed_refs_path: []const u8, packed_refs_lock_path: []const u8) PackedRefsToken {
+        const lock_exists = runner.pathExistsNoFollow(io, packed_refs_lock_path);
+        const st = Io.Dir.cwd().statFile(io, packed_refs_path, .{ .follow_symlinks = false }) catch return .{
+            .exists = false,
+            .lock_exists = lock_exists,
+            .inode = 0,
+            .size = 0,
+            .mtime_ns = 0,
+        };
+        return .{
+            .exists = true,
+            .lock_exists = lock_exists,
+            .inode = st.inode,
+            .size = st.size,
+            .mtime_ns = st.mtime.toNanoseconds(),
+        };
+    }
+
+    fn isStable(before: PackedRefsToken, after: PackedRefsToken) bool {
+        return !before.lock_exists and
+            !after.lock_exists and
+            before.exists == after.exists and
+            before.inode == after.inode and
+            before.size == after.size and
+            before.mtime_ns == after.mtime_ns;
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Ref formatters
@@ -98,38 +153,59 @@ pub fn listMetafsRefs(
     const prefix = prefix_opt orelse "refs/metafs/";
     try validateMetafsPrefix(prefix);
 
-    var res = try runner.runBareGit(
-        allocator,
-        io,
-        git_dir,
-        &.{ "for-each-ref", "--format=%(refname) %(objectname)", prefix },
-        true,
-        base_environ,
-    );
-    defer res.deinit(allocator);
-    if (res.exit_code != 0) return error.GitFailed;
+    const common_git_dir = try base.resolveCommonGitDir(allocator, io, git_dir, base_environ);
+    defer allocator.free(common_git_dir);
+    const packed_refs_path = try Io.Dir.path.join(allocator, &.{ common_git_dir, "packed-refs" });
+    defer allocator.free(packed_refs_path);
+    const packed_refs_lock_path = try Io.Dir.path.join(allocator, &.{ common_git_dir, "packed-refs.lock" });
+    defer allocator.free(packed_refs_lock_path);
 
-    var out: std.ArrayList(RefEntry) = .empty;
-    errdefer {
-        for (out.items) |e| allocator.free(e.name);
-        out.deinit(allocator);
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        const tok_before = PackedRefsToken.captureBefore(io, packed_refs_path, packed_refs_lock_path);
+        var res = try runner.runBareGit(
+            allocator,
+            io,
+            git_dir,
+            &.{ "for-each-ref", "--format=%(refname) %(objectname)", prefix },
+            true,
+            base_environ,
+        );
+        const tok_after = PackedRefsToken.captureAfter(io, packed_refs_path, packed_refs_lock_path);
+        if (res.exit_code != 0) {
+            res.deinit(allocator);
+            return error.GitFailed;
+        }
+        const stable = PackedRefsToken.isStable(tok_before, tok_after);
+        if (!stable and attempt < ref_scan_retry_delays_ms.len) {
+            res.deinit(allocator);
+            io.sleep(Io.Duration.fromMilliseconds(@intCast(ref_scan_retry_delays_ms[attempt])), .awake) catch {};
+            continue;
+        }
+        defer res.deinit(allocator);
+
+        var out: std.ArrayList(RefEntry) = .empty;
+        errdefer {
+            for (out.items) |e| allocator.free(e.name);
+            out.deinit(allocator);
+        }
+
+        var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0) continue;
+            const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return error.GitFailed;
+            const name = line[0..sp];
+            const sha_raw = line[sp + 1 ..];
+            const sha = runner.parseShaHex(sha_raw) orelse return error.InvalidSha;
+
+            const name_dup = try allocator.dupe(u8, name);
+            errdefer allocator.free(name_dup);
+            try out.append(allocator, .{ .name = name_dup, .sha = sha });
+        }
+
+        return out.toOwnedSlice(allocator);
     }
-
-    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (line.len == 0) continue;
-        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return error.GitFailed;
-        const name = line[0..sp];
-        const sha_raw = line[sp + 1 ..];
-        const sha = runner.parseShaHex(sha_raw) orelse return error.InvalidSha;
-
-        const name_dup = try allocator.dupe(u8, name);
-        errdefer allocator.free(name_dup);
-        try out.append(allocator, .{ .name = name_dup, .sha = sha });
-    }
-
-    return out.toOwnedSlice(allocator);
 }
 
 /// Reads the exact target SHA of `ref_name` if it exists (no symbolic-ref dereference).
@@ -142,26 +218,64 @@ pub fn readRefIfExists(
 ) !?[40]u8 {
     try runner.validateRefArg(ref_name);
 
-    var res = try runner.runBareGit(
-        allocator,
-        io,
-        git_dir,
-        &.{ "for-each-ref", "--format=%(refname) %(objectname)", ref_name },
-        true,
-        base_environ,
-    );
-    defer res.deinit(allocator);
-    if (res.exit_code != 0) return error.GitFailed;
+    const common_git_dir = try base.resolveCommonGitDir(allocator, io, git_dir, base_environ);
+    defer allocator.free(common_git_dir);
+    const packed_refs_path = try Io.Dir.path.join(allocator, &.{ common_git_dir, "packed-refs" });
+    defer allocator.free(packed_refs_path);
+    const packed_refs_lock_path = try Io.Dir.path.join(allocator, &.{ common_git_dir, "packed-refs.lock" });
+    defer allocator.free(packed_refs_lock_path);
 
-    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (line.len == 0) continue;
-        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return error.GitFailed;
-        if (!std.mem.eql(u8, line[0..sp], ref_name)) continue;
-        return runner.parseShaHex(line[sp + 1 ..]) orelse return error.InvalidSha;
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        const tok_before = PackedRefsToken.captureBefore(io, packed_refs_path, packed_refs_lock_path);
+        var res = try runner.runBareGit(
+            allocator,
+            io,
+            git_dir,
+            &.{ "for-each-ref", "--format=%(refname) %(objectname)", ref_name },
+            true,
+            base_environ,
+        );
+        const tok_after = PackedRefsToken.captureAfter(io, packed_refs_path, packed_refs_lock_path);
+        if (res.exit_code != 0) {
+            res.deinit(allocator);
+            return error.GitFailed;
+        }
+        const stable = PackedRefsToken.isStable(tok_before, tok_after);
+        if (!stable and attempt < ref_scan_retry_delays_ms.len) {
+            res.deinit(allocator);
+            io.sleep(Io.Duration.fromMilliseconds(@intCast(ref_scan_retry_delays_ms[attempt])), .awake) catch {};
+            continue;
+        }
+        defer res.deinit(allocator);
+
+        var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0) continue;
+            const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return error.GitFailed;
+            if (!std.mem.eql(u8, line[0..sp], ref_name)) continue;
+            return runner.parseShaHex(line[sp + 1 ..]) orelse return error.InvalidSha;
+        }
+
+        if (!stable) {
+            var rp = try runner.runBareGit(
+                allocator,
+                io,
+                git_dir,
+                &.{ "rev-parse", "--verify", "--quiet", ref_name },
+                true,
+                base_environ,
+            );
+            defer rp.deinit(allocator);
+            if (rp.exit_code == 0) {
+                return runner.parseShaHex(rp.stdout) orelse return error.InvalidSha;
+            }
+            if (rp.exit_code == 1) return null;
+            return error.GitFailed;
+        }
+        return null;
     }
-    return null;
 }
 
 fn checkObjectExists(
@@ -240,51 +354,85 @@ pub fn deleteNodeRefsAtomic(
     const prefix = try std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/", .{node_id});
     defer allocator.free(prefix);
 
-    const entries = try listMetafsRefs(allocator, io, git_dir, prefix, base_environ);
-    errdefer freeRefEntries(allocator, entries);
-
-    if (entries.len == 0) return entries;
-
-    var tx: std.ArrayList(u8) = .empty;
-    defer tx.deinit(allocator);
-    try tx.appendSlice(allocator, "start\n");
-    for (entries) |entry| {
-        try tx.print(allocator, "delete {s} {s}\n", .{ entry.name, entry.sha });
+    var deleted: std.ArrayList(RefEntry) = .empty;
+    errdefer {
+        for (deleted.items) |e| allocator.free(e.name);
+        deleted.deinit(allocator);
     }
-    try tx.appendSlice(allocator, "commit\n");
 
-    var attempt: usize = 0;
-    while (true) : (attempt += 1) {
-        var res = try runner.runBareGitWithStdin(
-            allocator,
-            io,
-            git_dir,
-            &.{
-                "-c",
-                "core.filesRefLockTimeout=5000",
-                "-c",
-                "core.packedRefsTimeout=5000",
-                "update-ref",
-                "--no-deref",
-                "--stdin",
-            },
-            tx.items,
-            false,
-            base_environ,
-        );
-        defer res.deinit(allocator);
+    const max_passes: usize = 4;
+    var pass: usize = 0;
+    while (pass < max_passes) : (pass += 1) {
+        const entries = try listMetafsRefs(allocator, io, git_dir, prefix, base_environ);
+        var entries_owned = true;
+        errdefer if (entries_owned) freeRefEntries(allocator, entries);
 
-        if (res.exit_code == 0) return entries;
-        switch (runner.classifyRefUpdateFailure(res.stderr)) {
-            .cas_mismatch => return error.CasMismatch,
-            .object_pruned => return error.ObjectPruned,
-            .transient_lock => {
-                if (attempt >= ref_lock_retry_delays_ms.len) return error.GitFailed;
-                io.sleep(Io.Duration.fromMilliseconds(@intCast(ref_lock_retry_delays_ms[attempt])), .awake) catch {};
-            },
-            .fatal => return error.GitFailed,
+        if (entries.len == 0) {
+            entries_owned = false;
+            freeRefEntries(allocator, entries);
+            return deleted.toOwnedSlice(allocator);
         }
+
+        var tx: std.ArrayList(u8) = .empty;
+        defer tx.deinit(allocator);
+        try tx.appendSlice(allocator, "start\n");
+        for (entries) |entry| {
+            try tx.print(allocator, "delete {s} {s}\n", .{ entry.name, entry.sha });
+        }
+        try tx.appendSlice(allocator, "commit\n");
+
+        var cas_retry = false;
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            var res = try runner.runBareGitWithStdin(
+                allocator,
+                io,
+                git_dir,
+                &.{
+                    "-c",
+                    "core.filesRefLockTimeout=5000",
+                    "-c",
+                    "core.packedRefsTimeout=5000",
+                    "update-ref",
+                    "--no-deref",
+                    "--stdin",
+                },
+                tx.items,
+                false,
+                base_environ,
+            );
+            defer res.deinit(allocator);
+
+            if (res.exit_code == 0) break;
+            switch (runner.classifyRefUpdateFailure(res.stderr)) {
+                .cas_mismatch => {
+                    cas_retry = true;
+                    break;
+                },
+                .object_pruned => return error.ObjectPruned,
+                .transient_lock => {
+                    if (attempt >= runner.ref_lock_retry_delays_ms.len) return error.GitFailed;
+                    io.sleep(Io.Duration.fromMilliseconds(@intCast(runner.ref_lock_retry_delays_ms[attempt])), .awake) catch {};
+                },
+                .fatal => return error.GitFailed,
+            }
+        }
+
+        if (cas_retry) {
+            entries_owned = false;
+            freeRefEntries(allocator, entries);
+            continue;
+        }
+
+        try deleted.ensureUnusedCapacity(allocator, entries.len);
+        for (entries) |entry| {
+            deleted.appendAssumeCapacity(entry);
+        }
+        entries_owned = false;
+        allocator.free(entries);
     }
+
+    return error.CasMismatch;
 }
 
 /// Crash-safe ref rename for `v3 -> v4` migration (`pin-<seq> -> branch/<seq>`):

@@ -380,18 +380,15 @@ pub fn exportBranch(
     }
 
     // Atomic CAS update-ref without dereferencing symbolic refs.
-    {
-        var ur_res = try runner.runBareGit(
-            allocator,
-            io,
-            env.git_dir,
-            &.{ "update-ref", "--no-deref", branch_ref, &commit_sha, &expected_old },
-            false,
-            env.base_environ,
-        );
-        defer ur_res.deinit(allocator);
-        if (ur_res.exit_code != 0) return error.CasMismatch;
-    }
+    try runner.updateRefCas(
+        allocator,
+        io,
+        env.git_dir,
+        branch_ref,
+        commit_sha,
+        expected_old,
+        env.base_environ,
+    );
 
     return .{
         .branch_ref = branch_ref,

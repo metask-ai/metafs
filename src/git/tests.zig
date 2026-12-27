@@ -4291,3 +4291,221 @@ test "v1.0: commit-tree respects repo and env identity and falls back to MetaFS 
     }
 }
 
+test "isTransientObjectWriteStderr matches only gc ENOENT object-write diagnostics" {
+    try std.testing.expect(git.runner.isTransientObjectWriteStderr("error: unable to create temporary file: No such file or directory\n"));
+    try std.testing.expect(git.runner.isTransientObjectWriteStderr("fatal: Unable to create temporary file: No such file or directory\n"));
+    try std.testing.expect(git.runner.isTransientObjectWriteStderr("error: unable to write sha1 filename .git/objects/ab/cdef: No such file or directory\n"));
+    try std.testing.expect(git.runner.isTransientObjectWriteStderr("error: unable to write object: No such file or directory\n"));
+    try std.testing.expect(git.runner.isTransientObjectWriteStderr("error: unable to move '.git/objects/ab/tmp_obj_x' to '.git/objects/ab/cdef': No such file or directory\n"));
+
+    try std.testing.expect(!git.runner.isTransientObjectWriteStderr(""));
+    try std.testing.expect(!git.runner.isTransientObjectWriteStderr("error: unable to create temporary file: Permission denied\n"));
+    try std.testing.expect(!git.runner.isTransientObjectWriteStderr("error: unable to create temporary file: No space left on device\n"));
+    try std.testing.expect(!git.runner.isTransientObjectWriteStderr("error: unable to create temporary file: Read-only file system\n"));
+    try std.testing.expect(!git.runner.isTransientObjectWriteStderr("fatal: No such file or directory\n"));
+    try std.testing.expect(!git.runner.isTransientObjectWriteStderr("error: unable to write sha1 filename: Permission denied\n"));
+}
+
+test "classifyRefUpdateFailure handles non-.lock transient lock variants and CAS mismatches" {
+    const expectEqual = std.testing.expectEqual;
+    const F = git.runner.RefUpdateFailure;
+    const classify = git.runner.classifyRefUpdateFailure;
+
+    try expectEqual(F.transient_lock, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': unable to resolve reference 'refs/metafs/nodes/n1/head': No such file or directory"));
+    try expectEqual(F.transient_lock, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': No such file or directory"));
+    try expectEqual(F.transient_lock, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': File exists"));
+    try expectEqual(F.transient_lock, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': Directory not empty"));
+    try expectEqual(F.transient_lock, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': Another git process seems to be running in this repository"));
+    try expectEqual(F.transient_lock, classify("fatal: Unable to create '/repo/.git/packed-refs.lock': File exists."));
+    try expectEqual(F.transient_lock, classify("error: packed-refs: No such file or directory"));
+    try expectEqual(F.transient_lock, classify("error: packed-refs: File exists"));
+    try expectEqual(F.transient_lock, classify("fatal: unable to lock '/repo/.git/refs/heads/main.lock'"));
+    try expectEqual(F.transient_lock, classify("fatal: unable to lock packed-refs"));
+
+    try expectEqual(F.cas_mismatch, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': is at 1111 but expected 2222"));
+    try expectEqual(F.cas_mismatch, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': reference already exists"));
+    try expectEqual(F.cas_mismatch, classify("fatal: multiple updates for ref 'refs/metafs/nodes/n1/head' not allowed"));
+    try expectEqual(F.cas_mismatch, classify("error: cannot lock ref 'refs/metafs/nodes/ws_a/pin-1': unable to resolve reference 'refs/metafs/nodes/ws_a/pin-1'"));
+    try expectEqual(F.cas_mismatch, classify("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': unknown reason"));
+
+    try expectEqual(F.object_pruned, classify("fatal: bad object 1111111111111111111111111111111111111111"));
+    try expectEqual(F.fatal, classify("fatal: unexpected internal error"));
+}
+
+test "index_fast.writeLooseObject creates missing fanout dir and is idempotent on mode 0444" {
+    const builtin = @import("builtin");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    _ = try setupBaseRepo(&repo, gpa, io);
+
+    const objects_dir = try Dir.path.join(gpa, &.{ repo.git_dir, "objects" });
+    defer gpa.free(objects_dir);
+
+    const payload = "metafs-write-loose-object-test-payload\n";
+    const hdr = try std.fmt.allocPrint(gpa, "blob {d}\x00", .{payload.len});
+    defer gpa.free(hdr);
+
+    var sha1: [20]u8 = undefined;
+    var hasher = std.crypto.hash.Sha1.init(.{});
+    hasher.update(hdr);
+    hasher.update(payload);
+    hasher.final(&sha1);
+    const hex = std.fmt.bytesToHex(sha1, .lower);
+
+    const subdir = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ objects_dir, hex[0..2] });
+    defer gpa.free(subdir);
+    const final_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ subdir, hex[2..40] });
+    defer gpa.free(final_path);
+
+    // Ensure fanout subdir does not exist before first write.
+    Dir.cwd().deleteTree(io, subdir) catch {};
+    try std.testing.expect(!git.runner.pathExistsNoFollow(io, subdir));
+
+    try git.index_fast.writeLooseObject(gpa, io, objects_dir, sha1, hdr, payload);
+    try std.testing.expect(git.runner.pathExistsNoFollow(io, final_path));
+    if (comptime builtin.os.tag != .windows) {
+        const st = try Dir.cwd().statFile(io, final_path, .{ .follow_symlinks = false });
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), st.permissions.toMode() & 0o777);
+    }
+
+    // Second write when final_path already exists with mode 0444 must succeed idempotently.
+    try git.index_fast.writeLooseObject(gpa, io, objects_dir, sha1, hdr, payload);
+
+    var cat = try git.runBareGit(gpa, io, repo.git_dir, &.{ "cat-file", "-p", &hex }, true, null);
+    defer cat.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), cat.exit_code);
+    try std.testing.expectEqualStrings(payload, cat.stdout);
+}
+
+test "refs: seqlock readRefIfExists, listMetafsRefs, and deleteNodeRefsAtomic survive concurrent pack-refs --all" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const head_sha = try setupBaseRepo(&repo, gpa, io);
+
+    const live_count: usize = 5;
+    const live_dir = try Dir.path.join(gpa, &.{ repo.git_dir, "refs", "metafs", "nodes", "ws_live" });
+    defer gpa.free(live_dir);
+    try Dir.cwd().createDirPath(io, live_dir);
+
+    const churn_dir = try Dir.path.join(gpa, &.{ repo.git_dir, "refs", "metafs", "nodes", "ws_churn" });
+    defer gpa.free(churn_dir);
+    try Dir.cwd().createDirPath(io, churn_dir);
+
+    for (0..live_count) |i| {
+        const ref_name = try std.fmt.allocPrint(gpa, "refs/metafs/nodes/ws_live/r{d}", .{i});
+        defer gpa.free(ref_name);
+        try git.updateRefCas(gpa, io, repo.git_dir, ref_name, head_sha, git.zero_sha, null);
+    }
+
+    const PackerCtx = struct {
+        gpa: std.mem.Allocator,
+        io: Io,
+        root_path: []const u8,
+        git_dir: []const u8,
+        head_sha: [40]u8,
+        stop: std.atomic.Value(bool) = .init(false),
+        recreate_live: std.atomic.Value(bool) = .init(true),
+        iters: std.atomic.Value(u64) = .init(0),
+
+        fn run(ctx: *@This()) void {
+            var sha_line: [41]u8 = undefined;
+            @memcpy(sha_line[0..40], &ctx.head_sha);
+            sha_line[40] = '\n';
+            const stage_path = Dir.path.join(ctx.gpa, &.{ ctx.root_path, "loose_stage" }) catch return;
+            defer ctx.gpa.free(stage_path);
+            const p_live_dir = Dir.path.join(ctx.gpa, &.{ ctx.git_dir, "refs", "metafs", "nodes", "ws_live" }) catch return;
+            defer ctx.gpa.free(p_live_dir);
+            const p_churn_dir = Dir.path.join(ctx.gpa, &.{ ctx.git_dir, "refs", "metafs", "nodes", "ws_churn" }) catch return;
+            defer ctx.gpa.free(p_churn_dir);
+
+            var iter: u64 = 0;
+            while (!ctx.stop.load(.acquire)) : (iter += 1) {
+                if (ctx.recreate_live.load(.acquire)) {
+                    Dir.cwd().createDirPath(ctx.io, p_live_dir) catch {};
+                    for (0..5) |i| {
+                        const dst = std.fmt.allocPrint(ctx.gpa, "{s}/r{d}", .{ p_live_dir, i }) catch return;
+                        defer ctx.gpa.free(dst);
+                        Dir.cwd().writeFile(ctx.io, .{ .sub_path = stage_path, .data = &sha_line }) catch continue;
+                        Dir.rename(Dir.cwd(), stage_path, Dir.cwd(), dst, ctx.io) catch {
+                            Dir.cwd().deleteFile(ctx.io, stage_path) catch {};
+                        };
+                    }
+                }
+                Dir.cwd().createDirPath(ctx.io, p_churn_dir) catch {};
+                const churn_dst = std.fmt.allocPrint(ctx.gpa, "{s}/c{d}", .{ p_churn_dir, iter % 4 }) catch return;
+                defer ctx.gpa.free(churn_dst);
+                Dir.cwd().writeFile(ctx.io, .{ .sub_path = stage_path, .data = &sha_line }) catch continue;
+                Dir.rename(Dir.cwd(), stage_path, Dir.cwd(), churn_dst, ctx.io) catch {
+                    Dir.cwd().deleteFile(ctx.io, stage_path) catch {};
+                };
+
+                var pr = git.runBareGit(ctx.gpa, ctx.io, ctx.git_dir, &.{ "pack-refs", "--all", "--prune" }, false, null) catch continue;
+                pr.deinit(ctx.gpa);
+                _ = ctx.iters.fetchAdd(1, .release);
+            }
+        }
+    };
+
+    var pctx: PackerCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .root_path = repo.root_path,
+        .git_dir = repo.git_dir,
+        .head_sha = head_sha,
+    };
+    const packer = try std.Thread.spawn(.{}, PackerCtx.run, .{&pctx});
+    defer {
+        pctx.stop.store(true, .release);
+        packer.join();
+    }
+
+    while (pctx.iters.load(.acquire) < 1) {
+        io.sleep(Io.Duration.fromMilliseconds(2), .awake) catch {};
+    }
+
+    // Phase 1: readRefIfExists & listMetafsRefs must never observe phantom nulls or missing refs.
+    const start_iters = pctx.iters.load(.acquire);
+    var r_iter: usize = 0;
+    while (r_iter < 40 or pctx.iters.load(.acquire) < start_iters + 8) : (r_iter += 1) {
+        const got = try git.refs.readRefIfExists(gpa, io, repo.git_dir, "refs/metafs/nodes/ws_live/r0", null);
+        try std.testing.expect(got != null);
+        try std.testing.expectEqual(head_sha, got.?);
+
+        const listed = try git.refs.listMetafsRefs(gpa, io, repo.git_dir, "refs/metafs/nodes/ws_live/", null);
+        defer git.refs.freeRefEntries(gpa, listed);
+        try std.testing.expectEqual(live_count, listed.len);
+        if (r_iter > 200) break;
+    }
+    try std.testing.expect(pctx.iters.load(.acquire) > start_iters);
+
+    // Phase 2: deleteNodeRefsAtomic must converge and leave zero leaked refs under pack-refs churn.
+    pctx.recreate_live.store(false, .release);
+    const del_count: usize = 10;
+    for (0..5) |round| {
+        const node_id = try std.fmt.allocPrint(gpa, "ws_del_{d}", .{round});
+        defer gpa.free(node_id);
+        for (0..del_count) |i| {
+            const ref_name = try std.fmt.allocPrint(gpa, "refs/metafs/nodes/{s}/r{d}", .{ node_id, i });
+            defer gpa.free(ref_name);
+            try git.updateRefCas(gpa, io, repo.git_dir, ref_name, head_sha, git.zero_sha, null);
+        }
+
+        const deleted = try git.refs.deleteNodeRefsAtomic(gpa, io, repo.git_dir, node_id, null);
+        defer git.refs.freeRefEntries(gpa, deleted);
+        try std.testing.expectEqual(del_count, deleted.len);
+
+        const prefix = try std.fmt.allocPrint(gpa, "refs/metafs/nodes/{s}/", .{node_id});
+        defer gpa.free(prefix);
+        var chk = try git.runBareGit(gpa, io, repo.git_dir, &.{ "for-each-ref", prefix }, true, null);
+        defer chk.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), chk.exit_code);
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, chk.stdout, " \t\r\n"));
+    }
+}
+
