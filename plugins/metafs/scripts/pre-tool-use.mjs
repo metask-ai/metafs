@@ -44,13 +44,21 @@ function main() {
 
   const jail = resolveConversationJail(input.conversationId, input.transcriptPath);
   if (jail) {
-    const result = evaluateJailToolCall(toolName, args, jail);
+    let result;
+    try {
+      result = evaluateJailToolCall(toolName, args, jail);
+    } catch {
+      result = {
+        decision: "deny",
+        reason: "MetaFS jail: internal guard error (fail-closed).",
+      };
+    }
     appendDebugLog({
       ts: Date.now(),
       conv: input.conversationId || "",
       tool: toolName,
       jailed: true,
-      jailWs: jail.ws,
+      jailWs: jail.ws || "",
       decision: result.decision,
       overwritten: Boolean(result.overwrite),
     });

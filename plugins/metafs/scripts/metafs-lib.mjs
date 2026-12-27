@@ -319,28 +319,51 @@ const JAIL_SYSTEM_MSG_RE = /\[Message\][^\n]*sender=[^\n]*content=\[metafs-jail 
 const JAIL_MARKER_RE = /\[metafs-jail v1\s+([^\]]+)\]/;
 const SAFE_WS_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const SAFE_NODE_ID_RE = /^[A-Za-z0-9._-]*$/;
-const FILE_TOOLS = new Set([
+const READ_FILE_TOOLS = new Set([
   "read_file",
+  "view_file",
+  "view_file_outline",
+  "view_code_item",
+  "list_dir",
+  "find_by_name",
+  "grep_search",
+]);
+const WRITE_FILE_TOOLS = new Set([
   "edit_file",
   "write_file",
-  "view_file",
   "write_to_file",
   "replace_file_content",
   "multi_replace_file_content",
+  "delete_file",
 ]);
-const FILE_PATH_KEYS = ["Path", "AbsolutePath", "TargetFile"];
+const FILE_PATH_KEYS = [
+  "Path",
+  "AbsolutePath",
+  "TargetFile",
+  "DirectoryPath",
+  "SearchDirectory",
+  "SearchPath",
+  "File",
+  "path",
+  "file_path",
+];
+const SHELL_TOOLS = new Set(["run_command", "execute_command", "bash", "shell"]);
+const SHELL_CMD_KEYS = ["CommandLine", "command", "cmd"];
 const CHAIN_META_RE = /;|\|\||&&|\||\$\(|`|[\r\n]/;
 const ALLOWED_METAFS_GLOBAL_SUBCMDS = new Set(["diff", "show", "ls", "refs", "leases", "ops"]);
-const ALLOWED_METAFS_WS_SUBCMDS = new Set(["exec", "snap", "status"]);
-const ALLOWED_METAFS_INFO_FLAGS = new Set(["--version", "-V", "--help", "-h"]);
+const ALLOWED_METAFS_WS_SUBCMDS = new Set(["exec", "snap", "status", "env"]);
+const ALLOWED_METAFS_INFO_FLAGS = new Set(["--version", "-V", "--help", "-h", "version", "help"]);
 const FORBIDDEN_METAFS_SUBCMDS = new Set(["rm", "export", "restore", "sys", "create", "pin", "unpin", "fork", "try"]);
-const METAFS_EXEC_VALUE_FLAGS = new Set(["--git-shim", "--jobs", "-j", "--cwd"]);
-const METAFS_EXEC_BOOL_FLAGS = new Set(["--no-slot", "--json", "--dry-run", "--quiet", "-q"]);
+const METAFS_EXEC_VALUE_FLAGS = new Set(["--git-shim", "--jobs", "--slot-wait-timeout"]);
+const METAFS_EXEC_BOOL_FLAGS = new Set(["--no-slot", "--strict-cache", "--json", "--dry-run"]);
+const METAFS_ENV_VALUE_FLAGS = new Set(["--format", "--jobs", "--git-shim"]);
+const METAFS_ENV_BOOL_FLAGS = new Set(["--strict-cache", "--json", "--dry-run"]);
 const METAFS_SNAP_VALUE_FLAGS = new Set(["-m", "--message"]);
 const METAFS_SNAP_BOOL_FLAGS = new Set(["--json", "--dry-run"]);
 const METAFS_STATUS_BOOL_FLAGS = new Set(["--json", "--dry-run"]);
+const SHELL_BIN_NAMES = new Set(["sh", "bash", "zsh"]);
 const HOST_PATH_DENY_REASON =
-  "MetaFS jail: shell command references host repo path; use relative paths (auto-executed inside work_path) or work_path directly.";
+  "MetaFS jail: shell command references host repo or protected control-plane path; use relative paths (auto-executed inside work_path) or work_path directly.";
 
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -350,11 +373,126 @@ function shellSingleQuote(str) {
   return `'${String(str).replace(/'/g, "'\\''")}'`;
 }
 
+function pathExistsSafe(p) {
+  try {
+    return typeof p === "string" && p.length > 0 && fs.existsSync(p);
+  } catch {
+    return false;
+  }
+}
+
 function isInside(p, dir) {
   const r = path.resolve(p);
   const d = path.resolve(dir);
   if (r === d) return true;
   return r.startsWith(d.endsWith(path.sep) ? d : d + path.sep);
+}
+
+function resolveRealPathFollowingDangling(rawPath, maxHops = 40) {
+  if (typeof rawPath !== "string" || rawPath.length === 0) {
+    return { deny: "MetaFS jail: empty path (fail-closed)." };
+  }
+  if (rawPath.includes("\0")) {
+    return { deny: "MetaFS jail: NUL byte in path (fail-closed)." };
+  }
+  let remaining = path.resolve(rawPath);
+  let hops = 0;
+  while (true) {
+    const parsed = path.parse(remaining);
+    let cur = parsed.root || path.sep;
+    const parts = remaining.slice(parsed.root.length).split(path.sep).filter(Boolean);
+    let restarted = false;
+    for (let i = 0; i < parts.length; i += 1) {
+      const next = path.join(cur, parts[i]);
+      let st;
+      try {
+        st = fs.lstatSync(next);
+      } catch (err) {
+        const code = err?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          return { ok: true, real: path.join(cur, ...parts.slice(i)) };
+        }
+        if (code === "ELOOP") {
+          return { deny: "MetaFS jail: symlink loop detected (fail-closed)." };
+        }
+        return { deny: `MetaFS jail: unreadable path (${code || "error"}, fail-closed).` };
+      }
+      if (st.isSymbolicLink()) {
+        hops += 1;
+        if (hops > maxHops) {
+          return { deny: "MetaFS jail: symlink loop detected (fail-closed)." };
+        }
+        let target;
+        try {
+          target = fs.readlinkSync(next);
+        } catch {
+          return { deny: "MetaFS jail: unreadable symlink target (fail-closed)." };
+        }
+        if (typeof target !== "string" || target.length === 0 || target.includes("\0")) {
+          return { deny: "MetaFS jail: invalid symlink target (fail-closed)." };
+        }
+        const rest = parts.slice(i + 1);
+        remaining = path.isAbsolute(target)
+          ? path.resolve(target, ...rest)
+          : path.resolve(cur, target, ...rest);
+        restarted = true;
+        break;
+      }
+      cur = next;
+    }
+    if (!restarted) {
+      return { ok: true, real: cur };
+    }
+  }
+}
+
+function safeRealOrResolved(p) {
+  const res = resolveRealPathFollowingDangling(p);
+  return res.ok ? res.real : path.resolve(p);
+}
+
+function computeJailRoots(jail) {
+  const hostRoot = path.resolve(jail.host);
+  const workRoot = path.resolve(jail.work);
+  const hostReal = safeRealOrResolved(hostRoot);
+  const workReal = safeRealOrResolved(workRoot);
+  const hostGitRoot = path.join(hostRoot, ".git");
+  const hostGitReal = path.join(hostReal, ".git");
+  const homeDir = process.env.HOME || os.homedir();
+  const homeReal = homeDir ? safeRealOrResolved(homeDir) : "";
+  const metafsHome = path.resolve(process.env.METAFS_HOME || path.join(homeDir || os.homedir(), ".metafs"));
+  const metafsHomeReal = safeRealOrResolved(metafsHome);
+
+  // Derive sibling `nodes/` dir and own `runtime/<node_id>` dir when layout matches MetaFS default.
+  let nodesDirReal = null;
+  let runtimeOwnReal = null;
+  if (path.basename(workReal) === "work") {
+    const nodeDir = path.dirname(workReal);
+    const maybeNodes = path.dirname(nodeDir);
+    if (path.basename(maybeNodes) === "nodes") {
+      nodesDirReal = maybeNodes;
+      const repoMetaDir = path.dirname(maybeNodes);
+      const nodeSeg = jail.node || path.basename(nodeDir);
+      if (nodeSeg && SAFE_NODE_ID_RE.test(nodeSeg) && !nodeSeg.includes("..")) {
+        runtimeOwnReal = path.join(repoMetaDir, "runtime", nodeSeg);
+      }
+    }
+  }
+
+  return {
+    hostRoot,
+    hostReal,
+    workRoot,
+    workReal,
+    hostGitRoot,
+    hostGitReal,
+    homeDir: homeDir ? path.resolve(homeDir) : "",
+    homeReal,
+    metafsHome,
+    metafsHomeReal,
+    nodesDirReal,
+    runtimeOwnReal,
+  };
 }
 
 export function parseJailMarker(text) {
@@ -385,6 +523,7 @@ export function parseJailMarker(text) {
     return null;
   }
   if (!path.isAbsolute(host) || !path.isAbsolute(work)) return null;
+  if (host.includes("\0") || work.includes("\0")) return null;
   return {
     ws,
     node,
@@ -397,7 +536,9 @@ export function parseJailMarker(text) {
 function getJailCachePath(conversationId) {
   const safeConvId = String(conversationId || "").replace(/[^A-Za-z0-9_-]/g, "");
   if (!safeConvId) return null;
-  const cacheDir = process.env.METAFS_JAIL_CACHE_DIR || path.join(os.tmpdir(), "metafs-jail-cache");
+  const cacheDir =
+    process.env.METAFS_JAIL_CACHE_DIR ||
+    (process.env.PLUGIN_DATA ? path.join(process.env.PLUGIN_DATA, "jail-cache") : path.join(os.tmpdir(), "metafs-jail-cache"));
   return path.join(cacheDir, `${safeConvId}.json`);
 }
 
@@ -413,7 +554,7 @@ function writeJailCache(cachePath, record) {
   }
 }
 
-function readFirstLines(filePath, maxLines = 12, maxBytes = 512 * 1024) {
+function readFirstLines(filePath, maxLines = 64, maxBytes = 4 * 1024 * 1024) {
   let fd;
   try {
     fd = fs.openSync(filePath, "r");
@@ -455,10 +596,13 @@ export function resolveConversationJail(conversationId, transcriptPath) {
         const cached = JSON.parse(fs.readFileSync(cachePath, "utf8"));
         if (cached && typeof cached === "object") {
           if (cached.jailed === true) {
-            if (typeof cached.work === "string" && cached.work && fs.existsSync(cached.work)) {
+            if (cached.invalid === true) {
               return cached;
             }
-            return null;
+            if (typeof cached.work === "string" && cached.work && pathExistsSafe(cached.work)) {
+              return { ...cached, missingWork: false };
+            }
+            return { ...cached, jailed: true, missingWork: true };
           }
           if (cached.jailed === false) {
             return null;
@@ -471,11 +615,10 @@ export function resolveConversationJail(conversationId, transcriptPath) {
   }
 
   if (!transcriptPath || typeof transcriptPath !== "string") return null;
-  const lines = readFirstLines(transcriptPath, 12);
+  const lines = readFirstLines(transcriptPath, 64, 4 * 1024 * 1024);
   if (!lines) return null;
 
-  let parsedLines = 0;
-  let sawModel = false;
+  let sawTurnBoundary = false;
   for (const line of lines) {
     let obj;
     try {
@@ -484,66 +627,188 @@ export function resolveConversationJail(conversationId, transcriptPath) {
       continue;
     }
     if (!obj || typeof obj !== "object") continue;
-    parsedLines += 1;
-    if (obj.source === "MODEL") sawModel = true;
+    // Stop at the first USER/MODEL turn so later replies quoting a jail marker can never jail the coordinator.
+    if (obj.source === "USER" || obj.source === "MODEL") {
+      sawTurnBoundary = true;
+      break;
+    }
     if (obj.source === "SYSTEM" && obj.type === "SYSTEM_MESSAGE" && typeof obj.content === "string") {
       const m = obj.content.match(JAIL_SYSTEM_MSG_RE);
       if (m) {
         const jail = parseJailMarker(`[metafs-jail v1 ${m[1]}]`);
-        if (jail && fs.existsSync(jail.work)) {
-          const record = { jailed: true, ...jail };
-          writeJailCache(cachePath, record);
-          return record;
+        if (!jail) {
+          const invalidRecord = {
+            jailed: true,
+            invalid: true,
+            reason: "MetaFS jail: malformed jail marker (fail-closed).",
+          };
+          writeJailCache(cachePath, invalidRecord);
+          return invalidRecord;
         }
+        const cacheRecord = { jailed: true, ...jail };
+        writeJailCache(cachePath, cacheRecord);
+        return { ...cacheRecord, missingWork: !pathExistsSafe(jail.work) };
       }
     }
   }
 
-  if (parsedLines >= 4 || sawModel) {
+  // Negative-cache only after a USER/MODEL turn boundary — never before birth [Message].
+  if (sawTurnBoundary) {
     writeJailCache(cachePath, { jailed: false });
   }
   return null;
 }
 
-function remapPath(raw, jail) {
-  if (typeof raw !== "string" || raw.length === 0) return { unchanged: true };
-  const hostRoot = path.resolve(jail.host);
-  const workRoot = path.resolve(jail.work);
-  const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(hostRoot, raw);
-  const hostGit = path.join(hostRoot, ".git");
-  if (isInside(resolved, hostGit)) {
-    return { deny: "MetaFS jail: direct access to host .git is forbidden." };
-  }
-  if (isInside(resolved, workRoot)) {
-    return { unchanged: true };
-  }
-  if (isInside(resolved, hostRoot)) {
-    return { remapped: path.join(workRoot, path.relative(hostRoot, resolved)) };
-  }
-  return { unchanged: true };
+function isProtectedStateDb(realPath, roots) {
+  if (!isInside(realPath, roots.metafsHomeReal)) return false;
+  const base = path.basename(realPath);
+  return base === "state.db" || base.startsWith("state.db-");
 }
 
-function remapAgyFastPath(raw, jail, rawCwd, effectiveCwd) {
-  if (typeof raw !== "string" || raw.length === 0) return { unchanged: true };
-  if (path.isAbsolute(raw)) {
-    return remapPath(raw, jail);
+function evaluatePath(raw, jail, roots, { writeMode = false, baseDir = roots.hostRoot } = {}) {
+  if (typeof raw !== "string" || raw.length === 0) {
+    return writeMode ? { deny: "MetaFS jail: empty target path (fail-closed)." } : { unchanged: true };
   }
-  const hostGit = path.join(path.resolve(jail.host), ".git");
-  if (isInside(path.resolve(rawCwd, raw), hostGit) || isInside(path.resolve(effectiveCwd, raw), hostGit)) {
+  if (raw.includes("\0")) {
+    return { deny: "MetaFS jail: NUL byte in path (fail-closed)." };
+  }
+  const lexicalCand = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseDir, raw);
+  if (isInside(lexicalCand, roots.hostGitRoot)) {
     return { deny: "MetaFS jail: direct access to host .git is forbidden." };
   }
-  return { unchanged: true };
+  const candRealRes = resolveRealPathFollowingDangling(lexicalCand);
+  if (!candRealRes.ok) {
+    return { deny: candRealRes.deny };
+  }
+  const candReal = candRealRes.real;
+  if (isInside(candReal, roots.hostGitReal)) {
+    return { deny: "MetaFS jail: access to host .git (including via symlink) is forbidden." };
+  }
+
+  if (isInside(lexicalCand, roots.workRoot)) {
+    if (!isInside(candReal, roots.workReal)) {
+      return { deny: "MetaFS jail: symlink resolves outside workspace work_path." };
+    }
+    return { unchanged: true, effective: lexicalCand };
+  }
+
+  if (isInside(candReal, roots.workReal)) {
+    return { unchanged: true, effective: lexicalCand };
+  }
+
+  if (isInside(lexicalCand, roots.hostRoot) || isInside(candReal, roots.hostReal)) {
+    const rel = isInside(lexicalCand, roots.hostRoot)
+      ? path.relative(roots.hostRoot, lexicalCand)
+      : path.relative(roots.hostReal, candReal);
+    const remapped = path.join(roots.workRoot, rel);
+    const remappedRealRes = resolveRealPathFollowingDangling(remapped);
+    if (!remappedRealRes.ok) {
+      return { deny: remappedRealRes.deny };
+    }
+    if (!isInside(remappedRealRes.real, roots.workReal)) {
+      return { deny: "MetaFS jail: remapped path resolves via symlink outside workspace work_path." };
+    }
+    return { remapped, effective: remapped };
+  }
+
+  if (writeMode) {
+    return { deny: "MetaFS jail: write/edit target must stay inside workspace work_path." };
+  }
+
+  if (roots.nodesDirReal && isInside(candReal, roots.nodesDirReal) && !isInside(candReal, roots.workReal)) {
+    return { deny: "MetaFS jail: read access to sibling workspaces or node internals is forbidden." };
+  }
+  if (isProtectedStateDb(candReal, roots)) {
+    return { deny: "MetaFS jail: read access to MetaFS state.db is forbidden." };
+  }
+  return { unchanged: true, effective: lexicalCand };
 }
 
-function containsHostOutsideWork(rawCmd, jail) {
-  if (!jail.host) return false;
-  const host = path.resolve(jail.host);
-  const work = path.resolve(jail.work);
-  if (host === path.sep) return false;
-  const workRe = new RegExp(`${escapeRegExp(work)}(?=$|[\\s/'";&|)<>:,}])`, "g");
-  const withoutWork = rawCmd.replace(workRe, "__METAFS_WORK__");
-  const hostRe = new RegExp(`(?:^|[\\s'"=:,;&|(<])${escapeRegExp(host)}(?=$|[\\s/'";&|)<>:,}])`);
-  return hostRe.test(withoutWork);
+function remapAgyFastPath(raw, jail, roots, rawCwd, effectiveCwd, writeMode) {
+  if (typeof raw !== "string" || raw.length === 0) {
+    return writeMode ? { deny: "MetaFS jail: empty agy-fast path (fail-closed)." } : { unchanged: true };
+  }
+  if (raw.includes("\0")) {
+    return { deny: "MetaFS jail: NUL byte in agy-fast path (fail-closed)." };
+  }
+  if (!path.isAbsolute(raw)) {
+    const rawResolved = path.resolve(rawCwd, raw);
+    const effResolved = path.resolve(effectiveCwd, raw);
+    if (isInside(rawResolved, roots.hostGitRoot) || isInside(effResolved, roots.hostGitRoot)) {
+      return { deny: "MetaFS jail: direct access to host .git is forbidden." };
+    }
+    if (writeMode && !isInside(effResolved, roots.workRoot)) {
+      return { deny: "MetaFS jail: relative agy-fast write path escapes workspace work_path." };
+    }
+    return evaluatePath(raw, jail, roots, { writeMode, baseDir: effectiveCwd });
+  }
+  return evaluatePath(raw, jail, roots, { writeMode, baseDir: effectiveCwd });
+}
+
+function maskDirLiteral(text, dir, marker) {
+  if (!dir || dir === path.sep) return text;
+  const re = new RegExp(`${escapeRegExp(dir)}(?=$|[\\s/'";&|)<>:,}])`, "g");
+  return text.replace(re, marker);
+}
+
+function pathBoundaryRe(dir) {
+  return new RegExp(`(?:^|[\\s'"=:,;&|(<])${escapeRegExp(dir)}(?=$|[\\s/'";&|)<>:,}])`);
+}
+
+function homePrefixedRelRe(rel) {
+  return new RegExp(`(?:~|\\$HOME|\\$\\{HOME\\})\\/${escapeRegExp(rel)}(?=$|[\\s/'";&|)<>:,}])`);
+}
+
+function containsForbiddenShellPath(rawCmd, jail, roots) {
+  if (typeof rawCmd !== "string" || !rawCmd) return false;
+  let masked = rawCmd;
+  const allowMasks = [roots.workRoot, roots.workReal, roots.runtimeOwnReal]
+    .filter((p) => typeof p === "string" && p.length > 1)
+    .sort((a, b) => b.length - a.length);
+  for (const p of allowMasks) {
+    masked = maskDirLiteral(masked, p, "__METAFS_WORK__");
+  }
+
+  const forbiddenLiterals = [
+    roots.hostRoot,
+    roots.hostReal,
+    roots.metafsHome,
+    roots.metafsHomeReal,
+  ];
+  if (roots.homeDir) {
+    const pluginsDir = path.join(roots.homeDir, ".gemini", "config", "plugins");
+    forbiddenLiterals.push(pluginsDir, safeRealOrResolved(pluginsDir));
+  }
+  if (process.env.PLUGIN_ROOT && path.resolve(process.env.PLUGIN_ROOT) !== path.sep) {
+    forbiddenLiterals.push(path.resolve(process.env.PLUGIN_ROOT));
+  }
+  if (process.env.METAFS_JAIL_CACHE_DIR && path.resolve(process.env.METAFS_JAIL_CACHE_DIR) !== path.sep) {
+    forbiddenLiterals.push(path.resolve(process.env.METAFS_JAIL_CACHE_DIR));
+  }
+  for (const lit of forbiddenLiterals) {
+    if (lit && lit !== path.sep && pathBoundaryRe(lit).test(masked)) {
+      return true;
+    }
+  }
+
+  if (masked.includes("metafs-jail-cache")) return true;
+  if (/\$METAFS_HOME\b|\$\{METAFS_HOME\}/.test(masked)) return true;
+  if (homePrefixedRelRe(".metafs").test(masked)) return true;
+  if (homePrefixedRelRe(".gemini/config/plugins").test(masked)) return true;
+
+  for (const [base, target] of [
+    [roots.homeDir, roots.hostRoot],
+    [roots.homeReal, roots.hostReal],
+    [roots.homeDir, roots.hostReal],
+    [roots.homeReal, roots.hostRoot],
+  ]) {
+    if (!base || !target || !isInside(target, base)) continue;
+    const rel = path.relative(base, target);
+    if (rel && !rel.startsWith("..") && homePrefixedRelRe(rel).test(masked)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function tokenizeSimple(input) {
@@ -593,12 +858,173 @@ function tokenizeSimple(input) {
   return tokens;
 }
 
-function extractTargetWs(subcmd, args) {
+function peelCommandWrappers(tokens) {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      idx += 1;
+      continue;
+    }
+    const base = path.basename(tok);
+    if (tok === "env" || base === "env") {
+      idx += 1;
+      while (idx < tokens.length) {
+        const t = tokens[idx];
+        if (t === "--") {
+          idx += 1;
+          break;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || t === "-i" || t === "-0" || t === "-v" || t === "--ignore-environment" || t === "--null" || t === "--debug") {
+          idx += 1;
+          continue;
+        }
+        if (t === "-u" || t === "-C" || t === "-S" || t === "--unset" || t === "--chdir" || t === "--split-string") {
+          idx += 2;
+          continue;
+        }
+        if (t.startsWith("--unset=") || t.startsWith("--chdir=") || t.startsWith("--split-string=")) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (tok === "command" || base === "command") {
+      idx += 1;
+      while (idx < tokens.length && (tokens[idx] === "-p" || tokens[idx] === "-v" || tokens[idx] === "-V" || tokens[idx] === "--")) {
+        const stop = tokens[idx] === "--";
+        idx += 1;
+        if (stop) break;
+      }
+      continue;
+    }
+    if (tok === "exec") {
+      idx += 1;
+      while (idx < tokens.length) {
+        const t = tokens[idx];
+        if (t === "--") {
+          idx += 1;
+          break;
+        }
+        if (t === "-c" || t === "-l") {
+          idx += 1;
+          continue;
+        }
+        if (t === "-a") {
+          idx += 2;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (base === "nohup") {
+      idx += 1;
+      continue;
+    }
+    if (base === "time") {
+      idx += 1;
+      if (tokens[idx] === "-p") idx += 1;
+      continue;
+    }
+    if (base === "nice") {
+      idx += 1;
+      if (tokens[idx] === "-n") {
+        idx += 2;
+      } else if (tokens[idx] && /^-[0-9]+$/.test(tokens[idx])) {
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === "timeout") {
+      idx += 1;
+      while (idx < tokens.length) {
+        const t = tokens[idx];
+        if (t === "--") {
+          idx += 1;
+          break;
+        }
+        if (t === "-k" || t === "-s" || t === "--kill-after" || t === "--signal") {
+          idx += 2;
+          continue;
+        }
+        if (t.startsWith("--kill-after=") || t.startsWith("--signal=") || t === "--preserve-status" || t === "--foreground" || t === "--verbose") {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      // Skip duration argument
+      if (idx < tokens.length) idx += 1;
+      continue;
+    }
+    if (base === "stdbuf") {
+      idx += 1;
+      while (idx < tokens.length && (/^-[ioe].+/.test(tokens[idx]) || tokens[idx] === "-i" || tokens[idx] === "-o" || tokens[idx] === "-e")) {
+        if (tokens[idx] === "-i" || tokens[idx] === "-o" || tokens[idx] === "-e") idx += 2;
+        else idx += 1;
+      }
+      continue;
+    }
+    if (base === "ionice") {
+      idx += 1;
+      while (idx < tokens.length && (tokens[idx] === "-c" || tokens[idx] === "-n" || tokens[idx] === "-t" || tokens[idx].startsWith("-c") || tokens[idx].startsWith("-n"))) {
+        if (tokens[idx] === "-c" || tokens[idx] === "-n") idx += 2;
+        else idx += 1;
+      }
+      continue;
+    }
+    if (base === "caffeinate") {
+      idx += 1;
+      while (idx < tokens.length) {
+        const t = tokens[idx];
+        if (t === "-t" || t === "-w") {
+          idx += 2;
+          continue;
+        }
+        if (/^-[dimsu]+$/.test(t)) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+  return idx;
+}
+
+function getShellCommandArg(tokens, startIdx) {
+  const cmd = tokens[startIdx];
+  if (!cmd || !SHELL_BIN_NAMES.has(path.basename(cmd))) return null;
+  for (let i = startIdx + 1; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (t === "--") return null;
+    if (t === "-o" || t === "+o") {
+      i += 1;
+      continue;
+    }
+    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(t)) {
+      return i + 1 < tokens.length ? tokens[i + 1] : null;
+    }
+    if (t.startsWith("-") || t.startsWith("+")) continue;
+    return null;
+  }
+  return null;
+}
+
+function parseWsSubcmdArgs(subcmd, args) {
   let valueFlags;
   let boolFlags;
   if (subcmd === "exec") {
     valueFlags = METAFS_EXEC_VALUE_FLAGS;
     boolFlags = METAFS_EXEC_BOOL_FLAGS;
+  } else if (subcmd === "env") {
+    valueFlags = METAFS_ENV_VALUE_FLAGS;
+    boolFlags = METAFS_ENV_BOOL_FLAGS;
   } else if (subcmd === "snap") {
     valueFlags = METAFS_SNAP_VALUE_FLAGS;
     boolFlags = METAFS_SNAP_BOOL_FLAGS;
@@ -606,60 +1032,71 @@ function extractTargetWs(subcmd, args) {
     valueFlags = new Set();
     boolFlags = METAFS_STATUS_BOOL_FLAGS;
   }
+  let targetWs = null;
+  let gitShim = null;
+  let sepIdx = -1;
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i];
-    if (tok === "--") return null;
+    if (tok === "--") {
+      sepIdx = i;
+      break;
+    }
     if (tok.startsWith("-")) {
       const eq = tok.indexOf("=");
       const flag = eq >= 0 ? tok.slice(0, eq) : tok;
       if (boolFlags.has(flag)) continue;
       if (valueFlags.has(flag)) {
+        const val = eq >= 0 ? tok.slice(eq + 1) : args[i + 1];
         if (eq < 0) i += 1;
+        if (flag === "--git-shim") gitShim = val ?? "";
         continue;
       }
-      return null;
+      return { error: `MetaFS jail: unsupported flag \`${flag}\` on \`metafs ${subcmd}\`.` };
     }
-    return tok;
+    if (targetWs === null) {
+      targetWs = tok;
+    } else {
+      return { error: `MetaFS jail: unexpected positional argument \`${tok}\` on \`metafs ${subcmd}\`.` };
+    }
   }
-  return null;
+  return { targetWs, gitShim, sepIdx };
 }
 
-function inspectMetafsInvocation(segment, jail) {
-  let trimmed = segment.trim();
-  while (trimmed.startsWith("(")) trimmed = trimmed.slice(1).trim();
-  if (!trimmed) return null;
-
-  const tokens = tokenizeSimple(trimmed);
-  if (!tokens) {
-    if (/(?:^|\s|\/)metafs(?:\s|$)/.test(trimmed)) {
-      return { deny: "MetaFS jail: could not safely parse metafs command." };
-    }
-    return null;
+function inspectTokens(tokens, jail, depth = 0) {
+  if (!tokens || tokens.length === 0) return null;
+  if (depth > 3) {
+    return { deny: "MetaFS jail: nested command depth exceeded (fail-closed)." };
   }
-
-  let idx = 0;
-  if (tokens[idx] === "env") {
-    idx += 1;
-    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx += 1;
-  } else {
-    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx += 1;
-  }
+  const idx = peelCommandWrappers(tokens);
   if (idx >= tokens.length) return null;
 
   const cmd = tokens[idx];
-  if (cmd !== "metafs" && path.basename(cmd) !== "metafs") {
+  const base = path.basename(cmd);
+  if (cmd === "eval") {
+    const joined = tokens.slice(idx + 1).join(" ");
+    if (/(?:^|\s|\/)metafs(?:\s|$)/.test(joined)) {
+      return { deny: "MetaFS jail: `eval` invoking `metafs` is forbidden inside a jailed workspace." };
+    }
+  }
+
+  const shellScript = getShellCommandArg(tokens, idx);
+  if (shellScript !== null) {
+    return checkChainedMetafs(shellScript, jail, depth + 1);
+  }
+
+  if (cmd !== "metafs" && base !== "metafs") {
     return null;
   }
 
-  idx += 1;
-  while (idx < tokens.length && tokens[idx] === "--json") {
-    idx += 1;
+  let subIdx = idx + 1;
+  while (subIdx < tokens.length && (tokens[subIdx] === "--json" || tokens[subIdx] === "--dry-run")) {
+    subIdx += 1;
   }
-  if (idx >= tokens.length) {
+  if (subIdx >= tokens.length) {
     return { deny: "MetaFS jail: bare `metafs` invocation is not allowed." };
   }
 
-  const subcmd = tokens[idx];
+  const subcmd = tokens[subIdx];
   if (ALLOWED_METAFS_INFO_FLAGS.has(subcmd)) {
     return { allow: true };
   }
@@ -670,74 +1107,189 @@ function inspectMetafsInvocation(segment, jail) {
     return { allow: true };
   }
   if (ALLOWED_METAFS_WS_SUBCMDS.has(subcmd)) {
-    const targetWs = extractTargetWs(subcmd, tokens.slice(idx + 1));
-    if (targetWs !== jail.ws) {
+    const subArgs = tokens.slice(subIdx + 1);
+    const parsed = parseWsSubcmdArgs(subcmd, subArgs);
+    if (parsed.error) {
+      return { deny: parsed.error };
+    }
+    if (parsed.targetWs !== jail.ws) {
       return {
-        deny: `MetaFS jail: \`metafs ${subcmd}\` is restricted to workspace \`${jail.ws}\` (got \`${targetWs || "missing"}\`).`,
+        deny: `MetaFS jail: \`metafs ${subcmd}\` is restricted to workspace \`${jail.ws}\` (got \`${parsed.targetWs || "missing"}\`).`,
       };
+    }
+    if ((subcmd === "exec" || subcmd === "env") && jail.shim === "readonly" && parsed.gitShim === "off") {
+      return { deny: "MetaFS jail: downgrading `--git-shim=readonly` to `--git-shim=off` is forbidden." };
+    }
+    if (subcmd === "exec") {
+      if (parsed.sepIdx < 0 || parsed.sepIdx + 1 >= subArgs.length) {
+        return { deny: "MetaFS jail: `metafs exec` requires `-- <cmd...>`." };
+      }
+      const innerTokens = subArgs.slice(parsed.sepIdx + 1);
+      const innerWt = detectWorktreeIntercept("run_command", { CommandLine: innerTokens.join(" ") });
+      if (innerWt) {
+        return { deny: innerWt.reason };
+      }
+      const innerCheck = inspectTokens(innerTokens, jail, depth + 1);
+      if (innerCheck?.deny) return innerCheck;
     }
     return { allow: true };
   }
   return { deny: `MetaFS jail: \`metafs ${subcmd}\` is not allowed inside a jailed workspace.` };
 }
 
+function stripLeadingGrouping(segment) {
+  let trimmed = segment.trim();
+  while (trimmed.startsWith("(") || trimmed.startsWith("{")) {
+    trimmed = trimmed.slice(1).trim();
+  }
+  while (trimmed.endsWith(")") || trimmed.endsWith("}")) {
+    const closeCh = trimmed[trimmed.length - 1];
+    const openCh = closeCh === ")" ? "(" : "{";
+    const opens = (trimmed.match(new RegExp(escapeRegExp(openCh), "g")) || []).length;
+    const closes = (trimmed.match(new RegExp(escapeRegExp(closeCh), "g")) || []).length;
+    if (closes > opens) {
+      trimmed = trimmed.slice(0, -1).trim();
+    } else {
+      break;
+    }
+  }
+  return trimmed;
+}
+
+function inspectMetafsInvocation(segment, jail, depth = 0) {
+  const trimmed = stripLeadingGrouping(segment);
+  if (!trimmed) return null;
+
+  const tokens = tokenizeSimple(trimmed);
+  if (!tokens) {
+    if (/(?:^|\s|\/)metafs(?:\s|$)/.test(trimmed)) {
+      return { deny: "MetaFS jail: could not safely parse metafs command." };
+    }
+    return null;
+  }
+  return inspectTokens(tokens, jail, depth);
+}
+
 function checkChainedMetafs(rawCmd, jail, depth = 0) {
+  if (depth > 3) {
+    return { deny: "MetaFS jail: nested command depth exceeded (fail-closed)." };
+  }
   const segments = rawCmd.split(/&&|\|\||[;|\r\n`]|\$\(/);
   for (const seg of segments) {
-    const check = inspectMetafsInvocation(seg, jail);
+    const check = inspectMetafsInvocation(seg, jail, depth);
     if (check?.deny) return check;
-    if (depth < 1) {
-      const tokens = tokenizeSimple(seg.trim().replace(/^\(+\s*/, ""));
-      if (
-        tokens &&
-        tokens.length >= 3 &&
-        (tokens[0] === "sh" || tokens[0] === "bash" || tokens[0] === "zsh" ||
-          ["sh", "bash", "zsh"].includes(path.basename(tokens[0]))) &&
-        tokens[1] === "-c"
-      ) {
-        const nested = checkChainedMetafs(tokens[2], jail, depth + 1);
-        if (nested?.deny) return nested;
-      }
-    }
   }
   return null;
 }
 
 export function evaluateJailToolCall(toolName, args, jail) {
-  const name = String(toolName || "");
-  const a = args && typeof args === "object" ? args : {};
+  if (!jail || jail.invalid === true) {
+    return { decision: "deny", reason: jail?.reason || "MetaFS jail: invalid jail state (fail-closed)." };
+  }
+  if (jail.missingWork === true) {
+    return {
+      decision: "deny",
+      reason: `MetaFS jail: workspace \`${jail.ws || "unknown"}\` work_path no longer exists (fail-closed).`,
+    };
+  }
 
-  if (FILE_TOOLS.has(name)) {
+  const name = String(toolName || "");
+  const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  const roots = computeJailRoots(jail);
+
+  // Deny control-plane, orchestration, nested agent spawning, and MetaFS MCP tools inside jailed conversations.
+  if (/swarm/i.test(name) || /subagent/i.test(name) || name === "run_workflow" || /metafs/i.test(name)) {
+    return {
+      decision: "deny",
+      reason: `MetaFS jail: \`${name}\` is forbidden inside a jailed workspace.`,
+    };
+  }
+  if (name === "call_mcp_tool") {
+    const serverName = a.ServerName;
+    if (typeof serverName !== "string" || !serverName || /metafs|agy-fast/i.test(serverName)) {
+      return {
+        decision: "deny",
+        reason: `MetaFS jail: \`call_mcp_tool\` for server \`${typeof serverName === "string" ? serverName : "unknown"}\` is forbidden inside a jailed workspace.`,
+      };
+    }
+    return { decision: "allow" };
+  }
+
+  if (READ_FILE_TOOLS.has(name) || WRITE_FILE_TOOLS.has(name)) {
+    const writeMode = WRITE_FILE_TOOLS.has(name);
     const overwrite = {};
     let changed = false;
+    let sawPathKey = false;
     for (const key of FILE_PATH_KEYS) {
-      if (typeof a[key] === "string" && a[key].length > 0) {
-        const res = remapPath(a[key], jail);
-        if (res.deny) return { decision: "deny", reason: res.deny };
-        if (res.remapped) {
-          overwrite[key] = res.remapped;
-          changed = true;
+      if (!(key in a) || a[key] === undefined) continue;
+      if (typeof a[key] !== "string" || a[key].length === 0) {
+        if (writeMode) {
+          return { decision: "deny", reason: `MetaFS jail: malformed \`${key}\` on \`${name}\` (fail-closed).` };
         }
+        continue;
       }
+      sawPathKey = true;
+      const res = evaluatePath(a[key], jail, roots, { writeMode, baseDir: roots.hostRoot });
+      if (res.deny) return { decision: "deny", reason: res.deny };
+      if (res.remapped) {
+        overwrite[key] = res.remapped;
+        changed = true;
+      }
+    }
+    if (writeMode && !sawPathKey) {
+      return { decision: "deny", reason: `MetaFS jail: missing target path on \`${name}\` (fail-closed).` };
     }
     return changed ? { decision: "allow", overwrite } : { decision: "allow" };
   }
 
   if (/agy-fast/i.test(name)) {
+    if (/run_checks/i.test(name)) {
+      return {
+        decision: "deny",
+        reason: "MetaFS jail: `agy-fast` `run_checks` is forbidden inside a jailed workspace; use `run_command` (wrapped in `metafs exec`).",
+      };
+    }
+    const isApplyEdits = /apply_edits/i.test(name);
+    if (isApplyEdits) {
+      if (a.verify !== undefined && a.verify !== null && String(a.verify).trim() !== "") {
+        return {
+          decision: "deny",
+          reason: "MetaFS jail: `apply_edits` inline `verify` shell command is forbidden inside a jailed workspace; run tests via `run_command`.",
+        };
+      }
+      if (!Array.isArray(a.edits)) {
+        return {
+          decision: "deny",
+          reason: "MetaFS jail: `apply_edits` requires an array `edits` parameter (fail-closed).",
+        };
+      }
+    }
+    for (const arrKey of ["paths", "outlines", "lineRanges", "edits", "queries", "slices"]) {
+      if (a[arrKey] !== undefined && !Array.isArray(a[arrKey])) {
+        return {
+          decision: "deny",
+          reason: `MetaFS jail: \`${arrKey}\` must be an array (fail-closed).`,
+        };
+      }
+    }
+    if (a.cwd !== undefined && typeof a.cwd !== "string") {
+      return { decision: "deny", reason: "MetaFS jail: malformed `cwd` on `agy-fast` call (fail-closed)." };
+    }
+
     const overwrite = {};
-    const rawCwd = typeof a.cwd === "string" && a.cwd.length > 0 ? a.cwd : jail.host;
-    let effectiveCwd = jail.work;
+    const rawCwd = typeof a.cwd === "string" && a.cwd.length > 0 ? a.cwd : roots.hostRoot;
+    let effectiveCwd = roots.workRoot;
 
     if (typeof a.cwd !== "string" || a.cwd.length === 0) {
-      overwrite.cwd = jail.work;
+      overwrite.cwd = roots.workRoot;
     } else {
-      const cwdRes = remapPath(a.cwd, jail);
+      const cwdRes = evaluatePath(a.cwd, jail, roots, { writeMode: isApplyEdits, baseDir: roots.hostRoot });
       if (cwdRes.deny) return { decision: "deny", reason: cwdRes.deny };
       if (cwdRes.remapped) {
         overwrite.cwd = cwdRes.remapped;
         effectiveCwd = cwdRes.remapped;
       } else {
-        effectiveCwd = a.cwd;
+        effectiveCwd = cwdRes.effective || a.cwd;
       }
     }
 
@@ -746,8 +1298,10 @@ export function evaluateJailToolCall(toolName, args, jail) {
       const cloned = structuredClone(a[listKey]);
       let changed = false;
       for (let i = 0; i < cloned.length; i += 1) {
-        if (typeof cloned[i] !== "string") continue;
-        const res = remapAgyFastPath(cloned[i], jail, rawCwd, effectiveCwd);
+        if (typeof cloned[i] !== "string") {
+          return { decision: "deny", reason: `MetaFS jail: non-string entry in \`${listKey}\` (fail-closed).` };
+        }
+        const res = remapAgyFastPath(cloned[i], jail, roots, rawCwd, effectiveCwd, false);
         if (res.deny) return { decision: "deny", reason: res.deny };
         if (res.remapped) {
           cloned[i] = res.remapped;
@@ -761,11 +1315,13 @@ export function evaluateJailToolCall(toolName, args, jail) {
       const cloned = structuredClone(a.lineRanges);
       let changed = false;
       for (let i = 0; i < cloned.length; i += 1) {
-        if (typeof cloned[i] !== "string") continue;
-        const rangeMatch = cloned[i].match(/^(.*?)(:\d+(?:-\d+)?)$/);
+        if (typeof cloned[i] !== "string") {
+          return { decision: "deny", reason: "MetaFS jail: non-string entry in `lineRanges` (fail-closed)." };
+        }
+        const rangeMatch = cloned[i].match(/^(.*?)(:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/);
         const targetPath = rangeMatch ? rangeMatch[1] : cloned[i];
         const suffix = rangeMatch ? rangeMatch[2] : "";
-        const res = remapAgyFastPath(targetPath, jail, rawCwd, effectiveCwd);
+        const res = remapAgyFastPath(targetPath, jail, roots, rawCwd, effectiveCwd, false);
         if (res.deny) return { decision: "deny", reason: res.deny };
         if (res.remapped) {
           cloned[i] = `${res.remapped}${suffix}`;
@@ -775,13 +1331,39 @@ export function evaluateJailToolCall(toolName, args, jail) {
       if (changed) overwrite.lineRanges = cloned;
     }
 
-    for (const objListKey of ["edits", "queries", "slices"]) {
+    if (Array.isArray(a.edits)) {
+      const cloned = structuredClone(a.edits);
+      let changed = false;
+      for (const item of cloned) {
+        if (!item || typeof item !== "object" || Array.isArray(item) || typeof item.path !== "string" || item.path.length === 0) {
+          return { decision: "deny", reason: "MetaFS jail: malformed entry in `edits` (fail-closed)." };
+        }
+        const res = remapAgyFastPath(item.path, jail, roots, rawCwd, effectiveCwd, true);
+        if (res.deny) return { decision: "deny", reason: res.deny };
+        if (res.remapped) {
+          item.path = res.remapped;
+          changed = true;
+        }
+      }
+      if (changed) overwrite.edits = cloned;
+    }
+
+    for (const objListKey of ["queries", "slices"]) {
       if (!Array.isArray(a[objListKey])) continue;
       const cloned = structuredClone(a[objListKey]);
       let changed = false;
       for (const item of cloned) {
-        if (!item || typeof item !== "object" || typeof item.path !== "string") continue;
-        const res = remapAgyFastPath(item.path, jail, rawCwd, effectiveCwd);
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        if (objListKey === "queries" && item.type === "git" && typeof item.pattern === "string") {
+          if (/(?:^|\s)(?:-C|--git-dir|--work-tree)(?:=|\s|$)/.test(item.pattern)) {
+            return { decision: "deny", reason: "MetaFS jail: `git` query flags `-C`/`--git-dir`/`--work-tree` are forbidden." };
+          }
+          if (containsForbiddenShellPath(item.pattern, jail, roots)) {
+            return { decision: "deny", reason: HOST_PATH_DENY_REASON };
+          }
+        }
+        if (typeof item.path !== "string" || item.path.length === 0) continue;
+        const res = remapAgyFastPath(item.path, jail, roots, rawCwd, effectiveCwd, false);
         if (res.deny) return { decision: "deny", reason: res.deny };
         if (res.remapped) {
           item.path = res.remapped;
@@ -791,40 +1373,24 @@ export function evaluateJailToolCall(toolName, args, jail) {
       if (changed) overwrite[objListKey] = cloned;
     }
 
-    if (Array.isArray(a.commands)) {
-      const cloned = structuredClone(a.commands);
-      let changed = false;
-      for (const cmdItem of cloned) {
-        if (!cmdItem || typeof cmdItem !== "object" || typeof cmdItem.cwd !== "string" || cmdItem.cwd.length === 0) {
-          continue;
-        }
-        const res = remapPath(cmdItem.cwd, jail);
-        if (res.deny) return { decision: "deny", reason: res.deny };
-        if (res.remapped) {
-          cmdItem.cwd = res.remapped;
-          changed = true;
-        }
-      }
-      if (changed) overwrite.commands = cloned;
-    }
-
     return Object.keys(overwrite).length > 0 ? { decision: "allow", overwrite } : { decision: "allow" };
   }
 
-  if (/swarm/i.test(name) || /subagent/i.test(name)) {
-    const ws = String(a.workspace ?? a.Workspace ?? "").toLowerCase();
-    if (ws === "share" || ws === "branch") {
-      return {
-        decision: "deny",
-        reason: `MetaFS jail: spawning nested workers or subagents with workspace="${ws}" is forbidden inside a jailed workspace; use "inherit".`,
-      };
+  if (SHELL_TOOLS.has(name)) {
+    let cmdKey = "CommandLine";
+    let foundKey = false;
+    for (const k of SHELL_CMD_KEYS) {
+      if (k in a && a[k] !== undefined) {
+        if (typeof a[k] !== "string") {
+          return { decision: "deny", reason: `MetaFS jail: malformed \`${k}\` on \`${name}\` (fail-closed).` };
+        }
+        cmdKey = k;
+        foundKey = true;
+        break;
+      }
     }
-    return { decision: "allow" };
-  }
-
-  if (name === "run_command") {
-    const rawCmd = String(a.CommandLine ?? a.command ?? a.cmd ?? "");
-    const worktreeIntercept = detectWorktreeIntercept(name, a);
+    const rawCmd = foundKey ? a[cmdKey] : "";
+    const worktreeIntercept = detectWorktreeIntercept("run_command", { CommandLine: rawCmd });
     if (worktreeIntercept) {
       return { decision: "deny", reason: worktreeIntercept.reason };
     }
@@ -832,24 +1398,21 @@ export function evaluateJailToolCall(toolName, args, jail) {
       return { decision: "allow" };
     }
 
+    if (containsForbiddenShellPath(rawCmd, jail, roots)) {
+      return { decision: "deny", reason: HOST_PATH_DENY_REASON };
+    }
+
     if (!CHAIN_META_RE.test(rawCmd)) {
-      const metafsCheck = inspectMetafsInvocation(rawCmd, jail);
+      const metafsCheck = inspectMetafsInvocation(rawCmd, jail, 0);
       if (metafsCheck) {
         if (metafsCheck.deny) {
           return { decision: "deny", reason: metafsCheck.deny };
-        }
-        if (containsHostOutsideWork(rawCmd, jail)) {
-          return { decision: "deny", reason: HOST_PATH_DENY_REASON };
         }
         return { decision: "allow" };
       }
     }
 
-    if (containsHostOutsideWork(rawCmd, jail)) {
-      return { decision: "deny", reason: HOST_PATH_DENY_REASON };
-    }
-
-    const chainedCheck = checkChainedMetafs(rawCmd, jail);
+    const chainedCheck = checkChainedMetafs(rawCmd, jail, 0);
     if (chainedCheck?.deny) {
       return { decision: "deny", reason: chainedCheck.deny };
     }
@@ -857,7 +1420,7 @@ export function evaluateJailToolCall(toolName, args, jail) {
     return {
       decision: "allow",
       overwrite: {
-        CommandLine: `metafs exec ${jail.ws} --git-shim=${jail.shim} -- sh -c ${shellSingleQuote(rawCmd)}`,
+        [cmdKey]: `metafs exec ${jail.ws} --git-shim=${jail.shim} -- sh -c ${shellSingleQuote(rawCmd)}`,
       },
     };
   }

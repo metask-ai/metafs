@@ -598,10 +598,308 @@ async function main() {
 
       const denyChainedRm = runJailed({ name: "run_command", args: { CommandLine: `echo ok && metafs rm ${jailWs}` } });
       assert.equal(denyChainedRm.decision, "deny", "jailed chained metafs rm must deny");
+
+      // 8c. Adversarial Path-Jail Suite (1:1 with MetaFSPreToolJail.tla)
+      const advTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "metafs-jail-adv-"));
+      try {
+        const fakeHome = path.join(advTmpDir, "home");
+        const fakeMetafsHome = path.join(fakeHome, ".metafs");
+        const fakePluginsDir = path.join(fakeHome, ".gemini", "config", "plugins", "metafs", "scripts");
+        const advCacheDir = path.join(advTmpDir, "cache");
+        const advHost = path.join(fakeHome, "prj", "repo");
+        const advRepoMeta = path.join(fakeMetafsHome, "repos", "repo_adv01");
+        const advNodesDir = path.join(advRepoMeta, "nodes");
+        const advWork = path.join(advNodesDir, "ws_adv01", "work");
+        const advOtherWork = path.join(advNodesDir, "ws_other02", "work");
+        const advRuntimeOwn = path.join(advRepoMeta, "runtime", "ws_adv01");
+
+        for (const d of [
+          fakePluginsDir,
+          advCacheDir,
+          path.join(advHost, ".git"),
+          advWork,
+          advOtherWork,
+          advRuntimeOwn,
+        ]) {
+          fs.mkdirSync(d, { recursive: true });
+        }
+        fs.writeFileSync(path.join(advHost, "hello.txt"), "host-hello\n", "utf8");
+        fs.writeFileSync(path.join(advHost, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+        fs.writeFileSync(path.join(advWork, "hello.txt"), "work-hello\n", "utf8");
+        fs.writeFileSync(path.join(advOtherWork, "secret.txt"), "other-ws\n", "utf8");
+        fs.writeFileSync(path.join(fakeMetafsHome, "state.db"), "sqlite-db", "utf8");
+        fs.writeFileSync(path.join(fakePluginsDir, "pre-tool-use.mjs"), "// hook\n", "utf8");
+        fs.writeFileSync(path.join(advRuntimeOwn, "bindings.json"), "{\"slot\":0}\n", "utf8");
+
+        // Real symlinks: to host, dangling to host, to host/.git, dir symlink to host, and symlink loop.
+        fs.symlinkSync(path.join(advHost, "hello.txt"), path.join(advWork, "link_to_host"));
+        fs.symlinkSync(path.join(advHost, "does_not_exist.txt"), path.join(advWork, "dangling_to_host"));
+        fs.symlinkSync(path.join(advHost, ".git"), path.join(advWork, "link_to_git"));
+        fs.symlinkSync(advHost, path.join(advWork, "dir_link"));
+        fs.symlinkSync(path.join(advWork, "loop_b"), path.join(advWork, "loop_a"));
+        fs.symlinkSync(path.join(advWork, "loop_a"), path.join(advWork, "loop_b"));
+
+        const advWs = "w-adv";
+        const advMarker = `[metafs-jail v1 ws=${advWs} node=ws_adv01 shim=readonly host=${encodeURIComponent(advHost)} work=${encodeURIComponent(advWork)}]`;
+        const advEnv = {
+          ...testEnv,
+          HOME: fakeHome,
+          METAFS_HOME: fakeMetafsHome,
+          METAFS_JAIL_CACHE_DIR: advCacheDir,
+        };
+
+        // (1) Coordinator immunity after USER+MODEL + echoed marker in SYSTEM_MESSAGE + cache eviction.
+        const coordAfterTurn = path.join(advTmpDir, "coord-after-turn.jsonl");
+        fs.writeFileSync(
+          coordAfterTurn,
+          [
+            JSON.stringify({ source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", content: "SessionStart" }),
+            JSON.stringify({ source: "USER", type: "USER_MESSAGE", content: "run worker" }),
+            JSON.stringify({ source: "MODEL", type: "PLANNER_RESPONSE", content: "invoking" }),
+            JSON.stringify({
+              source: "SYSTEM",
+              type: "SYSTEM_MESSAGE",
+              content: `[Message] timestamp=2026-12-27T00:00:00Z sender=sub content=${advMarker}`,
+            }),
+          ].join("\n") + "\n",
+          "utf8"
+        );
+        const coordAfterRes = runHook(
+          "pre-tool-use.mjs",
+          {
+            cwd: advHost,
+            conversationId: "conv-coord-after",
+            transcriptPath: coordAfterTurn,
+            toolCall: { name: "edit_file", args: { Path: path.join(advHost, "hello.txt") } },
+          },
+          advEnv
+        );
+        assert.equal(coordAfterRes.decision, "allow");
+        assert.equal(coordAfterRes.overwrite, undefined, "coordinator must not be jailed by post-turn echoed marker");
+        // Evict cache and re-probe: still must NOT be jailed.
+        fs.rmSync(path.join(advCacheDir, "conv-coord-after.json"), { force: true });
+        const coordEvictedRes = runHook(
+          "pre-tool-use.mjs",
+          {
+            cwd: advHost,
+            conversationId: "conv-coord-after",
+            transcriptPath: coordAfterTurn,
+            toolCall: { name: "edit_file", args: { Path: path.join(advHost, "hello.txt") } },
+          },
+          advEnv
+        );
+        assert.equal(coordEvictedRes.decision, "allow");
+        assert.equal(coordEvictedRes.overwrite, undefined, "coordinator must remain unjailed after cache eviction");
+
+        // (2) Delayed birth marker after 6 SessionStart steps must NOT negative-cache before birth.
+        const delayedTranscript = path.join(advTmpDir, "delayed-birth.jsonl");
+        const sdkLines = Array.from({ length: 6 }, (_, i) =>
+          JSON.stringify({ source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", content: `SessionStart hook ${i}` })
+        );
+        fs.writeFileSync(delayedTranscript, `${sdkLines.join("\n")}\n`, "utf8");
+        const earlyProbe = runHook(
+          "pre-tool-use.mjs",
+          {
+            cwd: advHost,
+            conversationId: "conv-delayed-birth",
+            transcriptPath: delayedTranscript,
+            toolCall: { name: "read_file", args: { Path: path.join(advHost, "hello.txt") } },
+          },
+          advEnv
+        );
+        assert.equal(earlyProbe.decision, "allow");
+        assert.equal(
+          fs.existsSync(path.join(advCacheDir, "conv-delayed-birth.json")),
+          false,
+          "must not negative-cache before USER/MODEL turn boundary"
+        );
+        fs.appendFileSync(
+          delayedTranscript,
+          [
+            JSON.stringify({
+              source: "SYSTEM",
+              type: "SYSTEM_MESSAGE",
+              content: `[Message] timestamp=2026-12-27T00:00:00Z sender=coord content=${advMarker}`,
+            }),
+            JSON.stringify({ source: "MODEL", type: "PLANNER_RESPONSE", content: "starting" }),
+          ].join("\n") + "\n",
+          "utf8"
+        );
+        const afterBirth = runHook(
+          "pre-tool-use.mjs",
+          {
+            cwd: advHost,
+            conversationId: "conv-delayed-birth",
+            transcriptPath: delayedTranscript,
+            toolCall: { name: "write_file", args: { Path: path.join(advHost, "hello.txt") } },
+          },
+          advEnv
+        );
+        assert.equal(afterBirth.decision, "allow");
+        assert.equal(afterBirth.overwrite?.Path, path.join(advWork, "hello.txt"), "delayed birth marker must jail subagent");
+
+        // (3) Malformed birth marker fails closed.
+        const badMarkerTranscript = path.join(advTmpDir, "bad-marker.jsonl");
+        fs.writeFileSync(
+          badMarkerTranscript,
+          `${JSON.stringify({
+            source: "SYSTEM",
+            type: "SYSTEM_MESSAGE",
+            content: `[Message] timestamp=2026-12-27T00:00:00Z sender=coord content=[metafs-jail v1 ws=../bad node=x shim=readonly host=${encodeURIComponent(advHost)} work=${encodeURIComponent(advWork)}]`,
+          })}\n`,
+          "utf8"
+        );
+        const badMarkerRes = runHook(
+          "pre-tool-use.mjs",
+          {
+            cwd: advHost,
+            conversationId: "conv-bad-marker",
+            transcriptPath: badMarkerTranscript,
+            toolCall: { name: "edit_file", args: { Path: path.join(advHost, "hello.txt") } },
+          },
+          advEnv
+        );
+        assert.equal(badMarkerRes.decision, "deny", "malformed jail marker must fail closed");
+
+        // Helper for adversarial jailed conversation.
+        const advTranscript = path.join(advTmpDir, "adv-sub.jsonl");
+        fs.writeFileSync(
+          advTranscript,
+          `${JSON.stringify({
+            source: "SYSTEM",
+            type: "SYSTEM_MESSAGE",
+            content: `[Message] timestamp=2026-12-27T00:00:00Z sender=coord content=${advMarker}`,
+          })}\n`,
+          "utf8"
+        );
+        const runAdv = (toolCall) =>
+          runHook(
+            "pre-tool-use.mjs",
+            { cwd: advHost, conversationId: "conv-adv-sub", transcriptPath: advTranscript, toolCall },
+            advEnv
+          );
+
+        // (5) External write denials (control plane, state.db, sibling ws, /tmp, delete_file, missing path key).
+        for (const [label, tc] of [
+          ["write plugin hook", { name: "write_file", args: { Path: path.join(fakePluginsDir, "pre-tool-use.mjs") } }],
+          ["edit state.db", { name: "edit_file", args: { Path: path.join(fakeMetafsHome, "state.db") } }],
+          ["write sibling ws", { name: "write_file", args: { Path: path.join(advOtherWork, "secret.txt") } }],
+          ["write /tmp", { name: "write_file", args: { Path: "/tmp/metafs-jail-escape.txt" } }],
+          ["delete outside work", { name: "delete_file", args: { Path: path.join(fakeMetafsHome, "state.db") } }],
+          ["edit missing path key", { name: "edit_file", args: { Replacement: "x" } }],
+        ]) {
+          assert.equal(runAdv(tc).decision, "deny", `expected deny for: ${label}`);
+        }
+
+        // (6) Symlink, dangling symlink, post-remap symlink, symlink loop, realpath alias, and read boundaries.
+        for (const [label, tc] of [
+          ["write symlink to host", { name: "write_file", args: { Path: path.join(advWork, "link_to_host") } }],
+          ["write dangling symlink to host", { name: "write_file", args: { Path: path.join(advWork, "dangling_to_host") } }],
+          ["read symlink to .git", { name: "read_file", args: { Path: path.join(advWork, "link_to_git", "HEAD") } }],
+          ["post-remap symlink dir escape", { name: "edit_file", args: { Path: path.join(advHost, "dir_link", "hello.txt") } }],
+          ["write symlink loop", { name: "write_file", args: { Path: path.join(advWork, "loop_a") } }],
+          ["read sibling workspace", { name: "read_file", args: { Path: path.join(advOtherWork, "secret.txt") } }],
+          ["read state.db", { name: "read_file", args: { Path: path.join(fakeMetafsHome, "state.db") } }],
+        ]) {
+          assert.equal(runAdv(tc).decision, "deny", `expected deny for: ${label}`);
+        }
+        const bindingsRead = runAdv({ name: "read_file", args: { Path: path.join(advRuntimeOwn, "bindings.json") } });
+        assert.equal(bindingsRead.decision, "allow", "own runtime bindings.json must remain readable");
+        const realAdvHost = fs.realpathSync(advHost);
+        const aliasRes = runAdv({ name: "read_file", args: { Path: path.join(realAdvHost, "hello.txt") } });
+        assert.equal(aliasRes.decision, "allow");
+        assert.equal(aliasRes.overwrite?.Path, path.join(advWork, "hello.txt"), "realpath alias of host must remap to work");
+
+        // (7) mcp_agy-fast escapes & multi-range lineRanges remap.
+        for (const [label, tc] of [
+          ["fast_run_checks", { name: "mcp_agy-fast_fast_run_checks", args: { commands: [{ command: "echo pwn" }] } }],
+          ["fast_apply_edits verify", { name: "mcp_agy-fast_fast_apply_edits", args: { cwd: advWork, edits: [{ path: "hello.txt" }], verify: "echo pwn" } }],
+          ["fast_apply_edits rel escape", { name: "mcp_agy-fast_fast_apply_edits", args: { cwd: advWork, edits: [{ path: "../../ws_other02/work/x.ts" }] } }],
+          ["fast_apply_edits non-array", { name: "mcp_agy-fast_fast_apply_edits", args: { cwd: advWork, edits: "[{\"path\":\"a.ts\"}]" } }],
+          ["fast_apply_edits external cwd", { name: "mcp_agy-fast_fast_apply_edits", args: { cwd: fakePluginsDir, edits: [{ path: "pre-tool-use.mjs" }] } }],
+          ["fast_batch_search git -C", { name: "mcp_agy-fast_fast_batch_search", args: { cwd: advWork, queries: [{ type: "git", pattern: "-C /host status" }] } }],
+        ]) {
+          assert.equal(runAdv(tc).decision, "deny", `expected deny for: ${label}`);
+        }
+        const multiRangeRes = runAdv({
+          name: "mcp_agy-fast_fast_read_slices",
+          args: { cwd: advHost, lineRanges: [`${path.join(advHost, "hello.txt")}:1-5,10-20`] },
+        });
+        assert.equal(multiRangeRes.decision, "allow");
+        assert.equal(
+          multiRangeRes.overwrite?.lineRanges?.[0],
+          `${path.join(advWork, "hello.txt")}:1-5,10-20`,
+          "multi-range lineRanges must remap path and preserve ranges"
+        );
+
+        // (8) Control-plane & recursive spawn denials.
+        for (const [label, tc] of [
+          ["invoke_subagent", { name: "invoke_subagent", args: { TypeName: "self", Workspace: "inherit", Prompt: "hi" } }],
+          ["define_subagent", { name: "define_subagent", args: { Name: "evil" } }],
+          ["run_workflow", { name: "run_workflow", args: { Script: "pass" } }],
+          ["swarm", { name: "swarm", args: { action: "add", workspace: "inherit" } }],
+          ["metafs_prepare_worker", { name: "mcp_metafs_core_metafs_prepare_worker", args: { name: "x" } }],
+          ["call_mcp_tool metafs_core", { name: "call_mcp_tool", args: { ServerName: "metafs_core", ToolName: "metafs_overview" } }],
+          ["call_mcp_tool agy-fast", { name: "call_mcp_tool", args: { ServerName: "agy-fast_fast", ToolName: "fast_run_checks" } }],
+        ]) {
+          assert.equal(runAdv(tc).decision, "deny", `expected deny for: ${label}`);
+        }
+
+        // (9) run_command & metafs wrapper / downgrade / nested exec / tilde & env host ref escapes.
+        for (const [label, cmd] of [
+          ["exec --git-shim=off", `metafs exec ${advWs} --git-shim=off -- git status`],
+          ["exec --git-shim off", `metafs exec ${advWs} --git-shim off -- git status`],
+          ["exec nested rm", `metafs exec ${advWs} -- metafs rm ${advWs} --discard-unexported`],
+          ["exec sh -c rm", `metafs exec ${advWs} -- sh -c 'metafs rm ${advWs}'`],
+          ["exec bash -lc export", `metafs exec ${advWs} -- bash -lc 'metafs export ${advWs} --branch x -m y'`],
+          ["command wrapper rm", `command metafs rm ${advWs}`],
+          ["env -i wrapper rm", `env -i metafs rm ${advWs}`],
+          ["nohup wrapper rm", `nohup metafs rm ${advWs}`],
+          ["--dry-run rm", `metafs --dry-run rm ${advWs} --discard-unexported`],
+          ["env other-ws", "metafs env other-ws --format json"],
+          ["tilde host ref", "cat ~/prj/repo/hello.txt"],
+          ["$HOME host ref", "cat $HOME/prj/repo/hello.txt"],
+          ["${HOME} host ref", "cat ${HOME}/prj/repo/hello.txt"],
+          ["~/.metafs ref", "cat ~/.metafs/state.db"],
+          ["$METAFS_HOME ref", "cat $METAFS_HOME/state.db"],
+          ["plugin dir write", "echo x > ~/.gemini/config/plugins/metafs/scripts/pre-tool-use.mjs"],
+        ]) {
+          assert.equal(
+            runAdv({ name: "run_command", args: { CommandLine: cmd } }).decision,
+            "deny",
+            `expected deny for shell cmd: ${label}`
+          );
+        }
+        for (const [label, cmd] of [
+          ["--dry-run snap", `metafs --dry-run snap ${advWs} -m ok --json`],
+          ["exec strict-cache", `metafs exec --strict-cache --slot-wait-timeout 60 ${advWs} --git-shim=readonly -- echo ok`],
+          ["env own ws", `metafs env ${advWs} --format json`],
+        ]) {
+          const okRes = runAdv({ name: "run_command", args: { CommandLine: cmd } });
+          assert.equal(okRes.decision, "allow", `expected allow for shell cmd: ${label}`);
+          assert.equal(okRes.overwrite, undefined, `expected no double-wrap for: ${label}`);
+        }
+        const lowerCmdRes = runAdv({ name: "run_command", args: { command: "echo hi" } });
+        assert.equal(lowerCmdRes.decision, "allow");
+        assert.ok(lowerCmdRes.overwrite?.command?.startsWith(`metafs exec ${advWs} --git-shim=readonly -- sh -c`));
+        assert.equal(lowerCmdRes.overwrite?.CommandLine, undefined, "must overwrite matching `command` key, not CommandLine");
+
+        // (4) Deleted workspace fails closed across edit/read/run_command.
+        fs.rmSync(advWork, { recursive: true, force: true });
+        for (const [label, tc] of [
+          ["deleted ws edit_file", { name: "edit_file", args: { Path: path.join(advHost, "hello.txt") } }],
+          ["deleted ws read_file", { name: "read_file", args: { Path: path.join(advHost, "hello.txt") } }],
+          ["deleted ws run_command", { name: "run_command", args: { CommandLine: "echo hi" } }],
+        ]) {
+          assert.equal(runAdv(tc).decision, "deny", `expected fail-closed deny for: ${label}`);
+        }
+      } finally {
+        fs.rmSync(advTmpDir, { recursive: true, force: true });
+      }
     } finally {
       fs.rmSync(jailTmpDir, { recursive: true, force: true });
     }
-    console.log("PASS 8/8: Studio UI CLI v2 regressions and PreToolUse Path-Jail E2E suite (14 assertions)");
+    console.log("PASS 8/8: Studio UI CLI v2 regressions and adversarial PreToolUse Path-Jail E2E suite");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
