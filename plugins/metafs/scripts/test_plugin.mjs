@@ -123,7 +123,7 @@ async function main() {
 
   JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "hooks.json"), "utf8"));
   JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "mcp_config.json"), "utf8"));
-  console.log("PASS 1/7: plugin bundle schema, rules hygiene, and skill parity");
+  console.log("PASS 1/8: plugin bundle schema, rules hygiene, and skill parity");
 
   // 2. Setup isolated temp git repo + temp METAFS_HOME.
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "metafs-plugin-test-"));
@@ -163,7 +163,7 @@ async function main() {
       testEnv
     );
     assert.equal(preUninit.decision, "allow", "PreToolUse must allow git worktree add on non-MetaFS repo");
-    console.log("PASS 2/7: hooks stay silent/allow on non-MetaFS repos");
+    console.log("PASS 2/8: hooks stay silent/allow on non-MetaFS repos");
 
     // Initialize MetaFS in temp repo.
     execFileSync(metafsBin, ["sys", "init", "--json"], { cwd: repoDir, env: gitEnv });
@@ -200,7 +200,7 @@ async function main() {
         assert.ok(res.reason && res.reason.includes("MetaFS"), `Missing actionable deny reason on ${label}`);
       }
     }
-    console.log(`PASS 3/7: SessionStart (2 modes) and PreToolUse (${preCases.length}/${preCases.length} cases)`);
+    console.log(`PASS 3/8: SessionStart (2 modes) and PreToolUse (${preCases.length}/${preCases.length} cases)`);
 
     // 5. Test MCP server over real stdio JSON-RPC pipe (Phase 1 + Phase 2).
     const client = new McpClient(testEnv);
@@ -274,7 +274,7 @@ async function main() {
       const extTagMatch = studioHtml.text.match(/<(?:script|link)\b[^>]*https?:\/\//i);
       assert.equal(extTagMatch, null, `External http(s) script/link tag found in studio.html: ${extTagMatch?.[0]}`);
       console.log(
-        `PASS 4/7: MCP capabilities, tools/list (3 model + 3 app-only), resources/list & resources/read (${htmlBytes} bytes)`
+        `PASS 4/8: MCP capabilities, tools/list (3 model + 3 app-only), resources/list & resources/read (${htmlBytes} bytes)`
       );
 
       const ov1 = await client.request("tools/call", {
@@ -305,7 +305,14 @@ async function main() {
       const dryData = JSON.parse(prepDry.result.content[0].text);
       assert.equal(dryData.ok, true);
       assert.equal(dryData.dry_run, true);
+      assert.deepEqual(dryData.recommended_subagent_call, { TypeName: "self", Workspace: "inherit" });
       assert.equal(dryData.recommended_swarm_call.workspace, "inherit");
+      const dryFirstLine = dryData.worker_brief.split("\n")[0];
+      assert.match(
+        dryFirstLine,
+        /^\[metafs-jail v1 ws=w-parser node=.* shim=readonly host=\S+ work=\S+\]$/,
+        `dry-run worker_brief missing line-1 jail marker: ${dryFirstLine}`
+      );
       assert.ok(dryData.worker_brief.includes(multilineScope), "dry-run worker_brief lost multiline owner_scope");
       assert.ok(dryData.worker_brief.includes(multilineDone), "dry-run worker_brief lost multiline done_criteria");
 
@@ -324,7 +331,11 @@ async function main() {
       const realData = JSON.parse(prepReal.result.content[0].text);
       assert.equal(realData.ok, true);
       assert.equal(realData.dry_run, false);
+      assert.deepEqual(realData.recommended_subagent_call, { TypeName: "self", Workspace: "inherit" });
       assert.ok(fs.existsSync(realData.work_path), "created work_path does not exist");
+      const realFirstLine = realData.worker_brief.split("\n")[0];
+      const expectedMarker = `[metafs-jail v1 ws=w-parser node=${realData.node_id || ""} shim=readonly host=${encodeURIComponent(repoDir)} work=${encodeURIComponent(realData.work_path)}]`;
+      assert.equal(realFirstLine, expectedMarker, `worker_brief line 1 mismatch: ${realFirstLine}`);
       assert.ok(realData.worker_brief.includes(realData.work_path), "worker_brief missing work_path");
       assert.ok(realData.worker_brief.includes("--git-shim=readonly"), "worker_brief missing --git-shim=readonly");
       assert.ok(realData.worker_brief.includes(multilineScope), "worker_brief missing multiline owner_scope");
@@ -337,7 +348,7 @@ async function main() {
       const ov2Data = JSON.parse(ov2.result.content[0].text);
       assert.equal(ov2Data.summary.workspace_count, 1);
       assert.equal(ov2Data.workspaces[0].name, "w-parser");
-      console.log("PASS 5/7: Phase 1 overview and prepare_worker (dry-run, real, multiline scope/criteria)");
+      console.log("PASS 5/8: Phase 1 overview and prepare_worker (dry-run, real, jail marker, multiline brief)");
 
       // 6. Test Phase 2 MetaFS Studio tools (metafs_studio, app_studio_state, app_studio_diff).
       const studioOpen = await client.request("tools/call", {
@@ -374,7 +385,7 @@ async function main() {
       assert.ok(diffData.additions >= 1, `expected additions >= 1, got ${diffData.additions}`);
       assert.ok(diffData.patch.includes("v2-studio-diff"), "diff patch missing expected edit");
       assert.equal(diffData.truncated, false);
-      console.log("PASS 6/7: metafs_studio, app_studio_state (include_deleted), and app_studio_diff");
+      console.log("PASS 6/8: metafs_studio, app_studio_state (include_deleted), and app_studio_diff");
 
       // 7. Test app_studio_action (invalid verb + snap/pin/unpin/doctor/rm dry_run & real) + 0 leaked refs.
       const badAction = await client.request("tools/call", {
@@ -440,10 +451,157 @@ async function main() {
         encoding: "utf8",
       });
       assert.equal(refsOut.trim(), "", "Expected 0 refs/metafs after rm");
-      console.log("PASS 7/7: app_studio_action (snap/pin/unpin/doctor/rm dry_run+real), deleted audit, and 0 leaked refs");
+      console.log("PASS 7/8: app_studio_action (snap/pin/unpin/doctor/rm dry_run+real), deleted audit, and 0 leaked refs");
     } finally {
       client.close();
     }
+
+    // 8. Studio UI CLI v2 regression assertions + full PreToolUse Path-Jail E2E suite.
+    const studioSrc = fs.readFileSync(path.join(PLUGIN_DIR, "studio-ui", "src", "studio.ts"), "utf8");
+    const studioDist = fs.readFileSync(path.join(PLUGIN_DIR, "dist", "studio.html"), "utf8");
+    for (const [label, text] of [
+      ["studio.ts", studioSrc],
+      ["dist/studio.html", studioDist],
+    ]) {
+      assert.ok(text.includes("@cursor"), `${label} missing @cursor selector`);
+      assert.ok(text.includes("@ckpt-"), `${label} missing @ckpt- selector`);
+      assert.ok(!text.includes("@head"), `${label} must not contain stale @head selector`);
+      assert.ok(!text.includes("ws@1"), `${label} must not contain stale ws@1 placeholder`);
+      assert.ok(!text.includes("ws@seq"), `${label} must not contain stale ws@seq placeholder`);
+      assert.ok(text.includes("Message *"), `${label} snap modal must mark Message * required`);
+      assert.ok(text.includes("Commit message *"), `${label} export modal must mark Commit message * required`);
+    }
+
+    const jailTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "metafs-jail-e2e-"));
+    try {
+      const jailCacheDir = path.join(jailTmpDir, "cache");
+      const jailWorkDir = path.join(jailTmpDir, "work");
+      fs.mkdirSync(jailCacheDir, { recursive: true });
+      fs.mkdirSync(jailWorkDir, { recursive: true });
+
+      const jailWs = "w-jail";
+      const jailMarker = `[metafs-jail v1 ws=${jailWs} node=ws_jail01 shim=readonly host=${encodeURIComponent(repoDir)} work=${encodeURIComponent(jailWorkDir)}]`;
+      const jailEnv = { ...testEnv, METAFS_JAIL_CACHE_DIR: jailCacheDir };
+
+      // 8a. Coordinator transcripts (marker inside MODEL or GENERIC step) must NOT be jailed.
+      const coordModelTranscript = path.join(jailTmpDir, "coord-model.jsonl");
+      fs.writeFileSync(
+        coordModelTranscript,
+        `${JSON.stringify({ source: "MODEL", type: "TEXT", content: `Here is the brief:\n${jailMarker}` })}\n`,
+        "utf8"
+      );
+      const coordModelRes = runHook(
+        "pre-tool-use.mjs",
+        {
+          cwd: repoDir,
+          conversationId: "conv-coord-model",
+          transcriptPath: coordModelTranscript,
+          toolCall: { name: "edit_file", args: { Path: path.join(repoDir, "hello.txt") } },
+        },
+        jailEnv
+      );
+      assert.equal(coordModelRes.decision, "allow", "coordinator MODEL transcript must allow edit_file");
+      assert.equal(coordModelRes.overwrite, undefined, "coordinator MODEL transcript must not be jailed/overwritten");
+
+      const coordGenericTranscript = path.join(jailTmpDir, "coord-generic.jsonl");
+      fs.writeFileSync(
+        coordGenericTranscript,
+        `${JSON.stringify({
+          source: "SYSTEM",
+          type: "GENERIC",
+          content: `[Message] timestamp=2026-12-27T00:00:00Z sender=coord content=${jailMarker}`,
+        })}\n`,
+        "utf8"
+      );
+      const coordGenericRes = runHook(
+        "pre-tool-use.mjs",
+        {
+          cwd: repoDir,
+          conversationId: "conv-coord-generic",
+          transcriptPath: coordGenericTranscript,
+          toolCall: { name: "edit_file", args: { Path: path.join(repoDir, "hello.txt") } },
+        },
+        jailEnv
+      );
+      assert.equal(coordGenericRes.decision, "allow", "coordinator GENERIC transcript must allow edit_file");
+      assert.equal(coordGenericRes.overwrite, undefined, "coordinator GENERIC transcript must not be jailed/overwritten");
+
+      // 8b. Subagent transcript with SYSTEM / SYSTEM_MESSAGE [Message] ... sender=... content=[metafs-jail v1 ...] -> JAILED.
+      const subagentTranscript = path.join(jailTmpDir, "subagent.jsonl");
+      fs.writeFileSync(
+        subagentTranscript,
+        `${JSON.stringify({
+          source: "SYSTEM",
+          type: "SYSTEM_MESSAGE",
+          content: `[Message] timestamp=2026-12-27T00:00:00Z sender=coord-id content=${jailMarker}\nYou are isolated.`,
+        })}\n`,
+        "utf8"
+      );
+      const runJailed = (toolCall) =>
+        runHook(
+          "pre-tool-use.mjs",
+          {
+            cwd: repoDir,
+            conversationId: "conv-subagent-jailed",
+            transcriptPath: subagentTranscript,
+            toolCall,
+          },
+          jailEnv
+        );
+
+      const hostHello = path.join(repoDir, "hello.txt");
+      const workHello = path.join(jailWorkDir, "hello.txt");
+      for (const fileTool of ["edit_file", "write_file", "read_file"]) {
+        const res = runJailed({ name: fileTool, args: { Path: hostHello } });
+        assert.equal(res.decision, "allow", `jailed ${fileTool} on host/hello.txt should allow+remap`);
+        assert.equal(res.overwrite?.Path, workHello, `jailed ${fileTool} did not remap Path to work_path`);
+      }
+
+      const gitDeny = runJailed({ name: "edit_file", args: { Path: path.join(repoDir, ".git", "HEAD") } });
+      assert.equal(gitDeny.decision, "deny", "jailed edit_file on host/.git/HEAD must deny");
+
+      const workNoOverwrite = runJailed({ name: "edit_file", args: { Path: workHello } });
+      assert.equal(workNoOverwrite.decision, "allow", "jailed edit_file on work/hello.txt must allow");
+      assert.equal(workNoOverwrite.overwrite, undefined, "jailed edit_file already on work/hello.txt must not overwrite");
+
+      const agyFastRes = runJailed({
+        name: "mcp_agy-fast_fast_apply_edits",
+        args: { cwd: repoDir, edits: [{ path: path.join(repoDir, "a.ts"), hunks: [] }] },
+      });
+      assert.equal(agyFastRes.decision, "allow", "jailed mcp_agy-fast_fast_apply_edits should allow+remap");
+      assert.equal(agyFastRes.overwrite?.cwd, jailWorkDir, "agy-fast cwd not remapped to work_path");
+      assert.equal(
+        agyFastRes.overwrite?.edits?.[0]?.path,
+        path.join(jailWorkDir, "a.ts"),
+        "agy-fast edits[0].path not remapped to work_path"
+      );
+
+      const wrapCmd = runJailed({ name: "run_command", args: { CommandLine: "echo hi > out.txt" } });
+      assert.equal(wrapCmd.decision, "allow", "jailed echo should allow with metafs exec wrap");
+      assert.ok(
+        wrapCmd.overwrite?.CommandLine?.startsWith(`metafs exec ${jailWs} --git-shim=readonly -- sh -c`),
+        `unexpected wrapped CommandLine: ${JSON.stringify(wrapCmd)}`
+      );
+
+      const denyRmHost = runJailed({ name: "run_command", args: { CommandLine: `rm -rf ${hostHello}` } });
+      assert.equal(denyRmHost.decision, "deny", "jailed rm -rf on host path must deny");
+
+      const allowSnap = runJailed({ name: "run_command", args: { CommandLine: `metafs snap ${jailWs} -m ok --json` } });
+      assert.equal(allowSnap.decision, "allow", "jailed metafs snap own ws must allow");
+      assert.equal(allowSnap.overwrite, undefined, "jailed metafs snap own ws must not double-wrap");
+
+      const denyRmWs = runJailed({ name: "run_command", args: { CommandLine: `metafs rm ${jailWs} --discard-unexported` } });
+      assert.equal(denyRmWs.decision, "deny", "jailed metafs rm must deny");
+
+      const denyOtherWs = runJailed({ name: "run_command", args: { CommandLine: "metafs exec other-ws -- ls" } });
+      assert.equal(denyOtherWs.decision, "deny", "jailed metafs exec other-ws must deny");
+
+      const denyChainedRm = runJailed({ name: "run_command", args: { CommandLine: `echo ok && metafs rm ${jailWs}` } });
+      assert.equal(denyChainedRm.decision, "deny", "jailed chained metafs rm must deny");
+    } finally {
+      fs.rmSync(jailTmpDir, { recursive: true, force: true });
+    }
+    console.log("PASS 8/8: Studio UI CLI v2 regressions and PreToolUse Path-Jail E2E suite (14 assertions)");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

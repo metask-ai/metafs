@@ -69,7 +69,7 @@ Read-only aggregated status for a repository. Runs `metafs ls [--deleted]`, `met
 
 ### `metafs_prepare_worker`
 
-Runs `metafs create <name> --from <from> --json` and returns `work_path`, `bindings`, `effects`, `recommended_swarm_call` (`{ action: "add", name, workspace: "inherit" }`), and a self-contained `worker_brief` for `swarm(action: "add", workspace: "inherit")`.
+Runs `metafs create <name> --from <from> --json` and returns `work_path`, `bindings`, `effects`, `recommended_subagent_call` (`{ TypeName: "self", Workspace: "inherit" }`), `recommended_swarm_call` (`{ action: "add", name, workspace: "inherit" }`), and a self-contained `worker_brief` whose line 1 carries the `[metafs-jail v1 ws=... node=... shim=... host=... work=...]` marker used by `PreToolUse` Path-Jail.
 
 | Argument | Required | Description |
 | --- | --- | --- |
@@ -111,19 +111,31 @@ Both hooks time out after `5s` and stay non-intrusive on non-MetaFS repositories
 - **In an initialized host repo**: injects workspace summary, `active_leases`, `blocking_ops` (warning to run `metafs sys doctor --repair` when `> 0`), and the no-worktree `/swarm` rule.
 - **Outside / uninitialized repos**: emits `{}`.
 
+### Isolation Modes Comparison
+
+| Mode | Invocation | Enforcement | File Layer | Shell Layer | Notes / Trade-offs |
+| --- | --- | --- | --- | --- | --- |
+| **Hard Path-Jail** (recommended inside Antigravity) | `invoke_subagent(TypeName: "self", Workspace: "inherit")` with `worker_brief` | Harness-enforced `PreToolUse` + `overwrite` | Remaps host paths to `work_path` on built-in file tools and `mcp_agy-fast`; denies host `.git` | Wraps non-`metafs` commands in `metafs exec <ws> --git-shim=<readonly\|off> -- sh -c`; denies host paths and destructive/cross-ws `metafs` | Activates only when the transcript's first lines contain a `SYSTEM` / `SYSTEM_MESSAGE` `[Message] ... sender=... content=[metafs-jail v1 ...]` line (never jails the Coordinator). Empirically verified `PreToolUse` + `overwrite` even for `flash` models. |
+| **Hard OS Isolation** | `metafs exec <ws> --no-slot --git-shim=readonly -- agy` (or `claude`) | OS process boundary (`cwd`, env, `ro-gitdir`) | OS `cwd = work_path` + read-only gitdir | `METAFS_NODE_ID`, `METAFS_BINDINGS_FILE`, and read-only git shim (mutating `git` exits `126`) | Strongest boundary for external headless CLIs; pass `--no-slot` on the outer agent session so inner builds can acquire pooled `Lease` slots. |
+| **Soft / Cooperative `/swarm`** | `swarm(action: "add", name, workspace: "inherit", brief: worker_brief)` | Cooperative brief + `metafs_overview` post-check | Brief-enforced only — `/swarm` workers do **not** execute plugin `PreToolUse` hooks | Hard-isolated when commands run through `metafs exec <ws>` | Use when `/swarm`'s shared message board is needed; always check `metafs_overview` (`host_dirty_count`) before landing. |
+
+> **Caveat:** User-level `PreToolUse` hooks **fail open** if the hook script itself crashes (or times out). `pre-tool-use.mjs` catches top-level errors and emits `{"decision":"allow"}` to avoid bricking normal sessions, so keep `metafs_overview` (`host_dirty_count`) in your pre-land check.
+
 ### `PreToolUse` (`metafs-no-worktree`)
 
-Matches `run_command|.*swarm.*|.*subagent.*`. Only denies when the target repository is initialized with MetaFS (otherwise returns `{"decision":"allow"}`):
+Matches `run_command|read_file|edit_file|write_file|view_file|write_to_file|replace_file_content|multi_replace_file_content|.*swarm.*|.*subagent.*|.*agy-fast.*`.
 
-- **`run_command`**: denies `git worktree add` (ignoring quoted strings such as `echo` or commit messages).
-- **Swarm calls** (`swarm` tool names): denies `action: "add"` with `workspace: "share"` or `"branch"`; allows `"inherit"`.
-- **Subagent calls** (`*subagent*` tool names): denies `Workspace`/`workspace` set to `"share"` or `"branch"`; allows `"inherit"`.
+- **Jailed subagent conversations** (line-1 `[metafs-jail v1 ...]` delivered in a `SYSTEM` / `SYSTEM_MESSAGE` `[Message]` step): runs `evaluateJailToolCall` to remap host paths to `work_path`, deny host `.git` and nested `share`/`branch` spawns, deny forbidden/cross-workspace `metafs` invocations (including chained segments) and host-path shell references, and wrap allowed shell commands in `metafs exec`.
+- **Non-jailed / Coordinator conversations**: only denies when the target repository is initialized with MetaFS (otherwise returns `{"decision":"allow"}`):
+  - **`run_command`**: denies `git worktree add` (ignoring quoted strings such as `echo` or commit messages).
+  - **Swarm calls** (`swarm` tool names): denies `action: "add"` with `workspace: "share"` or `"branch"`; allows `"inherit"`.
+  - **Subagent calls** (`*subagent*` tool names): denies `Workspace`/`workspace` set to `"share"` or `"branch"`; allows `"inherit"`.
 
 Set `METAFS_PLUGIN_HOOK_LOG` to a file path to append JSONL hook decisions for debugging.
 
 ## Verification
 
-Run the end-to-end plugin test suite (strips inherited `METAFS_*` vars for host-mode hook tests, validates bundle schema, rule/skill parity, both `SessionStart` modes, 10 `PreToolUse` cases, MCP capabilities, `tools/list` for 3 model + 3 app-only tools, `resources/list` & `resources/read` for `ui://metafs/studio.html`, Phase 1 `metafs_overview` / multiline `metafs_prepare_worker`, Phase 2 `metafs_studio` / `app_studio_state` / `app_studio_diff` / `app_studio_action` dry-run & real paths, deleted audit rows, and 0 leaked `refs/metafs` in an isolated temp repo):
+Run the 8/8 end-to-end plugin test suite (strips inherited `METAFS_*` vars for host-mode hook tests, validates bundle schema, rule/skill parity, both `SessionStart` modes, 10 non-jailed `PreToolUse` cases, MCP capabilities, `tools/list` for 3 model + 3 app-only tools, `resources/list` & `resources/read` for `ui://metafs/studio.html`, Phase 1 `metafs_overview` / `metafs_prepare_worker` jail marker + `recommended_subagent_call` + multiline brief, Phase 2 `metafs_studio` / `app_studio_state` / `app_studio_diff` / `app_studio_action` dry-run & real paths, deleted audit rows, 0 leaked `refs/metafs`, Studio UI CLI v2 regression assertions, and the full `PreToolUse` Path-Jail E2E suite in an isolated temp repo):
 
 ```sh
 node plugins/metafs/scripts/test_plugin.mjs
