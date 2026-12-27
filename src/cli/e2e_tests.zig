@@ -5206,3 +5206,137 @@ test "E2E 35: Item E regression - bare git diff and status via shim preserve ind
     try std.testing.expectEqualSlices(u8, idx_before.bytes, idx_after.bytes);
     try std.testing.expectEqual(idx_before.mtime_ns, idx_after.mtime_ns);
 }
+
+test "E2E 36: Item F regression - internal git skips shim exe even when METAFS_GIT_SHIM_* unset" {
+    const gpa = std.testing.allocator;
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "init", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    var ws_work: []u8 = undefined;
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "create", "shim-unset-ws", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ws_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(ws_work);
+
+    // Ensure `$METAFS_HOME/shims/readonly/git` symlink pointing at `test_bin` exists.
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "env", "shim-unset-ws", "--git-shim=readonly", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    const shim_dir = try Dir.path.join(gpa, &.{ h.metafs_home, "shims", "readonly" });
+    defer gpa.free(shim_dir);
+    var bad_env = try h.env_map.clone(gpa);
+    defer bad_env.deinit();
+    _ = bad_env.swapRemove("METAFS_GIT_SHIM_MODE");
+    _ = bad_env.swapRemove("METAFS_GIT_SHIM_DIR");
+    _ = bad_env.swapRemove("METAFS_GIT_SHIM_REAL_GIT");
+    _ = bad_env.swapRemove("METAFS_GIT_SHIM_WORK_TREE");
+    _ = bad_env.swapRemove("METAFS_GIT_SHIM_GIT_DIR");
+    _ = bad_env.swapRemove("METAFS_GIT_SHIM_INDEX_FILE");
+    const orig_path = bad_env.get("PATH") orelse "/usr/bin:/bin";
+    const poisoned_path = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ shim_dir, orig_path });
+    defer gpa.free(poisoned_path);
+    try bad_env.put("PATH", poisoned_path);
+
+    try h.writeFile(ws_work, "src.txt", "shim-unset-edit\n");
+    for ([_][]const []const u8{
+        &.{ "status", "shim-unset-ws", "--json" },
+        &.{ "checkpoint", "shim-unset-ws", "-m", "after-unset", "--json" },
+        &.{ "gc", "--json" },
+    }) |argv| {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &bad_env, argv);
+        defer r.deinit(gpa);
+        if (r.exit_code != 0) {
+            std.debug.print("E2E 36 failed `{s}`: rc={d} stdout={s} stderr={s}\n", .{ argv[0], r.exit_code, r.stdout, r.stderr });
+        }
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+}
+
+test "E2E 37: Item F regression - locked orphan base ref fails cmdRm with REF_CLEANUP_FAILED and marks needs_doctor" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+
+    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    defer repo_rec.deinit(gpa);
+    var host_node = (try store.getNodeByName(gpa, &db, repo_rec.repo_id, "host_root", false)).?;
+    defer host_node.deinit(gpa);
+
+    const nid = "n_deadf00000000001";
+    const work_p = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, nid, "work" });
+    defer gpa.free(work_p);
+    try store.insertNode(&db, .{
+        .node_id = nid,
+        .repo_id = repo_rec.repo_id,
+        .name = "stuck-ref-lock",
+        .node_kind = .workspace,
+        .parent_node_id = host_node.node_id,
+        .depth = 1,
+        .state = .creating,
+        .backend_used = .apfs_clonefile,
+        .work_path = work_p,
+        .created_at_ms = 2,
+        .updated_at_ms = 2,
+    });
+    const head_sha = (try git.readHeadSha(gpa, h.io, h.repo_root, repo_rec.git_dir_path, &h.env_map)).?;
+    const base_ref = try git.formatHiddenBaseRef(gpa, nid);
+    defer gpa.free(base_ref);
+    try git.updateRefCas(gpa, h.io, repo_rec.git_dir_path, base_ref, head_sha, git.zero_sha, &h.env_map);
+
+    const lock_path = try std.fmt.allocPrint(gpa, "{s}/{s}.lock", .{ repo_rec.git_dir_path, base_ref });
+    defer gpa.free(lock_path);
+    if (Dir.path.dirname(lock_path)) |d| try Dir.cwd().createDirPath(h.io, d);
+    try Dir.cwd().writeFile(h.io, .{ .sub_path = lock_path, .data = "" });
+    defer Dir.cwd().deleteFile(h.io, lock_path) catch {};
+
+    {
+        const r = try h.runCli(&.{ "metafs", "rm", "stuck-ref-lock", "--force", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.git_conflict, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "REF_CLEANUP_FAILED") != null);
+    }
+
+    var n_after = (try store.getNodeById(gpa, &db, nid)).?;
+    defer n_after.deinit(gpa);
+    try std.testing.expect(n_after.state == .corrupted);
+    const op_st = (try db.queryTextAlloc(gpa, "SELECT status FROM op_journal WHERE node_id='n_deadf00000000001' ORDER BY started_at_ms DESC LIMIT 1;")).?;
+    defer gpa.free(op_st);
+    try std.testing.expectEqualStrings("needs_doctor", op_st);
+
+    var check = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "rev-parse", "--verify", "-q", base_ref }, true, &h.env_map);
+    defer check.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), check.exit_code);
+}

@@ -115,24 +115,60 @@ pub fn stripPathDir(
     return out.toOwnedSlice(allocator);
 }
 
-fn hasShimEnv(base_environ: ?*const std.process.Environ.Map) bool {
-    const base = base_environ orelse return false;
-    for (stripped_metafs_git_shim_keys) |key| {
-        if (base.get(key)) |val| {
-            if (val.len > 0) return true;
-        }
-    }
-    return false;
-}
-
 fn isExecutableGitFile(io: Io, abs_path: []const u8) bool {
     const st = Dir.cwd().statFile(io, abs_path, .{ .follow_symlinks = true }) catch return false;
     if (st.kind == .directory) return false;
     return (st.permissions.toMode() & 0o111) != 0;
 }
 
-/// Resolves an explicit `git` path from the scrubbed `env_map["PATH"]` when `metafs`
-/// itself is invoked from inside a shimmed shell. Required because Zig 0.16.0's POSIX
+fn isSelfOrShimGit(
+    allocator: std.mem.Allocator,
+    io: Io,
+    cand: []const u8,
+    self_raw: ?[]const u8,
+    self_canon: ?[]const u8,
+    shim_git_canon: ?[]const u8,
+) bool {
+    if (self_raw) |sr| {
+        if (std.mem.eql(u8, cand, sr)) return true;
+    }
+    if (self_canon != null or shim_git_canon != null) {
+        if (Dir.cwd().realPathFileAlloc(io, cand, allocator)) |cc| {
+            defer allocator.free(cc);
+            if (self_canon) |sc| {
+                if (std.mem.eql(u8, cc, sc)) return true;
+            }
+            if (shim_git_canon) |sgc| {
+                if (std.mem.eql(u8, cc, sgc)) return true;
+            }
+        } else |_| {}
+    }
+    return false;
+}
+
+fn findGitInPath(
+    allocator: std.mem.Allocator,
+    io: Io,
+    path_val: []const u8,
+    self_raw: ?[]const u8,
+    self_canon: ?[]const u8,
+    shim_git_canon: ?[]const u8,
+) !?[]u8 {
+    var it = std.mem.splitScalar(u8, path_val, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0 or !Dir.path.isAbsolute(dir)) continue;
+        const cand = try Dir.path.join(allocator, &.{ dir, "git" });
+        if (isExecutableGitFile(io, cand) and !isSelfOrShimGit(allocator, io, cand, self_raw, self_canon, shim_git_canon)) {
+            return cand;
+        }
+        allocator.free(cand);
+    }
+    return null;
+}
+
+/// Resolves an explicit real `git` path, unconditionally skipping `metafs` itself
+/// (and any `METAFS_GIT_SHIM_DIR/git`) even when `METAFS_GIT_SHIM_*` env vars are
+/// unset or `base_environ` is null. Required because Zig 0.16.0's POSIX
 /// `processSpawnPosix` searches the calling process's `PATH`, not `environ_map["PATH"]`.
 fn resolveUnshimmedGitExe(
     allocator: std.mem.Allocator,
@@ -140,9 +176,15 @@ fn resolveUnshimmedGitExe(
     base_environ: ?*const std.process.Environ.Map,
     env_map: *const std.process.Environ.Map,
 ) !?[]u8 {
-    if (!hasShimEnv(base_environ)) return null;
+    const self_raw: ?[:0]u8 = std.process.executablePathAlloc(io, allocator) catch null;
+    defer if (self_raw) |p| allocator.free(p);
+    const self_canon: ?[:0]u8 = if (self_raw) |sr|
+        Dir.cwd().realPathFileAlloc(io, sr, allocator) catch null
+    else
+        null;
+    defer if (self_canon) |p| allocator.free(p);
 
-    const shim_git_canon: ?[]u8 = blk: {
+    const shim_git_canon: ?[:0]u8 = blk: {
         const base = base_environ orelse break :blk null;
         const sd = base.get("METAFS_GIT_SHIM_DIR") orelse break :blk null;
         if (sd.len == 0) break :blk null;
@@ -152,29 +194,23 @@ fn resolveUnshimmedGitExe(
     };
     defer if (shim_git_canon) |p| allocator.free(p);
 
+    const self_raw_slice: ?[]const u8 = if (self_raw) |p| p else null;
+    const self_canon_slice: ?[]const u8 = if (self_canon) |p| p else null;
+    const shim_canon_slice: ?[]const u8 = if (shim_git_canon) |p| p else null;
+
     if (env_map.get("PATH")) |path_val| {
-        var it = std.mem.splitScalar(u8, path_val, ':');
-        while (it.next()) |dir| {
-            if (dir.len == 0 or !Dir.path.isAbsolute(dir)) continue;
-            const cand = try Dir.path.join(allocator, &.{ dir, "git" });
-            if (isExecutableGitFile(io, cand)) {
-                if (shim_git_canon) |sgc| {
-                    if (Dir.cwd().realPathFileAlloc(io, cand, allocator)) |cc| {
-                        defer allocator.free(cc);
-                        if (std.mem.eql(u8, cc, sgc)) {
-                            allocator.free(cand);
-                            continue;
-                        }
-                    } else |_| {}
-                }
-                return cand;
-            }
-            allocator.free(cand);
+        if (try findGitInPath(allocator, io, path_val, self_raw_slice, self_canon_slice, shim_canon_slice)) |found| {
+            return found;
         }
+    }
+    if (try findGitInPath(allocator, io, "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", self_raw_slice, self_canon_slice, shim_canon_slice)) |found| {
+        return found;
     }
     if (base_environ) |base| {
         if (base.get("METAFS_GIT_SHIM_REAL_GIT")) |rg| {
-            if (rg.len > 0 and Dir.path.isAbsolute(rg) and isExecutableGitFile(io, rg)) {
+            if (rg.len > 0 and Dir.path.isAbsolute(rg) and isExecutableGitFile(io, rg) and
+                !isSelfOrShimGit(allocator, io, rg, self_raw_slice, self_canon_slice, shim_canon_slice))
+            {
                 return try allocator.dupe(u8, rg);
             }
         }

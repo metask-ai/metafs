@@ -1753,12 +1753,27 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
     var finalized = false;
     var base_ref_sha_written: ?[40]u8 = null;
     defer if (!finalized) {
+        var ref_cleanup_failed = false;
         if (base_ref_sha_written) |bsha| {
-            git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, base_ref, bsha, env.environ_map) catch {};
+            git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, base_ref, bsha, env.environ_map) catch {
+                var check = git.runBareGit(a, env.io, ctx.repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", base_ref }, true, env.environ_map) catch null;
+                if (check) |*r| {
+                    defer r.deinit(a);
+                    if (r.exit_code != 1) ref_cleanup_failed = true;
+                } else {
+                    ref_cleanup_failed = true;
+                }
+            };
         }
         const fail_ts = nowMs(env.io);
         store.transitionNodeState(&ctx.db, node_id, .creating, .corrupted, null, fail_ts) catch {};
-        store.finishOp(&ctx.db, op_id, .aborted, "create failed", fail_ts) catch {};
+        store.finishOp(
+            &ctx.db,
+            op_id,
+            if (ref_cleanup_failed) .needs_doctor else .aborted,
+            if (ref_cleanup_failed) "create failed; orphan base ref cleanup failed" else "create failed",
+            fail_ts,
+        ) catch {};
         cleanupPartialNodeDir(a, ctx.repo.ws_root_path, node_id);
     };
 
@@ -2585,12 +2600,27 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
     var finalized = false;
     var child_base_ref_written = false;
     defer if (!finalized) {
+        var ref_cleanup_failed = false;
         if (child_base_ref_written) {
-            git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, child_base_ref, origin_commit_sha, env.environ_map) catch {};
+            git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, child_base_ref, origin_commit_sha, env.environ_map) catch {
+                var check = git.runBareGit(a, env.io, ctx.repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", child_base_ref }, true, env.environ_map) catch null;
+                if (check) |*r| {
+                    defer r.deinit(a);
+                    if (r.exit_code != 1) ref_cleanup_failed = true;
+                } else {
+                    ref_cleanup_failed = true;
+                }
+            };
         }
         const fail_ts = nowMs(env.io);
         store.transitionNodeState(&ctx.db, child_id, .creating, .corrupted, null, fail_ts) catch {};
-        store.finishOp(&ctx.db, op_id, .aborted, "fork failed", fail_ts) catch {};
+        store.finishOp(
+            &ctx.db,
+            op_id,
+            if (ref_cleanup_failed) .needs_doctor else .aborted,
+            if (ref_cleanup_failed) "fork failed; orphan base ref cleanup failed" else "fork failed",
+            fail_ts,
+        ) catch {};
         cleanupPartialNodeDir(a, ctx.repo.ws_root_path, child_id);
     };
 
@@ -4217,14 +4247,34 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
             }
         }
         if (!has_base_row) {
-            var rev = git.runBareGit(a, env.io, ctx.repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", base_ref_rm }, true, env.environ_map) catch null;
-            if (rev) |*r| {
-                defer r.deinit(a);
-                if (r.exit_code == 0) {
-                    if (git.parseShaHex(r.stdout)) |sha| {
-                        git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, base_ref_rm, sha, env.environ_map) catch {};
+            var rev = git.runBareGit(a, env.io, ctx.repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", base_ref_rm }, true, env.environ_map) catch {
+                store.transitionNodeState(&ctx.db, node.node_id, .pruning, .corrupted, null, nowMs(env.io)) catch {};
+                store.finishOp(&ctx.db, op_id, .needs_doctor, "orphan base ref check failed", nowMs(env.io)) catch {};
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_CLEANUP_FAILED", "failed to inspect orphan base ref", true, "run `metafs doctor --repair`");
+            };
+            defer rev.deinit(a);
+            if (rev.exit_code == 0) {
+                if (git.parseShaHex(rev.stdout)) |sha| {
+                    var del_ok = true;
+                    git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, base_ref_rm, sha, env.environ_map) catch {
+                        var check = git.runBareGit(a, env.io, ctx.repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", base_ref_rm }, true, env.environ_map) catch null;
+                        if (check) |*cr| {
+                            defer cr.deinit(a);
+                            del_ok = (cr.exit_code == 1);
+                        } else {
+                            del_ok = false;
+                        }
+                    };
+                    if (!del_ok) {
+                        store.transitionNodeState(&ctx.db, node.node_id, .pruning, .corrupted, null, nowMs(env.io)) catch {};
+                        store.finishOp(&ctx.db, op_id, .needs_doctor, "orphan base ref cleanup failed", nowMs(env.io)) catch {};
+                        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_CLEANUP_FAILED", "failed to delete orphan base ref", true, "remove stale ref lock or run `metafs doctor --repair`");
                     }
                 }
+            } else if (rev.exit_code != 1) {
+                store.transitionNodeState(&ctx.db, node.node_id, .pruning, .corrupted, null, nowMs(env.io)) catch {};
+                store.finishOp(&ctx.db, op_id, .needs_doctor, "orphan base ref check failed", nowMs(env.io)) catch {};
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_CLEANUP_FAILED", "failed to inspect orphan base ref", true, "run `metafs doctor --repair`");
             }
         }
     }
