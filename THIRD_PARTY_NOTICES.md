@@ -16,7 +16,7 @@ MetaFS vendors the official SQLite amalgamation under `vendor/sqlite3/` and comp
 - **Archive SHA3-256**: `d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214`
 - **Archive SHA-256**: `c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782`
 - **`vendor/sqlite3/sqlite3.c`**: `9796105` bytes, SHA-256 `d16663a4682aed21b2e595c68d94758b94c1efba655636093cf18f12b4c1df5a`
-- **`vendor/sqlite3/sqlite3.h`**: `699967` bytes, SHA-256 `40f64c4288bb9ec835d5f8926bfcbb610e715af625d4041a4d82beaaa3945ed`
+- **`vendor/sqlite3/sqlite3.h`**: `699967` bytes, SHA-256 `40f64c4288bb9ec835d5f8926bfcbb610e715af625d4041a4d82beaaa3945ed6`
 - **Verification**: Matched against `https://www.sqlite.org/download.html` (`PRODUCT` line SHA3-256 and byte length).
 
 No other third-party source code is vendored in this repository. Runtime dependencies use only the host OS libc and standard CLI tooling (`git`, and optionally `cargo`/`rustc`, `cmake`, `ninja`, `ccache`/`sccache`, `btrfs-progs`/`xfsprogs`).

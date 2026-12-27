@@ -166,6 +166,10 @@ def run_metafs_timed(
             parsed = json.loads(proc.stdout)
         except json.JSONDecodeError:
             parsed = None
+        if isinstance(parsed, dict) and parsed.get("schema_version") != 2:
+            raise AssertionError(
+                f"expected schema_version=2 from {cmd}, got {parsed.get('schema_version')!r}: {parsed}"
+            )
     return wall_ms, proc, parsed
 
 
@@ -388,16 +392,20 @@ def rm_all_and_gc(
     rm_results = []
     for name in names:
         _, proc, j = run_metafs_timed(
-            bin_path, home, repo, ["rm", name, "--force", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["rm", name, "--discard-unexported", "--json"], aug_path, expect_rc=0
         )
+        assert j is not None and j.get("data", {}).get("state") == "absent", j
         rm_results.append({"name": name, "rc": proc.returncode, "ok": bool(j and j.get("ok"))})
+    refs_before_gc = git_state(repo, aug_path)["refs_metafs"]
     _, _, gc_j = run_metafs_timed(
-        bin_path, home, repo, ["gc", "--purge-tombstones", "--json"], aug_path, expect_rc=0
+        bin_path, home, repo, ["sys", "gc", "--json"], aug_path, expect_rc=0
     )
     refs_after = git_state(repo, aug_path)["refs_metafs"]
     return {
         "rm_count": len(rm_results),
         "all_rm_ok": all(r["ok"] for r in rm_results),
+        "refs_before_gc": refs_before_gc,
+        "refs_clean_immediately_after_rm": len(refs_before_gc) == 0,
         "gc": gc_j["data"] if gc_j else None,
         "refs_metafs_after": refs_after,
         "refs_clean": len(refs_after) == 0,
@@ -498,7 +506,7 @@ def test_1_full_lifecycle(
         pre_hello = read_text(os.path.join(repo, "hello.txt"))
 
         _, _, init_j = run_metafs_timed(
-            bin_path, home, repo, ["init", "--ws-root", ws_root, "--adapters", "cpp", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["sys", "init", "--ws-root", ws_root, "--adapters", "cpp", "--json"], aug_path, expect_rc=0
         )
         expected_fs = EXPECTED_FS_TYPE[fs_name]
         assert init_j is not None
@@ -512,87 +520,97 @@ def test_1_full_lifecycle(
         )
         assert cr_j is not None and cr_j["ok"] is True
         assert cr_j["data"]["backend_used"] == "ficlone", cr_j
-        assert cr_j["data"]["used_method_b"] is True, cr_j
+        assert cr_j["data"]["origin_kind"] == "host", cr_j
         ws1_work = cr_j["data"]["work_path"]
         assert read_text(os.path.join(ws1_work, ".env.local")) == seed_val
         assert not os.path.exists(os.path.join(ws1_work, "build", "ephemeral.o"))
 
-        # edit + diff + checkpoint ws1
+        # edit + diff + snap ws1
         write_text(os.path.join(ws1_work, "hello.txt"), "hello-ws1-v2\n")
         _, _, diff1_j = run_metafs_timed(
-            bin_path, home, repo, ["diff", "ws1", "--stat", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["diff", "ws1@base..ws1", "--stat", "--json"], aug_path, expect_rc=0
         )
         assert diff1_j is not None and diff1_j["data"]["files_changed"] == 1, diff1_j
         _, _, ck1_j = run_metafs_timed(
-            bin_path, home, repo, ["checkpoint", "ws1", "-m", "c1", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["snap", "ws1", "-m", "c1", "--json"], aug_path, expect_rc=0
         )
         assert ck1_j is not None and ck1_j["data"]["seq"] == 1, ck1_j
 
-        # 3-level recursive fork: ws1 -> ws2 -> ws3
+        # 3-level chain: ws1 -> ws2 -> ws3
         _, _, fk2_j = run_metafs_timed(
-            bin_path, home, repo, ["fork", "ws1", "ws2", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["create", "ws2", "--from", "ws1", "--json"], aug_path, expect_rc=0
         )
         assert fk2_j is not None and fk2_j["ok"] is True
-        assert fk2_j["data"]["depth"] == 2, fk2_j
+        assert fk2_j["data"]["origin_source_name"] == "ws1", fk2_j
         assert fk2_j["data"]["backend_used"] == "ficlone", fk2_j
         ws2_work = fk2_j["data"]["work_path"]
 
         write_text(os.path.join(ws2_work, "hello.txt"), "hello-ws2-c2\n")
         _, _, ck2_j = run_metafs_timed(
-            bin_path, home, repo, ["checkpoint", "ws2", "-m", "c2", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["snap", "ws2", "-m", "c2", "--json"], aug_path, expect_rc=0
         )
         assert ck2_j is not None and ck2_j["data"]["seq"] == 1, ck2_j
 
         _, _, fk3_j = run_metafs_timed(
-            bin_path, home, repo, ["fork", "ws2", "ws3", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["create", "ws3", "--from", "ws2", "--json"], aug_path, expect_rc=0
         )
         assert fk3_j is not None and fk3_j["ok"] is True
-        assert fk3_j["data"]["depth"] == 3, fk3_j
+        assert fk3_j["data"]["origin_source_name"] == "ws2", fk3_j
         assert fk3_j["data"]["backend_used"] == "ficlone", fk3_j
         ws3_work = fk3_j["data"]["work_path"]
 
-        # Prune middle parent ws2 -> tombstone placeholder while ws3 stays ready
-        _, _, rm2_j = run_metafs_timed(
-            bin_path, home, repo, ["rm", "ws2", "--force", "--json"], aug_path, expect_rc=0
+        # Pin ws2@ckpt-1 before deleting ws2 (v2 tombstone-free retention)
+        _, _, pin_j = run_metafs_timed(
+            bin_path, home, repo, ["pin", "ws2@ckpt-1", "keep-ws2-c1", "--json"], aug_path, expect_rc=0
         )
-        assert rm2_j is not None and rm2_j["data"]["state"] == "pruned", rm2_j
+        assert pin_j is not None and pin_j["op_id"] is None, pin_j
 
-        _, _, tree_j = run_metafs_timed(
-            bin_path, home, repo, ["tree", "--json"], aug_path, expect_rc=0
+        # O(1) delete middle parent ws2 -> absent (no tombstone placeholder) while ws3 stays ready
+        _, _, rm2_j = run_metafs_timed(
+            bin_path, home, repo, ["rm", "ws2", "--discard-unexported", "--json"], aug_path, expect_rc=0
         )
-        assert tree_j is not None
-        nodes_by_name = {n["name"]: n for n in tree_j["data"]["nodes"]}
-        ws2_node = nodes_by_name.get("ws2")
-        ws3_node = nodes_by_name.get("ws3")
-        assert ws2_node is not None and ws2_node["state"] == "pruned" and ws2_node["is_tombstone_placeholder"] is True, tree_j
-        assert ws3_node is not None and ws3_node["state"] == "ready", tree_j
+        assert rm2_j is not None and rm2_j["data"]["state"] == "absent", rm2_j
+
+        _, _, ls_j = run_metafs_timed(
+            bin_path, home, repo, ["ls", "--deleted", "--json"], aug_path, expect_rc=0
+        )
+        assert ls_j is not None
+        active_by_name = {n["name"]: n for n in ls_j["data"]["workspaces"]}
+        deleted_by_name = {n["name"]: n for n in ls_j["data"]["deleted_workspaces"]}
+        assert "ws2" not in active_by_name and "ws2" in deleted_by_name, ls_j
+        assert active_by_name.get("ws3") is not None and active_by_name["ws3"]["state"] == "ready", ls_j
 
         # ws3 remains readable & writable
         assert read_text(os.path.join(ws3_work, "hello.txt")) == "hello-ws2-c2\n"
         write_text(os.path.join(ws3_work, "hello.txt"), "hello-ws3-edit\n")
         _, _, diff3_j = run_metafs_timed(
-            bin_path, home, repo, ["diff", "ws3", "--stat", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["diff", "ws3@base..ws3", "--stat", "--json"], aug_path, expect_rc=0
         )
         assert diff3_j is not None and diff3_j["ok"] is True and diff3_j["data"]["files_changed"] == 1, diff3_j
 
-        # Fork from pruned parent ws2 --at ckpt-1 with ancestor/host seed fallback
+        # v2 zero silent fallback: deleted ws2@ckpt-1 fails; pin: without --seeds fails exit 2
+        _, _, _ = run_metafs_timed(
+            bin_path, home, repo, ["create", "ws4-bad", "--from", "ws2@ckpt-1", "--json"], aug_path, expect_rc=3
+        )
+        _, _, noseed_j = run_metafs_timed(
+            bin_path, home, repo, ["create", "ws4-noseeds", "--from", "pin:keep-ws2-c1", "--json"], aug_path, expect_rc=2
+        )
+        assert noseed_j is not None and noseed_j["error"]["code"] == "SEEDS_FLAG_REQUIRED", noseed_j
+
+        # Explicit create from pin:keep-ws2-c1 with --seeds ws1
         _, _, fk4_j = run_metafs_timed(
-            bin_path, home, repo, ["fork", "ws2", "ws4", "--at", "ckpt-1", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["create", "ws4", "--from", "pin:keep-ws2-c1", "--seeds", "ws1", "--json"], aug_path, expect_rc=0
         )
         assert fk4_j is not None and fk4_j["ok"] is True, fk4_j
         assert fk4_j["data"]["backend_used"] == "ficlone", fk4_j
-        seed_origin = fk4_j["data"]["seed_origin"]
-        assert seed_origin == "ancestor_fallback", (
-            f"expected seed_origin == 'ancestor_fallback' (ws1 ready, ws2 pruned), got {seed_origin!r} "
-            "(check src/cli/commands.zig resolveSeedSourceNode call)"
-        )
+        seed_source = fk4_j["data"]["seed_source"]
         ws4_work = fk4_j["data"]["work_path"]
         assert read_text(os.path.join(ws4_work, ".env.local")) == seed_val
         assert read_text(os.path.join(ws4_work, "hello.txt")) == "hello-ws2-c2\n"
 
-        # Rollback ws1 --to base: tracked reverted, seed preserved
+        # Restore ws1 to ws1@base --discard-changes: tracked reverted, seed preserved
         _, _, rb_j = run_metafs_timed(
-            bin_path, home, repo, ["rollback", "ws1", "--to", "base", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["restore", "ws1", "ws1@base", "--discard-changes", "--json"], aug_path, expect_rc=0
         )
         assert rb_j is not None and rb_j["ok"] is True, rb_j
         assert read_text(os.path.join(ws1_work, "hello.txt")) == "hello-v1\n"
@@ -603,7 +621,7 @@ def test_1_full_lifecycle(
             bin_path,
             home,
             repo,
-            ["commit", "ws1", "--branch", "metafs/linux-reflink", "-m", "export", "--json"],
+            ["export", "ws1", "--branch", "metafs/linux-reflink", "-m", "export", "--json"],
             aug_path,
             expect_rc=0,
         )
@@ -630,6 +648,7 @@ def test_1_full_lifecycle(
         assert post_git["status_short"] == "", post_git
         assert read_text(os.path.join(repo, "hello.txt")) == pre_hello
 
+        run_metafs_timed(bin_path, home, repo, ["unpin", "keep-ws2-c1", "--json"], aug_path, expect_rc=0)
         cleanup = rm_all_and_gc(bin_path, home, repo, ["ws1", "ws3", "ws4"], aug_path)
         assert cleanup["all_rm_ok"] and cleanup["refs_clean"], cleanup
 
@@ -638,11 +657,8 @@ def test_1_full_lifecycle(
             "fs_type": init_j["data"]["fs_type"],
             "cow_capability": init_j["data"]["cow_capability"],
             "ws1_create_backend": cr_j["data"]["backend_used"],
-            "ws1_used_method_b": cr_j["data"]["used_method_b"],
-            "ws2_depth": fk2_j["data"]["depth"],
-            "ws3_depth": fk3_j["data"]["depth"],
-            "ws2_tombstone": ws2_node["is_tombstone_placeholder"],
-            "ws4_seed_origin": seed_origin,
+            "ws2_state_after_rm": rm2_j["data"]["state"],
+            "ws4_seed_source": seed_source,
             "ws4_backend": fk4_j["data"]["backend_used"],
             "host_head_unchanged": post_git["head"] == pre_git["head"],
             "host_status_clean": post_git["status_short"] == "",
@@ -698,6 +714,7 @@ def test_2_pool_init_e2e(
         p_init = run_priv(
             [
                 bin_path,
+                "sys",
                 "pool",
                 "init",
                 "--size",
@@ -736,23 +753,23 @@ def test_2_pool_init_e2e(
 
         pool_nodes = os.path.join(pool_dir, "nodes")
 
-        # init without --allow-cross-fs-copy -> rc=5 EXDEV_CROSS_FS
+        # sys init without --allow-cross-fs-copy -> rc=5 EXDEV_CROSS_FS
         _, _, init_exdev = run_metafs_timed(
             bin_path,
             metafs_home,
             host_repo,
-            ["init", "--ws-root", pool_nodes, "--json"],
+            ["sys", "init", "--ws-root", pool_nodes, "--json"],
             aug_path,
             expect_rc=5,
         )
         assert init_exdev is not None and init_exdev["error"]["code"] == "EXDEV_CROSS_FS", init_exdev
 
-        # init with --allow-cross-fs-copy -> ok
+        # sys init with --allow-cross-fs-copy -> ok
         _, _, init_ok = run_metafs_timed(
             bin_path,
             metafs_home,
             host_repo,
-            ["init", "--ws-root", pool_nodes, "--allow-cross-fs-copy", "--json"],
+            ["sys", "init", "--ws-root", pool_nodes, "--allow-cross-fs-copy", "--json"],
             aug_path,
             expect_rc=0,
         )
@@ -781,12 +798,12 @@ def test_2_pool_init_e2e(
         assert cr_in is not None and cr_in["ok"] is True, cr_in
         assert cr_in["data"]["backend_used"] == "copy_fallback", cr_in
 
-        # fork inside pool -> ficlone!
+        # create child from ws-in inside pool -> ficlone!
         _, _, fk_pool = run_metafs_timed(
             bin_path,
             metafs_home,
             host_repo,
-            ["fork", "ws-in", "ws-fork", "--json"],
+            ["create", "ws-fork", "--from", "ws-in", "--json"],
             aug_path,
             expect_rc=0,
         )
@@ -843,7 +860,7 @@ def test_3_physical_block_sharing(
         git_init_and_commit(repo, "40x1MiB random payload", aug_path)
 
         run_metafs_timed(
-            bin_path, home, repo, ["init", "--ws-root", ws_root, "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["sys", "init", "--ws-root", ws_root, "--json"], aug_path, expect_rc=0
         )
         before = fs_used_bytes(mnt)
 
@@ -989,7 +1006,7 @@ def _run_anti_stale_lang(
         bin_path,
         home,
         repo,
-        ["init", "--ws-root", ws_root, "--adapters", adapter, "--json"],
+        ["sys", "init", "--ws-root", ws_root, "--adapters", adapter, "--json"],
         aug_path,
         expect_rc=0,
     )
@@ -1017,7 +1034,7 @@ def _run_anti_stale_lang(
     other_p = os.path.join(wp, other_src_rel)
     write_text(main_p, v2_src)
     run_metafs_timed(
-        bin_path, home, repo, ["checkpoint", ws_names[0], "-m", "v2", "--json"], aug_path, expect_rc=0
+        bin_path, home, repo, ["snap", ws_names[0], "-m", "v2", "--json"], aug_path, expect_rc=0
     )
     b_v2 = _build(ws_names[0])
     assert b_v2["rc"] == 0 and b_v2["stdout"] == v2_out, (adapter, b_v2)
@@ -1029,7 +1046,7 @@ def _run_anti_stale_lang(
     os.utime(other_p, (eq_ts, eq_ts))
 
     _, _, rb_eq = run_metafs_timed(
-        bin_path, home, repo, ["rollback", ws_names[0], "--to", "base", "--json"], aug_path, expect_rc=0
+        bin_path, home, repo, ["restore", ws_names[0], f"{ws_names[0]}@base", "--discard-changes", "--json"], aug_path, expect_rc=0
     )
     mt_eq = os.stat(main_p).st_mtime
     b_after_eq = _build(ws_names[0])
@@ -1051,7 +1068,7 @@ def _run_anti_stale_lang(
     main_p2 = os.path.join(wp2, main_rel)
     write_text(main_p2, v2_fut_src)
     run_metafs_timed(
-        bin_path, home, repo, ["checkpoint", ws_names[1], "-m", "v2-fut", "--json"], aug_path, expect_rc=0
+        bin_path, home, repo, ["snap", ws_names[1], "-m", "v2-fut", "--json"], aug_path, expect_rc=0
     )
     b_v2_fut = _build(ws_names[1])
     assert b_v2_fut["rc"] == 0 and b_v2_fut["stdout"] == v2_fut_out, (adapter, b_v2_fut)
@@ -1062,7 +1079,7 @@ def _run_anti_stale_lang(
         _set_tree_mtime(ap, fut_ts)
 
     _, _, rb_fut = run_metafs_timed(
-        bin_path, home, repo, ["rollback", ws_names[1], "--to", "base", "--json"], aug_path, expect_rc=0
+        bin_path, home, repo, ["restore", ws_names[1], f"{ws_names[1]}@base", "--discard-changes", "--json"], aug_path, expect_rc=0
     )
     mt_fut = os.stat(main_p2).st_mtime
     art_max_after = _max_mtime_in_dirs(art_paths)
@@ -1228,7 +1245,7 @@ def test_5_sigkill_recovery(
         write_text(os.path.join(repo, "hello.txt"), "sigkill-v1\n")
         git_init_and_commit(repo, "sigkill repo", aug_path)
         run_metafs_timed(
-            bin_path, home, repo, ["init", "--ws-root", ws_root, "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["sys", "init", "--ws-root", ws_root, "--json"], aug_path, expect_rc=0
         )
         run_metafs_timed(bin_path, home, repo, ["create", "ws-sig", "--json"], aug_path, expect_rc=0)
 
@@ -1283,14 +1300,14 @@ def test_5_sigkill_recovery(
         time.sleep(0.2)
 
         _, _, doc_alive = run_metafs_timed(
-            bin_path, home, repo, ["doctor", "--repair", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["sys", "doctor", "--repair", "--json"], aug_path, expect_rc=0
         )
         assert doc_alive is not None and doc_alive["data"]["zombie_slots_found"] == 0, doc_alive
 
         _, _, rm_blk = run_metafs_timed(
-            bin_path, home, repo, ["rm", "ws-sig", "--force", "--json"], aug_path, expect_rc=3
+            bin_path, home, repo, ["rm", "ws-sig", "--discard-unexported", "--json"], aug_path, expect_rc=3
         )
-        assert rm_blk is not None and rm_blk["error"]["code"] == "ACTIVE_BUILD_LEASE", rm_blk
+        assert rm_blk is not None and rm_blk["error"]["code"] == "ACTIVE_LEASE", rm_blk
 
         # Kill grandchild and wait for leader to become zombie or vanish
         os.kill(grand_pid, signal.SIGKILL)
@@ -1309,7 +1326,7 @@ def test_5_sigkill_recovery(
         assert leader_state_after in ("Z", "gone"), f"unexpected leader state: {leader_state_after}"
 
         _, _, doc_reap = run_metafs_timed(
-            bin_path, home, repo, ["doctor", "--repair", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["sys", "doctor", "--repair", "--json"], aug_path, expect_rc=0
         )
         assert doc_reap is not None
         assert doc_reap["data"]["zombie_slots_reclaimed"] == 1, doc_reap
@@ -1445,7 +1462,7 @@ def _run_seq_10k(
         )
         assert j is not None and j["ok"] is True, j
         assert j["data"]["backend_used"] == "ficlone", j
-        assert j["data"]["used_method_b"] is True, j
+        assert j["data"].get("origin_kind") == "host", j
         wall_samples.append(wms)
         if j["data"].get("duration_ms") is not None:
             internal_samples.append(float(j["data"]["duration_ms"]))
@@ -1574,7 +1591,7 @@ def test_6_bench_10k(
         print(f"[{fs_name}] generating 10k synthetic repo (100x100) ...", flush=True)
         repo_info = create_synthetic_10k_repo(repo, aug_path, seed=42)
         _, _, init_j = run_metafs_timed(
-            bin_path, home, repo, ["init", "--ws-root", ws_root, "--adapters", "cpp", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["sys", "init", "--ws-root", ws_root, "--adapters", "cpp", "--json"], aug_path, expect_rc=0
         )
         assert init_j is not None and init_j["data"]["cow_capability"] == "ficlone", init_j
 
@@ -1617,7 +1634,7 @@ def test_6_bench_10k(
                 "rc": proc.returncode,
                 "ok": bool(j.get("ok")) if isinstance(j, dict) else False,
                 "backend_used": data.get("backend_used"),
-                "used_method_b": data.get("used_method_b"),
+                "origin_kind": data.get("origin_kind"),
                 "work_path": data.get("work_path"),
                 "wall_ms": round(wms, 2),
                 "internal_duration_ms": data.get("duration_ms"),
@@ -1660,7 +1677,6 @@ def test_6_bench_10k(
 
         ok_count = sum(1 for r in conc_items if r["rc"] == 0 and r["ok"])
         ficlone_count = sum(1 for r in conc_items if r["backend_used"] == "ficlone")
-        method_b_count = sum(1 for r in conc_items if r["used_method_b"] is True)
         sqlite_busy_count = sum(1 for r in conc_items if r["sqlite_busy"])
         ok_names = [r["name"] for r in conc_items if r["rc"] == 0 and r["ok"]]
         cleanup = rm_all_and_gc(bin_path, home, repo, ok_names, aug_path)
@@ -1669,7 +1685,6 @@ def test_6_bench_10k(
             "n": n_conc,
             "ok_count": ok_count,
             "ficlone_count": ficlone_count,
-            "used_method_b_count": method_b_count,
             "sqlite_busy_count": sqlite_busy_count,
             "total_wall_ms": round(conc_total_wall_ms, 2),
             "per_create_wall_ms": summarize_ms([r["wall_ms"] for r in conc_items]),

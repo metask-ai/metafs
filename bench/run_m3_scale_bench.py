@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""MetaFS M3 Batch 1 Step 3 (Track A) scale, anti-stale & fair cp -cR baseline suite.
+"""MetaFS M3 / v1.0.0 scale, anti-stale & fair cp -cR baseline suite (CLI v2 / JSON_SCHEMA_V2).
 
-Tests commit 5e7fcb27b7b395d75002573505495261d41d2ea7 (main) using a ReleaseSafe
-binary built at /private/tmp/metafs-m3-bench/rel-out/bin/metafs (never touches
+Tests using a ReleaseSafe binary (pass `--bin /path/to/metafs`; never touches
 repo zig-out/bin/metafs; deletes all temp dirs in finally:).
 
 Experiments:
   10k       : 10,000 source files (n=5): real `metafs create` comparing
-              Method B (default, assert used_method_b=True) vs forced Method A
-              (--from separate clone, assert used_method_b=False), checking
+              default live-tree `--from host` (Method B fast path) vs
+              immutable snapshot checkout `--from host@HEAD --seeds host`
+              (unregistered `--from <dir>` is rejected in CLI v2), checking
               P95 < 1.0 s; plus 10 concurrent `metafs create` measuring APFS
               physical delta (< 1.5x single logical tree) and 0 SQLITE_BUSY.
   50k       : 50,000 source files (n=5, 10 modified files per round): real
-              `metafs diff --stat` (P95 < 60 ms), `metafs checkpoint`
-              (P95 < 150 ms), and `metafs rollback --to base`.
+              `metafs diff ws-50k@base..ws-50k --stat` (P95 < 60 ms),
+              `metafs snap` (P95 < 150 ms), and
+              `metafs restore ws-50k ws-50k@base --discard-changes`.
   stale     : 4-case anti-stale matrix via real `metafs` (C++ CMake+Ninja):
               (1) equal timestamp, (2) future artifact mtime,
               (3) deleted header (restore + remove), (4) interrupted/corrupt build.
@@ -112,6 +113,8 @@ def _run_metafs_timed(
             parsed = json.loads(out_s)
         except Exception:
             parsed = None
+        if isinstance(parsed, dict) and "--json" in args:
+            assert parsed.get("schema_version") == 2, "Expected schema_version=2 for %r, got %r" % (args, parsed)
     return wall_ms, proc, parsed
 
 
@@ -166,17 +169,20 @@ def _rm_all_and_gc(
 ) -> Dict[str, Any]:
     rm_failures: List[Dict[str, Any]] = []
     for name in ws_names:
-        _, p, _ = _run_metafs_timed(
-            bin_path, home_dir, repo_dir, ["rm", name, "--force", "--json"], check=False
+        _, p, rj = _run_metafs_timed(
+            bin_path, home_dir, repo_dir, ["rm", name, "--discard-unexported", "--json"], check=False
         )
-        if p.returncode != 0:
+        if p.returncode != 0 or not (isinstance(rj, dict) and rj.get("data", {}).get("state") == "absent"):
             rm_failures.append({"name": name, "rc": p.returncode, "stderr": p.stderr[-300:]})
+    refs_before_gc = _refs_metafs(repo_dir)
     gc_ms, gc_p, gc_j = _run_metafs_timed(
-        bin_path, home_dir, repo_dir, ["gc", "--purge-tombstones", "--json"], check=False
+        bin_path, home_dir, repo_dir, ["sys", "gc", "--json"], check=False
     )
     refs_left = _refs_metafs(repo_dir)
     return {
         "rm_failures": rm_failures,
+        "refs_before_gc": refs_before_gc,
+        "zero_refs_immediately_after_rm": len(refs_before_gc) == 0,
         "gc_rc": gc_p.returncode,
         "gc_wall_ms": round(gc_ms, 2),
         "gc_data": gc_j.get("data") if isinstance(gc_j, dict) else gc_p.stderr[-300:],
@@ -212,7 +218,7 @@ def exp_10k_create(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, A
         bin_path,
         home,
         repo,
-        ["init", "--ws-root", ws_root, "--adapters", "cpp,rust,zig", "--json"],
+        ["sys", "init", "--ws-root", ws_root, "--adapters", "cpp,rust,zig", "--json"],
     )
     out: Dict[str, Any] = {
         "rounds": rounds,
@@ -232,85 +238,81 @@ def exp_10k_create(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, A
         "pre_uptime": m2._read_uptime(),
     }
 
-    # Method B (n=5, default create, assert used_method_b == True)
-    print("[10k] Running Method B create (n=%d) ..." % rounds, flush=True)
+    # Default live-tree create (--from host; Method B fast path when host is clean)
+    print("[10k] Running default live-tree create (--from host, n=%d) ..." % rounds, flush=True)
     b_wall: List[float] = []
     b_internal: List[float] = []
-    b_flags: List[bool] = []
+    b_backends: List[str] = []
     b_names: List[str] = []
     b_warnings: List[Any] = []
     for i in range(rounds):
         name = "ws-b-%d" % i
         b_names.append(name)
         wms, p, j = _run_metafs_timed(bin_path, home, repo, ["create", name, "--json"])
-        assert j is not None and j.get("ok") is True, "Method B create failed: %s" % p.stdout
+        assert j is not None and j.get("ok") is True, "create failed: %s" % p.stdout
         d = j["data"]
         b_wall.append(wms)
         b_internal.append(float(d["duration_ms"]))
-        b_flags.append(bool(d["used_method_b"]))
+        b_backends.append(str(d.get("backend_used")))
         if j.get("warnings"):
             b_warnings.append(j["warnings"])
     b_gc = _rm_all_and_gc(bin_path, home, repo, b_names)
-    out["method_b"] = {
+    out["from_host_default"] = {
         "wall_ms": m0.summarize_ms(b_wall),
         "internal_duration_ms": m0.summarize_ms(b_internal),
-        "used_method_b_flags": b_flags,
-        "all_used_method_b": all(b_flags),
+        "backends_used": b_backends,
         "target_p95_lt_1000ms": m0.percentile(b_wall, 95.0) < 1000.0,
         "warnings": b_warnings,
         "cleanup": b_gc,
     }
     print(
-        "  Method B: med=%.1fms  p95=%.1fms  internal_p95=%.1fms  all_method_b=%s  refs_after_gc=%d"
+        "  --from host: med=%.1fms  p95=%.1fms  internal_p95=%.1fms  refs_after_rm=%d  refs_after_gc=%d"
         % (
-            out["method_b"]["wall_ms"]["median_ms"],
-            out["method_b"]["wall_ms"]["p95_ms"],
-            out["method_b"]["internal_duration_ms"]["p95_ms"],
-            out["method_b"]["all_used_method_b"],
+            out["from_host_default"]["wall_ms"]["median_ms"],
+            out["from_host_default"]["wall_ms"]["p95_ms"],
+            out["from_host_default"]["internal_duration_ms"]["p95_ms"],
+            len(b_gc["refs_before_gc"]),
             len(b_gc["refs_after_single_gc"]),
         ),
         flush=True,
     )
 
-    # Method A (n=5, forced --from separate clone without .git, assert used_method_b == False)
-    print("[10k] Preparing --from clone and running Method A create (n=%d) ..." % rounds, flush=True)
-    m0.clone_dir_shortcircuit(repo, from_copy, {".git"})
+    # Immutable snapshot checkout path (--from host@HEAD --seeds host; v2 rejects unregistered --from <dir>)
+    print("[10k] Running immutable snapshot create (--from host@HEAD --seeds host, n=%d) ..." % rounds, flush=True)
     a_wall: List[float] = []
     a_internal: List[float] = []
-    a_flags: List[bool] = []
+    a_backends: List[str] = []
     a_names: List[str] = []
     a_warnings: List[Any] = []
     for i in range(rounds):
-        name = "ws-a-%d" % i
+        name = "ws-snap-%d" % i
         a_names.append(name)
         wms, p, j = _run_metafs_timed(
-            bin_path, home, repo, ["create", name, "--from", from_copy, "--json"]
+            bin_path, home, repo, ["create", name, "--from", "host@HEAD", "--seeds", "host", "--json"]
         )
-        assert j is not None and j.get("ok") is True, "Method A create failed: %s" % p.stdout
+        assert j is not None and j.get("ok") is True, "snapshot create failed: %s" % p.stdout
         d = j["data"]
         a_wall.append(wms)
         a_internal.append(float(d["duration_ms"]))
-        a_flags.append(bool(d["used_method_b"]))
+        a_backends.append(str(d.get("backend_used")))
         if j.get("warnings"):
             a_warnings.append(j["warnings"])
     a_gc = _rm_all_and_gc(bin_path, home, repo, a_names)
-    _safe_rmtree(from_copy)
-    out["method_a_forced_from"] = {
+    out["from_host_head_snapshot"] = {
         "wall_ms": m0.summarize_ms(a_wall),
         "internal_duration_ms": m0.summarize_ms(a_internal),
-        "used_method_b_flags": a_flags,
-        "all_used_method_a": all(not fl for fl in a_flags),
+        "backends_used": a_backends,
         "target_p95_lt_1000ms": m0.percentile(a_wall, 95.0) < 1000.0,
         "warnings": a_warnings,
         "cleanup": a_gc,
     }
     print(
-        "  Method A (--from): med=%.1fms  p95=%.1fms  internal_p95=%.1fms  all_method_a=%s  refs_after_gc=%d"
+        "  --from host@HEAD: med=%.1fms  p95=%.1fms  internal_p95=%.1fms  refs_after_rm=%d  refs_after_gc=%d"
         % (
-            out["method_a_forced_from"]["wall_ms"]["median_ms"],
-            out["method_a_forced_from"]["wall_ms"]["p95_ms"],
-            out["method_a_forced_from"]["internal_duration_ms"]["p95_ms"],
-            out["method_a_forced_from"]["all_used_method_a"],
+            out["from_host_head_snapshot"]["wall_ms"]["median_ms"],
+            out["from_host_head_snapshot"]["wall_ms"]["p95_ms"],
+            out["from_host_head_snapshot"]["internal_duration_ms"]["p95_ms"],
+            len(a_gc["refs_before_gc"]),
             len(a_gc["refs_after_single_gc"]),
         ),
         flush=True,
@@ -336,7 +338,8 @@ def exp_10k_create(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, A
             "ok": bool(j.get("ok")) if isinstance(j, dict) else False,
             "wall_ms": round(wms, 2),
             "internal_duration_ms": d.get("duration_ms"),
-            "used_method_b": d.get("used_method_b"),
+            "backend_used": d.get("backend_used"),
+            "origin_kind": d.get("origin_kind"),
             "work_path": d.get("work_path"),
             "sqlite_busy": busy,
             "stderr_tail": p.stderr[-300:] if p.returncode != 0 else "",
@@ -372,13 +375,11 @@ def exp_10k_create(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, A
 
     sqlite_busy_count = sum(1 for r in conc_results if r["sqlite_busy"])
     ok_count = sum(1 for r in conc_results if r["rc"] == 0 and r["ok"])
-    method_b_count = sum(1 for r in conc_results if r["used_method_b"] is True)
     conc_walls = [r["wall_ms"] for r in conc_results]
 
     out["concurrent_10x"] = {
         "n": n_conc,
         "ok_count": ok_count,
-        "used_method_b_count": method_b_count,
         "sqlite_busy_count": sqlite_busy_count,
         "total_wall_ms": round(conc_wall_ms, 2),
         "per_create_wall_ms": m0.summarize_ms(conc_walls),
@@ -399,10 +400,9 @@ def exp_10k_create(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, A
         "per_workspace": conc_results,
     }
     print(
-        "  10x concurrent: ok=%d/10  method_b=%d/10  busy=%d  wall=%.1fms  apfs_bavail=%.2fMiB (%.3fx)  diskutil=%.2fMiB  du=%.2fMiB (%.2fx)  refs_after_gc=%d"
+        "  10x concurrent: ok=%d/10  busy=%d  wall=%.1fms  apfs_bavail=%.2fMiB (%.3fx)  diskutil=%.2fMiB  du=%.2fMiB (%.2fx)  refs_after_rm=%d  refs_after_gc=%d"
         % (
             ok_count,
-            method_b_count,
             sqlite_busy_count,
             conc_wall_ms,
             apfs_d["statvfs_bavail_consumed_mib"],
@@ -410,6 +410,7 @@ def exp_10k_create(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, A
             apfs_d["diskutil_volume_used_delta_mib"] if apfs_d["diskutil_volume_used_delta_mib"] is not None else -1,
             work_du_bytes_sum / (1024 ** 2),
             du_ratio,
+            len(conc_gc["refs_before_gc"]),
             len(conc_gc["refs_after_single_gc"]),
         ),
         flush=True,
@@ -436,7 +437,7 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
         bin_path,
         home,
         repo,
-        ["init", "--ws-root", ws_root, "--adapters", "cpp,rust,zig", "--json"],
+        ["sys", "init", "--ws-root", ws_root, "--adapters", "cpp,rust,zig", "--json"],
     )
     create_ms, cp, cj = _run_metafs_timed(
         bin_path, home, repo, ["create", "ws-50k", "--json"]
@@ -444,8 +445,8 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
     assert cj is not None and cj.get("ok") is True, "50k create failed: %s" % cp.stdout
     work_path = cj["data"]["work_path"]
     print(
-        "  50k repo gen=%.1fs  init=%.1fms  create=%.1fms (used_method_b=%s)"
-        % (gen_s, init_ms, create_ms, cj["data"]["used_method_b"]),
+        "  50k repo gen=%.1fs  init=%.1fms  create=%.1fms (backend=%s, origin=%s)"
+        % (gen_s, init_ms, create_ms, cj["data"].get("backend_used"), cj["data"].get("origin_kind")),
         flush=True,
     )
 
@@ -470,7 +471,7 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
                 f.write(marker)
 
         d_ms, dp, dj = _run_metafs_timed(
-            bin_path, home, repo, ["diff", "ws-50k", "--stat", "--json"]
+            bin_path, home, repo, ["diff", "ws-50k@base..ws-50k", "--stat", "--json"]
         )
         assert dj is not None and dj.get("ok") is True, "diff failed: %s" % dp.stdout
         d_files_changed = dj["data"].get("files_changed")
@@ -480,9 +481,9 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
             bin_path,
             home,
             repo,
-            ["checkpoint", "ws-50k", "-m", "m3-50k-iter-%d" % r, "--json"],
+            ["snap", "ws-50k", "-m", "m3-50k-iter-%d" % r, "--json"],
         )
-        assert ckj is not None and ckj.get("ok") is True, "checkpoint failed: %s" % ckp.stdout
+        assert ckj is not None and ckj.get("ok") is True, "snap failed: %s" % ckp.stdout
         ckpt_data = ckj["data"]
         c_tier = ckpt_data.get("tier") or "unknown"
 
@@ -490,9 +491,9 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
             bin_path,
             home,
             repo,
-            ["rollback", "ws-50k", "--to", "base", "--json"],
+            ["restore", "ws-50k", "ws-50k@base", "--discard-changes", "--json"],
         )
-        assert rbj is not None and rbj.get("ok") is True, "rollback failed: %s" % rbp.stdout
+        assert rbj is not None and rbj.get("ok") is True, "restore failed: %s" % rbp.stdout
 
         # Verify all 10 files actually reverted and diff vs base is clean
         reverted_ok = True
@@ -503,7 +504,7 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
                     reverted_ok = False
                     break
         _, _, post_dj = _run_metafs_timed(
-            bin_path, home, repo, ["diff", "ws-50k", "--against", "base", "--stat", "--json"]
+            bin_path, home, repo, ["diff", "ws-50k@base..ws-50k", "--stat", "--json"]
         )
         post_changed = post_dj["data"].get("files_changed") if post_dj else None
 
@@ -573,13 +574,13 @@ def exp_50k_state(bin_path: str, base_dir: str, rounds: int = 5) -> Dict[str, An
         },
         "init_wall_ms": round(init_ms, 2),
         "create_wall_ms": round(create_ms, 2),
-        "create_used_method_b": cj["data"]["used_method_b"],
+        "create_backend_used": cj["data"].get("backend_used"),
         "diff_stat_wall_ms": m0.summarize_ms(diff_walls),
-        "checkpoint_wall_ms": m0.summarize_ms(ckpt_walls),
-        "rollback_wall_ms": m0.summarize_ms(rb_walls),
+        "snap_wall_ms": m0.summarize_ms(ckpt_walls),
+        "restore_wall_ms": m0.summarize_ms(rb_walls),
         "target_diff_p95_lt_60ms": m0.percentile(diff_walls, 95.0) < 60.0,
-        "target_ckpt_p95_lt_150ms": m0.percentile(ckpt_walls, 95.0) < 150.0,
-        "all_rollbacks_reverted": all(x["reverted_ok"] and x["post_rollback_files_changed"] == 0 for x in iter_details),
+        "target_snap_p95_lt_150ms": m0.percentile(ckpt_walls, 95.0) < 150.0,
+        "all_restores_reverted": all(x["reverted_ok"] and x["post_rollback_files_changed"] == 0 for x in iter_details),
         "iterations": iter_details,
         "cleanup": cleanup,
     }
@@ -737,7 +738,7 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     os.makedirs(ws_root)
     _write_stale_cpp_repo(repo)
     _run_metafs_timed(
-        bin_path, home, repo, ["init", "--ws-root", ws_root, "--adapters", "cpp", "--json"]
+        bin_path, home, repo, ["sys", "init", "--ws-root", ws_root, "--adapters", "cpp", "--json"]
     )
     cases: Dict[str, Any] = {}
 
@@ -747,14 +748,14 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     hdr = os.path.join(wp, "include", "version.h")
     with open(hdr, "w") as f:
         f.write('#pragma once\n#define PROBE_VERSION "V2_EDIT"\n')
-    _run_metafs_timed(bin_path, home, repo, ["checkpoint", "ws-eq", "-m", "v2", "--json"])
+    _run_metafs_timed(bin_path, home, repo, ["snap", "ws-eq", "-m", "v2", "--json"])
     b_v2 = _run_cpp_build_and_probe(bin_path, home, repo, "ws-eq")
     eq_ts = float(int(time.time()))
     _set_tree_mtime(os.path.join(wp, "build"), eq_ts)
     os.utime(hdr, (eq_ts, eq_ts))
     os.utime(os.path.join(wp, "src", "main.cpp"), (eq_ts, eq_ts))
     exe_mtime_before = os.stat(os.path.join(wp, "build", "probe")).st_mtime
-    _, _, rbj = _run_metafs_timed(bin_path, home, repo, ["rollback", "ws-eq", "--to", "base", "--json"])
+    _, _, rbj = _run_metafs_timed(bin_path, home, repo, ["restore", "ws-eq", "ws-eq@base", "--discard-changes", "--json"])
     hdr_mtime_after = os.stat(hdr).st_mtime
     b_after = _run_cpp_build_and_probe(bin_path, home, repo, "ws-eq")
     cases["equal_timestamp"] = {
@@ -777,11 +778,11 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     hdr = os.path.join(wp, "include", "version.h")
     with open(hdr, "w") as f:
         f.write('#pragma once\n#define PROBE_VERSION "V2_FUTURE"\n')
-    _run_metafs_timed(bin_path, home, repo, ["checkpoint", "ws-fut", "-m", "v2", "--json"])
+    _run_metafs_timed(bin_path, home, repo, ["snap", "ws-fut", "-m", "v2", "--json"])
     b_v2 = _run_cpp_build_and_probe(bin_path, home, repo, "ws-fut")
     fut_ts = float(int(time.time()) + 120)
     touched_fut = _set_tree_mtime(os.path.join(wp, "build"), fut_ts)
-    _, _, rbj = _run_metafs_timed(bin_path, home, repo, ["rollback", "ws-fut", "--to", "base", "--json"])
+    _, _, rbj = _run_metafs_timed(bin_path, home, repo, ["restore", "ws-fut", "ws-fut@base", "--discard-changes", "--json"])
     hdr_mtime_after = os.stat(hdr).st_mtime
     build_mtimes_after = [
         os.stat(os.path.join(dp, fn)).st_mtime
@@ -819,7 +820,7 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     b_v1 = _run_cpp_build_and_probe(bin_path, home, repo, "ws-delhdr")
     os.remove(extra_hdr)
     b_missing = _run_cpp_build_and_probe(bin_path, home, repo, "ws-delhdr")
-    _, _, rbj = _run_metafs_timed(bin_path, home, repo, ["rollback", "ws-delhdr", "--to", "base", "--json"])
+    _, _, rbj = _run_metafs_timed(bin_path, home, repo, ["restore", "ws-delhdr", "ws-delhdr@base", "--discard-changes", "--json"])
     restored_exists = os.path.isfile(extra_hdr)
     b_after = _run_cpp_build_and_probe(bin_path, home, repo, "ws-delhdr")
     cases["deleted_header"] = {
@@ -856,12 +857,12 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     _, intr_p, _ = _run_metafs_timed(
         bin_path, home, repo, ["exec", "ws-int", "--", "sh", "-c", "exit 137"], check=False
     )
-    _, _, rbj_def = _run_metafs_timed(bin_path, home, repo, ["rollback", "ws-int", "--to", "base", "--json"])
+    _, _, rbj_def = _run_metafs_timed(bin_path, home, repo, ["restore", "ws-int", "ws-int@base", "--discard-changes", "--json"])
     b_after_def = _run_cpp_build_and_probe(bin_path, home, repo, "ws-int")
     clean_rb_info = None
     if not (b_after_def["rc"] == 0 and b_after_def["stdout"] == "V1_BASE:OK"):
         _, _, rbj_clean = _run_metafs_timed(
-            bin_path, home, repo, ["rollback", "ws-int", "--to", "base", "--clean-build", "--json"]
+            bin_path, home, repo, ["restore", "ws-int", "ws-int@base", "--discard-changes", "--clean-build", "--json"]
         )
         b_after_clean = _run_cpp_build_and_probe(bin_path, home, repo, "ws-int")
         clean_rb_info = {
@@ -896,7 +897,7 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     r_ws = os.path.join(exp_dir, "rust_ws")
     os.makedirs(r_home); os.makedirs(r_ws)
     _write_stale_rust_repo(r_repo)
-    _run_metafs_timed(bin_path, r_home, r_repo, ["init", "--ws-root", r_ws, "--adapters", "rust", "--json"])
+    _run_metafs_timed(bin_path, r_home, r_repo, ["sys", "init", "--ws-root", r_ws, "--adapters", "rust", "--json"])
     rust_cmd = "cargo build --offline -q && ./target/debug/rust_stale_probe"
     rust_cases: Dict[str, Any] = {}
 
@@ -907,13 +908,13 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     rmsg = os.path.join(rwp, "src", "msg.rs")
     with open(rmain, "w") as f:
         f.write('mod msg;\nfn main() { println!("RUST_V2_EDIT:{}", msg::tag()); }\n')
-    _run_metafs_timed(bin_path, r_home, r_repo, ["checkpoint", "ws-r-eq", "-m", "v2", "--json"])
+    _run_metafs_timed(bin_path, r_home, r_repo, ["snap", "ws-r-eq", "-m", "v2", "--json"])
     rv2 = _run_lang_build_and_probe(bin_path, r_home, r_repo, "ws-r-eq", rust_cmd)
     eq_ts = float(int(time.time()))
     _set_tree_mtime(os.path.join(rwp, "target"), eq_ts)
     os.utime(rmain, (eq_ts, eq_ts))
     os.utime(rmsg, (eq_ts, eq_ts))
-    _, _, rbj = _run_metafs_timed(bin_path, r_home, r_repo, ["rollback", "ws-r-eq", "--to", "base", "--json"])
+    _, _, rbj = _run_metafs_timed(bin_path, r_home, r_repo, ["restore", "ws-r-eq", "ws-r-eq@base", "--discard-changes", "--json"])
     rmt = os.stat(rmain).st_mtime
     rafter = _run_lang_build_and_probe(bin_path, r_home, r_repo, "ws-r-eq", rust_cmd)
     rust_cases["equal_timestamp"] = {
@@ -932,11 +933,11 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     rmain = os.path.join(rwp, "src", "main.rs")
     with open(rmain, "w") as f:
         f.write('mod msg;\nfn main() { println!("RUST_V2_FUTURE:{}", msg::tag()); }\n')
-    _run_metafs_timed(bin_path, r_home, r_repo, ["checkpoint", "ws-r-fut", "-m", "v2", "--json"])
+    _run_metafs_timed(bin_path, r_home, r_repo, ["snap", "ws-r-fut", "-m", "v2", "--json"])
     rv2 = _run_lang_build_and_probe(bin_path, r_home, r_repo, "ws-r-fut", rust_cmd)
     rfut_ts = float(int(time.time()) + 120)
     _set_tree_mtime(os.path.join(rwp, "target"), rfut_ts)
-    _, _, rbj = _run_metafs_timed(bin_path, r_home, r_repo, ["rollback", "ws-r-fut", "--to", "base", "--json"])
+    _, _, rbj = _run_metafs_timed(bin_path, r_home, r_repo, ["restore", "ws-r-fut", "ws-r-fut@base", "--discard-changes", "--json"])
     rmt = os.stat(rmain).st_mtime
     rtgt_max_after = _max_mtime_in_dirs([os.path.join(rwp, "target")])
     rafter = _run_lang_build_and_probe(bin_path, r_home, r_repo, "ws-r-fut", rust_cmd)
@@ -963,7 +964,7 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     rv1 = _run_lang_build_and_probe(bin_path, r_home, r_repo, "ws-r-del", rust_cmd)
     os.remove(rmsg)
     rmissing = _run_lang_build_and_probe(bin_path, r_home, r_repo, "ws-r-del", rust_cmd)
-    _, _, rbj = _run_metafs_timed(bin_path, r_home, r_repo, ["rollback", "ws-r-del", "--to", "base", "--json"])
+    _, _, rbj = _run_metafs_timed(bin_path, r_home, r_repo, ["restore", "ws-r-del", "ws-r-del@base", "--discard-changes", "--json"])
     r_restored = os.path.isfile(rmsg)
     rafter = _run_lang_build_and_probe(bin_path, r_home, r_repo, "ws-r-del", rust_cmd)
     rust_cases["deleted_module"] = {
@@ -995,12 +996,12 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     if os.path.exists(r_exe):
         os.remove(r_exe)
     _, r_intr_p, _ = _run_metafs_timed(bin_path, r_home, r_repo, ["exec", "ws-r-int", "--", "sh", "-c", "exit 137"], check=False)
-    _, _, rbj_r = _run_metafs_timed(bin_path, r_home, r_repo, ["rollback", "ws-r-int", "--to", "base", "--json"])
+    _, _, rbj_r = _run_metafs_timed(bin_path, r_home, r_repo, ["restore", "ws-r-int", "ws-r-int@base", "--discard-changes", "--json"])
     rafter = _run_lang_build_and_probe(bin_path, r_home, r_repo, "ws-r-int", rust_cmd)
     r_def_ok = (rafter["rc"] == 0 and rafter["stdout"] == "RUST_V1_BASE:OK")
     r_clean_fb = None
     if not r_def_ok:
-        _, _, rbj_rc = _run_metafs_timed(bin_path, r_home, r_repo, ["rollback", "ws-r-int", "--to", "base", "--clean-build", "--json"])
+        _, _, rbj_rc = _run_metafs_timed(bin_path, r_home, r_repo, ["restore", "ws-r-int", "ws-r-int@base", "--discard-changes", "--clean-build", "--json"])
         rafter_c = _run_lang_build_and_probe(bin_path, r_home, r_repo, "ws-r-int", rust_cmd)
         r_clean_fb = {"rollback_data": rbj_rc.get("data") if rbj_rc else None, "post_rollback_build": rafter_c, "recovered": (rafter_c["rc"] == 0 and rafter_c["stdout"] == "RUST_V1_BASE:OK")}
     rust_cases["interrupted_build"] = {
@@ -1025,7 +1026,7 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     z_ws = os.path.join(exp_dir, "zig_ws")
     os.makedirs(z_home); os.makedirs(z_ws)
     _write_stale_zig_repo(z_repo)
-    _run_metafs_timed(bin_path, z_home, z_repo, ["init", "--ws-root", z_ws, "--adapters", "zig", "--json"])
+    _run_metafs_timed(bin_path, z_home, z_repo, ["sys", "init", "--ws-root", z_ws, "--adapters", "zig", "--json"])
     zig_cmd = "zig build && ./zig-out/bin/zig_stale_probe 2>&1"
     zig_cases: Dict[str, Any] = {}
 
@@ -1036,7 +1037,7 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     zmsg = os.path.join(zwp, "src", "msg.zig")
     with open(zmain, "w") as f:
         f.write('const std = @import("std");\nconst msg = @import("msg.zig");\npub fn main() void {\n    std.debug.print("ZIG_V2_EDIT:{s}\\n", .{msg.tag});\n}\n')
-    _run_metafs_timed(bin_path, z_home, z_repo, ["checkpoint", "ws-z-eq", "-m", "v2", "--json"])
+    _run_metafs_timed(bin_path, z_home, z_repo, ["snap", "ws-z-eq", "-m", "v2", "--json"])
     zv2 = _run_lang_build_and_probe(bin_path, z_home, z_repo, "ws-z-eq", zig_cmd)
     eq_ts = float(int(time.time()))
     for zd in (os.path.join(zwp, ".zig-cache"), os.path.join(zwp, "zig-out")):
@@ -1044,7 +1045,7 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
             _set_tree_mtime(zd, eq_ts)
     os.utime(zmain, (eq_ts, eq_ts))
     os.utime(zmsg, (eq_ts, eq_ts))
-    _, _, rbj = _run_metafs_timed(bin_path, z_home, z_repo, ["rollback", "ws-z-eq", "--to", "base", "--json"])
+    _, _, rbj = _run_metafs_timed(bin_path, z_home, z_repo, ["restore", "ws-z-eq", "ws-z-eq@base", "--discard-changes", "--json"])
     zmt = os.stat(zmain).st_mtime
     zafter = _run_lang_build_and_probe(bin_path, z_home, z_repo, "ws-z-eq", zig_cmd)
     zig_cases["equal_timestamp"] = {
@@ -1063,14 +1064,14 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     zmain = os.path.join(zwp, "src", "main.zig")
     with open(zmain, "w") as f:
         f.write('const std = @import("std");\nconst msg = @import("msg.zig");\npub fn main() void {\n    std.debug.print("ZIG_V2_FUTURE:{s}\\n", .{msg.tag});\n}\n')
-    _run_metafs_timed(bin_path, z_home, z_repo, ["checkpoint", "ws-z-fut", "-m", "v2", "--json"])
+    _run_metafs_timed(bin_path, z_home, z_repo, ["snap", "ws-z-fut", "-m", "v2", "--json"])
     zv2 = _run_lang_build_and_probe(bin_path, z_home, z_repo, "ws-z-fut", zig_cmd)
     zfut_ts = float(int(time.time()) + 120)
     z_dirs = [os.path.join(zwp, ".zig-cache"), os.path.join(zwp, "zig-out")]
     for zd in z_dirs:
         if os.path.isdir(zd):
             _set_tree_mtime(zd, zfut_ts)
-    _, _, rbj = _run_metafs_timed(bin_path, z_home, z_repo, ["rollback", "ws-z-fut", "--to", "base", "--json"])
+    _, _, rbj = _run_metafs_timed(bin_path, z_home, z_repo, ["restore", "ws-z-fut", "ws-z-fut@base", "--discard-changes", "--json"])
     zmt = os.stat(zmain).st_mtime
     z_max_after = _max_mtime_in_dirs(z_dirs)
     zafter = _run_lang_build_and_probe(bin_path, z_home, z_repo, "ws-z-fut", zig_cmd)
@@ -1097,7 +1098,7 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     zv1 = _run_lang_build_and_probe(bin_path, z_home, z_repo, "ws-z-del", zig_cmd)
     os.remove(zmsg)
     zmissing = _run_lang_build_and_probe(bin_path, z_home, z_repo, "ws-z-del", zig_cmd)
-    _, _, rbj = _run_metafs_timed(bin_path, z_home, z_repo, ["rollback", "ws-z-del", "--to", "base", "--json"])
+    _, _, rbj = _run_metafs_timed(bin_path, z_home, z_repo, ["restore", "ws-z-del", "ws-z-del@base", "--discard-changes", "--json"])
     z_restored = os.path.isfile(zmsg)
     zafter = _run_lang_build_and_probe(bin_path, z_home, z_repo, "ws-z-del", zig_cmd)
     zig_cases["deleted_module"] = {
@@ -1129,12 +1130,12 @@ def exp_anti_stale_matrix(bin_path: str, base_dir: str) -> Dict[str, Any]:
     if os.path.exists(z_exe):
         os.remove(z_exe)
     _, z_intr_p, _ = _run_metafs_timed(bin_path, z_home, z_repo, ["exec", "ws-z-int", "--", "sh", "-c", "exit 137"], check=False)
-    _, _, rbj_z = _run_metafs_timed(bin_path, z_home, z_repo, ["rollback", "ws-z-int", "--to", "base", "--json"])
+    _, _, rbj_z = _run_metafs_timed(bin_path, z_home, z_repo, ["restore", "ws-z-int", "ws-z-int@base", "--discard-changes", "--json"])
     zafter = _run_lang_build_and_probe(bin_path, z_home, z_repo, "ws-z-int", zig_cmd)
     z_def_ok = (zafter["rc"] == 0 and "ZIG_V1_BASE:OK" in zafter["stdout"])
     z_clean_fb = None
     if not z_def_ok:
-        _, _, rbj_zc = _run_metafs_timed(bin_path, z_home, z_repo, ["rollback", "ws-z-int", "--to", "base", "--clean-build", "--json"])
+        _, _, rbj_zc = _run_metafs_timed(bin_path, z_home, z_repo, ["restore", "ws-z-int", "ws-z-int@base", "--discard-changes", "--clean-build", "--json"])
         zafter_c = _run_lang_build_and_probe(bin_path, z_home, z_repo, "ws-z-int", zig_cmd)
         z_clean_fb = {"rollback_data": rbj_zc.get("data") if rbj_zc else None, "post_rollback_build": zafter_c, "recovered": (zafter_c["rc"] == 0 and "ZIG_V1_BASE:OK" in zafter_c["stdout"])}
     zig_cases["interrupted_build"] = {
@@ -1354,7 +1355,7 @@ def exp_dogfood_v010_round(bin_path: str) -> Dict[str, Any]:
     try:
         init_ms, ip, ij = _run_metafs_timed(
             bin_path, df_home, DOGFOOD_REPO,
-            ["init", "--ws-root", df_ws, "--adapters", "zig"] + [a for x in DOGFOOD_EXCLUDES for a in ("--exclude", x)] + ["--json"],
+            ["sys", "init", "--ws-root", df_ws, "--adapters", "zig"] + [a for x in DOGFOOD_EXCLUDES for a in ("--exclude", x)] + ["--json"],
         )
         assert ij and ij.get("ok"), "dogfood init failed: %s" % ip.stdout
         out["init"] = {"wall_ms": round(init_ms, 2), "data": ij["data"], "warnings": ij.get("warnings", [])}
@@ -1447,11 +1448,11 @@ def exp_dogfood_v010_round(bin_path: str) -> Dict[str, Any]:
         ), flush=True)
 
         # Lifecycle checks on ws-0
-        fk_ms, fkp, fkj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["fork", "ws-0", "ws-0-child", "--copy-build-cache", "--json"])
-        df_ms, dfp, dfj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["diff", "ws-0", "--stat", "--json"])
-        ck_ms, ckp, ckj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["checkpoint", "ws-0", "-m", "v010-dogfood-check", "--json"])
-        rb_ms, rbp, rbj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["rollback", "ws-0", "--to", "ckpt-1", "--json"])
-        dr_ms, drp, drj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["doctor", "--json"])
+        fk_ms, fkp, fkj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["create", "ws-0-child", "--from", "ws-0", "--copy-build-cache", "--json"])
+        df_ms, dfp, dfj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["diff", "ws-0@base..ws-0", "--stat", "--json"])
+        ck_ms, ckp, ckj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["snap", "ws-0", "-m", "v100-dogfood-check", "--json"])
+        rb_ms, rbp, rbj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["restore", "ws-0", "ws-0@ckpt-1", "--discard-changes", "--json"])
+        dr_ms, drp, drj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["sys", "doctor", "--json"])
         out["lifecycle"] = {
             "fork": {"rc": fkp.returncode, "wall_ms": round(fk_ms, 2), "data": fkj.get("data") if fkj else fkp.stderr[-200:]},
             "diff": {"rc": dfp.returncode, "wall_ms": round(df_ms, 2), "data": dfj.get("data") if dfj else dfp.stderr[-200:]},
@@ -1464,17 +1465,20 @@ def exp_dogfood_v010_round(bin_path: str) -> Dict[str, Any]:
             (drj.get("data") or {}).get("healthy") if drj else None,
         ), flush=True)
 
-        # rm all (child before parent) + EXACTLY ONE gc --purge-tombstones
+        # rm all (O(1) single-lock, no order dependency) + sys gc
         rm_order = ["ws-0-child"] + ws_names
         rm_failures = []
         for name in rm_order:
-            _, rp, _ = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["rm", name, "--force", "--json"], check=False)
-            if rp.returncode != 0:
+            _, rp, rj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["rm", name, "--discard-unexported", "--json"], check=False)
+            if rp.returncode != 0 or not (isinstance(rj, dict) and rj.get("data", {}).get("state") == "absent"):
                 rm_failures.append({"name": name, "rc": rp.returncode, "stderr": rp.stderr[-200:]})
-        gc_ms, gcp, gcj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["gc", "--purge-tombstones", "--json"], check=False)
+        refs_before_gc = _refs_metafs(DOGFOOD_REPO)
+        gc_ms, gcp, gcj = _run_metafs_timed(bin_path, df_home, DOGFOOD_REPO, ["sys", "gc", "--json"], check=False)
         refs_after = _refs_metafs(DOGFOOD_REPO)
         out["single_gc_result"] = {
             "rm_failures": rm_failures,
+            "refs_before_gc": refs_before_gc,
+            "zero_refs_immediately_after_rm": (len(refs_before_gc) == 0),
             "gc_rc": gcp.returncode,
             "gc_wall_ms": round(gc_ms, 2),
             "gc_data": gcj.get("data") if gcj else gcp.stderr[-200:],
@@ -1572,11 +1576,22 @@ def main() -> int:
             payload["exp_dogfood_v010_round"] = exp_dogfood_v010_round(rel_bin)
 
         def _redact_paths(obj: Any) -> Any:
+            import getpass
+            import socket
+            home_dir = os.path.expanduser("~")
+            host = socket.gethostname()
+            short_host = host.split(".")[0] if host else ""
+            user = getpass.getuser()
             if isinstance(obj, str):
-                home_dir = os.path.expanduser("~")
                 s = obj.replace(REPO_ROOT, "<repo>")
                 if home_dir:
                     s = s.replace(home_dir, "<home>")
+                if host:
+                    s = s.replace(host, "<host>")
+                if short_host and len(short_host) >= 3:
+                    s = s.replace(short_host, "<host>")
+                if user and user not in ("root", "git"):
+                    s = s.replace("/Users/" + user, "<home>").replace("/home/" + user, "<home>")
                 return s
             if isinstance(obj, list):
                 return [_redact_paths(x) for x in obj]

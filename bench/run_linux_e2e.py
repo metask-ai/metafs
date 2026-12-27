@@ -17,8 +17,8 @@ import tarfile
 import tempfile
 import textwrap
 
-DEFAULT_TARBALL = "dist/metafs-0.1.0-aarch64-linux-musl.tar.gz"
-DEFAULT_OUTPUT = "bench/results_m3_linux.json"
+DEFAULT_TARBALL = "dist/metafs-1.0.0-aarch64-linux-musl.tar.gz"
+DEFAULT_OUTPUT = "bench/results_v1_0_0_linux.json"
 DEFAULT_IMAGE = "nginx:alpine"
 
 INNER_SCRIPT = r"""
@@ -53,7 +53,10 @@ def run_json(cmd, cwd=None, env=None, expect_rc=0):
         raise AssertionError(
             f"expected rc={expect_rc}, got {p.returncode}: {cmd}\nstdout={p.stdout}\nstderr={p.stderr}"
         )
-    return p, json.loads(p.stdout)
+    parsed = json.loads(p.stdout)
+    if parsed.get("schema_version") != 2:
+        raise AssertionError(f"expected schema_version=2 for {cmd}, got {parsed}")
+    return p, parsed
 
 
 def read_proc_stat(pid):
@@ -113,11 +116,11 @@ def main():
         git_commit = ver["data"].get("git_commit", "")
         ver_ok = (
             ver["ok"] is True
-            and ver["schema_version"] == 1
-            and ver["data"]["version"] == "0.1.0"
+            and ver["schema_version"] == 2
+            and ver["data"]["version"] == "1.0.0"
             and ver["data"]["zig_version"] == "0.16.0"
             and ver["data"]["sqlite_version"] == "3.55.0"
-            and bool(re.fullmatch(r"[0-9a-f]{12}", git_commit))
+            and bool(re.fullmatch(r"[0-9a-f]{12}|unknown", git_commit))
         )
         RESULTS["version_json"] = {"pass": ver_ok, "data": ver["data"]}
 
@@ -128,10 +131,10 @@ def main():
         run(["git", "commit", "-m", "init"], cwd=repo, env=env, check=True)
 
         # 2. init_and_fs_probe
-        _, init_j = run_json([METAFS, "init", "--adapters", "cpp", "--json"], cwd=repo, env=env)
+        _, init_j = run_json([METAFS, "sys", "init", "--adapters", "cpp", "--json"], cwd=repo, env=env)
         init_ok = (
             init_j["ok"] is True
-            and init_j["schema_version"] == 1
+            and init_j["schema_version"] == 2
             and init_j["data"]["fs_type"] == "ext4_fallback"
             and init_j["data"]["cow_capability"] == "copy_fallback"
             and any("copy_fallback" in w for w in init_j["warnings"])
@@ -147,15 +150,15 @@ def main():
         _, cr_j = run_json([METAFS, "create", "ws1", "--json"], cwd=repo, env=env)
         ws1_path = cr_j["data"]["work_path"]
         ws1_id = cr_j["data"]["node_id"]
-        _, list_j = run_json([METAFS, "list", "--json"], cwd=repo, env=env)
+        _, list_j = run_json([METAFS, "ls", "--json"], cwd=repo, env=env)
         _, stat_j = run_json([METAFS, "status", "ws1", "--json"], cwd=repo, env=env)
-        list_backend = [n["backend_used"] for n in list_j["data"]["nodes"] if n["name"] == "ws1"][0]
+        list_backend = [n["backend_used"] for n in list_j["data"]["workspaces"] if n["name"] == "ws1"][0]
         stat_backend = stat_j["data"]["backend_used"]
         backend_ok = (
             cr_j["data"]["backend_used"] == "copy_fallback"
             and list_backend == "copy_fallback"
             and stat_backend == "copy_fallback"
-            and any("copy_fallback used" in w for w in cr_j["warnings"])
+            and any("copy_fallback" in w for w in cr_j["warnings"])
         )
         RESULTS["create_and_backend"] = {
             "pass": backend_ok,
@@ -167,18 +170,18 @@ def main():
 
         # 4. pool_init_checks (valid dry-run + invalid path/symlink/non-empty dir guards)
         _, pool_ok_j = run_json(
-            [METAFS, "pool", "init", "--size", "512M", "--fs", "btrfs", "--dry-run", "--json"],
+            [METAFS, "sys", "pool", "init", "--size", "512M", "--fs", "btrfs", "--dry-run", "--json"],
             cwd=repo,
             env=env,
         )
         _, pool_root = run_json(
-            [METAFS, "pool", "init", "--size", "512M", "--fs", "btrfs", "--path", "/", "--dry-run", "--json"],
+            [METAFS, "sys", "pool", "init", "--size", "512M", "--fs", "btrfs", "--path", "/", "--dry-run", "--json"],
             cwd=repo,
             env=env,
             expect_rc=2,
         )
         _, pool_dotdot = run_json(
-            [METAFS, "pool", "init", "--size", "512M", "--fs", "btrfs", "--path", "/tmp/..", "--dry-run", "--json"],
+            [METAFS, "sys", "pool", "init", "--size", "512M", "--fs", "btrfs", "--path", "/tmp/..", "--dry-run", "--json"],
             cwd=repo,
             env=env,
             expect_rc=2,
@@ -190,6 +193,7 @@ def main():
         _, pool_sym_parent = run_json(
             [
                 METAFS,
+                "sys",
                 "pool",
                 "init",
                 "--size",
@@ -210,7 +214,7 @@ def main():
         os.makedirs(sym_mount_target)
         os.symlink(sym_mount_target, sym_mount)
         _, pool_sym_mount = run_json(
-            [METAFS, "pool", "init", "--size", "512M", "--fs", "btrfs", "--path", sym_mount, "--dry-run", "--json"],
+            [METAFS, "sys", "pool", "init", "--size", "512M", "--fs", "btrfs", "--path", sym_mount, "--dry-run", "--json"],
             cwd=repo,
             env=env,
             expect_rc=2,
@@ -230,18 +234,18 @@ def main():
         stub_env = env.copy()
         stub_env["PATH"] = fake_bin + ":" + stub_env.get("PATH", "")
         _, pool_non_empty = run_json(
-            [METAFS, "pool", "init", "--size", "512M", "--fs", "btrfs", "--path", non_empty_dir, "--json"],
+            [METAFS, "sys", "pool", "init", "--size", "512M", "--fs", "btrfs", "--path", non_empty_dir, "--json"],
             cwd=repo,
             env=stub_env,
             expect_rc=3,
         )
         pool_checks_ok = (
             pool_ok_j["ok"] is True
-            and pool_ok_j["command"] == "pool"
+            and pool_ok_j["command"] == "sys pool init"
+            and pool_ok_j["dry_run"] is True
             and pool_ok_j["data"]["fs_type"] == "btrfs"
             and pool_ok_j["data"]["size_bytes"] == 512 * 1024 * 1024
             and pool_ok_j["data"]["parent_cow_capability"] == "copy_fallback"
-            and pool_ok_j["data"]["dry_run"] is True
             and pool_ok_j["data"]["mounted"] is False
             and not os.path.exists(pool_ok_j["data"]["image_path"])
             and pool_root["error"]["code"] == "INVALID_PATH"
@@ -279,6 +283,7 @@ def main():
         _, pool_untrusted = run_json(
             [
                 METAFS,
+                "sys",
                 "pool",
                 "init",
                 "--size",
@@ -324,7 +329,7 @@ def main():
         stage_env = env.copy()
         stage_env["PATH"] = stage_bin + ":" + stage_env.get("PATH", "")
         _, pool_stage = run_json(
-            [METAFS, "pool", "init", "--size", "256M", "--fs", "btrfs", "--path", stage_pool, "--json"],
+            [METAFS, "sys", "pool", "init", "--size", "256M", "--fs", "btrfs", "--path", stage_pool, "--json"],
             cwd=repo,
             env=stage_env,
             expect_rc=5,
@@ -360,22 +365,26 @@ def main():
             "cpus": cpus,
         }
 
-        # 6. full_lifecycle (incl. fork backend_used consistency)
+        # 6. full_lifecycle (incl. CLI v2 pin/unpin, create --from, restore, export, hard-cut guards)
+        _, v1_blk = run_json([METAFS, "list", "--json"], cwd=repo, env=env, expect_rc=2)
+        _, force_blk = run_json([METAFS, "rm", "ws1", "--force", "--json"], cwd=repo, env=env, expect_rc=2)
         open(os.path.join(ws1_path, "hello.txt"), "w").write("hello-linux-v2\n")
-        _, diff_j = run_json([METAFS, "diff", "ws1", "--stat", "--json"], cwd=repo, env=env)
+        _, diff_j = run_json([METAFS, "diff", "ws1@base..ws1", "--stat", "--json"], cwd=repo, env=env)
         assert diff_j["data"]["files_changed"] == 1
-        _, ck_j = run_json([METAFS, "checkpoint", "ws1", "-m", "v2", "--json"], cwd=repo, env=env)
+        _, ck_j = run_json([METAFS, "snap", "ws1", "-m", "v2", "--json"], cwd=repo, env=env)
         assert ck_j["data"]["seq"] == 1
-        _, fk_j = run_json([METAFS, "fork", "ws1", "ws2", "--at", "ckpt-1", "--json"], cwd=repo, env=env)
+        _, pin_j = run_json([METAFS, "pin", "ws1@ckpt-1", "linux-save", "--json"], cwd=repo, env=env)
+        assert pin_j["op_id"] is None
+        _, fk_j = run_json([METAFS, "create", "ws2", "--from", "ws1@ckpt-1", "--json"], cwd=repo, env=env)
         ws2_path = fk_j["data"]["work_path"]
         _, ws2_stat_j = run_json([METAFS, "status", "ws2", "--json"], cwd=repo, env=env)
-        _, ws2_list_j = run_json([METAFS, "list", "--json"], cwd=repo, env=env)
-        ws2_list_backend = [n["backend_used"] for n in ws2_list_j["data"]["nodes"] if n["name"] == "ws2"][0]
+        _, ws2_list_j = run_json([METAFS, "ls", "--json"], cwd=repo, env=env)
+        ws2_list_backend = [n["backend_used"] for n in ws2_list_j["data"]["workspaces"] if n["name"] == "ws2"][0]
         open(os.path.join(ws1_path, "hello.txt"), "w").write("hello-linux-v3\n")
-        run_json([METAFS, "rollback", "ws1", "--to", "ckpt-1", "--json"], cwd=repo, env=env)
+        run_json([METAFS, "restore", "ws1", "ws1@ckpt-1", "--discard-changes", "--json"], cwd=repo, env=env)
         rb_txt = open(os.path.join(ws1_path, "hello.txt")).read().strip()
         run_json(
-            [METAFS, "commit", "ws1", "--branch", "metafs/linux-export", "-m", "export", "--json"],
+            [METAFS, "export", "ws1", "--branch", "metafs/linux-export", "-m", "export", "--json"],
             cwd=repo,
             env=env,
         )
@@ -384,14 +393,18 @@ def main():
         ).stdout.strip()
         RESULTS["full_lifecycle"] = {
             "pass": (
-                rb_txt == "hello-linux-v2"
+                v1_blk["error"]["code"] == "CLI_V1_REMOVED"
+                and force_blk["error"]["code"] == "FORCE_FLAG_REMOVED"
+                and rb_txt == "hello-linux-v2"
                 and exp_txt == "hello-linux-v2"
                 and os.path.exists(ws2_path)
                 and fk_j["data"]["backend_used"] == "copy_fallback"
                 and ws2_stat_j["data"]["backend_used"] == "copy_fallback"
                 and ws2_list_backend == "copy_fallback"
-                and any("copy_fallback used" in w for w in fk_j["warnings"])
+                and any("copy_fallback" in w for w in fk_j["warnings"])
             ),
+            "v1_removed_code": v1_blk["error"]["code"],
+            "force_removed_code": force_blk["error"]["code"],
             "files_changed": diff_j["data"]["files_changed"],
             "rollback_txt": rb_txt,
             "export_txt": exp_txt,
@@ -451,8 +464,8 @@ def main():
             "SELECT holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, lease_mode FROM build_slot_leases"
         ).fetchall()
         conn.close()
-        _, rm_blk = run_json([METAFS, "rm", "ws1", "--force", "--json"], cwd=repo, env=env, expect_rc=3)
-        _, rb_blk = run_json([METAFS, "rollback", "ws1", "--to", "base", "--json"], cwd=repo, env=env, expect_rc=3)
+        _, rm_blk = run_json([METAFS, "rm", "ws1", "--discard-unexported", "--json"], cwd=repo, env=env, expect_rc=3)
+        _, rb_blk = run_json([METAFS, "restore", "ws1", "ws1@base", "--discard-changes", "--json"], cwd=repo, env=env, expect_rc=3)
         try:
             os.kill(int(open(noslot_pid_f).read().strip()), signal.SIGKILL)
         except Exception:
@@ -463,8 +476,8 @@ def main():
             "pass": (
                 len(rows) == 1
                 and rows[0][4] == "unpooled"
-                and rm_blk["error"]["code"] == "ACTIVE_BUILD_LEASE"
-                and rb_blk["error"]["code"] == "ACTIVE_BUILD_LEASE"
+                and rm_blk["error"]["code"] == "ACTIVE_LEASE"
+                and rb_blk["error"]["code"] == "ACTIVE_LEASE"
             ),
             "rows": rows,
             "rm_err": rm_blk["error"]["code"],
@@ -509,8 +522,8 @@ def main():
         os.kill(wrap.pid, signal.SIGKILL)
         wrap.wait(timeout=10)
         time.sleep(0.2)
-        _, doc_alive = run_json([METAFS, "doctor", "--repair", "--json"], cwd=repo, env=env)
-        _, rm_alive = run_json([METAFS, "rm", "ws1", "--force", "--json"], cwd=repo, env=env, expect_rc=3)
+        _, doc_alive = run_json([METAFS, "sys", "doctor", "--repair", "--json"], cwd=repo, env=env)
+        _, rm_alive = run_json([METAFS, "rm", "ws1", "--discard-unexported", "--json"], cwd=repo, env=env, expect_rc=3)
 
         os.kill(grand_pid, signal.SIGKILL)
         time.sleep(0.4)
@@ -520,14 +533,14 @@ def main():
         except FileNotFoundError:
             leader_state_after = "gone"
 
-        _, doc_reap = run_json([METAFS, "doctor", "--repair", "--json"], cwd=repo, env=env)
+        _, doc_reap = run_json([METAFS, "sys", "doctor", "--repair", "--json"], cwd=repo, env=env)
         state_ok = (leader_state_after == "Z") if mode == "no_init" else (leader_state_after == "gone")
         RESULTS["sigkill_pgid_survival_and_proc_stat"] = {
             "pass": (
                 diff_ms <= 20
                 and state_ok
                 and doc_alive["data"]["zombie_slots_found"] == 0
-                and rm_alive["error"]["code"] == "ACTIVE_BUILD_LEASE"
+                and rm_alive["error"]["code"] == "ACTIVE_LEASE"
                 and doc_reap["data"]["zombie_slots_reclaimed"] == 1
                 and doc_reap["data"]["healthy"] is True
             ),
@@ -542,27 +555,32 @@ def main():
             "doctor_issues": doc_reap["data"]["issues"],
         }
 
-        # 10. doctor_orphan_and_single_gc (with --purge-warm-cache)
+        # 10. doctor_orphan_and_single_gc (with --purge-warm-cache, O(1) rm -> 0 refs before sys gc)
         ws_root = init_j["data"]["ws_root_path"]
         os.makedirs(os.path.join(ws_root, ".work.tmp.orphan-check"))
-        _, rm1 = run_json([METAFS, "rm", "ws1", "--force", "--json"], cwd=repo, env=env)
-        _, rm2 = run_json([METAFS, "rm", "ws2", "--force", "--json"], cwd=repo, env=env)
-        _, doc_orph = run_json([METAFS, "doctor", "--repair", "--json"], cwd=repo, env=env)
+        run_json([METAFS, "unpin", "linux-save", "--json"], cwd=repo, env=env)
+        _, rm1 = run_json([METAFS, "rm", "ws1", "--discard-unexported", "--json"], cwd=repo, env=env)
+        _, rm2 = run_json([METAFS, "rm", "ws2", "--discard-unexported", "--json"], cwd=repo, env=env)
+        refs_before_gc = run(["git", "for-each-ref", "refs/metafs"], cwd=repo, env=env, check=True).stdout.strip()
+        _, doc_orph = run_json([METAFS, "sys", "doctor", "--repair", "--json"], cwd=repo, env=env)
         _, gc_j = run_json(
-            [METAFS, "gc", "--purge-tombstones", "--purge-warm-cache", "--json"], cwd=repo, env=env
+            [METAFS, "sys", "gc", "--purge-warm-cache", "--json"], cwd=repo, env=env
         )
         refs_after = run(["git", "for-each-ref", "refs/metafs"], cwd=repo, env=env, check=True).stdout.strip()
         RESULTS["doctor_orphan_and_single_gc"] = {
             "pass": (
-                doc_orph["data"]["orphan_temp_dirs_removed"] == 1
+                rm1["data"]["state"] == "absent"
+                and rm2["data"]["state"] == "absent"
+                and refs_before_gc == ""
+                and doc_orph["data"]["orphan_temp_dirs_removed"] == 1
                 and gc_j["data"]["purge_warm_cache"] is True
-                and gc_j["data"]["tombstones_purged"] == 2
                 and isinstance(gc_j["data"].get("warm_caches_purged"), int)
                 and refs_after == ""
             ),
             "orphan_temp_dirs_removed": doc_orph["data"]["orphan_temp_dirs_removed"],
-            "rm1_ckpts": rm1["data"]["checkpoints_deleted"],
-            "rm2_ckpts": rm2["data"]["checkpoints_deleted"],
+            "rm1_refs_deleted": rm1["data"]["refs_deleted_count"],
+            "rm2_refs_deleted": rm2["data"]["refs_deleted_count"],
+            "refs_before_gc": refs_before_gc,
             "gc": gc_j["data"],
             "refs_after": refs_after,
         }

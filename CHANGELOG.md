@@ -1,5 +1,34 @@
 # Changelog
 
+## v1.0.0 (2026-12-27)
+
+Git-grade orthogonal 5-object domain model (`CLI v2` / `JSON_SCHEMA_V2`, `schema_version = 2`, SQLite `PRAGMA user_version = 4`), tombstone-free O(1) deletion, detached `ro-gitdir`, formal TLA+ v2 verification, and hard cut from `v1` commands and `--force`.
+
+### Breaking Changes (Hard Cut to `CLI v2`)
+- **Zero `v1` aliases, zero `DEPRECATED` shims, zero `--force`**: removed commands (`list`, `tree`, `checkpoint`, `commit`, `rollback`, `init`, `doctor`, `gc`, `warm`, `pool`), `--force`, `fork --at`, `diff --against`, `gc --purge-tombstones`, and `doctor --revoke-lease` all return exit `2` (`CLI_V1_REMOVED` / `FORCE_FLAG_REMOVED`) with exact `v2` replacement hints.
+- **`JSON_SCHEMA_V2` (`schema_version = 2`)**: unified `op_id`, `dry_run`, and isomorphic `effects` envelope (`snapshots_created`, `refs_written`, `refs_deleted`, `workspaces_mutated`, `facets_touched`, `runtime_paths`, `degradations`) across all 24 canonical commands (`sys init`, `sys doctor`, `sys gc`, `sys pool init`, `sys warm`, `sys lease revoke`, `create`, `snap`, `restore`, `export`, `rm`, `pin`, `unpin`, `exec`, `ls`, `show`, `diff`, `refs`, `leases`, `ops`, `env`, `fork`, `try`, `status`). Renamed `ACTIVE_BUILD_LEASE` -> `ACTIVE_LEASE`.
+- **No tombstones / no `host_root` row**: `NodeState` reduced from 5 states to 4 live states (`creating | ready | deleting | corrupted`) + `absent` (`deleted_workspaces` audit table). `pin-<seq>` refs renamed to `branch/<seq>`.
+
+### Added
+- **5-Object Orthogonal Domain Model (`docs/RFC_V2_DOMAIN_MODEL.md`, `src/core/{address,effects}.zig`)**: irreducible `Snapshot`, `Workspace`, `Root`, `Lease`, and `Op` objects with uniform `<tree>` / `<snapshot>` / `<range>` grammar (`host`, `<ws>`, `id:<id>`, `path:<dir>`, `pin:<name>`, `<tree>@<sel>`, 7–40 hex SHA).
+- **SQLite `v4` & Safe `v3 -> v4` Auto-Migration (`src/store/`)**: Git is the sole survival/ref authority (`node_git_refs`, `checkpoints`, and `clone_nodes` dropped; `workspaces`, `snapshot_cache`, `deleted_workspaces` added; `public_base_sha` and monotonic `next_seq` preserved; no `common_git_dir_path` column in `repos`). Auto-migration checks quiescence (`MIGRATION_REQUIRES_QUIESCENT`, exit `3`), writes `state.db.v3.bak`, renames `pin-<seq> -> branch/<seq>`, pins live-child-referenced tombstones under `refs/metafs/pins/migrated-*`, removes pruned-node private refs, and migrates tombstones to `deleted_workspaces`.
+- **Git-SoT `refs/metafs/*`, `pin`/`unpin`, 4-Quadrant `diff`, Snapshot `export`, and Cache Rebuild (`src/git/refs.zig`, `src/cli/`)**: pure Git atomic CAS `pin`/`unpin` (0 `NodeLock`, `op_id: null`), `create --from <tree>` auto-`snap` / `--no-snap-source` / `born_dirty` / `--require-clean`, strict `--seeds <tree>|none` on `pin:`/`<sha>` (`SEEDS_FLAG_REQUIRED`, `SEED_SOURCE_DELETED`), 4-quadrant zero-index-mutation `diff <range>`, `export <ws|snapshot>` (0 `NodeLock` on snapshots, fork flattening via `public_base_sha`), `restore --clean-ignored` / `--snap-first` / `--discard-changes` / `DIRTY_WORKTREE` guard, `sys doctor --rebuild-cache` (Stop Rule 1/2 + foreign `MetaFS-Node` Skip Rule), `ls --deleted`, `show <ws|snapshot>`, `refs`, `ops [--all] [--node]`, and `status <ws>`.
+- **Detached `ro-gitdir` Read-Only `git` Isolation (`src/cli/git_shim.zig`, `src/git/base.zig`)**: `<node_dir>/ro-gitdir/` (`0755` dir, detached `0444` `HEAD` at `cursor_commit_sha` + canonical `0444` `commondir`) resolved via pure-Zig `resolveCommonGitDir` (regular repos and `--relative-paths` linked worktrees). Never a GC root, never registered in `.git/worktrees/`, isolates host branch/commit/merge/rebase state, refreshes under `NodeLock` strictly before `BuildSlotsLock`, and fails closed with exit `126` when missing/corrupt.
+- **Non-Interactive Batch `try` (`src/cli/exec_env.zig`)**: runs `snap` -> `exec` (PGID-managed) and auto-restores on non-zero exit or `SIGINT`/`SIGTERM` after waiting for child PGID exit and lease release (keeping edits on exit `0`; `SIGKILL` emits manual `restore_hint`).
+- **TLA+ V2 Formal Model (`specs/tla/MetaFSNodeLifecycleV2.tla`)**: `4/4` TLA+ specs pass via `./scripts/check_tla.sh` (`5,577,299` states generated, `825,702` distinct, `71/71` actions, `14/14` invariants, `0` errors).
+
+### Fixed (Caught by TLC in `MetaFSNodeLifecycleV2.tla`)
+- **External `restore` TOCTOU reachability race (`ReachableDagClosed`)**: removed `restore` from `LiveInFlightTarget` and re-verified `target` reachability + DAG closure atomically when publishing `cursor` / `cursor-next`.
+- **External `restore` `A -> B` single-ref drop (`LiveWorkspaceCursorReachable`)**: replaced direct `cursor` overwrite with a 6-step transient `refs/metafs/nodes/<id>/cursor-next` staging protocol so `cursor -> A` remains rooted until SQLite commits and promotes `cursor: A -> B`, with pre-Step-3 abort and post-Step-3 promote recovery in `sys doctor --repair`.
+
+### Honest Boundaries
+- **`ro-gitdir` / `--git-shim=readonly`** is a guardrail against accidental AI agent mutations, **not** an OS-level security sandbox (host/global `.gitattributes` `filter.*` drivers remain outside the shim rewrite boundary).
+- **`try` and `exec`** are non-interactive batch only (`SIGKILL` cannot run auto-restore).
+- **MCP Server** is deferred to `v1.1.0+` (CLI `--json` only in `v1.0.0`).
+- **Native Linux `btrfs`/`xfs` verification** for `CLI v2` is executed via CI `linux-reflink-smoke`; `btrfs_subvol` and `bcachefs` remain unverified.
+- **`50k` latency measurements** remain macOS APFS (`getattrlistbulk`) only; Linux `statx` is unbenchmarked at `50k`.
+- **`bindings` / `min_free_disk_mb`** boundaries from `v0.3.0` continue to apply.
+
 ## v0.3.0 (2026-12-27)
 
 Resource admission, dynamic workspace bindings, unified op/lease liveness, disk floor guard, runtime AI agent contract, and TLA+ model updates (`schema_version: 1` strictly additive).

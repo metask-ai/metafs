@@ -33,8 +33,36 @@ jobs:
           zig build test --summary all
           python3 bench/test_track3_ref_stress.py --bin zig-out/bin/metafs
 
+  linux-reflink-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Install btrfs/xfs and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs xfsprogs cmake ninja-build g++ e2fsprogs
+      - name: Build metafs
+        run: zig build -Doptimize=ReleaseSafe
+      - name: Run native Linux btrfs/xfs FICLONE E2E and 10k bench
+        run: |
+          python3 -B bench/run_linux_reflink_e2e.py \
+            --bin "$GITHUB_WORKSPACE/zig-out/bin/metafs" \
+            --fs btrfs,xfs \
+            --rounds 3 \
+            --output /tmp/linux_reflink_results.json
+      - name: Upload Linux reflink E2E results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-reflink-results
+          path: /tmp/linux_reflink_results.json
+          if-no-files-found: warn
+
   release:
-    needs: [tla-model-check, test-linux]
+    needs: [tla-model-check, test-linux, linux-reflink-smoke]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4

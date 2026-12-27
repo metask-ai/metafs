@@ -1,6 +1,6 @@
 # MetaFS v1 架构设计文档
 
-> **状态**：v0.2.0（已完成 Tracks 1–4 架构落地与发布前系统性加固）  
+> **状态**：Historical (v0.2.0; superseded by docs/RFC_V2_DOMAIN_MODEL.md and docs/JSON_SCHEMA_V2.md for v1.0.0 / CLI v2)  
 > **实现技术栈**：Zig 0.16.0（锁定单一版本、单静态二进制、内置编译 SQLite3 C 源码）  
 > **目标平台**：macOS（APFS）+ Linux（Btrfs / XFS reflink / bcachefs / ext4 降级 + 可选 loopback 池）  
 > **核心定位**：面向自研可控 AI Coding Agent 的**宿主机原生块级 CoW 工作区引擎 + 双层克隆状态树 + 外置 Git Plumbing 层 + 编译器缓存协同层**

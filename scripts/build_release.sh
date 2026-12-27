@@ -65,6 +65,8 @@ for target in "${TARGETS[@]}"; do
   cp "$REPO_ROOT/CHANGELOG.md" "$stage_dir/$pkg_name/CHANGELOG.md"
   cp "$REPO_ROOT/DESIGN.md" "$stage_dir/$pkg_name/DESIGN.md"
   cp "$REPO_ROOT/docs/JSON_SCHEMA_V1.md" "$stage_dir/$pkg_name/docs/JSON_SCHEMA_V1.md"
+  cp "$REPO_ROOT/docs/JSON_SCHEMA_V2.md" "$stage_dir/$pkg_name/docs/JSON_SCHEMA_V2.md"
+  cp "$REPO_ROOT/docs/RFC_V2_DOMAIN_MODEL.md" "$stage_dir/$pkg_name/docs/RFC_V2_DOMAIN_MODEL.md"
   cp "$REPO_ROOT/skills/metafs/SKILL.md" "$stage_dir/$pkg_name/skills/metafs/SKILL.md"
 
   COPYFILE_DISABLE=1 tar -C "$stage_dir" -czf "$tar_path" "$pkg_name"
