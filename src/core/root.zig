@@ -20,31 +20,79 @@ pub const BindingsError = bindings.BindingsError;
 pub const validateBindingsConfig = bindings.validateBindingsConfig;
 pub const evaluateBindings = bindings.evaluateBindings;
 
-pub const app_version: []const u8 = "0.3.0";
-pub const git_commit: []const u8 = build_options.git_commit;
-pub const schema_version: u32 = 1;
+pub const address = @import("address.zig");
+pub const AddressError = address.AddressError;
+pub const TreeRef = address.TreeRef;
+pub const Selector = address.Selector;
+pub const SnapshotRef = address.SnapshotRef;
+pub const TargetRef = address.TargetRef;
+pub const RangeRef = address.RangeRef;
+pub const isFullHexSha = address.isFullHexSha;
+pub const isHexShaPrefix = address.isHexShaPrefix;
+pub const validateWorkspaceName = address.validateWorkspaceName;
+pub const validatePinName = address.validatePinName;
+pub const parseSelector = address.parseSelector;
+pub const parseTree = address.parseTree;
+pub const parseSnapshot = address.parseSnapshot;
+pub const parseTarget = address.parseTarget;
+pub const parseRange = address.parseRange;
 
-/// 5-state node lifecycle: export freshness is derived from
-/// `last_export_tree_sha == current_tree_sha`, not stored as a `committed` state.
+pub const effects = @import("effects.zig");
+pub const FacetKind = effects.FacetKind;
+pub const SnapshotReason = effects.SnapshotReason;
+pub const WorkspaceAction = effects.WorkspaceAction;
+pub const SnapshotKind = effects.SnapshotKind;
+pub const SnapshotCreated = effects.SnapshotCreated;
+pub const RefWritten = effects.RefWritten;
+pub const RefDeleted = effects.RefDeleted;
+pub const WorkspaceMutated = effects.WorkspaceMutated;
+pub const Degradation = effects.Degradation;
+pub const Effects = effects.Effects;
+pub const EffectsBuilder = effects.EffectsBuilder;
+
+pub const app_version: []const u8 = "1.0.0";
+pub const git_commit: []const u8 = build_options.git_commit;
+pub const schema_version: u32 = 2;
+
+/// 4-state active node lifecycle (v2): export freshness is derived from
+/// `last_export_tree_sha == current_tree_sha`; deletion removes the row in
+/// SQLite to logical `absent` (immutable audit retained in `deleted_workspaces`).
 pub const NodeState = enum {
     creating,
     ready,
-    pruning,
-    pruned,
+    deleting,
     corrupted,
 
     pub fn asString(self: NodeState) []const u8 {
         return @tagName(self);
     }
 
+    pub fn fromString(raw: []const u8) ?NodeState {
+        return std.meta.stringToEnum(NodeState, raw);
+    }
+
     pub fn canTransitionTo(self: NodeState, next: NodeState) bool {
         return switch (self) {
             .creating => next == .ready or next == .corrupted,
-            .ready => next == .pruning or next == .corrupted,
-            .pruning => next == .pruned or next == .corrupted,
-            .corrupted => next == .pruning,
-            .pruned => false,
+            .ready => next == .deleting or next == .corrupted,
+            .deleting => next == .corrupted,
+            .corrupted => next == .deleting,
         };
+    }
+};
+
+pub const OriginKind = enum {
+    host,
+    workspace,
+    snapshot,
+    pin,
+
+    pub fn asString(self: OriginKind) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromString(raw: []const u8) ?OriginKind {
+        return std.meta.stringToEnum(OriginKind, raw);
     }
 };
 
@@ -350,28 +398,38 @@ test "parseConfig allocates all string slices independently of input buffer (no 
     try std.testing.expectEqualStrings("out/tmp-bench", parsed.value.paths.ephemeral_exclude[1]);
 }
 
-test "5-state NodeState transitions, split backend enums, and domain enums" {
-    const all_states = std.meta.tags(NodeState);
-    try std.testing.expectEqual(@as(usize, 5), all_states.len);
+test "4-state NodeState transitions, v2 domain enums, and version constants" {
+    try std.testing.expectEqualStrings("1.0.0", app_version);
+    try std.testing.expectEqual(@as(u32, 2), schema_version);
 
-    // Exhaustively assert all 25 (from, to) pairs: exactly 7 legal, 18 illegal.
+    const all_states = std.meta.tags(NodeState);
+    try std.testing.expectEqual(@as(usize, 4), all_states.len);
+
+    // Exhaustively assert all 16 (from, to) pairs: exactly 6 legal, 10 illegal.
     var legal_count: usize = 0;
     var illegal_count: usize = 0;
     for (all_states) |from| {
+        try std.testing.expectEqual(from, NodeState.fromString(from.asString()).?);
         for (all_states) |to| {
             const expected_legal = switch (from) {
                 .creating => to == .ready or to == .corrupted,
-                .ready => to == .pruning or to == .corrupted,
-                .pruning => to == .pruned or to == .corrupted,
-                .corrupted => to == .pruning,
-                .pruned => false,
+                .ready => to == .deleting or to == .corrupted,
+                .deleting => to == .corrupted,
+                .corrupted => to == .deleting,
             };
             try std.testing.expectEqual(expected_legal, from.canTransitionTo(to));
             if (expected_legal) legal_count += 1 else illegal_count += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 7), legal_count);
-    try std.testing.expectEqual(@as(usize, 18), illegal_count);
+    try std.testing.expectEqual(@as(usize, 6), legal_count);
+    try std.testing.expectEqual(@as(usize, 10), illegal_count);
+    try std.testing.expect(NodeState.fromString("pruned") == null);
+    try std.testing.expect(NodeState.fromString("pruning") == null);
+
+    inline for (std.meta.tags(OriginKind)) |tag| {
+        try std.testing.expectEqual(tag, OriginKind.fromString(tag.asString()).?);
+    }
+    try std.testing.expect(OriginKind.fromString("host_root") == null);
 
     try std.testing.expectEqual(@as(u8, 0), @intFromEnum(ExitCode.ok));
     try std.testing.expectEqual(@as(u8, 2), @intFromEnum(ExitCode.usage_or_config));
@@ -385,6 +443,9 @@ test "5-state NodeState transitions, split backend enums, and domain enums" {
     try std.testing.expectEqualStrings("dir", SeedEntryKind.dir.asString());
     try std.testing.expectEqualStrings("head", ExportOnto.head.asString());
     try std.testing.expectEqualStrings("post_clone_ignored", RollbackFileClass.post_clone_ignored.asString());
+    try std.testing.expectEqualStrings("binding_files", FacetKind.binding_files.asString());
+    try std.testing.expectEqualStrings("dirty_host_base", SnapshotReason.dirty_host_base.asString());
+    try std.testing.expectEqualStrings("state_changed", WorkspaceAction.state_changed.asString());
 }
 
 test "GitShimMode enum and MetafsConfig git_shim default and explicit readonly" {
@@ -409,6 +470,8 @@ test "GitShimMode enum and MetafsConfig git_shim default and explicit readonly" 
 
 test {
     _ = bindings;
+    _ = address;
+    _ = effects;
 }
 
 test "MetafsConfig min_free_disk_mb defaults to 512 and parses custom values" {

@@ -1,5 +1,5 @@
 //! Per-node OS `flock(LOCK_EX)` mutual exclusion, `op_journal` persistence, and
-//! `build_slot_leases` active-lease checks (F5).
+//! `build_slot_leases` active-lease checks (schema v4).
 
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
@@ -41,9 +41,6 @@ pub const NodeLock = struct {
     fn openLockFile(io: std.Io, locks_dir: []const u8, node_id: []const u8) Error!std.Io.File {
         try layout.validateIdSegment(node_id);
 
-        // Build paths using a stack/heap scratch allocator via page_allocator? No, use a fixed
-        // buffer when it fits (covers almost all paths without heap allocation) and fall back
-        // cleanly to heap via std.heap.c_allocator if longer.
         var nodes_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var file_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const nodes_dir = std.fmt.bufPrint(&nodes_buf, "{s}/nodes", .{locks_dir}) catch return error.InvalidInput;
@@ -172,10 +169,7 @@ pub fn markOpStatus(
 /// Inspects any `pending` `op_journal` row holding `node_id`. If
 /// `!liveness.isOpHolderAlive(existing.pid, existing.pid_start_time_ms)`,
 /// atomically marks that row `needs_doctor` (`dead_holder_error_message`) using a single
-/// conditional `UPDATE` (avoiding WAL deferred-read snapshot upgrade conflicts) and returns
-/// the updated record so callers or `doctor --repair` can reconcile external state and
-/// unblock a subsequent `beginOp`. Returns `null` when no pending op exists, the holder PID
-/// is still alive (or indeterminate), or another caller concurrently updated the row.
+/// conditional `UPDATE` and returns the updated record.
 pub fn reclaimDeadPendingOp(
     allocator: std.mem.Allocator,
     db: *Db,
@@ -403,8 +397,64 @@ pub fn listRecoverableOps(
     );
 }
 
+/// Lists `op_journal` rows optionally filtered by `repo_id` and/or `node_id`.
+/// When `include_finished == false`, returns only `pending` and `needs_doctor` rows.
+/// Ordered newest-first (`started_at_ms DESC, op_id ASC`).
+pub fn listOps(
+    allocator: std.mem.Allocator,
+    db: *Db,
+    repo_id_opt: ?[]const u8,
+    node_id_opt: ?[]const u8,
+    include_finished: bool,
+) Error![]types.OpJournalRecord {
+    const sql: [:0]const u8 = if (include_finished) blk: {
+        if (repo_id_opt != null and node_id_opt != null) {
+            break :blk "SELECT " ++ op_select_cols ++ " FROM op_journal WHERE repo_id = ? AND node_id = ? ORDER BY started_at_ms DESC, op_id ASC;";
+        } else if (repo_id_opt != null) {
+            break :blk "SELECT " ++ op_select_cols ++ " FROM op_journal WHERE repo_id = ? ORDER BY started_at_ms DESC, op_id ASC;";
+        } else if (node_id_opt != null) {
+            break :blk "SELECT " ++ op_select_cols ++ " FROM op_journal WHERE node_id = ? ORDER BY started_at_ms DESC, op_id ASC;";
+        } else {
+            break :blk "SELECT " ++ op_select_cols ++ " FROM op_journal ORDER BY started_at_ms DESC, op_id ASC;";
+        }
+    } else blk: {
+        if (repo_id_opt != null and node_id_opt != null) {
+            break :blk "SELECT " ++ op_select_cols ++ " FROM op_journal WHERE status IN ('pending', 'needs_doctor') AND repo_id = ? AND node_id = ? ORDER BY started_at_ms DESC, op_id ASC;";
+        } else if (repo_id_opt != null) {
+            break :blk "SELECT " ++ op_select_cols ++ " FROM op_journal WHERE status IN ('pending', 'needs_doctor') AND repo_id = ? ORDER BY started_at_ms DESC, op_id ASC;";
+        } else if (node_id_opt != null) {
+            break :blk "SELECT " ++ op_select_cols ++ " FROM op_journal WHERE status IN ('pending', 'needs_doctor') AND node_id = ? ORDER BY started_at_ms DESC, op_id ASC;";
+        } else {
+            break :blk "SELECT " ++ op_select_cols ++ " FROM op_journal WHERE status IN ('pending', 'needs_doctor') ORDER BY started_at_ms DESC, op_id ASC;";
+        }
+    };
+
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+
+    var bind_idx: c_int = 1;
+    if (repo_id_opt) |repo_id| {
+        try stmt.bindText(bind_idx, repo_id);
+        bind_idx += 1;
+    }
+    if (node_id_opt) |node_id| {
+        try stmt.bindText(bind_idx, node_id);
+    }
+
+    var out: std.ArrayList(types.OpJournalRecord) = .empty;
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit(allocator);
+    }
+    while (try stmt.step()) {
+        var rec = try readOpRow(allocator, &stmt);
+        errdefer rec.deinit(allocator);
+        try out.append(allocator, rec);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
 /// Returns `true` if `build_slot_leases` holds any active lease referencing `node_id`.
-/// `metafs rm` and `metafs rollback` must refuse nodes with active leases.
 pub fn hasActiveBuildLeases(db: *Db, node_id: []const u8) Error!bool {
     var stmt = try db.prepare("SELECT EXISTS(SELECT 1 FROM build_slot_leases WHERE node_id = ?);");
     defer stmt.deinit();

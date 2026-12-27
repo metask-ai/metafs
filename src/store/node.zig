@@ -1,5 +1,5 @@
-//! Layer A (`clone_nodes`), two-step ancestor-preserving tree query, Layer B1
-//! (`node_policy_map`), Layer B2 (`node_seed_entries`), and seed fallback resolver.
+//! CRUD operations for `workspaces`, `deleted_workspaces`, Layer B1 (`node_policy_map`),
+//! and Layer B2 (`node_seed_entries`) in schema v4.
 
 const std = @import("std");
 const core = @import("core");
@@ -9,117 +9,163 @@ const types = @import("types.zig");
 pub const Error = sqlite.Error;
 pub const Db = sqlite.Db;
 
-const max_tree_depth: usize = 1024;
+const workspace_select_cols =
+    "node_id, repo_id, name, state, backend_used, work_path, ephemeral_root_path, index_path, " ++
+    "base_commit_sha, cursor_commit_sha, public_base_sha, next_seq, " ++
+    "origin_commit_sha, origin_kind, origin_source_node_id, origin_source_name, " ++
+    "born_dirty, host_dirty_state, last_export_ref, last_export_sha, last_export_tree_sha, " ++
+    "build_generation, slot, created_at_ms, updated_at_ms, metadata_json";
 
-const node_select_cols =
-    "node_id, repo_id, name, node_kind, parent_node_id, origin_checkpoint_id, " ++
-    "depth, state, backend_used, work_path, ephemeral_root_path, index_path, " ++
-    "base_commit_sha, host_head_sha, public_base_sha, host_dirty_state, " ++
-    "active_checkpoint_id, last_export_ref, last_export_sha, last_export_tree_sha, " ++
-    "build_generation, created_at_ms, updated_at_ms, pruned_at_ms, metadata_json, slot";
+const deleted_workspace_select_cols =
+    "node_id, repo_id, name, origin_commit_sha, origin_kind, origin_source_node_id, " ++
+    "origin_source_name, base_commit_sha, last_cursor_commit_sha, last_export_ref, " ++
+    "last_export_sha, born_dirty, discarded_unexported, slot_released, " ++
+    "created_at_ms, deleted_at_ms, deleted_by_op_id";
 
-fn validateNodeInsert(input: types.CloneNodeInsert) Error!void {
-    if (input.node_id.len == 0 or input.repo_id.len == 0 or input.name.len == 0 or input.work_path.len == 0) {
+fn validateWorkspaceInsert(input: types.WorkspaceInsert) Error!void {
+    if (input.node_id.len == 0 or
+        input.repo_id.len == 0 or
+        input.name.len == 0 or
+        input.work_path.len == 0 or
+        input.index_path.len == 0)
+    {
         return error.InvalidInput;
     }
-    if (input.depth < 0 or input.build_generation < 0) return error.InvalidInput;
-    switch (input.node_kind) {
-        .host_root => {
-            if (input.parent_node_id != null or input.depth != 0 or input.origin_checkpoint_id != null or input.slot != null) {
-                return error.InvalidInput;
-            }
-        },
-        .workspace => {
-            if (input.parent_node_id == null or input.depth < 1) {
-                return error.InvalidInput;
-            }
-            if (input.slot) |s| {
-                if (s < 0) return error.InvalidInput;
-            }
-        },
+    if (input.backend_used == .host_direct) return error.InvalidInput;
+    if (input.next_seq < 1 or input.build_generation < 0) return error.InvalidInput;
+    if (input.slot) |s| {
+        if (s < 0) return error.InvalidInput;
     }
-    if (input.state == .pruned and input.pruned_at_ms == null) return error.InvalidInput;
-    if (input.state != .pruned and input.pruned_at_ms != null) return error.InvalidInput;
 }
 
-fn readNodeRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!types.CloneNodeRecord {
+fn readWorkspaceRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!types.WorkspaceRecord {
     const node_id = try stmt.columnTextDupe(allocator, 0);
     errdefer allocator.free(node_id);
     const repo_id = try stmt.columnTextDupe(allocator, 1);
     errdefer allocator.free(repo_id);
     const name = try stmt.columnTextDupe(allocator, 2);
     errdefer allocator.free(name);
-    const node_kind = try types.NodeKind.fromDbName(stmt.columnText(3));
-    const parent_node_id = try stmt.columnOptTextDupe(allocator, 4);
-    errdefer if (parent_node_id) |s| allocator.free(s);
-    const origin_checkpoint_id = try stmt.columnOptTextDupe(allocator, 5);
-    errdefer if (origin_checkpoint_id) |s| allocator.free(s);
-    const depth = stmt.columnInt64(6);
-    const state = try types.parseNodeState(stmt.columnText(7));
-    const backend_used = try types.parseBackendUsed(stmt.columnText(8));
-    const work_path = try stmt.columnTextDupe(allocator, 9);
+    const state = try types.parseNodeState(stmt.columnText(3));
+    const backend_used = try types.parseBackendUsed(stmt.columnText(4));
+    const work_path = try stmt.columnTextDupe(allocator, 5);
     errdefer allocator.free(work_path);
-    const ephemeral_root_path = try stmt.columnOptTextDupe(allocator, 10);
+    const ephemeral_root_path = try stmt.columnOptTextDupe(allocator, 6);
     errdefer if (ephemeral_root_path) |s| allocator.free(s);
-    const index_path = try stmt.columnOptTextDupe(allocator, 11);
-    errdefer if (index_path) |s| allocator.free(s);
-    const base_commit_sha = try stmt.columnOptTextDupe(allocator, 12);
-    errdefer if (base_commit_sha) |s| allocator.free(s);
-    const host_head_sha = try stmt.columnOptTextDupe(allocator, 13);
-    errdefer if (host_head_sha) |s| allocator.free(s);
-    const public_base_sha = try stmt.columnOptTextDupe(allocator, 14);
+    const index_path = try stmt.columnTextDupe(allocator, 7);
+    errdefer allocator.free(index_path);
+    const base_commit_sha = try stmt.columnTextDupe(allocator, 8);
+    errdefer allocator.free(base_commit_sha);
+    const cursor_commit_sha = try stmt.columnTextDupe(allocator, 9);
+    errdefer allocator.free(cursor_commit_sha);
+    const public_base_sha = try stmt.columnOptTextDupe(allocator, 10);
     errdefer if (public_base_sha) |s| allocator.free(s);
-    const host_dirty_state = try types.parseHostDirtyState(stmt.columnText(15));
-    const active_checkpoint_id = try stmt.columnOptTextDupe(allocator, 16);
-    errdefer if (active_checkpoint_id) |s| allocator.free(s);
-    const last_export_ref = try stmt.columnOptTextDupe(allocator, 17);
+    const next_seq = stmt.columnInt64(11);
+    const origin_commit_sha = try stmt.columnOptTextDupe(allocator, 12);
+    errdefer if (origin_commit_sha) |s| allocator.free(s);
+    const origin_kind = try types.parseOriginKind(stmt.columnText(13));
+    const origin_source_node_id = try stmt.columnOptTextDupe(allocator, 14);
+    errdefer if (origin_source_node_id) |s| allocator.free(s);
+    const origin_source_name = try stmt.columnOptTextDupe(allocator, 15);
+    errdefer if (origin_source_name) |s| allocator.free(s);
+    const born_dirty = stmt.columnInt64(16) != 0;
+    const host_dirty_state = try types.parseHostDirtyState(stmt.columnText(17));
+    const last_export_ref = try stmt.columnOptTextDupe(allocator, 18);
     errdefer if (last_export_ref) |s| allocator.free(s);
-    const last_export_sha = try stmt.columnOptTextDupe(allocator, 18);
+    const last_export_sha = try stmt.columnOptTextDupe(allocator, 19);
     errdefer if (last_export_sha) |s| allocator.free(s);
-    const last_export_tree_sha = try stmt.columnOptTextDupe(allocator, 19);
+    const last_export_tree_sha = try stmt.columnOptTextDupe(allocator, 20);
     errdefer if (last_export_tree_sha) |s| allocator.free(s);
-    const metadata_json = try stmt.columnTextDupe(allocator, 24);
+    const metadata_json = try stmt.columnTextDupe(allocator, 25);
     errdefer allocator.free(metadata_json);
 
     return .{
         .node_id = node_id,
         .repo_id = repo_id,
         .name = name,
-        .node_kind = node_kind,
-        .parent_node_id = parent_node_id,
-        .origin_checkpoint_id = origin_checkpoint_id,
-        .depth = depth,
         .state = state,
         .backend_used = backend_used,
         .work_path = work_path,
         .ephemeral_root_path = ephemeral_root_path,
         .index_path = index_path,
         .base_commit_sha = base_commit_sha,
-        .host_head_sha = host_head_sha,
+        .cursor_commit_sha = cursor_commit_sha,
         .public_base_sha = public_base_sha,
+        .next_seq = next_seq,
+        .origin_commit_sha = origin_commit_sha,
+        .origin_kind = origin_kind,
+        .origin_source_node_id = origin_source_node_id,
+        .origin_source_name = origin_source_name,
+        .born_dirty = born_dirty,
         .host_dirty_state = host_dirty_state,
-        .active_checkpoint_id = active_checkpoint_id,
         .last_export_ref = last_export_ref,
         .last_export_sha = last_export_sha,
         .last_export_tree_sha = last_export_tree_sha,
-        .build_generation = stmt.columnInt64(20),
-        .created_at_ms = stmt.columnInt64(21),
-        .updated_at_ms = stmt.columnInt64(22),
-        .pruned_at_ms = stmt.columnOptInt64(23),
+        .build_generation = stmt.columnInt64(21),
+        .slot = stmt.columnOptInt64(22),
+        .created_at_ms = stmt.columnInt64(23),
+        .updated_at_ms = stmt.columnInt64(24),
         .metadata_json = metadata_json,
-        .slot = stmt.columnOptInt64(25),
     };
 }
 
-pub fn insertNode(db: *Db, input: types.CloneNodeInsert) Error!void {
-    try validateNodeInsert(input);
+fn readDeletedWorkspaceRow(
+    allocator: std.mem.Allocator,
+    stmt: *const sqlite.Stmt,
+) Error!types.DeletedWorkspaceRecord {
+    const node_id = try stmt.columnTextDupe(allocator, 0);
+    errdefer allocator.free(node_id);
+    const repo_id = try stmt.columnTextDupe(allocator, 1);
+    errdefer allocator.free(repo_id);
+    const name = try stmt.columnTextDupe(allocator, 2);
+    errdefer allocator.free(name);
+    const origin_commit_sha = try stmt.columnOptTextDupe(allocator, 3);
+    errdefer if (origin_commit_sha) |s| allocator.free(s);
+    const origin_kind = try types.parseOriginKind(stmt.columnText(4));
+    const origin_source_node_id = try stmt.columnOptTextDupe(allocator, 5);
+    errdefer if (origin_source_node_id) |s| allocator.free(s);
+    const origin_source_name = try stmt.columnOptTextDupe(allocator, 6);
+    errdefer if (origin_source_name) |s| allocator.free(s);
+    const base_commit_sha = try stmt.columnTextDupe(allocator, 7);
+    errdefer allocator.free(base_commit_sha);
+    const last_cursor_commit_sha = try stmt.columnOptTextDupe(allocator, 8);
+    errdefer if (last_cursor_commit_sha) |s| allocator.free(s);
+    const last_export_ref = try stmt.columnOptTextDupe(allocator, 9);
+    errdefer if (last_export_ref) |s| allocator.free(s);
+    const last_export_sha = try stmt.columnOptTextDupe(allocator, 10);
+    errdefer if (last_export_sha) |s| allocator.free(s);
+    const deleted_by_op_id = try stmt.columnOptTextDupe(allocator, 16);
+    errdefer if (deleted_by_op_id) |s| allocator.free(s);
+
+    return .{
+        .node_id = node_id,
+        .repo_id = repo_id,
+        .name = name,
+        .origin_commit_sha = origin_commit_sha,
+        .origin_kind = origin_kind,
+        .origin_source_node_id = origin_source_node_id,
+        .origin_source_name = origin_source_name,
+        .base_commit_sha = base_commit_sha,
+        .last_cursor_commit_sha = last_cursor_commit_sha,
+        .last_export_ref = last_export_ref,
+        .last_export_sha = last_export_sha,
+        .born_dirty = stmt.columnInt64(11) != 0,
+        .discarded_unexported = stmt.columnInt64(12) != 0,
+        .slot_released = stmt.columnOptInt64(13),
+        .created_at_ms = stmt.columnInt64(14),
+        .deleted_at_ms = stmt.columnInt64(15),
+        .deleted_by_op_id = deleted_by_op_id,
+    };
+}
+
+pub fn insertWorkspace(db: *Db, input: types.WorkspaceInsert) Error!void {
+    try validateWorkspaceInsert(input);
     var stmt = try db.prepare(
-        \\INSERT INTO clone_nodes (
-        \\    node_id, repo_id, name, node_kind, parent_node_id, origin_checkpoint_id,
-        \\    depth, state, backend_used, work_path, ephemeral_root_path, index_path,
-        \\    base_commit_sha, host_head_sha, public_base_sha, host_dirty_state,
-        \\    active_checkpoint_id, last_export_ref, last_export_sha, last_export_tree_sha,
-        \\    build_generation, created_at_ms, updated_at_ms, pruned_at_ms, metadata_json, slot
+        \\INSERT INTO workspaces (
+        \\    node_id, repo_id, name, state, backend_used, work_path, ephemeral_root_path, index_path,
+        \\    base_commit_sha, cursor_commit_sha, public_base_sha, next_seq,
+        \\    origin_commit_sha, origin_kind, origin_source_node_id, origin_source_name,
+        \\    born_dirty, host_dirty_state, last_export_ref, last_export_sha, last_export_tree_sha,
+        \\    build_generation, slot, created_at_ms, updated_at_ms, metadata_json
         \\) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
     );
     defer stmt.deinit();
@@ -127,40 +173,38 @@ pub fn insertNode(db: *Db, input: types.CloneNodeInsert) Error!void {
     try stmt.bindText(1, input.node_id);
     try stmt.bindText(2, input.repo_id);
     try stmt.bindText(3, input.name);
-    try stmt.bindText(4, input.node_kind.dbName());
-    try stmt.bindOptText(5, input.parent_node_id);
-    try stmt.bindOptText(6, input.origin_checkpoint_id);
-    try stmt.bindInt64(7, input.depth);
-    try stmt.bindText(8, input.state.asString());
-    try stmt.bindText(9, input.backend_used.dbName());
-    try stmt.bindText(10, input.work_path);
-    try stmt.bindOptText(11, input.ephemeral_root_path);
-    try stmt.bindOptText(12, input.index_path);
-    try stmt.bindOptText(13, input.base_commit_sha);
-    try stmt.bindOptText(14, input.host_head_sha);
-    try stmt.bindOptText(15, input.public_base_sha);
-    try stmt.bindText(16, input.host_dirty_state.asString());
-    try stmt.bindOptText(17, input.active_checkpoint_id);
-    try stmt.bindOptText(18, input.last_export_ref);
-    try stmt.bindOptText(19, input.last_export_sha);
-    try stmt.bindOptText(20, input.last_export_tree_sha);
-    try stmt.bindInt64(21, input.build_generation);
-    try stmt.bindInt64(22, input.created_at_ms);
-    try stmt.bindInt64(23, input.updated_at_ms);
-    try stmt.bindOptInt64(24, input.pruned_at_ms);
-    try stmt.bindText(25, input.metadata_json);
-    try stmt.bindOptInt64(26, input.slot);
+    try stmt.bindText(4, input.state.asString());
+    try stmt.bindText(5, input.backend_used.dbName());
+    try stmt.bindText(6, input.work_path);
+    try stmt.bindOptText(7, input.ephemeral_root_path);
+    try stmt.bindText(8, input.index_path);
+    try stmt.bindText(9, input.base_commit_sha);
+    try stmt.bindText(10, input.cursor_commit_sha);
+    try stmt.bindOptText(11, input.public_base_sha);
+    try stmt.bindInt64(12, input.next_seq);
+    try stmt.bindOptText(13, input.origin_commit_sha);
+    try stmt.bindText(14, input.origin_kind.asString());
+    try stmt.bindOptText(15, input.origin_source_node_id);
+    try stmt.bindOptText(16, input.origin_source_name);
+    try stmt.bindInt64(17, if (input.born_dirty) 1 else 0);
+    try stmt.bindText(18, input.host_dirty_state.asString());
+    try stmt.bindOptText(19, input.last_export_ref);
+    try stmt.bindOptText(20, input.last_export_sha);
+    try stmt.bindOptText(21, input.last_export_tree_sha);
+    try stmt.bindInt64(22, input.build_generation);
+    try stmt.bindOptInt64(23, input.slot);
+    try stmt.bindInt64(24, input.created_at_ms);
+    try stmt.bindInt64(25, input.updated_at_ms);
+    try stmt.bindText(26, input.metadata_json);
     try stmt.execDone();
 }
 
 /// Returns the smallest free non-negative workspace slot (`0, 1, 2, ...`) for `repo_id`.
-/// Call inside a `BEGIN IMMEDIATE` transaction before `insertNode`.
+/// Call inside a `BEGIN IMMEDIATE` transaction before `insertWorkspace`.
 pub fn allocateSmallestFreeSlot(db: *Db, repo_id: []const u8) Error!i64 {
     if (repo_id.len == 0) return error.InvalidInput;
     var stmt = try db.prepare(
-        "SELECT slot FROM clone_nodes " ++
-            "WHERE repo_id = ? AND state != 'pruned' AND slot IS NOT NULL " ++
-            "ORDER BY slot ASC;",
+        "SELECT slot FROM workspaces WHERE repo_id = ? AND slot IS NOT NULL ORDER BY slot ASC;",
     );
     defer stmt.deinit();
     try stmt.bindText(1, repo_id);
@@ -178,91 +222,95 @@ pub fn allocateSmallestFreeSlot(db: *Db, repo_id: []const u8) Error!i64 {
     return candidate;
 }
 
-pub fn getNodeById(
+pub fn getWorkspaceById(
     allocator: std.mem.Allocator,
     db: *Db,
     node_id: []const u8,
-) Error!?types.CloneNodeRecord {
-    var stmt = try db.prepare("SELECT " ++ node_select_cols ++ " FROM clone_nodes WHERE node_id = ?;");
+) Error!?types.WorkspaceRecord {
+    var stmt = try db.prepare("SELECT " ++ workspace_select_cols ++ " FROM workspaces WHERE node_id = ?;");
     defer stmt.deinit();
     try stmt.bindText(1, node_id);
     if (!try stmt.step()) return null;
-    return try readNodeRow(allocator, &stmt);
+    return try readWorkspaceRow(allocator, &stmt);
 }
 
-pub fn getNodeByName(
+pub fn getWorkspaceByName(
     allocator: std.mem.Allocator,
     db: *Db,
     repo_id: []const u8,
     name: []const u8,
-    include_pruned: bool,
-) Error!?types.CloneNodeRecord {
-    const sql: [:0]const u8 = if (include_pruned)
-        "SELECT " ++ node_select_cols ++
-            " FROM clone_nodes WHERE repo_id = ? AND name = ? " ++
-            "ORDER BY CASE WHEN state != 'pruned' THEN 0 ELSE 1 END, updated_at_ms DESC LIMIT 1;"
-    else
-        "SELECT " ++ node_select_cols ++
-            " FROM clone_nodes WHERE repo_id = ? AND name = ? AND state != 'pruned' LIMIT 1;";
-
-    var stmt = try db.prepare(sql);
+) Error!?types.WorkspaceRecord {
+    var stmt = try db.prepare(
+        "SELECT " ++ workspace_select_cols ++ " FROM workspaces WHERE repo_id = ? AND name = ? LIMIT 1;",
+    );
     defer stmt.deinit();
     try stmt.bindText(1, repo_id);
     try stmt.bindText(2, name);
     if (!try stmt.step()) return null;
-    return try readNodeRow(allocator, &stmt);
+    return try readWorkspaceRow(allocator, &stmt);
 }
 
-pub fn listNodes(
+pub fn getWorkspaceByWorkPath(
+    allocator: std.mem.Allocator,
+    db: *Db,
+    work_path: []const u8,
+) Error!?types.WorkspaceRecord {
+    if (work_path.len == 0) return error.InvalidInput;
+    var stmt = try db.prepare(
+        "SELECT " ++ workspace_select_cols ++ " FROM workspaces WHERE work_path = ? LIMIT 1;",
+    );
+    defer stmt.deinit();
+    try stmt.bindText(1, work_path);
+    if (!try stmt.step()) return null;
+    return try readWorkspaceRow(allocator, &stmt);
+}
+
+pub fn listWorkspaces(
     allocator: std.mem.Allocator,
     db: *Db,
     repo_id: []const u8,
-    include_pruned: bool,
-) Error![]types.CloneNodeRecord {
-    const sql: [:0]const u8 = if (include_pruned)
-        "SELECT " ++ node_select_cols ++ " FROM clone_nodes WHERE repo_id = ? ORDER BY depth ASC, name ASC;"
-    else
-        "SELECT " ++ node_select_cols ++ " FROM clone_nodes WHERE repo_id = ? AND state != 'pruned' ORDER BY depth ASC, name ASC;";
-
-    var stmt = try db.prepare(sql);
+) Error![]types.WorkspaceRecord {
+    var stmt = try db.prepare(
+        "SELECT " ++ workspace_select_cols ++ " FROM workspaces WHERE repo_id = ? ORDER BY name ASC;",
+    );
     defer stmt.deinit();
     try stmt.bindText(1, repo_id);
 
-    var out: std.ArrayList(types.CloneNodeRecord) = .empty;
+    var out: std.ArrayList(types.WorkspaceRecord) = .empty;
     errdefer {
         for (out.items) |*item| item.deinit(allocator);
         out.deinit(allocator);
     }
     while (try stmt.step()) {
-        var rec = try readNodeRow(allocator, &stmt);
+        var rec = try readWorkspaceRow(allocator, &stmt);
         errdefer rec.deinit(allocator);
         try out.append(allocator, rec);
     }
     return try out.toOwnedSlice(allocator);
 }
 
-/// Returns nodes stuck in transient states (`'creating'` or `'pruning'`) for `doctor --repair`.
-pub fn listStuckNodes(
+/// Returns workspaces stuck in transient states (`'creating'` or `'deleting'`) for `doctor --repair`.
+pub fn listStuckWorkspaces(
     allocator: std.mem.Allocator,
     db: *Db,
     repo_id: []const u8,
-) Error![]types.CloneNodeRecord {
+) Error![]types.WorkspaceRecord {
     if (repo_id.len == 0) return error.InvalidInput;
     var stmt = try db.prepare(
-        "SELECT " ++ node_select_cols ++
-            " FROM clone_nodes WHERE repo_id = ? AND state IN ('creating', 'pruning') " ++
+        "SELECT " ++ workspace_select_cols ++
+            " FROM workspaces WHERE repo_id = ? AND state IN ('creating', 'deleting') " ++
             "ORDER BY updated_at_ms ASC, node_id ASC;",
     );
     defer stmt.deinit();
     try stmt.bindText(1, repo_id);
 
-    var out: std.ArrayList(types.CloneNodeRecord) = .empty;
+    var out: std.ArrayList(types.WorkspaceRecord) = .empty;
     errdefer {
         for (out.items) |*item| item.deinit(allocator);
         out.deinit(allocator);
     }
     while (try stmt.step()) {
-        var rec = try readNodeRow(allocator, &stmt);
+        var rec = try readWorkspaceRow(allocator, &stmt);
         errdefer rec.deinit(allocator);
         try out.append(allocator, rec);
     }
@@ -271,84 +319,84 @@ pub fn listStuckNodes(
 
 /// Compare-and-swap state transition guarded by `core.NodeState.canTransitionTo`
 /// and `WHERE node_id = ? AND state = ?` (`sqlite3_changes() == 1`).
-/// For `rm --force` recovery on a stuck `creating` node, perform the 2-step sequence
-/// `creating -> corrupted -> pruning` inside a single `BEGIN IMMEDIATE` transaction.
-pub fn transitionNodeState(
+/// For `doctor --repair` cleanup on a stuck `creating` node, perform the 2-step sequence
+/// `creating -> corrupted -> deleting` inside a single `BEGIN IMMEDIATE` transaction.
+pub fn transitionWorkspaceState(
     db: *Db,
     node_id: []const u8,
     from_state: core.NodeState,
     to_state: core.NodeState,
-    pruned_at_ms_opt: ?i64,
     updated_at_ms: i64,
 ) Error!void {
     if (!from_state.canTransitionTo(to_state)) return error.InvalidStateTransition;
-    if (to_state == .pruned and pruned_at_ms_opt == null) return error.InvalidInput;
-    if (to_state != .pruned and pruned_at_ms_opt != null) return error.InvalidInput;
 
     var stmt = try db.prepare(
-        \\UPDATE clone_nodes
-        \\SET state = ?, pruned_at_ms = ?, updated_at_ms = ?
+        \\UPDATE workspaces
+        \\SET state = ?, updated_at_ms = ?
         \\WHERE node_id = ? AND state = ?;
     );
     defer stmt.deinit();
 
     try stmt.bindText(1, to_state.asString());
-    try stmt.bindOptInt64(2, pruned_at_ms_opt);
-    try stmt.bindInt64(3, updated_at_ms);
-    try stmt.bindText(4, node_id);
-    try stmt.bindText(5, from_state.asString());
+    try stmt.bindInt64(2, updated_at_ms);
+    try stmt.bindText(3, node_id);
+    try stmt.bindText(4, from_state.asString());
     try stmt.execDone();
 
     if (db.changes() != 1) return error.StateConflict;
 }
 
-/// Atomically marks a `creating` node as `ready` and records its baseline metadata.
-pub fn updateNodeReady(
+/// Atomically marks a `creating` workspace as `ready` and records its baseline metadata.
+pub fn updateWorkspaceReady(
     db: *Db,
     node_id: []const u8,
-    base_commit_sha: ?[]const u8,
-    host_head_sha: ?[]const u8,
+    base_commit_sha: []const u8,
+    cursor_commit_sha: []const u8,
     public_base_sha: ?[]const u8,
+    origin_commit_sha: ?[]const u8,
+    born_dirty: bool,
     host_dirty_state: core.HostDirtyState,
-    active_checkpoint_id: ?[]const u8,
     updated_at_ms: i64,
 ) Error!void {
     var stmt = try db.prepare(
-        \\UPDATE clone_nodes
+        \\UPDATE workspaces
         \\SET state = 'ready',
         \\    base_commit_sha = ?,
-        \\    host_head_sha = ?,
+        \\    cursor_commit_sha = ?,
         \\    public_base_sha = ?,
+        \\    origin_commit_sha = ?,
+        \\    born_dirty = ?,
         \\    host_dirty_state = ?,
-        \\    active_checkpoint_id = ?,
         \\    updated_at_ms = ?
         \\WHERE node_id = ? AND state = 'creating';
     );
     defer stmt.deinit();
 
-    try stmt.bindOptText(1, base_commit_sha);
-    try stmt.bindOptText(2, host_head_sha);
+    try stmt.bindText(1, base_commit_sha);
+    try stmt.bindText(2, cursor_commit_sha);
     try stmt.bindOptText(3, public_base_sha);
-    try stmt.bindText(4, host_dirty_state.asString());
-    try stmt.bindOptText(5, active_checkpoint_id);
-    try stmt.bindInt64(6, updated_at_ms);
-    try stmt.bindText(7, node_id);
+    try stmt.bindOptText(4, origin_commit_sha);
+    try stmt.bindInt64(5, if (born_dirty) 1 else 0);
+    try stmt.bindText(6, host_dirty_state.asString());
+    try stmt.bindInt64(7, updated_at_ms);
+    try stmt.bindText(8, node_id);
     try stmt.execDone();
 
     if (db.changes() != 1) return error.StateConflict;
 }
 
-/// Updates `backend_used` when runtime cloning falls back (e.g., Linux overlay/ext4 copy fallback).
-pub fn updateNodeBackendUsed(
+/// Updates `backend_used` when runtime cloning falls back (e.g., copy fallback).
+pub fn updateWorkspaceBackendUsed(
     db: *Db,
     node_id: []const u8,
     backend_used: core.BackendUsed,
     updated_at_ms: i64,
 ) Error!void {
+    if (backend_used == .host_direct) return error.InvalidInput;
     var stmt = try db.prepare(
-        \\UPDATE clone_nodes
+        \\UPDATE workspaces
         \\SET backend_used = ?, updated_at_ms = ?
-        \\WHERE node_id = ? AND state != 'pruned';
+        \\WHERE node_id = ?;
     );
     defer stmt.deinit();
 
@@ -357,10 +405,41 @@ pub fn updateNodeBackendUsed(
     try stmt.bindText(3, node_id);
     try stmt.execDone();
 
-    if (db.changes() != 1) return error.StateConflict;
+    if (db.changes() != 1) return error.NotFound;
 }
 
-pub fn updateNodeExport(
+pub fn updateWorkspaceCursor(
+    db: *Db,
+    node_id: []const u8,
+    cursor_commit_sha: []const u8,
+    bump_build_generation: bool,
+    updated_at_ms: i64,
+) Error!void {
+    const sql: [:0]const u8 = if (bump_build_generation)
+        \\UPDATE workspaces
+        \\SET cursor_commit_sha = ?,
+        \\    build_generation = build_generation + 1,
+        \\    updated_at_ms = ?
+        \\WHERE node_id = ?;
+    else
+        \\UPDATE workspaces
+        \\SET cursor_commit_sha = ?,
+        \\    updated_at_ms = ?
+        \\WHERE node_id = ?;
+    ;
+
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+
+    try stmt.bindText(1, cursor_commit_sha);
+    try stmt.bindInt64(2, updated_at_ms);
+    try stmt.bindText(3, node_id);
+    try stmt.execDone();
+
+    if (db.changes() != 1) return error.NotFound;
+}
+
+pub fn updateWorkspaceExport(
     db: *Db,
     node_id: []const u8,
     export_ref: []const u8,
@@ -369,12 +448,12 @@ pub fn updateNodeExport(
     updated_at_ms: i64,
 ) Error!void {
     var stmt = try db.prepare(
-        \\UPDATE clone_nodes
+        \\UPDATE workspaces
         \\SET last_export_ref = ?,
         \\    last_export_sha = ?,
         \\    last_export_tree_sha = ?,
         \\    updated_at_ms = ?
-        \\WHERE node_id = ? AND state != 'pruned';
+        \\WHERE node_id = ?;
     );
     defer stmt.deinit();
 
@@ -385,50 +464,42 @@ pub fn updateNodeExport(
     try stmt.bindText(5, node_id);
     try stmt.execDone();
 
-    if (db.changes() != 1) return error.StateConflict;
+    if (db.changes() != 1) return error.NotFound;
 }
 
-pub fn updateNodeActiveCheckpoint(
+/// Atomically reserves the current monotonic `next_seq` (`1, 2, ...`), increments
+/// `workspaces.next_seq` by 1, and returns the reserved `seq`.
+pub fn incrementWorkspaceNextSeq(
     db: *Db,
     node_id: []const u8,
-    checkpoint_id: ?[]const u8,
-    bump_build_generation: bool,
     updated_at_ms: i64,
-) Error!void {
-    const sql: [:0]const u8 = if (bump_build_generation)
-        \\UPDATE clone_nodes
-        \\SET active_checkpoint_id = ?,
-        \\    build_generation = build_generation + 1,
+) Error!i64 {
+    if (node_id.len == 0) return error.InvalidInput;
+    var stmt = try db.prepare(
+        \\UPDATE workspaces
+        \\SET next_seq = next_seq + 1,
         \\    updated_at_ms = ?
-        \\WHERE node_id = ? AND state != 'pruned';
-    else
-        \\UPDATE clone_nodes
-        \\SET active_checkpoint_id = ?,
-        \\    updated_at_ms = ?
-        \\WHERE node_id = ? AND state != 'pruned';
-    ;
-
-    var stmt = try db.prepare(sql);
+        \\WHERE node_id = ?
+        \\RETURNING next_seq - 1;
+    );
     defer stmt.deinit();
 
-    try stmt.bindOptText(1, checkpoint_id);
-    try stmt.bindInt64(2, updated_at_ms);
-    try stmt.bindText(3, node_id);
-    try stmt.execDone();
-
-    if (db.changes() != 1) return error.StateConflict;
+    try stmt.bindInt64(1, updated_at_ms);
+    try stmt.bindText(2, node_id);
+    if (!try stmt.step()) return error.NotFound;
+    return stmt.columnInt64(0);
 }
 
 /// Replaces `metadata_json` and `updated_at_ms` for `node_id`.
 /// Returns `error.NotFound` if no matching row exists.
-pub fn updateNodeMetadata(
+pub fn updateWorkspaceMetadata(
     db: *Db,
     node_id: []const u8,
     metadata_json: []const u8,
     updated_at_ms: i64,
 ) Error!void {
     var stmt = try db.prepare(
-        \\UPDATE clone_nodes
+        \\UPDATE workspaces
         \\SET metadata_json = ?,
         \\    updated_at_ms = ?
         \\WHERE node_id = ?;
@@ -443,101 +514,108 @@ pub fn updateNodeMetadata(
     if (db.changes() != 1) return error.NotFound;
 }
 
-fn readTreeNodeRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!types.TreeNodeRecord {
-    const node_id = try stmt.columnTextDupe(allocator, 0);
-    errdefer allocator.free(node_id);
-    const name = try stmt.columnTextDupe(allocator, 1);
-    errdefer allocator.free(name);
-    const node_kind = try types.NodeKind.fromDbName(stmt.columnText(2));
-    const parent_node_id = try stmt.columnOptTextDupe(allocator, 3);
-    errdefer if (parent_node_id) |s| allocator.free(s);
-    const origin_checkpoint_id = try stmt.columnOptTextDupe(allocator, 4);
-    errdefer if (origin_checkpoint_id) |s| allocator.free(s);
-    const depth = stmt.columnInt64(5);
-    const state = try types.parseNodeState(stmt.columnText(6));
-    const backend_used = try types.parseBackendUsed(stmt.columnText(7));
-    const base_commit_sha = try stmt.columnOptTextDupe(allocator, 8);
-    errdefer if (base_commit_sha) |s| allocator.free(s);
-    const public_base_sha = try stmt.columnOptTextDupe(allocator, 9);
-    errdefer if (public_base_sha) |s| allocator.free(s);
-    const last_export_ref = try stmt.columnOptTextDupe(allocator, 10);
-    errdefer if (last_export_ref) |s| allocator.free(s);
-    const last_export_tree_sha = try stmt.columnOptTextDupe(allocator, 11);
-    errdefer if (last_export_tree_sha) |s| allocator.free(s);
+/// Completes O(1) workspace deletion in a single atomic savepoint/transaction:
+/// deletes the `workspaces` row (requiring `state = 'deleting'`; `ON DELETE CASCADE`
+/// wipes `snapshot_cache`, `node_policy_map`, and `node_seed_entries`), immediately
+/// freeing `name` and `slot`, and inserts the immutable audit row in `deleted_workspaces`.
+/// `op_journal` rows carry no FK on `node_id` and survive intact.
+pub fn completeWorkspaceDeletion(
+    db: *Db,
+    audit: types.DeletedWorkspaceInsert,
+) Error!void {
+    if (audit.node_id.len == 0 or audit.repo_id.len == 0 or audit.name.len == 0) {
+        return error.InvalidInput;
+    }
 
-    return .{
-        .node_id = node_id,
-        .name = name,
-        .node_kind = node_kind,
-        .parent_node_id = parent_node_id,
-        .origin_checkpoint_id = origin_checkpoint_id,
-        .depth = depth,
-        .state = state,
-        .backend_used = backend_used,
-        .base_commit_sha = base_commit_sha,
-        .public_base_sha = public_base_sha,
-        .last_export_ref = last_export_ref,
-        .last_export_tree_sha = last_export_tree_sha,
-        .build_generation = stmt.columnInt64(12),
-        .is_tombstone_placeholder = stmt.columnInt64(13) != 0,
-    };
+    try db.savepoint("SAVEPOINT metafs_complete_delete;");
+    errdefer db.rollbackSavepoint(
+        "ROLLBACK TO SAVEPOINT metafs_complete_delete;",
+        "RELEASE SAVEPOINT metafs_complete_delete;",
+    );
+
+    {
+        var del = try db.prepare("DELETE FROM workspaces WHERE node_id = ? AND state = 'deleting';");
+        defer del.deinit();
+        try del.bindText(1, audit.node_id);
+        try del.execDone();
+        if (db.changes() != 1) return error.StateConflict;
+    }
+
+    {
+        var ins = try db.prepare(
+            \\INSERT INTO deleted_workspaces (
+            \\    node_id, repo_id, name, origin_commit_sha, origin_kind,
+            \\    origin_source_node_id, origin_source_name, base_commit_sha,
+            \\    last_cursor_commit_sha, last_export_ref, last_export_sha,
+            \\    born_dirty, discarded_unexported, slot_released,
+            \\    created_at_ms, deleted_at_ms, deleted_by_op_id
+            \\) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        );
+        defer ins.deinit();
+        try ins.bindText(1, audit.node_id);
+        try ins.bindText(2, audit.repo_id);
+        try ins.bindText(3, audit.name);
+        try ins.bindOptText(4, audit.origin_commit_sha);
+        try ins.bindText(5, audit.origin_kind.asString());
+        try ins.bindOptText(6, audit.origin_source_node_id);
+        try ins.bindOptText(7, audit.origin_source_name);
+        try ins.bindText(8, audit.base_commit_sha);
+        try ins.bindOptText(9, audit.last_cursor_commit_sha);
+        try ins.bindOptText(10, audit.last_export_ref);
+        try ins.bindOptText(11, audit.last_export_sha);
+        try ins.bindInt64(12, if (audit.born_dirty) 1 else 0);
+        try ins.bindInt64(13, if (audit.discarded_unexported) 1 else 0);
+        try ins.bindOptInt64(14, audit.slot_released);
+        try ins.bindInt64(15, audit.created_at_ms);
+        try ins.bindInt64(16, audit.deleted_at_ms);
+        try ins.bindOptText(17, audit.deleted_by_op_id);
+        try ins.execDone();
+    }
+
+    try db.releaseSavepoint("RELEASE SAVEPOINT metafs_complete_delete;");
 }
 
-/// Two-step ancestor-preserving tree query per DESIGN.md §3.4 / F4.
-/// When `include_pruned == false`, retains pruned ancestors that still have
-/// living descendants (`is_tombstone_placeholder = true`) and omits dead leaf tombstones.
-pub fn listTreeNodes(
+pub fn listDeletedWorkspaces(
     allocator: std.mem.Allocator,
     db: *Db,
     repo_id: []const u8,
-    include_pruned: bool,
-) Error![]types.TreeNodeRecord {
-    const sql: [:0]const u8 = if (include_pruned)
-        \\SELECT node_id, name, node_kind, parent_node_id, origin_checkpoint_id,
-        \\       depth, state, backend_used, base_commit_sha, public_base_sha,
-        \\       last_export_ref, last_export_tree_sha, build_generation,
-        \\       CASE WHEN state = 'pruned' THEN 1 ELSE 0 END AS is_placeholder
-        \\FROM clone_nodes
-        \\WHERE repo_id = ?
-        \\ORDER BY depth, name;
-    else
-        \\WITH RECURSIVE live AS (
-        \\    SELECT node_id
-        \\    FROM clone_nodes
-        \\    WHERE repo_id = ? AND state != 'pruned'
-        \\),
-        \\kept(node_id) AS (
-        \\    SELECT node_id FROM live
-        \\    UNION
-        \\    SELECT c.parent_node_id
-        \\    FROM clone_nodes c
-        \\    JOIN kept k ON c.node_id = k.node_id
-        \\    WHERE c.parent_node_id IS NOT NULL
-        \\)
-        \\SELECT c.node_id, c.name, c.node_kind, c.parent_node_id, c.origin_checkpoint_id,
-        \\       c.depth, c.state, c.backend_used, c.base_commit_sha, c.public_base_sha,
-        \\       c.last_export_ref, c.last_export_tree_sha, c.build_generation,
-        \\       CASE WHEN c.state = 'pruned' THEN 1 ELSE 0 END AS is_placeholder
-        \\FROM clone_nodes c
-        \\JOIN kept k ON c.node_id = k.node_id
-        \\ORDER BY c.depth, c.name;
-    ;
-
-    var stmt = try db.prepare(sql);
+) Error![]types.DeletedWorkspaceRecord {
+    var stmt = try db.prepare(
+        "SELECT " ++ deleted_workspace_select_cols ++
+            " FROM deleted_workspaces WHERE repo_id = ? ORDER BY deleted_at_ms DESC, node_id ASC;",
+    );
     defer stmt.deinit();
     try stmt.bindText(1, repo_id);
 
-    var out: std.ArrayList(types.TreeNodeRecord) = .empty;
+    var out: std.ArrayList(types.DeletedWorkspaceRecord) = .empty;
     errdefer {
         for (out.items) |*item| item.deinit(allocator);
         out.deinit(allocator);
     }
     while (try stmt.step()) {
-        var rec = try readTreeNodeRow(allocator, &stmt);
+        var rec = try readDeletedWorkspaceRow(allocator, &stmt);
         errdefer rec.deinit(allocator);
         try out.append(allocator, rec);
     }
     return try out.toOwnedSlice(allocator);
+}
+
+pub fn findLatestDeletedByName(
+    allocator: std.mem.Allocator,
+    db: *Db,
+    repo_id: []const u8,
+    name: []const u8,
+) Error!?types.DeletedWorkspaceRecord {
+    var stmt = try db.prepare(
+        "SELECT " ++ deleted_workspace_select_cols ++
+            " FROM deleted_workspaces WHERE repo_id = ? AND name = ? " ++
+            "ORDER BY deleted_at_ms DESC, node_id DESC LIMIT 1;",
+    );
+    defer stmt.deinit();
+    try stmt.bindText(1, repo_id);
+    try stmt.bindText(2, name);
+    if (!try stmt.step()) return null;
+    return try readDeletedWorkspaceRow(allocator, &stmt);
 }
 
 /// Upserts Layer B1 materialization policy rows atomically (safe standalone or inside caller tx).
@@ -723,75 +801,4 @@ pub fn listSeedEntries(
         });
     }
     return try out.toOwnedSlice(allocator);
-}
-
-/// Seed fallback resolver: walks `parent_node_id` up until finding a
-/// living `ready` ancestor or `host_root`.
-pub fn resolveSeedSourceNode(
-    allocator: std.mem.Allocator,
-    db: *Db,
-    node_id: []const u8,
-) Error!types.SeedSourceResolution {
-    var stmt = try db.prepare(
-        \\SELECT node_id, node_kind, state, parent_node_id, work_path
-        \\FROM clone_nodes
-        \\WHERE node_id = ?;
-    );
-    defer stmt.deinit();
-
-    try stmt.bindText(1, node_id);
-    if (!try stmt.step()) return error.NotFound;
-
-    const start_kind = try types.NodeKind.fromDbName(stmt.columnText(1));
-    if (start_kind == .host_root) {
-        const src_id = try stmt.columnTextDupe(allocator, 0);
-        errdefer allocator.free(src_id);
-        const work_path = try stmt.columnTextDupe(allocator, 4);
-        return .{
-            .source_node_id = src_id,
-            .work_path = work_path,
-            .seed_origin = .host_fallback,
-        };
-    }
-
-    var next_id: []u8 = try stmt.columnOptTextDupe(allocator, 3) orelse return error.NotFound;
-    var hops: usize = 1;
-    while (hops <= max_tree_depth) : (hops += 1) {
-        const curr_id = next_id;
-        defer allocator.free(curr_id);
-
-        try stmt.reset();
-        try stmt.clearBindings();
-        try stmt.bindText(1, curr_id);
-        if (!try stmt.step()) return error.NotFound;
-
-        const kind = try types.NodeKind.fromDbName(stmt.columnText(1));
-        const state = try types.parseNodeState(stmt.columnText(2));
-
-        if (kind == .host_root) {
-            const src_id = try stmt.columnTextDupe(allocator, 0);
-            errdefer allocator.free(src_id);
-            const work_path = try stmt.columnTextDupe(allocator, 4);
-            return .{
-                .source_node_id = src_id,
-                .work_path = work_path,
-                .seed_origin = .host_fallback,
-            };
-        }
-        if (state == .ready) {
-            const src_id = try stmt.columnTextDupe(allocator, 0);
-            errdefer allocator.free(src_id);
-            const work_path = try stmt.columnTextDupe(allocator, 4);
-            return .{
-                .source_node_id = src_id,
-                .work_path = work_path,
-                .seed_origin = if (hops == 1) .parent_inherited else .ancestor_fallback,
-            };
-        }
-
-        next_id = try stmt.columnOptTextDupe(allocator, 3) orelse return error.NotFound;
-    }
-
-    allocator.free(next_id);
-    return error.StateConflict;
 }

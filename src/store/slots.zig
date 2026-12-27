@@ -410,19 +410,17 @@ fn resolveGlobalMaxJobs(req: SlotRequest) u32 {
     return computeGlobalMaxJobs(probeHostResources(), req.mem_per_job_mb);
 }
 
-fn validateNodeReadyForBuild(allocator: std.mem.Allocator, db: *Db, node_id: []const u8) Error!void {
+fn validateNodeReadyForBuild(db: *Db, node_id: []const u8) Error!void {
     {
-        var stmt = try db.prepare("SELECT state FROM clone_nodes WHERE node_id = ?;");
+        var stmt = try db.prepare("SELECT state FROM workspaces WHERE node_id = ?;");
         defer stmt.deinit();
         try stmt.bindText(1, node_id);
         if (!try stmt.step()) return error.NodeNotReady;
         if (!std.mem.eql(u8, stmt.columnText(0), "ready")) return error.NodeNotReady;
     }
 
-    // Both live and dead-PID pending ops must block execution so `doctor --repair` reconciles dead ones.
-    if (try lock.getPendingOpForNode(allocator, db, node_id)) |pending_val| {
-        var pending = pending_val;
-        pending.deinit(allocator);
+    // Pending (live or dead PID) and `needs_doctor` ops must all block execution until `doctor --repair` reconciles them.
+    if (try lock.hasRecoverableOpForNode(db, node_id)) {
         return error.NodeBusy;
     }
 }
@@ -499,7 +497,7 @@ pub fn acquireBuildSlot(
 
             if (req.validate_node_ready) {
                 if (req.node_id) |nid| {
-                    try validateNodeReadyForBuild(allocator, db, nid);
+                    try validateNodeReadyForBuild(db, nid);
                 }
             }
 
@@ -900,7 +898,7 @@ test "reclaimDeadBuildSlots removes dead PID and mismatched start_time rows only
 
     var db = try Db.openMemory();
     defer db.close();
-    try db.initSchemaV1();
+    try db.initSchemaV2();
 
     const pid = currentPid();
     const ts = getProcessStartTimeMs(pid) orelse return error.TestUnexpectedResult;
@@ -966,7 +964,7 @@ test "acquireBuildSlot saturation returns SlotTimeout and releases cleanly" {
 
     var db = try Db.openMemory();
     defer db.close();
-    try db.initSchemaV1();
+    try db.initSchemaV2();
 
     const s1 = try acquireBuildSlot(gpa, io, &db, locks_path, .{
         .adapter = "zig",
@@ -1024,7 +1022,7 @@ test "8-thread contention test honors global_max_jobs=4 and leaves 0 leases" {
 
     var main_db = try Db.openFile(db_path);
     defer main_db.close();
-    try main_db.initSchemaV1();
+    try main_db.initSchemaV2();
 
     var active_jobs = std.atomic.Value(u32).init(0);
     var max_observed = std.atomic.Value(u32).init(0);
@@ -1117,14 +1115,14 @@ test "unpooled lease bypasses pooled budget and counts as active node lease" {
 
     var db = try Db.openMemory();
     defer db.close();
-    try db.initSchemaV1();
+    try db.initSchemaV2();
     try db.exec(
         "INSERT INTO repos (repo_id, host_root_path, git_dir_path, ws_root_path, fs_type, cow_capability, created_at_ms, updated_at_ms) " ++
             "VALUES ('r_unpooled', '/r', '/r/.git', '/ws', 'apfs', 'clonefile', 1, 1);",
     );
     try db.exec(
-        "INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, depth, state, backend_used, work_path, created_at_ms, updated_at_ms) " ++
-            "VALUES ('n_unpooled', 'r_unpooled', 'host', 'host_root', 0, 'ready', 'host_direct', '/r', 1, 1);",
+        "INSERT INTO workspaces (node_id, repo_id, name, state, backend_used, work_path, index_path, base_commit_sha, cursor_commit_sha, origin_kind, created_at_ms, updated_at_ms) " ++
+            "VALUES ('n_unpooled', 'r_unpooled', 'ws-unpooled', 'ready', 'clonefile', '/ws/u/work', '/ws/u/index', '0000000000000000000000000000000000000000', '0000000000000000000000000000000000000000', 'host', 1, 1);",
     );
 
     const pooled = try acquireBuildSlot(gpa, io, &db, locks_path, .{
@@ -1196,7 +1194,7 @@ test "unpooled lease bypasses pooled budget and counts as active node lease" {
     try std.testing.expectEqual(LeaseMode.pooled, active[2].lease_mode);
 }
 
-test "acquireBuildSlot validate_node_ready rejects pruning nodes and pending ops" {
+test "acquireBuildSlot validate_node_ready rejects deleting nodes and pending ops" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1207,25 +1205,21 @@ test "acquireBuildSlot validate_node_ready rejects pruning nodes and pending ops
 
     var db = try Db.openMemory();
     defer db.close();
-    try db.initSchemaV1();
+    try db.initSchemaV2();
     try db.exec(
         "INSERT INTO repos (repo_id, host_root_path, git_dir_path, ws_root_path, fs_type, cow_capability, created_at_ms, updated_at_ms) " ++
             "VALUES ('r_val', '/r', '/r/.git', '/ws', 'apfs', 'clonefile', 1, 1);",
     );
     try db.exec(
-        "INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, depth, state, backend_used, work_path, created_at_ms, updated_at_ms) " ++
-            "VALUES ('n_root', 'r_val', 'host', 'host_root', 0, 'ready', 'host_direct', '/r', 1, 1);",
+        "INSERT INTO workspaces (node_id, repo_id, name, state, backend_used, work_path, index_path, base_commit_sha, cursor_commit_sha, origin_kind, created_at_ms, updated_at_ms) " ++
+            "VALUES ('n_deleting', 'r_val', 'ws-deleting', 'deleting', 'clonefile', '/ws/p/work', '/ws/p/index', '', '', 'host', 1, 1);",
     );
     try db.exec(
-        "INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, parent_node_id, depth, state, backend_used, work_path, created_at_ms, updated_at_ms) " ++
-            "VALUES ('n_pruning', 'r_val', 'ws-pruning', 'workspace', 'n_root', 1, 'pruning', 'clonefile', '/ws/p', 1, 1);",
-    );
-    try db.exec(
-        "INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, parent_node_id, depth, state, backend_used, work_path, created_at_ms, updated_at_ms) " ++
-            "VALUES ('n_busy_dead', 'r_val', 'ws-busy', 'workspace', 'n_root', 1, 'ready', 'clonefile', '/ws/b', 1, 1);",
+        "INSERT INTO workspaces (node_id, repo_id, name, state, backend_used, work_path, index_path, base_commit_sha, cursor_commit_sha, origin_kind, created_at_ms, updated_at_ms) " ++
+            "VALUES ('n_busy_dead', 'r_val', 'ws-busy', 'ready', 'clonefile', '/ws/b/work', '/ws/b/index', '0000000000000000000000000000000000000000', '0000000000000000000000000000000000000000', 'host', 1, 1);",
     );
 
-    // Missing node and pruning node both return NodeNotReady.
+    // Missing node and deleting node both return NodeNotReady.
     try std.testing.expectError(error.NodeNotReady, acquireBuildSlot(gpa, io, &db, locks_path, .{
         .node_id = "n_missing",
         .adapter = "zig",
@@ -1235,7 +1229,7 @@ test "acquireBuildSlot validate_node_ready rejects pruning nodes and pending ops
         .validate_node_ready = true,
     }));
     try std.testing.expectError(error.NodeNotReady, acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .node_id = "n_pruning",
+        .node_id = "n_deleting",
         .adapter = "zig",
         .requested_jobs = 1,
         .timeout_ms = 0,
@@ -1244,7 +1238,7 @@ test "acquireBuildSlot validate_node_ready rejects pruning nodes and pending ops
     }));
 
     // Even a dead-PID pending op must return NodeBusy so doctor --repair reconciles it first.
-    try lock.beginOp(&db, "op_dead_busy", "r_val", "n_busy_dead", .checkpoint, "write", "{}", 999_999_999, 10);
+    try lock.beginOp(&db, "op_dead_busy", "r_val", "n_busy_dead", .snap, "write", "{}", 999_999_999, 10);
     try std.testing.expectError(error.NodeBusy, acquireBuildSlot(gpa, io, &db, locks_path, .{
         .node_id = "n_busy_dead",
         .adapter = "zig",
@@ -1254,8 +1248,19 @@ test "acquireBuildSlot validate_node_ready rejects pruning nodes and pending ops
         .validate_node_ready = true,
     }));
 
-    // Finishing the op unblocks acquisition on the ready node.
-    try lock.finishOp(&db, "op_dead_busy", .needs_doctor, "reconciled", 11);
+    // `needs_doctor` ops must continue to block acquisition until `doctor --repair` finishes them.
+    try lock.finishOp(&db, "op_dead_busy", .needs_doctor, "needs doctor", 11);
+    try std.testing.expectError(error.NodeBusy, acquireBuildSlot(gpa, io, &db, locks_path, .{
+        .node_id = "n_busy_dead",
+        .adapter = "zig",
+        .requested_jobs = 1,
+        .timeout_ms = 0,
+        .global_max_jobs_override = 2,
+        .validate_node_ready = true,
+    }));
+
+    // Reconciling the op to `aborted` unblocks acquisition on the ready node.
+    try lock.finishOp(&db, "op_dead_busy", .aborted, "reconciled", 12);
     const slot = try acquireBuildSlot(gpa, io, &db, locks_path, .{
         .node_id = "n_busy_dead",
         .adapter = "zig",
@@ -1279,7 +1284,7 @@ test "holder_pgid keeps lease alive across dead holder_pid and reclaims after ch
 
     var db = try Db.openMemory();
     defer db.close();
-    try db.initSchemaV1();
+    try db.initSchemaV2();
 
     try std.testing.expect(!lock.isProcessGroupAlive(0));
     try std.testing.expect(!lock.isProcessGroupAlive(-1));

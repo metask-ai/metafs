@@ -1,5 +1,5 @@
 //! Deterministic repo IDs, collision-safe entity IDs, and `~/.metafs` layout paths
-//! per DESIGN.md §2.4.
+//! per DESIGN.md §2.4 and RFC v2 §1.1.
 
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
@@ -132,6 +132,39 @@ pub fn nodeWorkPath(
     try validateIdSegment(repo_id);
     try validateIdSegment(node_id);
     return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "nodes", node_id, "work" });
+}
+
+pub fn nodeRoGitDirPath(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    repo_id: []const u8,
+    node_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(repo_id);
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "nodes", node_id, "ro-gitdir" });
+}
+
+pub fn nodeRoGitHeadPath(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    repo_id: []const u8,
+    node_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(repo_id);
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "nodes", node_id, "ro-gitdir", "HEAD" });
+}
+
+pub fn nodeRoGitCommonDirPath(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    repo_id: []const u8,
+    node_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(repo_id);
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "nodes", node_id, "ro-gitdir", "commondir" });
 }
 
 pub fn nodeEphemeralPath(
