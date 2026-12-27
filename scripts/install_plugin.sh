@@ -43,8 +43,21 @@ fi
 mkdir -p "$(dirname "$PLUGIN_DST")"
 STAGE_DIR="$(dirname "$PLUGIN_DST")/.metafs.stage.$$"
 rm -rf "$STAGE_DIR"
-cp -R "$PLUGIN_SRC" "$STAGE_DIR"
+mkdir -p "$STAGE_DIR"
+for entry in "$PLUGIN_SRC"/* "$PLUGIN_SRC"/.*; do
+  base="$(basename "$entry")"
+  case "$base" in
+    .|..|studio-ui) continue ;;
+  esac
+  [[ -e "$entry" ]] || continue
+  cp -R "$entry" "$STAGE_DIR/$base"
+done
 rm -f "$STAGE_DIR/scripts/test_plugin.mjs"
+if [[ ! -f "$STAGE_DIR/dist/studio.html" ]]; then
+  echo "ERROR: missing plugins/metafs/dist/studio.html (rebuild from plugins/metafs/studio-ui first)" >&2
+  rm -rf "$STAGE_DIR"
+  exit 1
+fi
 rm -rf "$PLUGIN_DST"
 mv "$STAGE_DIR" "$PLUGIN_DST"
 
