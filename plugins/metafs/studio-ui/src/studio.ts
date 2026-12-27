@@ -468,7 +468,7 @@ function buildActionPayload(m: ActionModalState, dryRun: boolean): Record<string
   switch (m.action) {
     case "snap":
       payload.ws = m.ws;
-      if (m.message.trim()) payload.message = m.message.trim();
+      payload.message = m.message.trim();
       break;
     case "restore":
       payload.ws = m.ws;
@@ -479,7 +479,7 @@ function buildActionPayload(m: ActionModalState, dryRun: boolean): Record<string
     case "export":
       payload.ws = m.ws;
       payload.branch = m.branch.trim();
-      if (m.message.trim()) payload.message = m.message.trim();
+      payload.message = m.message.trim();
       payload.onto = m.onto;
       if (m.overwrite_ref) payload.overwrite_ref = true;
       break;
@@ -513,16 +513,20 @@ function computeFormKey(m: ActionModalState): string {
 function validateModalInputs(m: ActionModalState): string | null {
   switch (m.action) {
     case "snap":
+      if (!m.ws.trim()) return "Workspace name is required.";
+      if (!m.message.trim()) return "Snapshot message is required.";
+      return null;
     case "rm":
       return m.ws.trim() ? null : "Workspace name is required.";
     case "restore":
       if (!m.ws.trim()) return "Workspace name is required.";
-      if (!m.target.trim()) return "Restore target is required (e.g. ws@1, pin, or SHA).";
+      if (!m.target.trim()) return "Restore target is required (e.g. ws@base, ws@cursor, ws@tip, ws@ckpt-1, pin:name, or SHA).";
       if (m.discard_changes && m.snap_first) return "Choose either --discard-changes or --snap-first, not both.";
       return null;
     case "export":
       if (!m.ws.trim()) return "Workspace name is required.";
       if (!m.branch.trim()) return "Target branch name is required.";
+      if (!m.message.trim()) return "Commit message is required.";
       return null;
     case "pin":
       if (!m.target.trim()) return "Pin target is required.";
@@ -1071,7 +1075,7 @@ function renderWorkspaceCard(ws: Workspace): HTMLElement {
   restoreBtn.addEventListener("click", () =>
     openActionModal("restore", {
       ws: ws.name,
-      target: ws.next_seq && ws.next_seq > 1 ? `${ws.name}@${ws.next_seq - 1}` : `${ws.name}@base`,
+      target: ws.next_seq && ws.next_seq > 1 ? `${ws.name}@ckpt-${ws.next_seq - 1}` : `${ws.name}@base`,
     })
   );
 
@@ -1082,7 +1086,7 @@ function renderWorkspaceCard(ws: Workspace): HTMLElement {
 
   const pinBtn = h("button", { type: "button", className: "btn btn-xs" }, "Pin");
   pinBtn.addEventListener("click", () =>
-    openActionModal("pin", { ws: ws.name, target: ws.name, pin_name: `${ws.name}-ckpt` })
+    openActionModal("pin", { ws: ws.name, target: `${ws.name}@cursor`, pin_name: `${ws.name}-ckpt` })
   );
 
   const rmBtn = h("button", { type: "button", className: "btn btn-xs btn-danger" }, "Rm");
@@ -1177,7 +1181,7 @@ function renderPinsTab(): HTMLElement {
   const newPinBtn = h("button", { type: "button", className: "btn btn-xs btn-primary" }, "New Pin");
   newPinBtn.addEventListener("click", () => {
     const firstWs = state?.workspaces?.[0]?.name || "";
-    openActionModal("pin", { target: firstWs, pin_name: "" });
+    openActionModal("pin", { target: firstWs ? `${firstWs}@cursor` : "", pin_name: "" });
   });
 
   const pinsSection = h(
@@ -1520,9 +1524,10 @@ function buildRefSuggestions(): string[] {
   for (const ws of state?.workspaces ?? []) {
     opts.add(ws.name);
     opts.add(`${ws.name}@base`);
-    opts.add(`${ws.name}@head`);
+    opts.add(`${ws.name}@cursor`);
+    opts.add(`${ws.name}@tip`);
     if (typeof ws.next_seq === "number" && ws.next_seq > 1) {
-      opts.add(`${ws.name}@${ws.next_seq - 1}`);
+      opts.add(`${ws.name}@ckpt-${ws.next_seq - 1}`);
     }
   }
   for (const p of extractPins()) {
@@ -1859,14 +1864,14 @@ function renderActionModal(): HTMLElement | null {
     case "snap":
       form.appendChild(makeTextField("Workspace", m.ws, (v) => (m.ws = v), { readonly: true, mono: true }));
       form.appendChild(
-        makeTextField("Message (optional)", m.message, (v) => (m.message = v), { placeholder: "ckpt: describe snapshot" })
+        makeTextField("Message *", m.message, (v) => (m.message = v), { placeholder: "ckpt: describe snapshot" })
       );
       break;
     case "restore":
       form.appendChild(datalist);
       form.appendChild(makeTextField("Workspace", m.ws, (v) => (m.ws = v), { readonly: true, mono: true }));
       form.appendChild(
-        makeTextField("Target", m.target, (v) => (m.target = v), { placeholder: "ws@1, pin:name, or SHA", mono: true, list: dlId })
+        makeTextField("Target", m.target, (v) => (m.target = v), { placeholder: "ws@base, ws@cursor, ws@tip, ws@ckpt-1, pin:name, or SHA", mono: true, list: dlId })
       );
       form.appendChild(
         makeCheck("--snap-first", "Create a safety snapshot of current changes before restoring.", m.snap_first, (c) => {
@@ -1901,7 +1906,7 @@ function renderActionModal(): HTMLElement | null {
       });
       form.appendChild(h("div", { className: "field" }, h("label", null, "Onto"), ontoSel));
       form.appendChild(
-        makeTextField("Commit message (optional)", m.message, (v) => (m.message = v), { placeholder: "export summary" })
+        makeTextField("Commit message *", m.message, (v) => (m.message = v), { placeholder: "export summary" })
       );
       form.appendChild(
         makeCheck("--overwrite-ref", "Overwrite existing target branch ref if it already exists.", m.overwrite_ref, (c) => {
@@ -1913,7 +1918,7 @@ function renderActionModal(): HTMLElement | null {
     case "pin":
       form.appendChild(datalist);
       form.appendChild(
-        makeTextField("Target", m.target, (v) => (m.target = v), { placeholder: "ws or ws@seq", mono: true, list: dlId })
+        makeTextField("Target", m.target, (v) => (m.target = v), { placeholder: "ws@cursor, ws@tip, ws@ckpt-1, pin:name, or SHA", mono: true, list: dlId })
       );
       form.appendChild(
         makeTextField("Pin name", m.pin_name, (v) => (m.pin_name = v), { placeholder: "release-candidate-1", mono: true })
