@@ -1,9 +1,10 @@
 # MetaFS TLA+ Verification & State-Branch Coverage Matrix
 
-This document maps MetaFS's four formal TLA+ specifications (`specs/tla/*.tla`) to concrete Zig unit and end-to-end tests so that every protocol invariant, state transition, crash-recovery path, concurrency guard, and Git/`git worktree` edge case is verified both **at the model level (TLC)** and **against the real SQLite + filesystem + Git implementation**.
+This document maps MetaFS's five formal TLA+ specifications (`specs/tla/*.tla`) to concrete Zig unit and end-to-end tests so that every protocol invariant, state transition, crash-recovery path, concurrency guard, and Git/`git worktree`/storage-substrate edge case is verified both **at the model level (TLC)** and **against the real SQLite + filesystem + Git implementation**.
 
 > **Authoritative vs. Legacy/Companion Specs (`v1.0.0`)**:
 > - **Authoritative `v1.0.0` node lifecycle model**: [`MetaFSNodeLifecycleV2.tla`](MetaFSNodeLifecycleV2.tla) (tombstone-free 4-state `workspaces` + `deleted_workspaces` + `cursor`/`cursor-next`, `PRAGMA user_version = 4`; §4 below).
+> - **Companion `v1.0.0` Git storage-substrate model**: [`MetaFSGitStorage.tla`](MetaFSGitStorage.tla) (two-layer `files` ref backend under `git pack-refs --all` + `.git/objects/<xx>/` fanout dir under `git gc`; §5 below).
 > - **Legacy `v0.3.0` tombstone model (retained for historical/regression coverage)**: [`MetaFSNodeLifecycle.tla`](MetaFSNodeLifecycle.tla) (§3.1; documents the superseded `v0.3.0` 5-state `pruned` tombstone model and deleted `v1` GC helpers).
 > - **Companion `v0.3.0` models still enforced in `v1.0.0`**: [`MetaFSBuildSlots.tla`](MetaFSBuildSlots.tla) (§3.2; build-slot lease lock hierarchy & liveness) and [`MetaFSGitWorktree.tla`](MetaFSGitWorktree.tla) (§3.3; linked `git worktree` & export branch protection).
 >
@@ -15,11 +16,12 @@ This document maps MetaFS's four formal TLA+ specifications (`specs/tla/*.tla`) 
 
 Reproduce locally or in CI with `./scripts/check_tla.sh` (pinned `tla2tools.jar v1.8.0`, SHA-256 verified, deadlock checking enabled, `-coverage 1` enforcing zero unfired top-level actions).
 
-### 1.1 Authoritative `v1.0.0` Specification
+### 1.1 Authoritative & Companion `v1.0.0` Specifications
 
 | Specification | Role | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
 | --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
-| **`MetaFSNodeLifecycleV2.tla`** | **Authoritative `v1.0.0` (`user_version = 4`)** | **5,577,299** | **825,702** | **71/71 (6 revisit-only)** | **38** | **0 errors, deadlock-free** | **55s** |
+| **`MetaFSNodeLifecycleV2.tla`** | **Authoritative `v1.0.0` (`user_version = 4`)** | **5,577,299** | **825,702** | **71/71 (6 revisit-only)** | **38** | **0 errors, deadlock-free** | **48s** |
+| **`MetaFSGitStorage.tla`** | **Companion `v1.0.0` (Git storage substrate)** | **2,719** | **1,381** | **41/41 (1 revisit-only)** | **27** | **0 errors, deadlock-free** | **00s** |
 
 ### 1.2 Legacy & Companion `v0.3.0` Specifications
 
@@ -29,7 +31,7 @@ Reproduce locally or in CI with `./scripts/check_tla.sh` (pinned `tla2tools.jar 
 | `MetaFSBuildSlots.tla` | Companion `v0.3.0` *(still enforced)* | 387,081 | 58,284 | 48/48 (6 revisit-only) | 30 | 0 errors, deadlock-free | ~3s |
 | `MetaFSGitWorktree.tla` | Companion `v0.3.0` *(still enforced)* | 5,182,501 | 831,396 | 46/46 (0 revisit-only) | 29 | 0 errors, deadlock-free | ~32s |
 
-*(Note: in §1.2, the ~18s/~3s/~32s figures are the original baseline CI runtimes; §4.1 records the exact 2026-12-27 sequential macOS run for all 4 specs totaling `1m14s`.)*
+*(Note: in §1.2, the ~18s/~3s/~32s figures are the original baseline CI runtimes; §4.1 and §5.1 record the exact 2026-12-27 sequential macOS run for all 5 specs totaling `1m8s`.)*
 
 Note on `revisit-only`: in TLC `-coverage 1`, `<distinct>:<total>` counts new distinct states vs total firings; actions such as clean aborts (`RollbackAbort`, `CommitAbort`, etc.), resets (`OpComplete`, `DoctorReclaimDeadOp`, `DoctorRevokeIndeterminateLease`, `WarmReleaseSlot`, `GcPurgeWarmExecute`, `ResetPrunedNode`), and shared-post-state paths (`CheckpointBegin`/`CheckpointBeginDivergent` matching `ForkLiveAutoCkptBegin`, `DoctorRepairCheckpointAdopt` matching `CheckpointCommit*`, `DoctorRepairGcFinishRewind` matching `GcCommitRewindRef`, `DoctorRepairCheckpointAbortAndDropOrphanPin` matching `CheckpointAbortClean`) legitimately return to previously visited states (`distinct = 0, total > 0`). `scripts/check_tla.sh` fails if any top-level action has `total = 0`.
 
@@ -136,16 +138,17 @@ Covered exhaustively by `E2E 26: exhaustive CLI command x 5 NodeStates + host_ro
 
 ## 4. Authoritative `v1.0.0` Model (`MetaFSNodeLifecycleV2.tla` — `PRAGMA user_version = 4`)
 
-Authoritative formal verification of the tombstone-free orthogonal v2 domain model specified in [`docs/RFC_V2_DOMAIN_MODEL.md`](../../docs/RFC_V2_DOMAIN_MODEL.md). Verified via `./scripts/check_tla.sh` alongside the 3 legacy/companion `v0.3.0` specs (all 4 specs pass with `0` errors, deadlock-free, and 100% top-level action coverage; total sequential runtime `1m14s`).
+Authoritative formal verification of the tombstone-free orthogonal v2 domain model specified in [`docs/RFC_V2_DOMAIN_MODEL.md`](../../docs/RFC_V2_DOMAIN_MODEL.md). Verified via `./scripts/check_tla.sh` alongside the 3 legacy/companion `v0.3.0` specs and companion `v1.0.0` `MetaFSGitStorage.tla` (all 5 specs pass with `0` errors, deadlock-free, and 100% top-level action coverage; total sequential runtime `1m8s`).
 
 ### 4.1 TLC Model Checking Stats (Exact `./scripts/check_tla.sh` Run)
 
 | Specification | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
 | --- | ---: | ---: | ---: | ---: | --- | ---: |
-| `MetaFSNodeLifecycle.tla` *(v0.3.0)* | 660,199 | 148,822 | 63/63 (10 revisit-only) | 45 | 0 errors, deadlock-free | 05s |
+| `MetaFSNodeLifecycle.tla` *(v0.3.0)* | 660,199 | 148,822 | 63/63 (10 revisit-only) | 45 | 0 errors, deadlock-free | 06s |
 | `MetaFSBuildSlots.tla` *(v0.3.0)* | 387,081 | 58,284 | 48/48 (6 revisit-only) | 30 | 0 errors, deadlock-free | 01s |
 | `MetaFSGitWorktree.tla` *(v0.3.0)* | 5,182,501 | 831,396 | 46/46 (0 revisit-only) | 29 | 0 errors, deadlock-free | 10s |
-| **`MetaFSNodeLifecycleV2.tla` *(v2)*** | **5,577,299** | **825,702** | **71/71 (6 revisit-only)** | **38** | **0 errors, deadlock-free** | **55s** |
+| **`MetaFSNodeLifecycleV2.tla` *(v2)*** | **5,577,299** | **825,702** | **71/71 (6 revisit-only)** | **38** | **0 errors, deadlock-free** | **48s** |
+| **`MetaFSGitStorage.tla` *(v1.0.0 substrate)*** | **2,719** | **1,381** | **41/41 (1 revisit-only)** | **27** | **0 errors, deadlock-free** | **00s** |
 
 *(The 6 legitimate revisit-only actions in `MetaFSNodeLifecycleV2.tla` are `CreateFromWsAbortSrc` (`0:32,664`), `RestoreInternalAbort` (`0:191,684`), `DoctorRebuildCacheFromGit` (`0:115,930`), `DoctorRepairSnapAbort` (`0:9,527`), `DoctorRepairSnapAdopt` (`0:10,930`), and `DoctorRepairRestoreAbort` (`0:175,949`), each restoring or matching a previously visited state. Note: the 3 `v0.3.0` rows in §1 retain their original baseline CI runtimes; the table above records the exact sequential macOS run from `./scripts/check_tla.sh` on 2026-12-27.)*
 
@@ -196,3 +199,45 @@ Authoritative formal verification of the tombstone-free orthogonal v2 domain mod
 | O(1) single-lock `rm` + immutable `deleted_workspaces` audit | `RmStart`, `RmDeleteOwnRefs`, `RmComplete`, `RmFailToCorrupted`, `hasDeletedAudit` | `src/git/refs.zig` (`deleteNodeRefsAtomic`), `src/store/node.zig` (`completeWorkspaceDeletion`), `src/cli/commands.zig` |
 | Adversarial `git gc --prune=now` (prunes unreachable + crashed uncommitted commits) | `GitGcPruneUnreachable`, `IsCommitProtected`, `LiveInFlightTarget` | Git GC reachability axiom (`verifyCommitReachableAndClosed` in `src/git/refs.zig`) |
 | Rebuildable `snapshot_cache` & `sys doctor --repair` / `--rebuild-cache` | `FaultDropSnapCache`, `FaultCorruptReadyNodeWithDeadSnap`, `DoctorRebuildCacheFromGit`, `DoctorRepairCreateAbort`, `DoctorRepairSnapAbort`, `DoctorRepairSnapAdopt`, `DoctorRepairSnapNonReadyRevert`, `DoctorRepairRestoreAbort`, `DoctorRepairRmFinish`, `DoctorMarkCorruptedAbortOp`, `SnapCacheSubsetOfOwnedReachable`, `DoctorRebuildMatchesOwnedGitCommits` | `src/cli/doctor.zig`, `src/git/refs.zig` (`walkOwnedCommitsForRebuild` / `walkOwnedCommitsForRebuildWithLegacy`), `src/store/checkpoint.zig` (`replaceSnapshotCacheForNode`) |
+
+---
+
+## 5. Companion `v1.0.0` Git Storage-Substrate Model (`MetaFSGitStorage.tla`)
+
+Formal verification of the two non-atomic Git storage substrates behind the `bench/test_track3_ref_stress.py` failures reproduced on commit `3f6b793`:
+
+1. **Two-layer `files` ref backend (`looseRef` + `packedRef`)**: concurrent `git pack-refs --all` atomically replaces `packed-refs` (bumping `packedVer`) and then locks/verifies/unlinks each loose ref one by one, while `readRefIfExists` / `listMetafsRefs` (`git for-each-ref`) scans `packed-refs` and loose refs non-atomically.
+2. **Loose object fanout directory (`.git/objects/<xx>/`)**: concurrent `git gc` (`prune-packed`) removes an empty fanout shard directory between directory creation (`SnapObjEnsureDir`) and `tmp_obj_*` creation (`SnapObjCreateTmp`) in `commit-tree` / `write-tree` / `hash-object` / `add` / `update-index`.
+
+### 5.1 Green-Phase TLC Stats (Exact `./scripts/check_tla.sh` Run)
+
+| Specification | Config | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
+| **`MetaFSGitStorage.tla`** | `SeqlockEnabled = TRUE`, `ObjRetryEnabled = TRUE` | **2,719** | **1,381** | **41/41 (1 revisit-only)** | **27** | **0 errors, deadlock-free** | **00s** |
+
+*(Note: TLC's `-coverage 1` report parsed by `scripts/check_tla.sh` reports `41/41` entries covering the 22 variable lines, `Init`, and 18 `Next` actions. The single revisit-only action is `ResetNode` (`0:96`), which cycles a cleanly deleted node back to the initial state to prevent terminal deadlock. Inner retry-path coverage confirmed in TLC output: `SnapScanFinish` 7 seqlock retries / 12 clean scans; `RmScanFinish` 34 seqlock retries / 69 clean scans; `RmVerifyFinish` 32 seqlock retries / 64 clean zero-ref checks; `SnapObjCreateTmp` 38 `ENOENT` retries / 57 writes; `SnapUpdateRefLockContention` `51:54`; `RmDeleteLockContention` `103:216`.)*
+
+### 5.2 Red-Phase Counterexamples Reproduced (Pre-Fix Toggle Verification)
+
+All three counterexamples were reproduced deterministically via `tlc2.TLC -workers 1` against [`MetaFSGitStorage.tla`](MetaFSGitStorage.tla) using temporary scratch `.cfg` files (not committed):
+
+| # | Toggle Override | Invariant Violated | Counterexample Depth | TLC Search Stats | Shortest Trace Summary |
+| --- | --- | --- | ---: | --- | --- |
+| 1 | `SeqlockEnabled = FALSE`, `ObjRetryEnabled = TRUE` | `NoFalseCasOnOwnedRef` | **9** | 313 generated, 183 distinct, 55 left on queue (`00s`) | `Init -> SnapBegin -> SnapScanStart -> GitPackRefsWritePacked -> GitPackRefsPruneOne("head") -> SnapScanFinish` (phantom `0`) `-> SnapObjEnsureDir -> SnapObjCreateTmp -> SnapUpdateRefCas` (`0 # 1` -> `snapCasMismatch`) |
+| 2 | `SeqlockEnabled = FALSE`, `ObjRetryEnabled = TRUE` | `RmLeavesZeroRefs` | **7** | 148 generated, 93 distinct, 34 left on queue (`00s`) | `Init -> RmBegin -> RmScanStart -> GitPackRefsWritePacked -> GitPackRefsPruneOne("base") -> RmScanFinish` (misses `"base"`) `-> RmDeleteBatch` (`rmDone = TRUE` with `packedRef["base"] = 1`) |
+| 3 | `SeqlockEnabled = TRUE`, `ObjRetryEnabled = FALSE` | `NoTransientObjWriteFailure` | **7** | 152 generated, 96 distinct, 36 left on queue (`00s`) | `Init -> SnapBegin -> SnapScanStart -> SnapScanFinish -> SnapObjEnsureDir -> GitGcRmdirEmptyObjDir -> SnapObjCreateTmp` (`ENOENT` -> `objWriteFailed`) |
+
+### 5.3 Safety Invariants (8/8 Verified) & Scope Notes
+
+1. `TypeOK`
+2. `NoFalseCasOnOwnedRef` (`~snapCasMismatch /\ ~rmCasMismatch` under exclusive `NodeLock`)
+3. `RmLeavesZeroRefs` (`rmDone => \A r \in Refs : EffectiveRef(r) = 0`)
+4. `NoTransientObjWriteFailure` (`~objWriteFailed`)
+5. `EffectiveRefMatchesLogical` (`\A r \in Refs : EffectiveRef(r) = logicalRef[r]`, confirming `git pack-refs --all` write + lock-checked prune preserves logical values)
+6. `PackToPruneCleanWhenIdle` (`packPhase = "idle" => packToPrune = {}`)
+7. `SnapUpdatesHead` (`snapDone /\ ~rmDone /\ ownerPhase \notin {"rm_verify_start", "rm_verify_finish"} => EffectiveRef("head") = 2`)
+8. `ObjWrittenDisjointFromFailure` (`~(objWritten /\ objWriteFailed)`)
+
+- **Model constants (`MetaFSGitStorage.cfg`)**: `Refs = {"base", "head"}`, `Vals = {1, 2}`, `MaxPackRuns = 2`, `MaxRetries = 2`, `SeqlockEnabled = TRUE`, `ObjRetryEnabled = TRUE`.
+- **Finite-bound honesty note**: `MaxPackRuns = MaxRetries` and `gcRmdirBudget` starts at `MaxRetries`, bounding concurrent `git pack-refs` / `git gc` rmdir interference per operation to `<= MaxRetries`. Beyond `MaxRetries`, the production implementation must fail closed with a transient error (`GitFailed`) rather than issuing a false `CasMismatch` or marking `rm` complete with remaining refs.
+- **Code traceability**: `src/git/refs.zig` (`readRefIfExists`, `listMetafsRefs`, `deleteNodeRefsAtomic`), `src/git/runner.zig` (`updateRefCas`, `classifyRefUpdateFailure`, object-writing helpers `commit-tree`/`write-tree`/`hash-object`/`add`/`update-index`), regression suite `bench/test_track3_ref_stress.py`.
