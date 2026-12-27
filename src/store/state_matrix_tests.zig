@@ -667,6 +667,168 @@ test "legacy schema migration drops UNIQUE(git_ref), backfills node_git_refs, an
     }));
 }
 
+test "Item H regression: atomic idempotent v0.1.0 -> v0.2.0 migration with PRAGMA user_version = 2" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const db_path = try std.fmt.allocPrint(gpa, "{s}/state.db", .{dir_path});
+    defer gpa.free(db_path);
+    const db_z = try gpa.dupeZ(u8, db_path);
+    defer gpa.free(db_z);
+
+    var db = try Db.openFile(db_z);
+    defer db.close();
+
+    // Authentic v0.1.0 schema: repos lacks default_excludes, build_slot_leases lacks
+    // holder_pgid/pgid_start_time_ms/lease_mode, checkpoints has UNIQUE(git_ref),
+    // no node_git_refs table, PRAGMA user_version = 0.
+    try db.exec(
+        \\CREATE TABLE repos (
+        \\    repo_id          TEXT PRIMARY KEY,
+        \\    host_root_path   TEXT NOT NULL UNIQUE,
+        \\    git_dir_path     TEXT NOT NULL,
+        \\    ws_root_path     TEXT NOT NULL,
+        \\    fs_type          TEXT NOT NULL,
+        \\    cow_capability   TEXT NOT NULL,
+        \\    default_adapters TEXT NOT NULL DEFAULT '[]',
+        \\    created_at_ms    INTEGER NOT NULL,
+        \\    updated_at_ms    INTEGER NOT NULL
+        \\);
+        \\CREATE TABLE clone_nodes (
+        \\    node_id              TEXT PRIMARY KEY,
+        \\    repo_id              TEXT NOT NULL REFERENCES repos(repo_id) ON DELETE RESTRICT,
+        \\    name                 TEXT NOT NULL,
+        \\    node_kind            TEXT NOT NULL,
+        \\    parent_node_id       TEXT REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
+        \\    origin_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
+        \\    depth                INTEGER NOT NULL,
+        \\    state                TEXT NOT NULL,
+        \\    backend_used         TEXT NOT NULL,
+        \\    work_path            TEXT NOT NULL,
+        \\    ephemeral_root_path  TEXT,
+        \\    index_path           TEXT,
+        \\    base_commit_sha      TEXT,
+        \\    host_head_sha        TEXT,
+        \\    public_base_sha      TEXT,
+        \\    host_dirty_state     TEXT NOT NULL DEFAULT 'clean',
+        \\    active_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE SET NULL,
+        \\    last_export_ref      TEXT,
+        \\    last_export_sha      TEXT,
+        \\    last_export_tree_sha TEXT,
+        \\    build_generation     INTEGER NOT NULL DEFAULT 0,
+        \\    created_at_ms        INTEGER NOT NULL,
+        \\    updated_at_ms        INTEGER NOT NULL,
+        \\    pruned_at_ms         INTEGER,
+        \\    metadata_json        TEXT NOT NULL DEFAULT '{}'
+        \\);
+        \\CREATE TABLE checkpoints (
+        \\    checkpoint_id        TEXT PRIMARY KEY,
+        \\    node_id              TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
+        \\    seq                  INTEGER NOT NULL CHECK (seq >= 0),
+        \\    kind                 TEXT NOT NULL CHECK (kind IN ('base', 'checkpoint', 'export')),
+        \\    git_commit_sha       TEXT NOT NULL,
+        \\    git_ref              TEXT NOT NULL UNIQUE,
+        \\    parent_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
+        \\    message              TEXT NOT NULL DEFAULT '',
+        \\    files_changed        INTEGER NOT NULL DEFAULT 0 CHECK (files_changed >= 0),
+        \\    pinned_for_fork      INTEGER NOT NULL DEFAULT 0 CHECK (pinned_for_fork >= 0),
+        \\    created_at_ms        INTEGER NOT NULL,
+        \\    UNIQUE (node_id, seq)
+        \\);
+        \\CREATE TABLE build_slot_leases (
+        \\    lease_id          TEXT PRIMARY KEY,
+        \\    repo_id           TEXT NOT NULL REFERENCES repos(repo_id) ON DELETE RESTRICT,
+        \\    holder_pid        INTEGER NOT NULL,
+        \\    pid_start_time_ms INTEGER NOT NULL,
+        \\    node_id           TEXT REFERENCES clone_nodes(node_id) ON DELETE SET NULL,
+        \\    adapter           TEXT NOT NULL,
+        \\    jobs_granted      INTEGER NOT NULL CHECK (jobs_granted > 0),
+        \\    mem_budget_mb     INTEGER NOT NULL CHECK (mem_budget_mb >= 0),
+        \\    acquired_at_ms    INTEGER NOT NULL,
+        \\    heartbeat_at_ms   INTEGER NOT NULL,
+        \\    command           TEXT NOT NULL DEFAULT ''
+        \\);
+        \\INSERT INTO repos (repo_id, host_root_path, git_dir_path, ws_root_path, fs_type, cow_capability, created_at_ms, updated_at_ms)
+        \\VALUES ('repo_v010', '/v010', '/v010/.git', '/v010-ws', 'apfs', 'clonefile', 1, 1);
+        \\INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, depth, state, backend_used, work_path, created_at_ms, updated_at_ms)
+        \\VALUES ('n_root0', 'repo_v010', 'host_root', 'host_root', 0, 'ready', 'host_direct', '/v010', 1, 1);
+        \\INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, parent_node_id, depth, state, backend_used, work_path, created_at_ms, updated_at_ms)
+        \\VALUES ('n_v010', 'repo_v010', 'ws0', 'workspace', 'n_root0', 1, 'ready', 'clonefile', '/v010-ws/n_v010/work', 2, 2);
+        \\INSERT INTO checkpoints (checkpoint_id, node_id, seq, kind, git_commit_sha, git_ref, parent_checkpoint_id, created_at_ms) VALUES
+        \\    ('cv_0', 'n_v010', 0, 'base', '0000000000000000000000000000000000000000', 'refs/metafs/nodes/n_v010/base', NULL, 10),
+        \\    ('cv_1', 'n_v010', 1, 'checkpoint', '1111111111111111111111111111111111111111', 'refs/metafs/nodes/n_v010/ckpt-1', 'cv_0', 11),
+        \\    ('cv_2', 'n_v010', 2, 'checkpoint', '2222222222222222222222222222222222222222', 'refs/metafs/nodes/n_v010/ckpt-2', 'cv_1', 12);
+        \\PRAGMA user_version = 0;
+    );
+
+    try db.initSchemaV1();
+    // 1. user_version MUST be bumped to 2.
+    try std.testing.expectEqual(@as(i64, 2), try db.getUserVersion());
+
+    // 2. node_git_refs backfilled: base + 2 legacy_ckpt rows; FK check clean.
+    var fk_stmt = try db.prepare("PRAGMA foreign_key_check;");
+    defer fk_stmt.deinit();
+    try std.testing.expect(!(try fk_stmt.step()));
+    const refs1 = try store.listNodeGitRefs(gpa, &db, "n_v010");
+    defer store.freeRecords(store.NodeGitRefRecord, gpa, refs1);
+    try std.testing.expectEqual(@as(usize, 3), refs1.len);
+
+    // 3. Re-opening / re-running initSchemaV1() MUST NOT resurrect a deleted node_git_refs row.
+    try db.exec("DELETE FROM node_git_refs WHERE ref_name = 'refs/metafs/nodes/n_v010/ckpt-2';");
+    try db.initSchemaV1();
+    try std.testing.expectEqual(@as(i64, 2), try db.getUserVersion());
+    const refs2 = try store.listNodeGitRefs(gpa, &db, "n_v010");
+    defer store.freeRecords(store.NodeGitRefRecord, gpa, refs2);
+    try std.testing.expectEqual(@as(usize, 2), refs2.len);
+
+    // 4. Interrupted migration (user_version = 0, node_git_refs exists but empty) MUST backfill on next open!
+    try db.exec("DELETE FROM node_git_refs; PRAGMA user_version = 0;");
+    try db.initSchemaV1();
+    try std.testing.expectEqual(@as(i64, 2), try db.getUserVersion());
+    const refs3 = try store.listNodeGitRefs(gpa, &db, "n_v010");
+    defer store.freeRecords(store.NodeGitRefRecord, gpa, refs3);
+    try std.testing.expectEqual(@as(usize, 3), refs3.len);
+
+    // 5. Post-migration shared .../head checkpoints and findGcRefActions work cleanly.
+    try store.insertCheckpoint(&db, .{
+        .checkpoint_id = "cv_3",
+        .node_id = "n_v010",
+        .seq = 3,
+        .kind = .checkpoint,
+        .git_commit_sha = "3333333333333333333333333333333333333333",
+        .git_ref = "refs/metafs/nodes/n_v010/head",
+        .parent_checkpoint_id = "cv_2",
+        .created_at_ms = 13,
+    });
+    try store.insertCheckpoint(&db, .{
+        .checkpoint_id = "cv_4",
+        .node_id = "n_v010",
+        .seq = 4,
+        .kind = .checkpoint,
+        .git_commit_sha = "4444444444444444444444444444444444444444",
+        .git_ref = "refs/metafs/nodes/n_v010/head",
+        .parent_checkpoint_id = "cv_3",
+        .created_at_ms = 14,
+    });
+    try store.upsertNodeGitRef(&db, .{
+        .ref_name = "refs/metafs/nodes/n_v010/head",
+        .node_id = "n_v010",
+        .ref_kind = .head,
+        .tip_checkpoint_id = "cv_4",
+        .tip_commit_sha = "4444444444444444444444444444444444444444",
+        .created_at_ms = 14,
+        .updated_at_ms = 14,
+    });
+    try db.exec("UPDATE clone_nodes SET state = 'pruned', pruned_at_ms = 20 WHERE node_id = 'n_v010';");
+    const gc_acts = try store.findGcRefActions(gpa, &db, "repo_v010");
+    defer store.freeRecords(store.GcRefAction, gpa, gc_acts);
+    try std.testing.expect(gc_acts.len >= 1);
+}
+
 test "findGcRefActions collapses 50-ckpt chains, rewinds pinned ancestors, deletes pins, and guards tombstones" {
     const gpa = std.testing.allocator;
     const sha_prefix = "00000000000000000000000000000000000000";

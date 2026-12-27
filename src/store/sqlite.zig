@@ -653,15 +653,11 @@ pub const Db = struct {
         return false;
     }
 
-    fn rebuildCheckpointsDropGitRefUnique(self: *Db) Error!void {
-        // SQLite ignores PRAGMA foreign_keys inside an active transaction.
-        try self.exec("PRAGMA foreign_keys = OFF;");
-        defer _ = self.exec("PRAGMA foreign_keys = ON;") catch {};
+    pub fn getUserVersion(self: *Db) Error!i64 {
+        return try self.queryInt("PRAGMA user_version;");
+    }
 
-        try self.beginImmediate();
-        var committed = false;
-        defer if (!committed) self.rollback();
-
+    fn rebuildCheckpointsDropGitRefUniqueSql(self: *Db) Error!void {
         try self.exec(
             \\CREATE TABLE checkpoints_new (
             \\    checkpoint_id        TEXT PRIMARY KEY,
@@ -690,16 +686,77 @@ pub const Db = struct {
             \\CREATE INDEX IF NOT EXISTS idx_checkpoints_node_seq
             \\    ON checkpoints(node_id, seq DESC);
         );
-        try self.commit();
-        committed = true;
-
-        try self.exec("PRAGMA foreign_keys = ON;");
-        var fk_stmt = try self.prepare("PRAGMA foreign_key_check;");
-        defer fk_stmt.deinit();
-        if (try fk_stmt.step()) return error.ConstraintViolation;
     }
 
-    fn migrateSchema(self: *Db, backfill_node_git_refs: bool) Error!void {
+    fn ensureNodeGitRefsAndBackfill(self: *Db) Error!void {
+        try self.exec(
+            \\CREATE TABLE IF NOT EXISTS node_git_refs (
+            \\    ref_name          TEXT PRIMARY KEY,
+            \\    node_id           TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
+            \\    ref_kind          TEXT NOT NULL CHECK (ref_kind IN ('base', 'head', 'pin', 'legacy_ckpt')),
+            \\    tip_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
+            \\    tip_commit_sha    TEXT NOT NULL,
+            \\    created_at_ms     INTEGER NOT NULL,
+            \\    updated_at_ms     INTEGER NOT NULL
+            \\);
+            \\CREATE INDEX IF NOT EXISTS idx_node_git_refs_node
+            \\    ON node_git_refs(node_id);
+            \\CREATE UNIQUE INDEX IF NOT EXISTS idx_node_git_refs_node_head
+            \\    ON node_git_refs(node_id) WHERE ref_kind = 'head';
+            \\INSERT OR IGNORE INTO node_git_refs (
+            \\    ref_name, node_id, ref_kind, tip_checkpoint_id, tip_commit_sha, created_at_ms, updated_at_ms
+            \\)
+            \\SELECT
+            \\    c.git_ref,
+            \\    c.node_id,
+            \\    CASE
+            \\        WHEN c.kind = 'base' OR c.git_ref LIKE '%/base' THEN 'base'
+            \\        WHEN c.git_ref LIKE '%/head' THEN 'head'
+            \\        WHEN c.git_ref LIKE '%/pin-%' THEN 'pin'
+            \\        ELSE 'legacy_ckpt'
+            \\    END,
+            \\    c.checkpoint_id,
+            \\    c.git_commit_sha,
+            \\    c.created_at_ms,
+            \\    c.created_at_ms
+            \\FROM checkpoints c
+            \\WHERE c.kind IN ('base', 'checkpoint')
+            \\  AND c.git_ref LIKE 'refs/metafs/nodes/%'
+            \\  AND c.git_ref NOT IN (SELECT ref_name FROM node_git_refs)
+            \\  AND NOT EXISTS (
+            \\      SELECT 1 FROM checkpoints c2
+            \\      WHERE c2.node_id = c.node_id
+            \\        AND c2.kind IN ('base', 'checkpoint')
+            \\        AND c2.git_ref = c.git_ref
+            \\        AND c2.seq > c.seq
+            \\  )
+            \\ORDER BY c.seq DESC;
+        );
+    }
+
+    pub fn initSchemaV1(self: *Db) Error!void {
+        const uv = try self.getUserVersion();
+        const has_checkpoints = try self.hasTable("checkpoints");
+        const has_legacy_unique = has_checkpoints and (try self.hasUniqueGitRefIndex());
+        const has_node_git_refs = try self.hasTable("node_git_refs");
+
+        // Already migrated to v2: do NOT backfill `node_git_refs`, or a deleted
+        // `.../head` row could be resurrected while GC removes a pruned node's pins.
+        if (uv >= 2 and !has_legacy_unique and has_node_git_refs) {
+            try self.exec(schema_v1_sql);
+            return;
+        }
+
+        // SQLite ignores PRAGMA foreign_keys inside an active transaction, so toggle
+        // it around one atomic BEGIN IMMEDIATE .. COMMIT migration transaction.
+        try self.exec("PRAGMA foreign_keys = OFF;");
+        defer _ = self.exec("PRAGMA foreign_keys = ON;") catch {};
+
+        try self.beginImmediate();
+        var committed = false;
+        defer if (!committed) self.rollback();
+
+        try self.exec(schema_v1_sql);
         if (!try self.hasColumn("PRAGMA table_info(repos);", "default_excludes")) {
             try self.exec("ALTER TABLE repos ADD COLUMN default_excludes TEXT NOT NULL DEFAULT '[]';");
         }
@@ -716,67 +773,18 @@ pub const Db = struct {
             );
         }
 
-        if (try self.hasUniqueGitRefIndex()) {
-            try self.rebuildCheckpointsDropGitRefUnique();
+        if (has_checkpoints and has_legacy_unique) {
+            try self.rebuildCheckpointsDropGitRefUniqueSql();
         }
+        try self.ensureNodeGitRefsAndBackfill();
+        try self.exec("PRAGMA user_version = 2;");
 
-        try self.exec(
-            \\CREATE TABLE IF NOT EXISTS node_git_refs (
-            \\    ref_name          TEXT PRIMARY KEY,
-            \\    node_id           TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
-            \\    ref_kind          TEXT NOT NULL CHECK (ref_kind IN ('base', 'head', 'pin', 'legacy_ckpt')),
-            \\    tip_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
-            \\    tip_commit_sha    TEXT NOT NULL,
-            \\    created_at_ms     INTEGER NOT NULL,
-            \\    updated_at_ms     INTEGER NOT NULL
-            \\);
-            \\CREATE INDEX IF NOT EXISTS idx_node_git_refs_node
-            \\    ON node_git_refs(node_id);
-            \\CREATE UNIQUE INDEX IF NOT EXISTS idx_node_git_refs_node_head
-            \\    ON node_git_refs(node_id) WHERE ref_kind = 'head';
-        );
+        try self.commit();
+        committed = true;
 
-        // One-time backfill ONLY when upgrading a legacy schema lacking `node_git_refs`
-        // (or still carrying legacy UNIQUE(git_ref)). Never re-run on live DB opens, or it
-        // would resurrect a deleted `.../head` row while GC removes a pruned node's pins.
-        if (backfill_node_git_refs) {
-            try self.exec(
-                \\INSERT OR IGNORE INTO node_git_refs (
-                \\    ref_name, node_id, ref_kind, tip_checkpoint_id, tip_commit_sha, created_at_ms, updated_at_ms
-                \\)
-                \\SELECT
-                \\    c.git_ref,
-                \\    c.node_id,
-                \\    CASE
-                \\        WHEN c.kind = 'base' OR c.git_ref LIKE '%/base' THEN 'base'
-                \\        WHEN c.git_ref LIKE '%/head' THEN 'head'
-                \\        WHEN c.git_ref LIKE '%/pin-%' THEN 'pin'
-                \\        ELSE 'legacy_ckpt'
-                \\    END,
-                \\    c.checkpoint_id,
-                \\    c.git_commit_sha,
-                \\    c.created_at_ms,
-                \\    c.created_at_ms
-                \\FROM checkpoints c
-                \\WHERE c.kind IN ('base', 'checkpoint')
-                \\  AND c.git_ref LIKE 'refs/metafs/nodes/%'
-                \\  AND c.git_ref NOT IN (SELECT ref_name FROM node_git_refs)
-                \\  AND NOT EXISTS (
-                \\      SELECT 1 FROM checkpoints c2
-                \\      WHERE c2.node_id = c.node_id
-                \\        AND c2.kind IN ('base', 'checkpoint')
-                \\        AND c2.git_ref = c.git_ref
-                \\        AND c2.seq > c.seq
-                \\  )
-                \\ORDER BY c.seq DESC;
-            );
-        }
-    }
-
-    pub fn initSchemaV1(self: *Db) Error!void {
-        const had_node_git_refs = try self.hasTable("node_git_refs");
-        const had_legacy_unique = (try self.hasTable("checkpoints")) and (try self.hasUniqueGitRefIndex());
-        try self.exec(schema_v1_sql);
-        try self.migrateSchema(!had_node_git_refs or had_legacy_unique);
+        try self.exec("PRAGMA foreign_keys = ON;");
+        var fk_stmt = try self.prepare("PRAGMA foreign_key_check;");
+        defer fk_stmt.deinit();
+        if (try fk_stmt.step()) return error.ConstraintViolation;
     }
 };
