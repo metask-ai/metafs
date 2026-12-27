@@ -29,7 +29,7 @@
 - **无墓碑 O(1) `rm` + 显式 `pin` / `unpin`。** `metafs rm <ws> [--discard-unexported]` 在单把 `NodeLock` 下删除目录、原子删除节点私有 refs 并删除 `workspaces` 行，审计写入 `deleted_workspaces`（`ls --deleted` 可查），`name` 与 `slot` 立即释放。需跨工作区删除保留快照时显式执行 `metafs pin <snapshot> <name>`（纯 Git 原子 CAS、0 把 `NodeLock`、`op_id: null`）。
 - **独立 `ro-gitdir` 只读 `git` 隔离。** 每个工作区维护 `<node_dir>/ro-gitdir/`（目录 `0755`，内含指向 `cursor_commit_sha` 的 detached `0444` `HEAD` 与规范 `0444` `commondir`；通过纯 Zig `resolveCommonGitDir` 动态解析，**不是** GC 根，**不注册**进 `.git/worktrees/`）。宿主切换分支、提交、merge/rebase 不会泄漏进 Agent 只读视图；`ro-gitdir` 缺失或损坏时 fail-closed 返回退出码 `126`。
 - **统一 `<tree>` / `<snapshot>` / `<range>` 寻址与同构 `--dry-run` `effects`。** `create --from <tree|snapshot>` 明确区分实时树（默认自动 `snap`，或 `--no-snap-source` 拒脏 `SOURCE_DIRTY`）与不可变快照（零静默种子回退；`pin:` / `<sha>` 必传 `--seeds <tree>|none`）。`diff <range>` 覆盖全部四象限（`snap..snap`、`snap..tree`、`tree..snap`、`tree..tree`）且零 index 副作用。所有变更命令均返回结构化 `effects`，`--dry-run` 与真实执行同构。
-- **形式化验证（`4/4` TLA+ 规约、`0` 错误、100% 动作覆盖）。** `specs/tla/MetaFSNodeLifecycleV2.tla`（`5,577,299` 生成状态、`825,702` 去重状态、`71/71` 顶层动作、`14/14` 不变量）在 Stage 1 捕获了 2 个真实的 `RestoreExternal` 并发竞态，已在 `v1.0.0` 中通过发布处原子可达性复核与 6 步瞬态 `cursor-next`（`A -> B`）协议彻底修复。
+- **形式化验证（`5/5` TLA+ 规约、`0` 错误、100% 动作覆盖）。** `specs/tla/MetaFSNodeLifecycleV2.tla`（`5,577,299` 生成状态、`825,702` 去重状态、`71/71` 顶层动作、`14/14` 不变量）在 Stage 1 捕获了 2 个真实的 `RestoreExternal` 并发竞态，已在 `v1.0.0` 中通过发布处原子可达性复核与 6 步瞬态 `cursor-next`（`A -> B`）协议彻底修复。伴随规约 `specs/tla/MetaFSGitStorage.tla`（`6,162` 生成状态、`3,201` 去重状态、`45/45` 动作、`8/8` 不变量）进一步验证了并发 `git pack-refs` / `git gc` 下双层 `files` ref 后端与松散对象扇出目录的竞态修复。
 
 ## MetaFS 怎么工作（无 FUSE）
 
@@ -66,7 +66,7 @@
 
 ## 实测数据（不注水）
 
-下表基线数据由 [`bench/`](bench/) 下可复现脚本在 Apple M5（10 核、32 GiB 内存、macOS APFS）、原生 Ubuntu 22.04 `x86_64`（`6.8.0-101-generic`、8 核、31 GiB 内存、loopback `btrfs`/`xfs`）及 Docker（`linux/arm64`、`overlay`）上测得。完整的 `v1.0.0` 验证报告见 **[RESULTS_V1_0_0.md](bench/RESULTS_V1_0_0.md)**（[原始 JSON](bench/results_v1_0_0_50k.json)），覆盖 `19/19` 步骤 / `255/255` Zig 测试、`4/4` TLA+ 规约、Track 3 压测、`50k`/`10k` 规模基准与 `ro-gitdir` 烟测（`v1.0.0` 基准行基于未提交工作树的基线 HEAD `952055361d61`）。
+下表基线数据由 [`bench/`](bench/) 下可复现脚本在 Apple M5（10 核、32 GiB 内存、macOS APFS）、原生 Ubuntu 22.04 `x86_64`（`6.8.0-101-generic`、8 核、31 GiB 内存、loopback `btrfs`/`xfs`）及 Docker（`linux/arm64`、`overlay`）上测得。完整的 `v1.0.0` 验证报告见 **[RESULTS_V1_0_0.md](bench/RESULTS_V1_0_0.md)**（[原始 JSON](bench/results_v1_0_0_50k.json)），覆盖 `19/19` 步骤 / `255/255` Zig 测试、报告时的 `4/4` TLA+ 规约（现连同 `MetaFSGitStorage.tla` 为 `5/5`，见 [`COVERAGE_MATRIX.md`](specs/tla/COVERAGE_MATRIX.md)）、Track 3 压测、`50k`/`10k` 规模基准与 `ro-gitdir` 烟测（`v1.0.0` 基准行基于未提交工作树的基线 HEAD `952055361d61`）。
 
 | 基准项 | 实测结果 | 对照 / 目标 | 说明 |
 | --- | --- | --- | --- |
@@ -97,11 +97,20 @@ Claude Code、Codex CLI、Cursor、Aider 等工具常会执行 `git status` 或 
 - **零环境变量泄漏与严格只读白名单。** 前置 `$METAFS_HOME/shims/readonly` 至 `PATH`，清空传入的 `GIT_*`、`METAFS_GIT_SHIM_*` 及分页/查看器变量（`PAGER`、`MANPAGER`、`BROWSER`、`LESSOPEN`、`LESSCLOSE`），注入 `--no-pager`、`GIT_OPTIONAL_LOCKS=0`、`-c core.pager=cat`、`-c diff.autoRefreshIndex=false`、`-c core.fsmonitor=false`、`-c core.hooksPath=/dev/null`、`-c gc.auto=0`、`-c maintenance.auto=false`，仅放行只读查询（`status` 禁 `-v`/`--verbose`、`diff`、`log`、`show`、`diff-tree`、`rev-parse`、`rev-list`、`merge-base`、`describe`、`shortlog`、`ls-files`、`ls-tree`、`cat-file` 禁 `--textconv`/`--filters`、`show-ref`、`for-each-ref`、`check-ignore`、`blame`、`grep` 及只读 `branch` 形式）。
 - **Fail-closed 拒绝（退出码 `126`）。** 拦截所有写/变更命令、危险参数及前缀缩写（`--output`、`--help`、`status -v`/`--verbose`、`--ext-diff`、`--textconv`、`cat-file --filters`、`--no-index`、`grep -*O*`/`--open-files-in-pager`）、全局逃逸参数（`-C`、`--git-dir`、`--work-tree`、`-c`、`--config-env`）以及**缺失/损坏的 `ro-gitdir`**，绝不回退到宿主 `.git`。
 
+## Antigravity 插件（替代 `/swarm` 中的 `git worktree`）
+
+[`plugins/metafs/`](plugins/metafs/README.md) 提供 Antigravity 插件，用 MetaFS CoW 工作区替代慢速冷启动的 `git worktree` / `swarm(workspace: "share"|"branch")`：
+
+- **安装：** 执行 `./scripts/install_plugin.sh` 编译 `ReleaseSafe` `metafs` 至 `~/.local/bin/metafs` 并安装插件到 `~/.gemini/config/plugins/metafs`（加 `--skip-build` 复用现有二进制）。
+- **两个 eager MCP 工具**（封装 `CLI v2` `--json`）：`metafs_overview`（一次聚合只读查询 `ls`、`refs`、`leases`、`ops` 及宿主 `git status --porcelain`）与 `metafs_prepare_worker`（创建隔离工作区并返回 `work_path`、`bindings` 及可直接传给 `swarm(action: "add", workspace: "inherit")` 的 `worker_brief`）。
+- **禁用 worktree 钩子：** `SessionStart` 注入工作区或仓库状态（非 MetaFS 仓库保持静默）；`PreToolUse` 在已初始化 MetaFS 的仓库内拦截 `git worktree add`、`swarm` 的 `share`/`branch` 及子代理的 `share`/`branch`，并返回可执行的 MetaFS 替代提示。
+- **内置技能与规则：** `metafs-swarm`、`metafs-workspace`（与 `skills/metafs/SKILL.md` 同步）及 `rules/AGENTS.md`。参数、环境变量覆盖与测试命令 `node plugins/metafs/scripts/test_plugin.mjs` 详见 [`plugins/metafs/README.md`](plugins/metafs/README.md)。
+
 ## 诚实边界
 
 - **`ro-gitdir` / `--git-shim=readonly` 是防误操作护栏，而非 OS 级沙箱：** 同一 UID 下若显式绕过 `PATH`，仍可直接访问真实 `git` 和宿主 `GIT_DIR`。宿主/全局 `.gitattributes` 中的 `filter.<driver>.clean`/`.smudge` 驱动不在 shim 动态重写边界内。在 `-c diff.autoRefreshIndex=false` 下，对仅 `touch` 未改内容的二进制文件执行 `git diff --stat` 可能显示 `Bin N -> N bytes`（index 文件保持零改动）。
 - **`metafs try` 与 `metafs exec` 仅支持非交互式批处理：** 不支持 `tcsetpgrp` 交互式 TTY 作业控制。收到 `SIGINT`/`SIGTERM` 时，`try` 会等待子进程 PGID 退出并释放 `Lease` 后再自动恢复；`SIGKILL` 无法执行清理，会保留 `pre_snap` SHA 供手动 `metafs restore`。
-- **MCP Server 延后至 `v1.1.0+`：** 插件与 MCP 形态尚未定型，`v1.0.0` 仅提供 CLI `--json`（`JSON_SCHEMA_V2`）。
+- **完整独立 MCP Server 延后至 `v1.1.0+`：** 核心 CLI 提供 `--json`（`JSON_SCHEMA_V2`），[`plugins/metafs/`](plugins/metafs/README.md) 提供面向 Antigravity 编排的双工具 stdio MCP 封装（`metafs_overview`、`metafs_prepare_worker`）；覆盖全部 24 条命令的完整 MCP Server 仍延后。
 - **`bindings` 与 `min_free_disk_mb`：** `slot` 仅保证跨工作区唯一逻辑编号与建议性回环端口探测，**不是**内核级端口预留、沙箱或二维 CPU/RAM 池；`min_free_disk_mb` 仅在 `create`/`fork` 前置检查 `statfs`，非运行时磁盘配额。
 - **Linux 原生 `btrfs`/`xfs` 验证边界：** `CLI v2` 下的原生内核 `FICLONE` 验证在 `.github/workflows/release.yml` 中作为 `linux-reflink-smoke` 发布门禁（`bench/run_linux_reflink_e2e.py`）强校验；`btrfs_subvol` 与 `bcachefs` 尚未实测。
 - **`50k` 性能适用范围：** `50k` 延迟目标（`diff --stat` P95 `< 60 ms`、`snap` P95 `< 150 ms`）仅在 **macOS APFS（`getattrlistbulk`）** 实测验证；Linux `statx` 尚未进行 `50k` 压测。
@@ -180,9 +189,10 @@ metafs sys gc --purge-warm-cache
 
 - [docs/RFC_V2_DOMAIN_MODEL.md](docs/RFC_V2_DOMAIN_MODEL.md) — 冻结的 `v1.0.0` 五对象领域模型、四面文件契约、锁序与 `v3 -> v4` DDL
 - [docs/JSON_SCHEMA_V2.md](docs/JSON_SCHEMA_V2.md) — 冻结的 `JSON_SCHEMA_V2`（`schema_version = 2`）响应信封、`effects`、退出码与 24 条命令
+- [plugins/metafs/README.md](plugins/metafs/README.md) — Antigravity 插件安装、`metafs_overview` / `metafs_prepare_worker` MCP 工具、禁用 worktree 钩子与测试
 - [skills/metafs/SKILL.md](skills/metafs/SKILL.md) — 运行时 AI Agent 决策契约（`CLI v2`、绑定优先级、四面文件纪律、`ro-gitdir`、错误码恢复）
 - [docs/JSON_SCHEMA_V1.md](docs/JSON_SCHEMA_V1.md) — 历史 `v0.3.0`（`schema_version = 1`）参考文档
-- [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) — `4/4` TLA+ 形式化验证矩阵（含 `MetaFSNodeLifecycleV2.tla`）
+- [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) — `5/5` TLA+ 形式化验证矩阵（含 `MetaFSNodeLifecycleV2.tla` 与 `MetaFSGitStorage.tla`）
 - [DESIGN.md](DESIGN.md) — CoW 存储引擎、Git plumbing 不变量与 §9.2 验收指标
 - [CHANGELOG.md](CHANGELOG.md) — 版本变更记录
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Zig `0.16.0` 开发环境、模块依赖 DAG 与 PR 检查清单

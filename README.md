@@ -29,7 +29,7 @@ Running parallel AI agents on Python or TypeScript is forgiving. Running 8–10 
 - **Tombstone-free O(1) `rm` + explicit `pin` / `unpin`.** `metafs rm <ws> [--discard-unexported]` deletes dirs, atomic node refs, and the `workspaces` row under a single `NodeLock`, moving audit metadata to `deleted_workspaces` (`ls --deleted`) and freeing `name` and `slot` immediately. Keep snapshots past creator deletion with `metafs pin <snapshot> <name>` (pure Git atomic CAS, 0 `NodeLock`, `op_id: null`).
 - **Detached `ro-gitdir` isolation under `--git-shim=readonly`.** Each workspace maintains `<node_dir>/ro-gitdir/` (`0755` dir, detached `0444` `HEAD` at `cursor_commit_sha` + canonical `0444` `commondir`; dynamically resolved via pure-Zig `resolveCommonGitDir`, never a GC root, never registered in `.git/worktrees/`). Host branch switches, commits, merges, and rebases stay isolated from the agent's read-only `git` view; missing/corrupt `ro-gitdir` fails closed with exit `126`.
 - **Uniform `<tree>` / `<snapshot>` / `<range>` addressing & isomorphic `--dry-run` `effects`.** `create --from <tree|snapshot>` separates live trees (auto-`snap` or `--no-snap-source` / `SOURCE_DIRTY`) from immutable snapshots (zero silent seed fallback; `pin:`/`<sha>` require explicit `--seeds <tree>|none`). `diff <range>` covers all 4 quadrants (`snap..snap`, `snap..tree`, `tree..snap`, `tree..tree`) with zero index mutation. Every mutating command emits structured `effects` (`snapshots_created`, `refs_written`, `refs_deleted`, `workspaces_mutated`, `facets_touched`, `runtime_paths`, `degradations`), isomorphic under `--dry-run`.
-- **Formally verified (`4/4` TLA+ specs, `0` errors, 100% action coverage).** Stage 1 modeling in `specs/tla/MetaFSNodeLifecycleV2.tla` (`5,577,299` states generated, `825,702` distinct, `71/71` actions, `14/14` invariants) caught 2 real `RestoreExternal` concurrency races — fixed in `v1.0.0` via atomic reachability verification on ref publish and transient `cursor-next` 6-step staging (`A -> B`).
+- **Formally verified (`5/5` TLA+ specs, `0` errors, 100% action coverage).** Stage 1 modeling in `specs/tla/MetaFSNodeLifecycleV2.tla` (`5,577,299` states generated, `825,702` distinct, `71/71` actions, `14/14` invariants) caught 2 real `RestoreExternal` concurrency races — fixed in `v1.0.0` via atomic reachability verification on ref publish and transient `cursor-next` 6-step staging (`A -> B`). Companion `specs/tla/MetaFSGitStorage.tla` (`6,162` states generated, `3,201` distinct, `45/45` actions, `8/8` invariants) verifies two-layer `files` ref backend and loose object fanout directory races under concurrent `git pack-refs` / `git gc`.
 
 ## How MetaFS Works (Without FUSE)
 
@@ -66,7 +66,7 @@ Running parallel AI agents on Python or TypeScript is forgiving. Running 8–10 
 
 ## Measured Results (Honest Benchmarks)
 
-Baseline benchmarks below were measured on Apple M5 (10 cores, 32 GiB RAM, macOS APFS), native Ubuntu 22.04 `x86_64` (`6.8.0-101-generic`, 8 cores, 31 GiB RAM, loopback `btrfs`/`xfs`), and Docker (`linux/arm64`, `overlay`) via reproducible scripts in [`bench/`](bench/). See **[RESULTS_V1_0_0.md](bench/RESULTS_V1_0_0.md)** ([raw JSON](bench/results_v1_0_0_50k.json)) for the full `v1.0.0` verification report (`255/255` Zig tests across `19/19` steps, `4/4` TLA+ specs, Track 3 stress, `50k`/`10k` scale, and `ro-gitdir` smoke; `v1.0.0` rows below note dirty-tree base HEAD `952055361d61`).
+Baseline benchmarks below were measured on Apple M5 (10 cores, 32 GiB RAM, macOS APFS), native Ubuntu 22.04 `x86_64` (`6.8.0-101-generic`, 8 cores, 31 GiB RAM, loopback `btrfs`/`xfs`), and Docker (`linux/arm64`, `overlay`) via reproducible scripts in [`bench/`](bench/). See **[RESULTS_V1_0_0.md](bench/RESULTS_V1_0_0.md)** ([raw JSON](bench/results_v1_0_0_50k.json)) for the full `v1.0.0` verification report (`255/255` Zig tests across `19/19` steps, `4/4` TLA+ specs at report time — now `5/5` with `MetaFSGitStorage.tla` in [`COVERAGE_MATRIX.md`](specs/tla/COVERAGE_MATRIX.md), Track 3 stress, `50k`/`10k` scale, and `ro-gitdir` smoke; `v1.0.0` rows below note dirty-tree base HEAD `952055361d61`).
 
 | Benchmark | Measured Result | Reference / Target | Notes |
 | --- | --- | --- | --- |
@@ -97,11 +97,20 @@ Tools like Claude Code, Codex CLI, Cursor, and Aider often run `git status` or `
 - **Zero ambient leakage, strict allowlist.** Prepends `$METAFS_HOME/shims/readonly` to `PATH`, scrubs ambient `GIT_*`, `METAFS_GIT_SHIM_*`, and pager/viewer vars (`PAGER`, `MANPAGER`, `BROWSER`, `LESSOPEN`, `LESSCLOSE`), injects `--no-pager`, `GIT_OPTIONAL_LOCKS=0`, `-c core.pager=cat`, `-c diff.autoRefreshIndex=false`, `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null`, `-c gc.auto=0`, `-c maintenance.auto=false`, and allows read-only queries (`status` without `-v`/`--verbose`, `diff`, `log`, `show`, `diff-tree`, `rev-parse`, `rev-list`, `merge-base`, `describe`, `shortlog`, `ls-files`, `ls-tree`, `cat-file` without `--textconv`/`--filters`, `show-ref`, `for-each-ref`, `check-ignore`, `blame`, `grep`, and read-only `branch` forms).
 - **Fail-closed rejection (exit `126`).** Blocks write/mutating commands, dangerous flags and their `parse-options` prefix abbreviations (`--output`, `--help`, `status -v`/`--verbose`, `--ext-diff`, `--textconv`, `cat-file --filters`, `--no-index`, `grep -*O*`/`--open-files-in-pager`), global escape flags (`-C`, `--git-dir`, `--work-tree`, `-c`, `--config-env`), and **missing/corrupt `ro-gitdir`** — never falling back to host `.git`.
 
+## Antigravity Plugin (Replacing `git worktree` in `/swarm`)
+
+[`plugins/metafs/`](plugins/metafs/README.md) ships an Antigravity plugin that replaces cold `git worktree` / `swarm(workspace: "share"|"branch")` checkouts with MetaFS CoW workspaces:
+
+- **Install:** `./scripts/install_plugin.sh` builds `ReleaseSafe` `metafs` into `~/.local/bin/metafs` and installs the plugin into `~/.gemini/config/plugins/metafs` (pass `--skip-build` to reuse an existing binary).
+- **Two eager MCP tools** wrapping `CLI v2` `--json`: `metafs_overview` (read-only status across `ls`, `refs`, `leases`, `ops`, and host `git status --porcelain`) and `metafs_prepare_worker` (provisions an isolated workspace and returns `work_path`, `bindings`, and a self-contained `worker_brief` for `swarm(action: "add", workspace: "inherit")`).
+- **No-worktree hooks:** `SessionStart` injects workspace or repo status (silent outside MetaFS repos); `PreToolUse` denies `git worktree add`, `swarm` `share`/`branch`, and subagent `share`/`branch` inside MetaFS-initialized repos with actionable MetaFS hints.
+- **Bundled skills & rules:** `metafs-swarm`, `metafs-workspace` (synced with `skills/metafs/SKILL.md`), and `rules/AGENTS.md`. See [`plugins/metafs/README.md`](plugins/metafs/README.md) for arguments, overrides, and `node plugins/metafs/scripts/test_plugin.mjs`.
+
 ## Honest Boundaries
 
 - **`ro-gitdir` / `--git-shim=readonly` is a guardrail, not an OS sandbox:** within the same UID, the real `git` binary and host `GIT_DIR` remain reachable if explicitly bypassed. Pre-configured host/global `.gitattributes` `filter.<driver>.clean`/`.smudge` drivers remain outside the shim rewrite boundary. Under `-c diff.autoRefreshIndex=false`, `git diff --stat` via the shim may report `Bin N -> N bytes` for a touched-but-identical binary file (index stays untouched).
 - **`metafs try` and `metafs exec` are non-interactive batch only:** no `tcsetpgrp` interactive TTY job control. On `SIGINT`/`SIGTERM`, `try` waits for child PGID exit and `Lease` release before auto-restoring; `SIGKILL` cannot run cleanup and leaves the `pre_snap` SHA intact for manual `metafs restore`.
-- **MCP Server deferred to `v1.1.0+`:** `v1.0.0` exposes CLI `--json` (`JSON_SCHEMA_V2`) only while plugin vs MCP packaging is finalized.
+- **Full standalone MCP Server deferred to `v1.1.0+`:** the core CLI exposes `--json` (`JSON_SCHEMA_V2`), and [`plugins/metafs/`](plugins/metafs/README.md) adds a 2-tool stdio MCP wrapper (`metafs_overview`, `metafs_prepare_worker`) for Antigravity orchestration; a full MCP server covering all 24 commands remains deferred.
 - **`bindings` and `min_free_disk_mb`:** `slot` guarantees cross-workspace unique logical allocation and advisory loopback probing — **not** OS kernel port reservation, sandboxing, or 2D CPU/RAM pools. `min_free_disk_mb` is a pre-flight `statfs` check on `create`/`fork`, not a live disk quota.
 - **Linux native `btrfs`/`xfs` verification scope:** native kernel `FICLONE` verification for `CLI v2` is **publish-gated** in `.github/workflows/release.yml` by `linux-reflink-smoke` (`bench/run_linux_reflink_e2e.py`); `btrfs_subvol` and `bcachefs` remain unverified.
 - **`50k` latency scope:** `50k` latency targets (`< 60 ms` `diff --stat` P95 / `< 150 ms` `snap` P95) are verified on **macOS APFS (`getattrlistbulk`) only**; Linux `statx` has **not** yet been benchmarked at `50k`.
@@ -180,9 +189,10 @@ Removed `v1` commands (`list`, `tree`, `checkpoint`, `commit`, `rollback`, `init
 
 - [docs/RFC_V2_DOMAIN_MODEL.md](docs/RFC_V2_DOMAIN_MODEL.md) — Frozen `v1.0.0` 5-object domain model, four-facet contract, lock order, and `v3 -> v4` DDL
 - [docs/JSON_SCHEMA_V2.md](docs/JSON_SCHEMA_V2.md) — Frozen `JSON_SCHEMA_V2` (`schema_version = 2`) envelopes, `effects`, exit codes, and 24 commands
+- [plugins/metafs/README.md](plugins/metafs/README.md) — Antigravity plugin install, `metafs_overview` / `metafs_prepare_worker` MCP tools, no-worktree hooks, and tests
 - [skills/metafs/SKILL.md](skills/metafs/SKILL.md) — Runtime AI agent decision contract (`CLI v2`, bindings, four-surface discipline, `ro-gitdir`, error recovery)
 - [docs/JSON_SCHEMA_V1.md](docs/JSON_SCHEMA_V1.md) — Historical `v0.3.0` (`schema_version = 1`) reference
-- [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) — `4/4` TLA+ formal verification matrix (`MetaFSNodeLifecycleV2.tla` included)
+- [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) — `5/5` TLA+ formal verification matrix (`MetaFSNodeLifecycleV2.tla` and `MetaFSGitStorage.tla` included)
 - [DESIGN.md](DESIGN.md) — CoW backends, Git plumbing invariants, and §9.2 targets
 - [CHANGELOG.md](CHANGELOG.md) — Release notes
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Zig `0.16.0` setup, module DAG rules, and PR checklist
