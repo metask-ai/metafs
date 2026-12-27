@@ -9,12 +9,14 @@ const types = @import("types.zig");
 pub const Error = sqlite.Error;
 pub const Db = sqlite.Db;
 
+const layout = @import("layout.zig");
+
 const workspace_select_cols =
     "node_id, repo_id, name, state, backend_used, work_path, ephemeral_root_path, index_path, " ++
     "base_commit_sha, cursor_commit_sha, public_base_sha, next_seq, " ++
     "origin_commit_sha, origin_kind, origin_source_node_id, origin_source_name, " ++
     "born_dirty, host_dirty_state, last_export_ref, last_export_sha, last_export_tree_sha, " ++
-    "build_generation, slot, created_at_ms, updated_at_ms, metadata_json";
+    "build_generation, slot, host_alloc_token, slot_values_json, created_at_ms, updated_at_ms, metadata_json";
 
 const deleted_workspace_select_cols =
     "node_id, repo_id, name, origin_commit_sha, origin_kind, origin_source_node_id, " ++
@@ -75,7 +77,11 @@ fn readWorkspaceRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Erro
     errdefer if (last_export_sha) |s| allocator.free(s);
     const last_export_tree_sha = try stmt.columnOptTextDupe(allocator, 20);
     errdefer if (last_export_tree_sha) |s| allocator.free(s);
-    const metadata_json = try stmt.columnTextDupe(allocator, 25);
+    const host_alloc_token = try stmt.columnOptTextDupe(allocator, 23);
+    errdefer if (host_alloc_token) |s| allocator.free(s);
+    const slot_values_json = try stmt.columnTextDupe(allocator, 24);
+    errdefer allocator.free(slot_values_json);
+    const metadata_json = try stmt.columnTextDupe(allocator, 27);
     errdefer allocator.free(metadata_json);
 
     return .{
@@ -102,8 +108,10 @@ fn readWorkspaceRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Erro
         .last_export_tree_sha = last_export_tree_sha,
         .build_generation = stmt.columnInt64(21),
         .slot = stmt.columnOptInt64(22),
-        .created_at_ms = stmt.columnInt64(23),
-        .updated_at_ms = stmt.columnInt64(24),
+        .host_alloc_token = host_alloc_token,
+        .slot_values_json = slot_values_json,
+        .created_at_ms = stmt.columnInt64(25),
+        .updated_at_ms = stmt.columnInt64(26),
         .metadata_json = metadata_json,
     };
 }
@@ -165,8 +173,8 @@ pub fn insertWorkspace(db: *Db, input: types.WorkspaceInsert) Error!void {
         \\    base_commit_sha, cursor_commit_sha, public_base_sha, next_seq,
         \\    origin_commit_sha, origin_kind, origin_source_node_id, origin_source_name,
         \\    born_dirty, host_dirty_state, last_export_ref, last_export_sha, last_export_tree_sha,
-        \\    build_generation, slot, created_at_ms, updated_at_ms, metadata_json
-        \\) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        \\    build_generation, slot, host_alloc_token, slot_values_json, created_at_ms, updated_at_ms, metadata_json
+        \\) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
     );
     defer stmt.deinit();
 
@@ -193,10 +201,55 @@ pub fn insertWorkspace(db: *Db, input: types.WorkspaceInsert) Error!void {
     try stmt.bindOptText(21, input.last_export_tree_sha);
     try stmt.bindInt64(22, input.build_generation);
     try stmt.bindOptInt64(23, input.slot);
-    try stmt.bindInt64(24, input.created_at_ms);
-    try stmt.bindInt64(25, input.updated_at_ms);
-    try stmt.bindText(26, input.metadata_json);
+    try stmt.bindOptText(24, input.host_alloc_token);
+    try stmt.bindText(25, if (input.slot_values_json.len == 0) "{}" else input.slot_values_json);
+    try stmt.bindInt64(26, input.created_at_ms);
+    try stmt.bindInt64(27, input.updated_at_ms);
+    try stmt.bindText(28, input.metadata_json);
     try stmt.execDone();
+}
+
+/// Resolves repo-relative `work_path`, `index_path`, and `ephemeral_root_path` stored in
+/// `<repo>/.metafs/state.db` against the live canonical `repo_store` directory.
+pub fn hydrateWorkspacePaths(
+    allocator: std.mem.Allocator,
+    repo_store: []const u8,
+    ws: *types.WorkspaceRecord,
+) Error!void {
+    if (!std.Io.Dir.path.isAbsolute(ws.work_path)) {
+        const abs = try layout.resolveProjectPath(allocator, repo_store, ws.work_path);
+        allocator.free(ws.work_path);
+        ws.work_path = abs;
+    }
+    if (!std.Io.Dir.path.isAbsolute(ws.index_path)) {
+        const abs = try layout.resolveProjectPath(allocator, repo_store, ws.index_path);
+        allocator.free(ws.index_path);
+        ws.index_path = abs;
+    }
+    if (ws.ephemeral_root_path) |ep| {
+        if (!std.Io.Dir.path.isAbsolute(ep)) {
+            const abs = try layout.resolveProjectPath(allocator, repo_store, ep);
+            allocator.free(ep);
+            ws.ephemeral_root_path = abs;
+        }
+    }
+}
+
+pub fn updateWorkspaceSlotValues(
+    db: *Db,
+    node_id: []const u8,
+    slot_values_json: []const u8,
+    updated_at_ms: i64,
+) Error!void {
+    var stmt = try db.prepare(
+        "UPDATE workspaces SET slot_values_json = ?, updated_at_ms = ? WHERE node_id = ?;",
+    );
+    defer stmt.deinit();
+    try stmt.bindText(1, if (slot_values_json.len == 0) "{}" else slot_values_json);
+    try stmt.bindInt64(2, updated_at_ms);
+    try stmt.bindText(3, node_id);
+    try stmt.execDone();
+    if (db.changes() != 1) return error.NotFound;
 }
 
 /// Returns the smallest free non-negative workspace slot (`0, 1, 2, ...`) for `repo_id`.

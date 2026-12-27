@@ -214,6 +214,10 @@ pub const LeaseRevokeArgs = struct {
     ack_unsafe: bool,
 };
 
+pub const ResourcesReleaseArgs = struct {
+    owner_token: []const u8,
+};
+
 pub const Command = union(enum) {
     version,
     help,
@@ -245,6 +249,8 @@ pub const Command = union(enum) {
     sys_pool_init: PoolInitArgs,
     sys_warm: WarmArgs,
     sys_lease_revoke: LeaseRevokeArgs,
+    sys_resources_ls,
+    sys_resources_release: ResourcesReleaseArgs,
 };
 
 pub fn commandName(cmd: Command) []const u8 {
@@ -275,6 +281,8 @@ pub fn commandName(cmd: Command) []const u8 {
         .sys_pool_init => "sys pool init",
         .sys_warm => "sys warm",
         .sys_lease_revoke => "sys lease revoke",
+        .sys_resources_ls => "sys resources ls",
+        .sys_resources_release => "sys resources release",
     };
 }
 
@@ -1248,7 +1256,7 @@ fn parseStatus(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
 }
 
 fn parseSys(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs sys <init|doctor|gc|pool init|warm|lease revoke> [flags]";
+    const usage = "usage: metafs sys <init|doctor|gc|pool init|warm|lease revoke|resources ls|resources release> [flags]";
     var json = json_in;
     var dry_run = dry_in;
     var i: usize = 0;
@@ -1271,10 +1279,49 @@ fn parseSys(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
             if (std.mem.eql(u8, sub, "pool")) return parseSysPool(sub_rest, json, dry_run);
             if (std.mem.eql(u8, sub, "warm")) return parseSysWarm(sub_rest, json, dry_run);
             if (std.mem.eql(u8, sub, "lease")) return parseSysLease(sub_rest, json, dry_run);
+            if (std.mem.eql(u8, sub, "resources")) return parseSysResources(sub_rest, json, dry_run);
             return fail("sys", sub, usage);
         }
     }
     return fail("sys", "missing sys subcommand", usage);
+}
+
+fn parseSysResources(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
+    const usage = "usage: metafs sys resources <ls|release <owner_token>> [--json]";
+    var json = json_in;
+    var dry_run = dry_in;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const a = rest[i];
+        if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, a, "--dry-run")) {
+            dry_run = true;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return fail("sys resources", a, usage);
+        } else if (std.mem.eql(u8, a, "ls")) {
+            for (rest[i + 1 ..]) |b| {
+                if (std.mem.eql(u8, b, "--json")) json = true
+                else if (std.mem.eql(u8, b, "--dry-run")) dry_run = true
+                else return fail("sys resources ls", b, "usage: metafs sys resources ls [--json]");
+            }
+            return .{ .ok = .{ .command = .sys_resources_ls, .json = json, .dry_run = dry_run } };
+        } else if (std.mem.eql(u8, a, "release")) {
+            var token: ?[]const u8 = null;
+            for (rest[i + 1 ..]) |b| {
+                if (std.mem.eql(u8, b, "--json")) json = true
+                else if (std.mem.eql(u8, b, "--dry-run")) dry_run = true
+                else if (std.mem.startsWith(u8, b, "-")) return fail("sys resources release", b, "usage: metafs sys resources release <owner_token> [--dry-run] [--json]")
+                else if (token == null) token = b
+                else return fail("sys resources release", b, "unexpected extra positional argument");
+            }
+            const tok = token orelse return fail("sys resources release", "missing <owner_token>", "usage: metafs sys resources release <owner_token> [--dry-run] [--json]");
+            return .{ .ok = .{ .command = .{ .sys_resources_release = .{ .owner_token = tok } }, .json = json, .dry_run = dry_run } };
+        } else {
+            return fail("sys resources", a, usage);
+        }
+    }
+    return fail("sys resources", "missing resources subcommand", usage);
 }
 
 fn parseSysInit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {

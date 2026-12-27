@@ -15,6 +15,7 @@ const json_mod = @import("json.zig");
 const exec_env = @import("exec_env.zig");
 const git_shim = @import("git_shim.zig");
 const bindings_cli = @import("bindings.zig");
+const barrier = @import("barrier.zig");
 
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -73,18 +74,37 @@ pub fn freeOwnedStrs(allocator: std.mem.Allocator, owned: *std.ArrayList([]u8)) 
 }
 
 pub const RepoCtx = struct {
+    /// `<repo>/.metafs` (self-contained project plane)
+    repo_store: []u8,
+    /// Host resource home (`METAFS_HOME` / `~/.metafs`), or `repo_store` during local fallback
     metafs_home: []u8,
+    /// `<repo>/.metafs/locks` (NodeLocks, store lock)
     locks_dir: []u8,
     db_path: [:0]u8,
     db: store.Db,
     repo: store.RepoRecord,
+    /// Pure host resource plane (`~/.metafs/locks` & `resources.db`, or project plane during fallback)
+    res_locks_dir: []u8,
+    res_db_path: [:0]u8,
+    /// `null` when `res_fallback_local == true` so `resDb()` reuses `&self.db` (zero dual-handle deadlock!).
+    res_db_opt: ?store.Db = null,
+    res_fallback_local: bool = false,
+
+    pub fn resDb(self: *RepoCtx) *store.Db {
+        if (self.res_db_opt) |*rdb| return rdb;
+        return &self.db;
+    }
 
     pub fn deinit(self: *RepoCtx, allocator: std.mem.Allocator) void {
+        if (self.res_db_opt) |*rdb| rdb.close();
         self.db.close();
         self.repo.deinit(allocator);
+        allocator.free(self.res_db_path);
+        allocator.free(self.res_locks_dir);
         allocator.free(self.db_path);
         allocator.free(self.locks_dir);
         allocator.free(self.metafs_home);
+        allocator.free(self.repo_store);
     }
 };
 
@@ -92,6 +112,14 @@ pub const RepoCtxResult = union(enum) {
     ok: RepoCtx,
     exit_code: core.ExitCode,
 };
+
+pub fn hydrateWs(allocator: std.mem.Allocator, repo_store: []const u8, ws: *store.WorkspaceRecord) void {
+    store.hydrateWorkspacePaths(allocator, repo_store, ws) catch {};
+}
+
+pub fn hydrateWsSlice(allocator: std.mem.Allocator, repo_store: []const u8, wss: []store.WorkspaceRecord) void {
+    for (wss) |*w| hydrateWs(allocator, repo_store, w);
+}
 
 const MutationOpPayload = struct {
     seq: ?u64 = null,
@@ -108,6 +136,7 @@ const MutationOpPayload = struct {
     external: ?bool = null,
     message: ?[]const u8 = null,
     discard_unexported: ?bool = null,
+    host_alloc_token: ?[]const u8 = null,
 };
 
 fn serializeOpPayload(allocator: std.mem.Allocator, payload: MutationOpPayload) ![]u8 {
@@ -246,32 +275,127 @@ fn migrateV3DbSafely(
     try db.migrateV3ToV4InTx();
 }
 
-fn openMetafsHomeAndDb(
+const HostLedgerOpen = struct {
+    host_home: []u8,
+    res_locks_dir: []u8,
+    res_db_path: [:0]u8,
+    res_db_opt: ?store.Db,
+    fallback_local: bool,
+};
+
+fn openHostResourceLedger(
     allocator: std.mem.Allocator,
     io: Io,
+    environ_map: *const std.process.Environ.Map,
+    repo_store: []const u8,
+    repo_locks_dir: []const u8,
+    repo_db_path: [:0]const u8,
+) !HostLedgerOpen {
+    const mode = environ_map.get("METAFS_HOST_RESOURCES") orelse "";
+    if (std.mem.eql(u8, mode, "local")) {
+        return .{
+            .host_home = try allocator.dupe(u8, repo_store),
+            .res_locks_dir = try allocator.dupe(u8, repo_locks_dir),
+            .res_db_path = try allocator.dupeZ(u8, repo_db_path),
+            .res_db_opt = null,
+            .fallback_local = true,
+        };
+    }
+
+    const raw_home = store.resolveMetafsHome(allocator, environ_map) catch {
+        return .{
+            .host_home = try allocator.dupe(u8, repo_store),
+            .res_locks_dir = try allocator.dupe(u8, repo_locks_dir),
+            .res_db_path = try allocator.dupeZ(u8, repo_db_path),
+            .res_db_opt = null,
+            .fallback_local = true,
+        };
+    };
+    defer allocator.free(raw_home);
+
+    const ok_res: ?HostLedgerOpen = blk: {
+        Dir.cwd().createDirPath(io, raw_home) catch break :blk null;
+        const host_home = realPathOwned(allocator, io, raw_home) catch break :blk null;
+        errdefer allocator.free(host_home);
+        const locks = store.hostResourcesLocksDir(allocator, host_home) catch {
+            allocator.free(host_home);
+            break :blk null;
+        };
+        errdefer allocator.free(locks);
+        Dir.cwd().createDirPath(io, locks) catch {
+            allocator.free(locks);
+            allocator.free(host_home);
+            break :blk null;
+        };
+        const rdb_plain = store.hostResourcesDbPath(allocator, host_home) catch {
+            allocator.free(locks);
+            allocator.free(host_home);
+            break :blk null;
+        };
+        defer allocator.free(rdb_plain);
+        const rdb_path = allocator.dupeZ(u8, rdb_plain) catch {
+            allocator.free(locks);
+            allocator.free(host_home);
+            break :blk null;
+        };
+        errdefer allocator.free(rdb_path);
+        var rdb = store.Db.openFile(rdb_path) catch {
+            allocator.free(rdb_path);
+            allocator.free(locks);
+            allocator.free(host_home);
+            break :blk null;
+        };
+        rdb.initHostResourcesSchema() catch {
+            rdb.close();
+            allocator.free(rdb_path);
+            allocator.free(locks);
+            allocator.free(host_home);
+            break :blk null;
+        };
+        break :blk .{
+            .host_home = host_home,
+            .res_locks_dir = locks,
+            .res_db_path = rdb_path,
+            .res_db_opt = rdb,
+            .fallback_local = false,
+        };
+    };
+
+    if (ok_res) |hl| return hl;
+
+    return .{
+        .host_home = try allocator.dupe(u8, repo_store),
+        .res_locks_dir = try allocator.dupe(u8, repo_locks_dir),
+        .res_db_path = try allocator.dupeZ(u8, repo_db_path),
+        .res_db_opt = null,
+        .fallback_local = true,
+    };
+}
+
+fn openProjectStoreAndDb(
+    allocator: std.mem.Allocator,
+    io: Io,
+    raw_repo_store: []const u8,
     environ_map: *const std.process.Environ.Map,
     stderr: *Io.Writer,
     in_migration: *bool,
 ) !struct {
-    home: []u8,
+    repo_store: []u8,
     locks: []u8,
     db_path: [:0]u8,
     db: store.Db,
 } {
     in_migration.* = false;
 
-    const raw_home = try store.resolveMetafsHome(allocator, environ_map);
-    defer allocator.free(raw_home);
+    try Dir.cwd().createDirPath(io, raw_repo_store);
+    const repo_store = try realPathOwned(allocator, io, raw_repo_store);
+    errdefer allocator.free(repo_store);
 
-    try Dir.cwd().createDirPath(io, raw_home);
-    const home = try realPathOwned(allocator, io, raw_home);
-    errdefer allocator.free(home);
-
-    const locks = try store.locksDir(allocator, home);
+    const locks = try store.projectLocksDir(allocator, repo_store);
     errdefer allocator.free(locks);
     try Dir.cwd().createDirPath(io, locks);
 
-    const db_plain = try store.stateDbPath(allocator, home);
+    const db_plain = try store.projectStateDbPath(allocator, repo_store);
     defer allocator.free(db_plain);
     const db_path = try allocator.dupeZ(u8, db_plain);
     errdefer allocator.free(db_path);
@@ -290,11 +414,11 @@ fn openMetafsHomeAndDb(
         try mlock_file.lock(io, .exclusive);
         defer mlock_file.unlock(io);
 
-        // Re-check under cross-process lock so a second concurrent process skips migration.
         if (try db.isV3OrOlder()) {
             in_migration.* = true;
-            try migrateV3DbSafely(allocator, io, &db, home, environ_map, stderr);
+            try migrateV3DbSafely(allocator, io, &db, repo_store, environ_map, stderr);
             in_migration.* = false;
+            try db.initSchemaV2();
         } else {
             try db.initSchemaV2();
         }
@@ -302,7 +426,68 @@ fn openMetafsHomeAndDb(
         try db.initSchemaV2();
     }
 
-    return .{ .home = home, .locks = locks, .db_path = db_path, .db = db };
+    return .{ .repo_store = repo_store, .locks = locks, .db_path = db_path, .db = db };
+}
+
+fn loadOptionalHostResourcesConfig(
+    allocator: std.mem.Allocator,
+    io: Io,
+    host_home: []const u8,
+    fallback_local: bool,
+) !?std.json.Parsed(store.HostResourcesConfig) {
+    if (fallback_local) return null;
+    const cfg_path = try store.hostResourcesConfigPath(allocator, host_home);
+    defer allocator.free(cfg_path);
+    const bytes = Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound, error.AccessDenied => return null,
+        else => return err,
+    };
+    defer allocator.free(bytes);
+    return try store.parseHostResourcesConfig(allocator, bytes);
+}
+
+fn flattenPoolItemToSlots(
+    allocator: std.mem.Allocator,
+    slot_name: []const u8,
+    item: core.SlotPoolItem,
+    out: *std.ArrayList(core.SlotKv),
+) !void {
+    switch (item) {
+        .scalar => |s| {
+            const k = try allocator.dupe(u8, slot_name);
+            errdefer allocator.free(k);
+            const v = try allocator.dupe(u8, s);
+            errdefer allocator.free(v);
+            try out.append(allocator, .{ .key = k, .value = v });
+        },
+        .map => |kvs| {
+            for (kvs) |kv| {
+                const k = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ slot_name, kv.key });
+                errdefer allocator.free(k);
+                const v = try allocator.dupe(u8, kv.value);
+                errdefer allocator.free(v);
+                try out.append(allocator, .{ .key = k, .value = v });
+            }
+        },
+    }
+}
+
+fn serializeSlotsKvJson(allocator: std.mem.Allocator, items: []const core.SlotKv) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '{');
+    for (items, 0..) |kv, idx| {
+        if (idx > 0) try out.append(allocator, ',');
+        const k_json = try std.json.Stringify.valueAlloc(allocator, kv.key, .{});
+        defer allocator.free(k_json);
+        const v_json = try std.json.Stringify.valueAlloc(allocator, kv.value, .{});
+        defer allocator.free(v_json);
+        try out.appendSlice(allocator, k_json);
+        try out.append(allocator, ':');
+        try out.appendSlice(allocator, v_json);
+    }
+    try out.append(allocator, '}');
+    return try out.toOwnedSlice(allocator);
 }
 
 fn emitOpenHomeDbError(env: ExecEnv, cmd: []const u8, err: anyerror, in_migration: bool) core.ExitCode {
@@ -327,7 +512,7 @@ fn emitOpenHomeDbError(env: ExecEnv, cmd: []const u8, err: anyerror, in_migratio
             cmd,
             env.dry_run,
             "MIXED_SCHEMA_STATE",
-            "state.db contains mixed legacy and v4 schema tables with non-empty legacy rows",
+            "state.db contains mixed legacy and v5 schema tables with non-empty legacy rows",
             false,
             "inspect state.db and restore state.db.v3.bak if needed",
         ),
@@ -341,7 +526,7 @@ fn emitOpenHomeDbError(env: ExecEnv, cmd: []const u8, err: anyerror, in_migratio
             "MIGRATION_REQUIRES_QUIESCENT",
             "v3 -> v4 schema migration refused because pending/needs_doctor ops, live build leases, or pruning nodes exist",
             false,
-            "finish active builds and drain ops/pruning nodes with v0.3 before upgrading to v1.0.0",
+            "finish active builds and drain ops/pruning nodes with v0.3 before upgrading",
         ),
         else => if (in_migration)
             json_mod.emitErrorDry(
@@ -352,7 +537,7 @@ fn emitOpenHomeDbError(env: ExecEnv, cmd: []const u8, err: anyerror, in_migratio
                 cmd,
                 env.dry_run,
                 "MIGRATION_FAILED",
-                "failed during v3 -> v4 schema migration of METAFS_HOME/state.db",
+                "failed during schema migration of <repo>/.metafs/state.db",
                 false,
                 "inspect state.db and restore state.db.v3.bak if present",
             )
@@ -365,51 +550,101 @@ fn emitOpenHomeDbError(env: ExecEnv, cmd: []const u8, err: anyerror, in_migratio
                 cmd,
                 env.dry_run,
                 "DB_OPEN_FAILED",
-                "failed to open METAFS_HOME/state.db",
+                "failed to open <repo>/.metafs/state.db",
                 false,
-                "check METAFS_HOME permissions and backup state.db.v3.bak if present",
+                "check <repo>/.metafs permissions",
             ),
     };
 }
 
 pub fn openRepoContextOrErr(env: ExecEnv, cmd: []const u8) RepoCtxResult {
     const a = env.allocator;
-    const raw_root = git.discoverRepoRootWithEnv(a, env.io, env.cwd, env.environ_map) catch {
+    var info = git.discoverRepoWithEnv(a, env.io, env.cwd, env.environ_map) catch {
         return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, cmd, "NOT_A_GIT_REPO", "current directory is not inside a git repository", false, "cd into a git repository and retry") };
     };
-    defer a.free(raw_root);
+    defer info.deinit(a);
 
-    const canonical_root = realPathOwned(a, env.io, raw_root) catch {
+    const canonical_root = realPathOwned(a, env.io, info.host_root) catch {
         return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "REALPATH_FAILED", "failed to resolve repository root path", false, "") };
     };
     defer a.free(canonical_root);
 
+    const canonical_git_dir = realPathOwned(a, env.io, info.git_dir) catch {
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "REALPATH_FAILED", "failed to resolve git directory path", false, "") };
+    };
+    defer a.free(canonical_git_dir);
+
+    const raw_repo_store = store.projectStoreDir(a, canonical_root) catch return .{ .exit_code = .general_error };
+    defer a.free(raw_repo_store);
+    const local_db_plain = store.projectStateDbPath(a, raw_repo_store) catch return .{ .exit_code = .general_error };
+    defer a.free(local_db_plain);
+
+    const local_exists = blk: {
+        _ = Dir.cwd().statFile(env.io, local_db_plain, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => break :blk false,
+            else => break :blk false,
+        };
+        break :blk true;
+    };
+    if (!local_exists) {
+        const legacy_hint: []const u8 = blk: {
+            const mh = store.resolveMetafsHome(a, env.environ_map) catch break :blk "run `metafs sys init` first";
+            defer a.free(mh);
+            const ldb = store.stateDbPath(a, mh) catch break :blk "run `metafs sys init` first";
+            defer a.free(ldb);
+            if (Dir.cwd().statFile(env.io, ldb, .{ .follow_symlinks = false })) |_| {
+                break :blk "legacy ~/.metafs/state.db detected; run `metafs sys init` to initialize project-local <repo>/.metafs/";
+            } else |_| break :blk "run `metafs sys init` first";
+        };
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd, "REPO_NOT_INITIALIZED", "repository has not been initialized with project-local .metafs/", false, legacy_hint) };
+    }
+
     var in_migration = false;
-    var h = openMetafsHomeAndDb(a, env.io, env.environ_map, env.stderr, &in_migration) catch |err| {
+    var p = openProjectStoreAndDb(a, env.io, raw_repo_store, env.environ_map, env.stderr, &in_migration) catch |err| {
         return .{ .exit_code = emitOpenHomeDbError(env, cmd, err, in_migration) };
     };
+    errdefer {
+        p.db.close();
+        a.free(p.db_path);
+        a.free(p.locks);
+        a.free(p.repo_store);
+    }
 
-    const repo_opt = store.getRepoByRoot(a, &h.db, canonical_root) catch {
-        h.db.close();
-        a.free(h.db_path);
-        a.free(h.locks);
-        a.free(h.home);
+    var repo = (store.getPrimaryRepo(a, &p.db) catch {
         return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_QUERY_FAILED", "failed to query repository record", false, "") };
+    }) orelse {
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd, "REPO_NOT_INITIALIZED", "project-local .metafs/state.db lacks repository metadata", false, "run `metafs sys init` first") };
     };
-    const repo = repo_opt orelse {
-        h.db.close();
-        a.free(h.db_path);
-        a.free(h.locks);
-        a.free(h.home);
-        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd, "REPO_NOT_INITIALIZED", "repository has not been initialized with metafs", false, "run `metafs sys init` first") };
+    errdefer repo.deinit(a);
+
+    // Dynamically bind live canonical paths so `mv /a/repo /b/repo` needs zero migration!
+    const new_host = a.dupe(u8, canonical_root) catch return .{ .exit_code = .general_error };
+    a.free(repo.host_root_path);
+    repo.host_root_path = new_host;
+
+    const new_git = a.dupe(u8, canonical_git_dir) catch return .{ .exit_code = .general_error };
+    a.free(repo.git_dir_path);
+    repo.git_dir_path = new_git;
+
+    const resolved_ws_root = store.resolveProjectPath(a, p.repo_store, repo.ws_root_path) catch return .{ .exit_code = .general_error };
+    a.free(repo.ws_root_path);
+    repo.ws_root_path = resolved_ws_root;
+
+    const hl = openHostResourceLedger(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path) catch {
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_OPEN_FAILED", "failed to open host resource ledger", false, "") };
     };
 
     return .{ .ok = .{
-        .metafs_home = h.home,
-        .locks_dir = h.locks,
-        .db_path = h.db_path,
-        .db = h.db,
+        .repo_store = p.repo_store,
+        .metafs_home = hl.host_home,
+        .locks_dir = p.locks,
+        .db_path = p.db_path,
+        .db = p.db,
         .repo = repo,
+        .res_locks_dir = hl.res_locks_dir,
+        .res_db_path = hl.res_db_path,
+        .res_db_opt = hl.res_db_opt,
+        .res_fallback_local = hl.fallback_local,
     } };
 }
 
@@ -530,7 +765,11 @@ fn resolveParsedTreeOrErr(
             const ws_opt = store.getWorkspaceByName(allocator, &ctx.db, ctx.repo.repo_id, name) catch {
                 return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_QUERY_FAILED", "failed to query workspace", false, "") };
             };
-            if (ws_opt) |ws| return .{ .ok = .{ .workspace = ws } };
+            if (ws_opt) |ws_val| {
+                var ws = ws_val;
+                hydrateWs(allocator, ctx.repo_store, &ws);
+                return .{ .ok = .{ .workspace = ws } };
+            }
             return .{ .exit_code = emitDeletedHintOrNotFound(allocator, env, ctx, cmd, missing_code, name, is_seed_source) };
         },
         .id => |id| {
@@ -539,7 +778,10 @@ fn resolveParsedTreeOrErr(
             };
             if (ws_opt) |ws_val| {
                 var ws = ws_val;
-                if (std.mem.eql(u8, ws.repo_id, ctx.repo.repo_id)) return .{ .ok = .{ .workspace = ws } };
+                if (std.mem.eql(u8, ws.repo_id, ctx.repo.repo_id)) {
+                    hydrateWs(allocator, ctx.repo_store, &ws);
+                    return .{ .ok = .{ .workspace = ws } };
+                }
                 ws.deinit(allocator);
             }
             return .{ .exit_code = emitDeletedHintOrNotFound(allocator, env, ctx, cmd, missing_code, id, is_seed_source) };
@@ -570,9 +812,16 @@ fn resolveParsedTreeOrErr(
             if (std.mem.eql(u8, canon, ctx.repo.host_root_path)) {
                 return .{ .ok = .host };
             }
-            if (store.getWorkspaceByWorkPath(allocator, &ctx.db, canon) catch null) |ws_val| {
+            const rel_canon = store.toRelProjectPath(allocator, ctx.repo_store, canon) catch null;
+            defer if (rel_canon) |rc| allocator.free(rc);
+            const ws_found = (if (rel_canon) |rc| (store.getWorkspaceByWorkPath(allocator, &ctx.db, rc) catch null) else null) orelse
+                (store.getWorkspaceByWorkPath(allocator, &ctx.db, canon) catch null);
+            if (ws_found) |ws_val| {
                 var ws = ws_val;
-                if (std.mem.eql(u8, ws.repo_id, ctx.repo.repo_id)) return .{ .ok = .{ .workspace = ws } };
+                if (std.mem.eql(u8, ws.repo_id, ctx.repo.repo_id)) {
+                    hydrateWs(allocator, ctx.repo_store, &ws);
+                    return .{ .ok = .{ .workspace = ws } };
+                }
                 ws.deinit(allocator);
             }
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd, missing_code, "path:<dir> does not match host root or any active workspace work_path", false, "check `metafs ls` for active workspace paths") };
@@ -783,11 +1032,8 @@ pub fn refreshRoGitDirLocked(
     owned_strings: ?*std.ArrayList([]u8),
     warnings: ?*std.ArrayList([]u8),
 ) ?[]u8 {
-    const node_dir = store.nodeDir(allocator, ctx.metafs_home, ctx.repo.repo_id, ws.node_id) catch {
-        // Fallback to dirname(ws.work_path) if needed.
-        return null;
-    };
-    defer allocator.free(node_dir);
+    const node_dir = Dir.path.dirname(ws.work_path) orelse (store.projectNodeDir(allocator, ctx.repo.ws_root_path, ws.node_id) catch return null);
+    const actual_node_dir = node_dir;
 
     const common_git_dir = git.resolveCommonGitDir(allocator, io, ctx.repo.git_dir_path, base_environ) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "failed to resolve common_git_dir for ro-gitdir: {s}", .{@errorName(err)}) catch return null;
@@ -808,8 +1054,6 @@ pub fn refreshRoGitDirLocked(
     };
     defer allocator.free(common_git_dir);
 
-    // Ensure node_dir follows actual ws.work_path parent (handles custom --ws-root).
-    const actual_node_dir = Dir.path.dirname(ws.work_path) orelse node_dir;
     switch (git_shim.ensureRoGitDir(allocator, io, actual_node_dir, ws.cursor_commit_sha, common_git_dir)) {
         .ok => |canon_ro| {
             if (effects) |ef| {
@@ -1539,8 +1783,8 @@ pub fn removeWorkspaceDirs(
         }
     }
 
-    // Ephemeral root (`<metafs_home>/repos/<repo_id>/ephemeral/<node_id>`).
-    const eph_root = try Dir.path.join(allocator, &.{ ctx.metafs_home, "repos", ctx.repo.repo_id, "ephemeral" });
+    // Ephemeral root (`<repo>/.metafs/ephemeral/<node_id>`).
+    const eph_root = try Dir.path.join(allocator, &.{ ctx.repo_store, "ephemeral" });
     defer allocator.free(eph_root);
     const canon_eph_opt: ?[]u8 = realPathOwned(allocator, io, eph_root) catch |err| switch (err) {
         error.FileNotFound => null,
@@ -1561,8 +1805,8 @@ pub fn removeWorkspaceDirs(
         }
     }
 
-    // Runtime root (`<metafs_home>/repos/<repo_id>/runtime/<node_id>`).
-    const rt_root = try store.repoRuntimeRoot(allocator, ctx.metafs_home, ctx.repo.repo_id);
+    // Runtime root (`<repo>/.metafs/runtime/<node_id>`).
+    const rt_root = try store.projectRuntimeRoot(allocator, ctx.repo_store);
     defer allocator.free(rt_root);
     const canon_rt_opt: ?[]u8 = realPathOwned(allocator, io, rt_root) catch |err| switch (err) {
         error.FileNotFound => null,
@@ -2066,15 +2310,20 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     };
     defer a.free(git_dir);
 
+    const raw_repo_store = store.projectStoreDir(a, host_root) catch return .general_error;
+    defer a.free(raw_repo_store);
+    const common_git_dir = git.resolveCommonGitDir(a, env.io, git_dir, env.environ_map) catch (a.dupe(u8, git_dir) catch return .general_error);
+    defer a.free(common_git_dir);
+
     var in_migration = false;
-    var h = openMetafsHomeAndDb(a, env.io, env.environ_map, env.stderr, &in_migration) catch |err| {
+    var p = openProjectStoreAndDb(a, env.io, raw_repo_store, env.environ_map, env.stderr, &in_migration) catch |err| {
         return emitOpenHomeDbError(env, t_cmd, err, in_migration);
     };
     defer {
-        h.db.close();
-        a.free(h.db_path);
-        a.free(h.locks);
-        a.free(h.home);
+        p.db.close();
+        a.free(p.db_path);
+        a.free(p.locks);
+        a.free(p.repo_store);
     }
 
     var effects: core.EffectsBuilder = .empty;
@@ -2082,18 +2331,23 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     var owned_strs: std.ArrayList([]u8) = .empty;
     defer freeOwnedStrs(a, &owned_strs);
 
-    if (store.getRepoByRoot(a, &h.db, host_root) catch null) |existing_val| {
+    if (store.getPrimaryRepo(a, &p.db) catch null) |existing_val| {
         var existing = existing_val;
         defer existing.deinit(a);
+        const resolved_ws_root = store.resolveProjectPath(a, p.repo_store, existing.ws_root_path) catch return .general_error;
+        defer a.free(resolved_ws_root);
+        if (!env.dry_run) {
+            barrier.ensureLocalMetafsBarrierAndHygiene(a, env.io, common_git_dir, p.repo_store, resolved_ws_root) catch {};
+        }
         const stored_adapters = exec_env.decodeDefaultAdaptersJson(a, existing.default_adapters_json) catch return .general_error;
         defer adapter.deinitAdapterIds(a, stored_adapters);
         const stored_excludes = exec_env.decodeStringListJson(a, existing.default_excludes_json) catch return .general_error;
         defer adapter.deinitAdapterIds(a, stored_excludes);
         const data: InitData = .{
             .repo_id = existing.repo_id,
-            .host_root_path = existing.host_root_path,
-            .git_dir_path = existing.git_dir_path,
-            .ws_root_path = existing.ws_root_path,
+            .host_root_path = host_root,
+            .git_dir_path = git_dir,
+            .ws_root_path = resolved_ws_root,
             .fs_type = existing.fs_type.dbName(),
             .cow_capability = existing.cow_capability.dbName(),
             .default_adapters = stored_adapters,
@@ -2113,8 +2367,8 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json configuration", false, "fix syntax or unknown fields in .metafs.json"),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CONFIG_READ_FAILED", "failed to read .metafs.json", false, ""),
     };
-    defer if (parsed_cfg) |*p| p.deinit();
-    const cfg_enabled: ?[]const []const u8 = if (parsed_cfg) |p| p.value.adapters.enabled else null;
+    defer if (parsed_cfg) |*pc| pc.deinit();
+    const cfg_enabled: ?[]const []const u8 = if (parsed_cfg) |pc| pc.value.adapters.enabled else null;
 
     var cli_adapters_owned: ?[][]u8 = null;
     defer if (cli_adapters_owned) |list| adapter.deinitAdapterIds(a, list);
@@ -2135,25 +2389,24 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     const excludes_json = exec_env.encodeStringListJson(a, args.excludes.slice()) catch return .general_error;
     defer a.free(excludes_json);
 
-    const repo_id = store.computeRepoId(host_root);
+    // Random stable repo_id (decoupled from absolute host_root_path for `mv <repo>`!).
+    const repo_id_owned = store.generateId(a, "repo", env.io) catch return .general_error;
+    defer a.free(repo_id_owned);
+
     const raw_ws_root = if (args.ws_root) |ws|
         a.dupe(u8, ws) catch return .general_error
-    else blk: {
-        const rd = store.repoDir(a, h.home, &repo_id) catch return .general_error;
-        defer a.free(rd);
-        break :blk Dir.path.join(a, &.{ rd, "nodes" }) catch return .general_error;
-    };
+    else
+        store.projectNodesDir(a, p.repo_store) catch return .general_error;
     defer a.free(raw_ws_root);
 
     const proposed_ws_root = resolveProposedPathCanonical(a, env.io, env.cwd, raw_ws_root) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "failed to resolve --ws-root path", false, "check --ws-root path");
     };
     defer a.free(proposed_ws_root);
-    if (isPathSameOrInside(proposed_ws_root, host_root)) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root must not be equal to or inside the source repository", false, "choose a --ws-root outside the repository directory");
+    if (isPathSameOrInside(proposed_ws_root, host_root) and !isPathSameOrInside(proposed_ws_root, p.repo_store)) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path");
     }
 
-    // Probe filesystem against the deepest existing ancestor on --dry-run (without mkdir).
     const backend = cow.nativeBackend();
     const probe_target = if (env.dry_run) blk: {
         var cur: []const u8 = proposed_ws_root;
@@ -2175,9 +2428,12 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve ws_root path", false, "");
         };
     defer a.free(ws_root);
-    if (isPathSameOrInside(ws_root, host_root)) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root must not be equal to or inside the source repository", false, "choose a --ws-root outside the repository directory");
+    if (isPathSameOrInside(ws_root, host_root) and !isPathSameOrInside(ws_root, p.repo_store)) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path");
     }
+
+    const stored_ws_root = store.toRelProjectPath(a, p.repo_store, ws_root) catch return .general_error;
+    defer a.free(stored_ws_root);
 
     const probe = backend.probeSameFs(host_root, probe_target) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "FS_PROBE_FAILED", "failed to probe filesystem capabilities", false, "");
@@ -2185,13 +2441,21 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     var cross_fs_copy = false;
     if (!probe.same_fs) {
         if (!args.allow_cross_fs_copy) {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "METAFS_HOME/ws_root and repository are on different filesystems", false, "pass --ws-root <same-fs-dir> on the same volume as the repository, or --allow-cross-fs-copy to opt into full copy fallback");
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "ws_root and repository are on different filesystems", false, "omit --ws-root to use <repo>/.metafs/nodes, or pass --allow-cross-fs-copy to opt into full copy fallback");
         }
         cross_fs_copy = true;
     }
 
     const effective_cow_cap: core.CowCapability = if (cross_fs_copy) .copy_fallback else probe.cow_capability;
     const fs_type = fsTypeFromProbe(probe);
+
+    var hl_init = openHostResourceLedger(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path) catch null;
+    defer if (hl_init) |*hli| {
+        if (hli.res_db_opt) |*rdb| rdb.close();
+        a.free(hli.res_db_path);
+        a.free(hli.res_locks_dir);
+        a.free(hli.host_home);
+    };
 
     var warnings: std.ArrayList([]const u8) = .empty;
     defer warnings.deinit(a);
@@ -2202,6 +2466,11 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         warnings.append(a, "copy_fallback active: filesystem does not support native block-level CoW") catch {};
         effects.addDegradation(a, .{ .code = "COPY_FALLBACK", .message = "filesystem lacks native block-level CoW" }) catch {};
     }
+    if (hl_init == null or hl_init.?.fallback_local) {
+        warnings.append(a, "host resource ledger unavailable; using project-local <repo>/.metafs/state.db fallback (LOCAL_RESOURCE_POOL_FALLBACK)") catch {};
+        effects.addDegradation(a, .{ .code = "LOCAL_RESOURCE_POOL_FALLBACK", .message = "using project-local resource pool fallback" }) catch {};
+    }
+    warnings.append(a, "note: tools that ignore .git/info/exclude (vitest/jest default excludes, broad tsconfig.json include, docker build without .dockerignore, Linux IDE inotify watchers) should explicitly ignore .metafs/") catch {};
     effects.addFacet(a, .runtime) catch {};
     effects.addRuntimePath(a, ws_root) catch {};
 
@@ -2209,21 +2478,23 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     defer if (op_id_owned) |o| a.free(o);
 
     if (!env.dry_run) {
-        writeMetadataNeverIndex(a, env.io, ws_root);
+        barrier.ensureLocalMetafsBarrierAndHygiene(a, env.io, common_git_dir, p.repo_store, ws_root) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "BARRIER_FAILED", "failed to install two-layer Git barrier under <repo>/.metafs/", false, "check permissions on repository and .git/info/exclude");
+        };
         const now = nowMs(env.io);
         const oid = store.generateId(a, "op", env.io) catch return .general_error;
         op_id_owned = oid;
 
-        h.db.beginImmediate() catch {
+        p.db.beginImmediate() catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to start database transaction", true, "retry");
         };
-        errdefer h.db.rollback();
+        errdefer p.db.rollback();
 
-        store.insertRepo(&h.db, .{
-            .repo_id = &repo_id,
+        store.insertRepo(&p.db, .{
+            .repo_id = repo_id_owned,
             .host_root_path = host_root,
             .git_dir_path = git_dir,
-            .ws_root_path = ws_root,
+            .ws_root_path = stored_ws_root,
             .fs_type = fs_type,
             .cow_capability = effective_cow_cap,
             .default_adapters_json = adapters_json,
@@ -2233,19 +2504,19 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         }) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert repo record", false, "");
         };
-        store.beginOp(&h.db, oid, &repo_id, null, .init, "register_repo", "{}", currentPid(), now) catch {
+        store.beginOp(&p.db, oid, repo_id_owned, null, .init, "register_repo", "{}", currentPid(), now) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record init op", true, "retry");
         };
-        store.finishOp(&h.db, oid, .committed, null, now) catch {
+        store.finishOp(&p.db, oid, .committed, null, now) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to finalize init op", true, "retry");
         };
-        h.db.commit() catch {
+        p.db.commit() catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit init transaction", true, "retry");
         };
     }
 
     const data: InitData = .{
-        .repo_id = &repo_id,
+        .repo_id = repo_id_owned,
         .host_root_path = host_root,
         .git_dir_path = git_dir,
         .ws_root_path = ws_root,
@@ -3114,7 +3385,9 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
             const ws_opt = store.getWorkspaceById(a, &ctx.db, sid) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to resolve default seed source workspace", false, "");
             };
-            if (ws_opt) |ws| {
+            if (ws_opt) |ws_val| {
+                var ws = ws_val;
+                hydrateWs(a, ctx.repo_store, &ws);
                 seed_spec = .{ .workspace = ws };
             } else {
                 return emitDeletedHintOrNotFound(a, env, &ctx, t_cmd, "SEED_SOURCE_DELETED", sr.source_name orelse sid, true);
@@ -3142,7 +3415,9 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         const ws_copy = store.getWorkspaceById(a, &ctx.db, src_ws_opt.?.node_id) catch {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to resolve default seed source workspace", false, "");
         };
-        seed_spec = .{ .workspace = ws_copy orelse return emitDeletedHintOrNotFound(a, env, &ctx, t_cmd, "SEED_SOURCE_DELETED", src_ws_opt.?.name, true) };
+        var ws_hydrated = ws_copy orelse return emitDeletedHintOrNotFound(a, env, &ctx, t_cmd, "SEED_SOURCE_DELETED", src_ws_opt.?.name, true);
+        hydrateWs(a, ctx.repo_store, &ws_hydrated);
+        seed_spec = .{ .workspace = ws_hydrated };
     }
     if (seed_spec == .workspace and seed_spec.workspace.state != .ready) {
         return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "INVALID_STATE", "seed source workspace is not ready", false, "");
@@ -3158,8 +3433,8 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         .ws_tree => src_ws_opt.?.work_path,
         .snapshot => ctx.repo.ws_root_path,
     };
-    if (origin_kind_internal == .host_tree and isPathSameOrInside(canon_ws_root, probe_src)) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "source directory must not contain ws_root", false, "");
+    if (origin_kind_internal == .host_tree and isPathSameOrInside(canon_ws_root, probe_src) and !isPathSameOrInside(canon_ws_root, ctx.repo_store)) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "source directory must not contain ws_root outside <repo>/.metafs/", false, "");
     }
 
     const backend = cow.nativeBackend();
@@ -3192,6 +3467,15 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
             return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid bindings configuration in .metafs.json", false, "check bindings port_pool, ports, dirs, shared, and env templates");
         };
     }
+    if (cfg_val.slots) |*scfg| {
+        core.validateSlotsConfig(scfg) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid slots configuration in .metafs.json", false, "check slots kind, scope, values, pool, and template syntax");
+        };
+    }
+    var host_res_cfg_opt = loadOptionalHostResourcesConfig(a, env.io, ctx.metafs_home, ctx.res_fallback_local) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid ~/.metafs/resources.json configuration", false, "check port_range and pools syntax in resources.json");
+    };
+    defer if (host_res_cfg_opt) |*hc| hc.deinit();
     if (checkMinFreeDiskSpace(env, t_cmd, canon_ws_root, cfg_val.min_free_disk_mb)) |code| return code;
 
     // Pre-clone nested `.git` check for live tree sources.
@@ -3274,6 +3558,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         };
         src_ws_opt.?.deinit(a);
         src_ws_opt = fresh_src;
+        hydrateWs(a, ctx.repo_store, &src_ws_opt.?);
         if (src_ws_opt.?.state != .ready) {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "INVALID_STATE", "source workspace is not ready", false, "");
         }
@@ -3295,6 +3580,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         };
         seed_spec.workspace.deinit(a);
         seed_spec.workspace = fresh_seed;
+        hydrateWs(a, ctx.repo_store, &seed_spec.workspace);
         if (seed_spec.workspace.state != .ready) {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "INVALID_STATE", "seed source workspace is not ready", false, "");
         }
@@ -3437,11 +3723,11 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     // Dry-run path: allocate predicted slot/bindings, emit isomorphic Effects, zero writes!
     if (env.dry_run) {
         const pred_slot = store.allocateSmallestFreeSlot(&ctx.db, ctx.repo.repo_id) catch 0;
-        const rt_dir = store.nodeRuntimeDir(a, ctx.metafs_home, ctx.repo.repo_id, new_node_id) catch return .general_error;
+        const rt_dir = store.projectNodeRuntimeDir(a, ctx.repo_store, new_node_id) catch return .general_error;
         defer a.free(rt_dir);
-        const bindings_file = store.nodeBindingsJsonPath(a, ctx.metafs_home, ctx.repo.repo_id, new_node_id) catch return .general_error;
+        const bindings_file = store.projectNodeBindingsJsonPath(a, ctx.repo_store, new_node_id) catch return .general_error;
         defer a.free(bindings_file);
-        const env_file = store.nodeBindingsEnvPath(a, ctx.metafs_home, ctx.repo.repo_id, new_node_id) catch return .general_error;
+        const env_file = store.projectNodeBindingsEnvPath(a, ctx.repo_store, new_node_id) catch return .general_error;
         defer a.free(env_file);
         const bindings_spec_eff: core.BindingsConfig = cfg_val.bindings orelse .{};
         var norm_shared = bindings_cli.normalizeSharedBindings(a, env.io, ctx.repo.host_root_path, &bindings_spec_eff) catch return .general_error;
@@ -3459,6 +3745,9 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         defer eval_b.deinit(a);
         var probes = bindings_cli.probePorts(a, env.io, eval_b.frozen.ports) catch return .general_error;
         defer probes.deinit(a);
+        if (ctx.res_fallback_local) {
+            effects.addDegradation(a, .{ .code = "LOCAL_RESOURCE_POOL_FALLBACK", .message = "using project-local resource pool fallback" }) catch {};
+        }
 
         const pred_sha_str: []const u8 = if (origin_commit_sha_opt) |*s| (ownStr(a, &owned_strs, s) catch &git.zero_sha) else &git.zero_sha;
         const pred_pub_str: ?[]const u8 = if (origin_public_base_opt) |*s| (ownStr(a, &owned_strs, s) catch null) else null;
@@ -3543,8 +3832,31 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
 
     const op_id = store.generateId(a, "op", env.io) catch return .general_error;
     defer a.free(op_id);
+    const host_alloc_token = store.generateId(a, "tok", env.io) catch return .general_error;
+    defer a.free(host_alloc_token);
+    const stored_work_path = store.toRelProjectPath(a, ctx.repo_store, work_path) catch return .general_error;
+    defer a.free(stored_work_path);
+    const stored_index_path = store.toRelProjectPath(a, ctx.repo_store, index_path) catch return .general_error;
+    defer a.free(stored_index_path);
 
+    var slot_kvs: std.ArrayList(core.SlotKv) = .empty;
+    defer {
+        for (slot_kvs.items) |kv| {
+            a.free(kv.key);
+            a.free(kv.value);
+        }
+        slot_kvs.deinit(a);
+    }
+    var host_ports_override: ?[]core.FrozenPort = null;
+    defer if (host_ports_override) |hp| {
+        for (hp) |p| a.free(p.name);
+        a.free(hp);
+    };
+
+    const port_range: store.PortRangeConfig = if (host_res_cfg_opt) |hc| hc.value.port_range else .{};
     var allocated_slot: i64 = 0;
+
+    // Step 1 (`state.db` tx): reserve workspace + pending op_journal + claim project-scoped slot pools.
     {
         ctx.db.beginImmediate() catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin create reservation", true, "retry");
@@ -3567,8 +3879,8 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
             .name = args.name,
             .state = .creating,
             .backend_used = actual_backend_used,
-            .work_path = work_path,
-            .index_path = index_path,
+            .work_path = stored_work_path,
+            .index_path = stored_index_path,
             .origin_commit_sha = if (origin_commit_sha_opt) |*s| s[0..] else null,
             .origin_kind = db_origin_kind,
             .origin_source_node_id = origin_source_node_id,
@@ -3576,13 +3888,48 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
             .created_at_ms = now,
             .updated_at_ms = now,
             .slot = allocated_slot,
+            .host_alloc_token = host_alloc_token,
         }) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "failed to reserve workspace row", false, "retry with a unique name");
         };
+        if (cfg_val.slots) |*scfg| {
+            const skeys = scfg.map.keys();
+            const svals = scfg.map.values();
+            for (skeys, svals) |sname, sdef| {
+                if (sdef.effectiveScope() != .project) continue;
+                switch (sdef.kind) {
+                    .pool => {
+                        const item = store.claimProjectPoolItem(a, &ctx.db, sname, sdef.values, new_node_id, now) catch |err| switch (err) {
+                            error.SlotResourceExhausted => {
+                                const msg = std.fmt.allocPrint(a, "project slot pool '{s}' is exhausted", .{sname}) catch "project slot pool exhausted";
+                                defer if (!std.mem.eql(u8, msg, "project slot pool exhausted")) a.free(msg);
+                                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm` or expand values in .metafs.json");
+                            },
+                            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim project slot pool", false, ""),
+                        };
+                        defer store.freePoolItem(a, item);
+                        flattenPoolItemToSlots(a, sname, item, &slot_kvs) catch return .general_error;
+                    },
+                    .port => {
+                        const port = store.claimProjectPort(a, &ctx.db, "__ports__", new_node_id, port_range.min, port_range.max, now) catch |err| switch (err) {
+                            error.SlotResourceExhausted => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", "project port range is exhausted", false, ""),
+                            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim project port", false, ""),
+                        };
+                        const k = a.dupe(u8, sname) catch return .general_error;
+                        errdefer a.free(k);
+                        const v = std.fmt.allocPrint(a, "{d}", .{port}) catch return .general_error;
+                        errdefer a.free(v);
+                        slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+                    },
+                    .@"const", .template => {},
+                }
+            }
+        }
         const op_payload = serializeOpPayload(a, .{
             .seq = 0,
             .git_ref = base_ref,
             .expected_old_sha = &git.zero_sha,
+            .host_alloc_token = host_alloc_token,
         }) catch return .general_error;
         defer a.free(op_payload);
         store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, new_node_id, .create, "clone_tree", op_payload, currentPid(), now) catch {
@@ -3597,6 +3944,14 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     var finalized = false;
     var base_ref_sha_written: ?[40]u8 = null;
     defer if (!finalized) {
+        {
+            var hlock = store.HostResourceLock.acquire(env.io, ctx.res_locks_dir) catch null;
+            defer if (hlock) |*hl| hl.release();
+            const rdb = ctx.resDb();
+            rdb.beginImmediate() catch {};
+            _ = store.releaseAllHostAllocations(rdb, host_alloc_token) catch {};
+            rdb.commit() catch rdb.rollback();
+        }
         var ref_cleanup_failed = false;
         if (base_ref_sha_written) |bsha| {
             git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, base_ref, bsha, env.environ_map) catch {
@@ -3605,6 +3960,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
             };
         }
         const fail_ts = nowMs(env.io);
+        _ = store.releaseProjectAllocationsForNode(&ctx.db, new_node_id) catch {};
         store.transitionWorkspaceState(&ctx.db, new_node_id, .creating, .corrupted, fail_ts) catch {};
         store.finishOp(
             &ctx.db,
@@ -3614,8 +3970,125 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
             fail_ts,
         ) catch {};
         cleanupPartialNodeDir(a, canon_ws_root, new_node_id);
-        bindings_cli.cleanupRuntimeNodeDir(a, env.io, ctx.metafs_home, ctx.repo.repo_id, new_node_id);
+        bindings_cli.cleanupRuntimeNodeDir(a, env.io, ctx.repo_store, new_node_id);
     };
+
+    // Step 2 (`resources.db` tx under HostResourceLock): claim host-scoped ports & pools by opaque token.
+    {
+        const bports_len: usize = if (cfg_val.bindings) |b| b.ports.len else 0;
+        var host_slot_port_count: usize = 0;
+        var needs_host_tx = bports_len > 0;
+        if (cfg_val.slots) |*scfg| {
+            for (scfg.map.values()) |sdef| {
+                if (sdef.effectiveScope() == .host) {
+                    if (sdef.kind == .port) {
+                        host_slot_port_count += 1;
+                        needs_host_tx = true;
+                    } else if (sdef.kind == .pool) {
+                        needs_host_tx = true;
+                    }
+                }
+            }
+        }
+        if (needs_host_tx) {
+            var hlock = store.HostResourceLock.acquire(env.io, ctx.res_locks_dir) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire host resource lock", true, "retry");
+            };
+            defer hlock.release();
+
+            const rdb = ctx.resDb();
+            rdb.beginImmediate() catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin host resource transaction", true, "retry");
+            };
+            var r_committed = false;
+            defer if (!r_committed) rdb.rollback();
+            const now_r = nowMs(env.io);
+
+            const total_host_ports = bports_len + host_slot_port_count;
+            var claimed_all_ports: []u16 = &.{};
+            defer if (claimed_all_ports.len > 0) a.free(claimed_all_ports);
+            if (total_host_ports > 0) {
+                const eff_max: u16 = if (bports_len > 0 and host_res_cfg_opt == null and cfg_val.bindings.?.port_pool.base > port_range.max)
+                    65535
+                else
+                    port_range.max;
+                const eff_min: u16 = blk: {
+                    if (bports_len > 0) {
+                        const bcfg = cfg_val.bindings.?;
+                        const slot_u64: u64 = @intCast(@max(@as(i64, 0), allocated_slot));
+                        const off = std.math.mul(u64, slot_u64, @as(u64, bcfg.port_pool.stride)) catch break :blk port_range.min;
+                        const cand = std.math.add(u64, @as(u64, bcfg.port_pool.base), off) catch break :blk port_range.min;
+                        if (cand <= eff_max) break :blk @intCast(cand);
+                    }
+                    break :blk port_range.min;
+                };
+                claimed_all_ports = store.claimHostPorts(a, rdb, host_alloc_token, "__ports__", "ports", total_host_ports, eff_min, eff_max, now_r) catch |err| switch (err) {
+                    error.SlotResourceExhausted => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", "host port range is exhausted", false, "remove unused workspaces or widen port_range in ~/.metafs/resources.json"),
+                    else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim host ports", false, ""),
+                };
+            }
+
+            if (bports_len > 0) {
+                const bcfg = cfg_val.bindings.?;
+                const fp = a.alloc(core.FrozenPort, bports_len) catch return .general_error;
+                var filled: usize = 0;
+                errdefer {
+                    for (fp[0..filled]) |p| a.free(p.name);
+                    a.free(fp);
+                }
+                for (bcfg.ports, 0..) |pname, pidx| {
+                    fp[pidx] = .{ .name = a.dupe(u8, pname) catch return .general_error, .value = claimed_all_ports[pidx] };
+                    filled += 1;
+                }
+                host_ports_override = fp;
+            }
+
+            if (cfg_val.slots) |*scfg| {
+                const skeys = scfg.map.keys();
+                const svals = scfg.map.values();
+                const claimed_slot_ports: []u16 = claimed_all_ports[bports_len..];
+                var sp_idx: usize = 0;
+                for (skeys, svals) |sname, sdef| {
+                    if (sdef.effectiveScope() != .host) continue;
+                    switch (sdef.kind) {
+                        .port => {
+                            const k = a.dupe(u8, sname) catch return .general_error;
+                            errdefer a.free(k);
+                            const v = std.fmt.allocPrint(a, "{d}", .{claimed_slot_ports[sp_idx]}) catch return .general_error;
+                            errdefer a.free(v);
+                            slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+                            sp_idx += 1;
+                        },
+                        .pool => {
+                            const pool_name = sdef.pool orelse sname;
+                            const pool_items: []const core.SlotPoolItem = if (sdef.pool) |pn| blk: {
+                                if (host_res_cfg_opt) |hc| {
+                                    if (hc.value.pools.map.get(pn)) |items| break :blk items;
+                                }
+                                return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "host slot pool not defined in ~/.metafs/resources.json", false, "define the pool in ~/.metafs/resources.json or provide inline values");
+                            } else sdef.values;
+                            const item = store.claimHostPoolItem(a, rdb, pool_name, pool_items, host_alloc_token, now_r) catch |err| switch (err) {
+                                error.SlotResourceExhausted => {
+                                    const msg = std.fmt.allocPrint(a, "host slot pool '{s}' is exhausted", .{pool_name}) catch "host slot pool exhausted";
+                                    defer if (!std.mem.eql(u8, msg, "host slot pool exhausted")) a.free(msg);
+                                    return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "release unused resources via `metafs rm` or `metafs sys resources release`");
+                                },
+                                else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim host slot pool", false, ""),
+                            };
+                            defer store.freePoolItem(a, item);
+                            flattenPoolItemToSlots(a, sname, item, &slot_kvs) catch return .general_error;
+                        },
+                        .@"const", .template => {},
+                    }
+                }
+            }
+
+            rdb.commit() catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit host resource allocations", true, "retry");
+            };
+            r_committed = true;
+        }
+    }
 
     Dir.cwd().createDirPath(env.io, node_dir) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create node directory", false, "");
@@ -3862,6 +4335,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
                         };
                         seed_ws.deinit(a);
                         seed_ws.* = fresh_seed;
+                        hydrateWs(a, ctx.repo_store, seed_ws);
                         if (seed_ws.state != .ready) {
                             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "seed source workspace is not ready", false, "");
                         }
@@ -3958,7 +4432,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
                 .features = cfg_val.adapters.rust.warm_features,
                 .effective_rustflags = eff_rf_owned orelse "",
             });
-            const warm_dir = Dir.path.join(a, &.{ ctx.metafs_home, "cache", "rust-warm-target", &warm_key }) catch null;
+            const warm_dir = Dir.path.join(a, &.{ ctx.repo_store, "warm", "rust-warm-target", &warm_key }) catch null;
             defer if (warm_dir) |p| a.free(p);
             const warm_target = if (warm_dir) |wd| Dir.path.join(a, &.{ wd, "target" }) catch null else null;
             defer if (warm_target) |p| a.free(p);
@@ -3997,15 +4471,46 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         }
     }
 
-    // Materialize runtime bindings.
-    const runtime_root = store.repoRuntimeRoot(a, ctx.metafs_home, ctx.repo.repo_id) catch return .general_error;
+    // Materialize runtime bindings & resolve `const`/`template` slots.
+    const runtime_root = store.projectRuntimeRoot(a, ctx.repo_store) catch return .general_error;
     defer a.free(runtime_root);
-    const runtime_dir = store.nodeRuntimeDir(a, ctx.metafs_home, ctx.repo.repo_id, new_node_id) catch return .general_error;
+    const runtime_dir = store.projectNodeRuntimeDir(a, ctx.repo_store, new_node_id) catch return .general_error;
     defer a.free(runtime_dir);
-    const bindings_file = store.nodeBindingsJsonPath(a, ctx.metafs_home, ctx.repo.repo_id, new_node_id) catch return .general_error;
+    const bindings_file = store.projectNodeBindingsJsonPath(a, ctx.repo_store, new_node_id) catch return .general_error;
     defer a.free(bindings_file);
-    const env_file = store.nodeBindingsEnvPath(a, ctx.metafs_home, ctx.repo.repo_id, new_node_id) catch return .general_error;
+    const env_file = store.projectNodeBindingsEnvPath(a, ctx.repo_store, new_node_id) catch return .general_error;
     defer a.free(env_file);
+
+    if (cfg_val.slots) |*scfg| {
+        const skeys = scfg.map.keys();
+        const svals = scfg.map.values();
+        for (skeys, svals) |sname, sdef| {
+            if (sdef.kind == .@"const") {
+                const k = a.dupe(u8, sname) catch return .general_error;
+                errdefer a.free(k);
+                const v = a.dupe(u8, sdef.value.?) catch return .general_error;
+                errdefer a.free(v);
+                slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+            }
+        }
+        const slot_str = std.fmt.allocPrint(a, "{d}", .{allocated_slot}) catch return .general_error;
+        defer a.free(slot_str);
+        const ns_str = std.fmt.allocPrint(a, "ws_{d}", .{allocated_slot}) catch return .general_error;
+        defer a.free(ns_str);
+        for (skeys, svals) |sname, sdef| {
+            if (sdef.kind == .template) {
+                const k = a.dupe(u8, sname) catch return .general_error;
+                errdefer a.free(k);
+                const v = core.expandSlotTemplate(a, sdef.effectiveTemplate().?, slot_str, ns_str, args.name, new_node_id, work_path, runtime_dir, slot_kvs.items) catch {
+                    return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "failed to expand slot template", false, "check ${slots.<key>} references in .metafs.json");
+                };
+                errdefer a.free(v);
+                slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+            }
+        }
+    }
+    const slot_values_json = serializeSlotsKvJson(a, slot_kvs.items) catch return .general_error;
+    defer a.free(slot_values_json);
 
     const bindings_spec_eff: core.BindingsConfig = cfg_val.bindings orelse .{};
     var norm_shared = bindings_cli.normalizeSharedBindings(a, env.io, ctx.repo.host_root_path, &bindings_spec_eff) catch {
@@ -4025,6 +4530,8 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         .bindings_file = bindings_file,
         .env_file = env_file,
         .resolved_shared = norm_shared.items,
+        .allocated_ports = host_ports_override,
+        .allocated_slots = slot_kvs.items,
     }) catch |err| switch (err) {
         error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid bindings configuration for allocated slot", false, "adjust bindings port_pool base/stride"),
         else => return .general_error,
@@ -4106,6 +4613,9 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         store.updateWorkspaceMetadata(&ctx.db, new_node_id, node_eff_cfg_json, now) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to persist workspace metadata", false, "");
         };
+        store.updateWorkspaceSlotValues(&ctx.db, new_node_id, slot_values_json, now) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to persist workspace slot values", false, "");
+        };
         store.finishOp(&ctx.db, op_id, .committed, null, now) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to finalize create op", false, "");
         };
@@ -4115,6 +4625,9 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         committed = true;
     }
     finalized = true;
+    if (ctx.res_fallback_local) {
+        effects.addDegradation(a, .{ .code = "LOCAL_RESOURCE_POOL_FALLBACK", .message = "using project-local resource pool fallback" }) catch {};
+    }
 
     // Populate Effects + refresh ro-gitdir/.
     effects.addRefWritten(a, .{
@@ -4140,6 +4653,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     if (store.getWorkspaceById(a, &ctx.db, new_node_id) catch null) |ws_val| {
         var fresh_ws = ws_val;
         defer fresh_ws.deinit(a);
+        hydrateWs(a, ctx.repo_store, &fresh_ws);
         const ro_opt = refreshRoGitDirLocked(a, env.io, &ctx, &fresh_ws, env.environ_map, &effects, &owned_strs, &create_warnings);
         if (ro_opt) |ro| a.free(ro);
     }
@@ -4298,6 +4812,7 @@ pub fn cmdSnap(env: ExecEnv, args: args_mod.SnapArgs) core.ExitCode {
     };
     ws.deinit(a);
     ws = reloaded;
+    hydrateWs(a, ctx.repo_store, &ws);
 
     var op_id_owned: ?[]u8 = null;
     defer if (op_id_owned) |o| a.free(o);
@@ -4431,6 +4946,7 @@ pub fn restoreWorkspaceInternal(
             return .{ .exit_code = emitDeletedHintOrNotFound(allocator, env, ctx, cmd_label, "TARGET_NOT_FOUND", ws.name, false) };
         };
         ws_local = reloaded;
+        hydrateWs(allocator, ctx.repo_store, &ws_local.?);
         ws = &ws_local.?;
     }
 
@@ -4438,31 +4954,33 @@ pub fn restoreWorkspaceInternal(
         return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, dry_run, "INVALID_STATE", "restore requires a ready workspace", false, "") };
     }
 
-    // Lock hierarchy check for active leases / pending ops BEFORE snap-first or checkout.
+    const ws_token: []const u8 = ws.host_alloc_token orelse ws.node_id;
+    // Lock hierarchy check for active leases (pure host ledger) / pending ops (project DB).
     if (!dry_run) {
-        var slock = store.BuildSlotsLock.acquire(env.io, ctx.locks_dir) catch {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry") };
-        };
-        defer slock.release();
-        ctx.db.beginImmediate() catch {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_TX_FAILED", "failed to begin lease check tx", true, "retry") };
-        };
-        var tx_ok = false;
-        defer if (!tx_ok) ctx.db.rollback();
-        _ = store.reclaimDeadBuildSlots(allocator, &ctx.db) catch {};
-        if (store.hasActiveBuildLeases(&ctx.db, ws.node_id) catch {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_QUERY_FAILED", "failed to check active build leases", false, "") };
-        }) {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before restoring") };
-        }
         if (store.hasRecoverableOpForNode(&ctx.db, ws.node_id) catch {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_QUERY_FAILED", "failed to check recoverable ops", false, "") };
         }) {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "NODE_BUSY", "workspace has a pending or needs_doctor operation", true, "run `metafs sys doctor --repair` first") };
         }
-        ctx.db.commit() catch {};
+        var slock = store.BuildSlotsLock.acquire(env.io, ctx.res_locks_dir) catch {
+            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry") };
+        };
+        defer slock.release();
+        const rdb = ctx.resDb();
+        rdb.beginImmediate() catch {
+            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_TX_FAILED", "failed to begin lease check tx", true, "retry") };
+        };
+        var tx_ok = false;
+        defer if (!tx_ok) rdb.rollback();
+        _ = store.reclaimDeadBuildSlots(allocator, rdb) catch {};
+        if (store.hasActiveBuildLeases(rdb, ws_token) catch {
+            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_QUERY_FAILED", "failed to check active build leases", false, "") };
+        }) {
+            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before restoring") };
+        }
+        rdb.commit() catch {};
         tx_ok = true;
-    } else if (store.hasActiveBuildLeases(&ctx.db, ws.node_id) catch false) {
+    } else if (store.hasActiveBuildLeases(ctx.resDb(), ws_token) catch false) {
         return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, dry_run, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before restoring") };
     }
 
@@ -4562,19 +5080,29 @@ pub fn restoreWorkspaceInternal(
         }) catch return .{ .exit_code = .general_error };
         defer allocator.free(payload);
 
-        var slock = store.BuildSlotsLock.acquire(env.io, ctx.locks_dir) catch {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry") };
-        };
-        defer slock.release();
+        {
+            var slock = store.BuildSlotsLock.acquire(env.io, ctx.res_locks_dir) catch {
+                return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry") };
+            };
+            defer slock.release();
+            const rdb = ctx.resDb();
+            rdb.beginImmediate() catch {
+                return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_TX_FAILED", "failed to begin lease check tx", true, "retry") };
+            };
+            var ltx_ok = false;
+            defer if (!ltx_ok) rdb.rollback();
+            _ = store.reclaimDeadBuildSlots(allocator, rdb) catch {};
+            if (store.hasActiveBuildLeases(rdb, ws_token) catch false) {
+                return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit") };
+            }
+            rdb.commit() catch {};
+            ltx_ok = true;
+        }
         ctx.db.beginImmediate() catch {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_TX_FAILED", "failed to begin restore tx", true, "retry") };
         };
         var tx_ok = false;
         defer if (!tx_ok) ctx.db.rollback();
-        _ = store.reclaimDeadBuildSlots(allocator, &ctx.db) catch {};
-        if (store.hasActiveBuildLeases(&ctx.db, ws.node_id) catch false) {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit") };
-        }
         if (store.hasRecoverableOpForNode(&ctx.db, ws.node_id) catch false) {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "NODE_BUSY", "workspace has a pending or needs_doctor op", true, "run `metafs sys doctor --repair`") };
         }
@@ -5197,6 +5725,7 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
                 };
                 ws.deinit(a);
                 ws = reloaded;
+                hydrateWs(a, ctx.repo_store, &ws);
                 resolved = .{ .workspace = ws };
             }
             if (ws.state != .ready) {
@@ -5383,10 +5912,13 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         };
         ws.deinit(a);
         ws = reloaded;
+        hydrateWs(a, ctx.repo_store, &ws);
     }
 
+    const ws_token: []const u8 = ws.host_alloc_token orelse ws.node_id;
+
     if (env.dry_run) {
-        if (store.hasActiveBuildLeases(&ctx.db, ws.node_id) catch {
+        if (store.hasActiveBuildLeases(ctx.resDb(), ws_token) catch {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to check active build slot leases", false, "");
         }) {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before removing");
@@ -5458,29 +5990,42 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "OOM", "failed to generate op id", false, "");
     };
     defer a.free(op_id);
-    const rm_payload = serializeOpPayload(a, .{ .discard_unexported = discarded_unexported }) catch {
+    const rm_payload = serializeOpPayload(a, .{ .discard_unexported = discarded_unexported, .host_alloc_token = ws.host_alloc_token }) catch {
         return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "OOM", "failed to serialize rm op payload", false, "");
     };
     defer a.free(rm_payload);
 
+    // Pre-check zero live build leases on host resource ledger (never dual-tx!).
     {
-        const now = nowMs(env.io);
-        var slock = store.BuildSlotsLock.acquire(env.io, ctx.locks_dir) catch {
+        var slock = store.BuildSlotsLock.acquire(env.io, ctx.res_locks_dir) catch {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry");
         };
         defer slock.release();
+        const rdb = ctx.resDb();
+        rdb.beginImmediate() catch {
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_TX_FAILED", "failed to begin lease check tx", true, "retry");
+        };
+        var ltx_ok = false;
+        defer if (!ltx_ok) rdb.rollback();
+        _ = store.reclaimDeadBuildSlots(a, rdb) catch {};
+        if (store.hasActiveBuildLeases(rdb, ws_token) catch {
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to check active build slot leases", false, "");
+        }) {
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before removing");
+        }
+        rdb.commit() catch {};
+        ltx_ok = true;
+    }
+
+    // Step 1 (`state.db` tx): mark deleting + record pending rm op with opaque host_alloc_token.
+    {
+        const now = nowMs(env.io);
         ctx.db.beginImmediate() catch {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_TX_FAILED", "failed to begin rm transaction", true, "retry");
         };
         var committed = false;
         defer if (!committed) ctx.db.rollback();
 
-        _ = store.reclaimDeadBuildSlots(a, &ctx.db) catch {};
-        if (store.hasActiveBuildLeases(&ctx.db, ws.node_id) catch {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to check active build slot leases", false, "");
-        }) {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before removing");
-        }
         if (store.hasRecoverableOpForNode(&ctx.db, ws.node_id) catch {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to check recoverable ops", false, "");
         }) {
@@ -5499,6 +6044,39 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_COMMIT_FAILED", "failed to commit rm reservation", true, "retry");
         };
         committed = true;
+    }
+
+    // Step 2 (`resources.db` tx under HostResourceLock): re-verify zero live leases & release host allocations.
+    {
+        var hlock = store.HostResourceLock.acquire(env.io, ctx.res_locks_dir) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire host resource lock", true, "run `metafs sys doctor --repair`");
+        };
+        defer hlock.release();
+        var slock = store.BuildSlotsLock.acquire(env.io, ctx.res_locks_dir) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire build_slots lock", true, "run `metafs sys doctor --repair`");
+        };
+        defer slock.release();
+        const rdb = ctx.resDb();
+        rdb.beginImmediate() catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin host release tx", true, "run `metafs sys doctor --repair`");
+        };
+        var r_committed = false;
+        defer if (!r_committed) rdb.rollback();
+        _ = store.reclaimDeadBuildSlots(a, rdb) catch {};
+        if (store.hasActiveBuildLeases(rdb, ws_token) catch false) {
+            store.transitionWorkspaceState(&ctx.db, ws.node_id, .deleting, .corrupted, nowMs(env.io)) catch {};
+            store.finishOp(&ctx.db, op_id, .needs_doctor, "live build lease detected during rm step 2", nowMs(env.io)) catch {};
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for builds and run `metafs sys doctor --repair`");
+        }
+        if (ws.host_alloc_token) |tok| {
+            _ = store.releaseAllHostAllocations(rdb, tok) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to release host allocations", true, "run `metafs sys doctor --repair`");
+            };
+        }
+        rdb.commit() catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit host release", true, "run `metafs sys doctor --repair`");
+        };
+        r_committed = true;
     }
 
     // Remove directories (`work/`, `ephemeral/<id>/`, `runtime/<id>/`, `index`, `ro-gitdir/`, `nodes/<id>/`).
@@ -5552,6 +6130,7 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         }) catch {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to complete workspace deletion", false, "");
         };
+        _ = store.releaseProjectAllocationsForNode(&ctx.db, ws.node_id) catch {};
         store.finishOp(&ctx.db, op_id, .committed, null, deleted_at) catch {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "JOURNAL_FAILED", "failed to finalize rm op", false, "run `metafs sys doctor --repair`");
         };
@@ -5717,6 +6296,7 @@ const LsWorkspaceJson = struct {
     born_dirty: bool,
     host_dirty_state: []const u8,
     build_generation: i64,
+    slots: std.json.Value,
 };
 
 const LsDeletedJson = struct {
@@ -5839,6 +6419,7 @@ pub fn cmdLs(env: ExecEnv, args: args_mod.LsArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list workspaces", false, "");
     };
     defer store.freeRecords(store.WorkspaceRecord, a, wss);
+    hydrateWsSlice(a, ctx.repo_store, wss);
 
     const deleted_rows: []store.DeletedWorkspaceRecord = if (args.deleted)
         store.listDeletedWorkspaces(a, &ctx.db, ctx.repo.repo_id) catch {
@@ -5848,9 +6429,20 @@ pub fn cmdLs(env: ExecEnv, args: args_mod.LsArgs) core.ExitCode {
         &.{};
     defer if (args.deleted) store.freeRecords(store.DeletedWorkspaceRecord, a, deleted_rows);
 
+    var slots_arena = std.heap.ArenaAllocator.init(a);
+    defer slots_arena.deinit();
+    const s_alloc = slots_arena.allocator();
+    const empty_slots_obj: std.json.Value = .{ .object = .empty };
+
     const ws_items = a.alloc(LsWorkspaceJson, wss.len) catch return .general_error;
     defer a.free(ws_items);
     for (wss, 0..) |*w, i| {
+        const parsed_slots: std.json.Value = blk: {
+            if (w.slot_values_json.len == 0) break :blk empty_slots_obj;
+            const pv = std.json.parseFromSliceLeaky(std.json.Value, s_alloc, w.slot_values_json, .{}) catch break :blk empty_slots_obj;
+            if (pv != .object) break :blk empty_slots_obj;
+            break :blk pv;
+        };
         ws_items[i] = .{
             .node_id = w.node_id,
             .name = w.name,
@@ -5871,6 +6463,7 @@ pub fn cmdLs(env: ExecEnv, args: args_mod.LsArgs) core.ExitCode {
             .born_dirty = w.born_dirty,
             .host_dirty_state = w.host_dirty_state.asString(),
             .build_generation = w.build_generation,
+            .slots = parsed_slots,
         };
     }
 
@@ -5991,6 +6584,8 @@ pub fn cmdShow(env: ExecEnv, args: args_mod.ShowArgs) core.ExitCode {
 
             var parsed_meta = exec_env.decodeNodeEffectiveConfig(a, ws.metadata_json) catch null;
             defer if (parsed_meta) |*pm| pm.deinit();
+            var rebound_opt: ?bindings_cli.ReboundFrozenBindings = null;
+            defer if (rebound_opt) |*rb| rb.deinit(a);
             var probed_opt: ?bindings_cli.ProbedPorts = null;
             defer if (probed_opt) |*p| p.deinit(a);
             var view: ?bindings_cli.BindingsJsonView = null;
@@ -5998,9 +6593,11 @@ pub fn cmdShow(env: ExecEnv, args: args_mod.ShowArgs) core.ExitCode {
             if (ws.slot != null) {
                 if (parsed_meta) |*pm| {
                     if (pm.value.bindings_frozen) |*frozen| {
-                        const probed = bindings_cli.probePorts(a, env.io, frozen.ports) catch return .general_error;
+                        const rb = bindings_cli.rebindFrozenBindingsForRepoStore(a, ctx.repo_store, ws.node_id, frozen) catch return .general_error;
+                        rebound_opt = rb;
+                        const probed = bindings_cli.probePorts(a, env.io, rebound_opt.?.frozen.ports) catch return .general_error;
                         probed_opt = probed;
-                        view = .{ .frozen = frozen, .probes = probed_opt.?.statuses };
+                        view = .{ .frozen = &rebound_opt.?.frozen, .probes = probed_opt.?.statuses };
                         warnings = probed_opt.?.warnings;
                     }
                 }
@@ -6138,6 +6735,8 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
 
     var parsed_meta = exec_env.decodeNodeEffectiveConfig(a, ws.metadata_json) catch null;
     defer if (parsed_meta) |*pm| pm.deinit();
+    var rebound_opt: ?bindings_cli.ReboundFrozenBindings = null;
+    defer if (rebound_opt) |*rb| rb.deinit(a);
     var probed_opt: ?bindings_cli.ProbedPorts = null;
     defer if (probed_opt) |*p| p.deinit(a);
     var view: ?bindings_cli.BindingsJsonView = null;
@@ -6145,9 +6744,11 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
     if (ws.slot != null) {
         if (parsed_meta) |*pm| {
             if (pm.value.bindings_frozen) |*frozen| {
-                const probed = bindings_cli.probePorts(a, env.io, frozen.ports) catch return .general_error;
+                const rb = bindings_cli.rebindFrozenBindingsForRepoStore(a, ctx.repo_store, ws.node_id, frozen) catch return .general_error;
+                rebound_opt = rb;
+                const probed = bindings_cli.probePorts(a, env.io, rebound_opt.?.frozen.ports) catch return .general_error;
                 probed_opt = probed;
-                view = .{ .frozen = frozen, .probes = probed_opt.?.statuses };
+                view = .{ .frozen = &rebound_opt.?.frozen, .probes = probed_opt.?.statuses };
                 warnings = probed_opt.?.warnings;
             }
         }
@@ -6589,12 +7190,12 @@ fn purgeWarmCaches(
     allocator: std.mem.Allocator,
     io: Io,
     db: *store.Db,
-    metafs_home: []const u8,
+    repo_store: []const u8,
     locks_dir: []const u8,
     dry_run: bool,
     warnings: *std.ArrayList([]u8),
 ) !usize {
-    const warm_root = try Dir.path.join(allocator, &.{ metafs_home, "cache", "rust-warm-target" });
+    const warm_root = try Dir.path.join(allocator, &.{ repo_store, "warm", "rust-warm-target" });
     defer allocator.free(warm_root);
 
     var warm_dir = Dir.cwd().openDir(io, warm_root, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
@@ -6693,7 +7294,7 @@ pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
 
     var warm_caches_purged: usize = 0;
     if (args.purge_warm_cache) {
-        warm_caches_purged = purgeWarmCaches(a, env.io, &ctx.db, ctx.metafs_home, ctx.locks_dir, env.dry_run, &gc_warnings) catch {
+        warm_caches_purged = purgeWarmCaches(a, env.io, ctx.resDb(), ctx.repo_store, ctx.res_locks_dir, env.dry_run, &gc_warnings) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "GIT_FAILED", "failed to purge warm build caches", false, "");
         };
         if (warm_caches_purged > 0) effects.addFacet(a, .ephemeral) catch {};
@@ -6715,5 +7316,162 @@ pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
     for (gc_warnings.items) |w| {
         env.stderr.print("warning: {s}\n", .{w}) catch {};
     }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Commands: sys resources ls / release (pure host resource ledger)
+// ---------------------------------------------------------------------------
+
+pub fn cmdSysResourcesLs(env: ExecEnv) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "sys resources ls";
+
+    const host_home = store.resolveMetafsHome(a, env.environ_map) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "could not resolve METAFS_HOME or HOME", false, "set METAFS_HOME or HOME");
+    };
+    defer a.free(host_home);
+    const rdb_plain = store.hostResourcesDbPath(a, host_home) catch return .general_error;
+    defer a.free(rdb_plain);
+
+    const exists = blk: {
+        _ = Dir.cwd().statFile(env.io, rdb_plain, .{ .follow_symlinks = true }) catch |err| switch (err) {
+            error.FileNotFound => break :blk false,
+            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to stat resources.db", false, ""),
+        };
+        break :blk true;
+    };
+
+    const AllocJson = struct {
+        pool_name: []const u8,
+        item_key: []const u8,
+        value_json: []const u8,
+        owner_token: []const u8,
+        allocated_at_ms: i64,
+    };
+
+    if (!exists) {
+        if (env.json) {
+            return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
+                .allocations = &[_]AllocJson{},
+            }, &.{});
+        }
+        env.stdout.writeAll("(no host resource allocations)\n") catch return .general_error;
+        return .ok;
+    }
+
+    const rdb_path = a.dupeZ(u8, rdb_plain) catch return .general_error;
+    defer a.free(rdb_path);
+    var rdb = store.Db.openFileReadOnly(rdb_path) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open resources.db read-only", false, "");
+    };
+    defer rdb.close();
+
+    const rows = store.listHostAllocations(a, &rdb) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
+    };
+    defer store.freeRecords(store.HostAllocationRecord, a, rows);
+
+    const items = a.alloc(AllocJson, rows.len) catch return .general_error;
+    defer a.free(items);
+    for (rows, 0..) |r, idx| {
+        items[idx] = .{
+            .pool_name = r.pool_name,
+            .item_key = r.item_key,
+            .value_json = r.value_json,
+            .owner_token = r.owner_token,
+            .allocated_at_ms = r.allocated_at_ms,
+        };
+    }
+
+    if (env.json) {
+        return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
+            .allocations = items,
+        }, &.{});
+    }
+    if (items.len == 0) {
+        env.stdout.writeAll("(no host resource allocations)\n") catch return .general_error;
+        return .ok;
+    }
+    for (items) |it| {
+        env.stdout.print("{s}\t{s}\t{s}\towner={s}\n", .{ it.pool_name, it.item_key, it.value_json, it.owner_token }) catch return .general_error;
+    }
+    return .ok;
+}
+
+pub fn cmdSysResourcesRelease(env: ExecEnv, args: args_mod.ResourcesReleaseArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "sys resources release";
+
+    const host_home = store.resolveMetafsHome(a, env.environ_map) catch {
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_PATH", "could not resolve METAFS_HOME or HOME", false, "set METAFS_HOME or HOME");
+    };
+    defer a.free(host_home);
+    const locks = store.hostResourcesLocksDir(a, host_home) catch return .general_error;
+    defer a.free(locks);
+    Dir.cwd().createDirPath(env.io, locks) catch {
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "MKDIR_FAILED", "failed to create host locks dir", false, "");
+    };
+    const rdb_plain = store.hostResourcesDbPath(a, host_home) catch return .general_error;
+    defer a.free(rdb_plain);
+    const rdb_path = a.dupeZ(u8, rdb_plain) catch return .general_error;
+    defer a.free(rdb_path);
+
+    var rdb = store.Db.openFile(rdb_path) catch {
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_OPEN_FAILED", "failed to open resources.db", false, "");
+    };
+    defer rdb.close();
+    rdb.initHostResourcesSchema() catch {
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_OPEN_FAILED", "failed to initialize resources.db schema", false, "");
+    };
+
+    var effects: core.EffectsBuilder = .empty;
+    defer effects.deinit(a);
+
+    if (env.dry_run) {
+        const rows = store.listHostAllocations(a, &rdb) catch return .general_error;
+        defer store.freeRecords(store.HostAllocationRecord, a, rows);
+        var count: u64 = 0;
+        for (rows) |r| {
+            if (std.mem.eql(u8, r.owner_token, args.owner_token)) count += 1;
+        }
+        effects.addFacet(a, .runtime) catch {};
+        if (env.json) {
+            return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
+                .owner_token = args.owner_token,
+                .released_count = count,
+            }, effects.build(), &.{});
+        }
+        env.stdout.print("dry-run release owner={s} count={d}\n", .{ args.owner_token, count }) catch return .general_error;
+        return .ok;
+    }
+
+    var hlock = store.HostResourceLock.acquire(env.io, locks) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire host resource lock", true, "retry");
+    };
+    defer hlock.release();
+
+    rdb.beginImmediate() catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin release tx", true, "retry");
+    };
+    var committed = false;
+    defer if (!committed) rdb.rollback();
+
+    const released = store.releaseAllHostAllocations(&rdb, args.owner_token) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to release host allocations", false, "");
+    };
+    rdb.commit() catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit release tx", true, "retry");
+    };
+    committed = true;
+
+    effects.addFacet(a, .runtime) catch {};
+    if (env.json) {
+        return json_mod.emitSuccess(env.stdout, true, t_cmd, null, false, .{
+            .owner_token = args.owner_token,
+            .released_count = released,
+        }, effects.build(), &.{});
+    }
+    env.stdout.print("released owner={s} count={d}\n", .{ args.owner_token, released }) catch return .general_error;
     return .ok;
 }

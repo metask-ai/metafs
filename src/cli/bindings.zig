@@ -147,6 +147,14 @@ pub const BindingsJsonView = struct {
         }
         try jws.endObject();
 
+        try jws.objectField("slots");
+        try jws.beginObject();
+        for (f.slots) |kv| {
+            try jws.objectField(kv.key);
+            try jws.write(kv.value);
+        }
+        try jws.endObject();
+
         try jws.endObject();
     }
 };
@@ -320,6 +328,15 @@ pub fn mergeBindingsEnv(
     try entries.append(allocator, .{ .key = "METAFS_BINDINGS_FILE", .value = frozen.bindings_file });
     try entries.append(allocator, .{ .key = "METAFS_ENV_FILE", .value = frozen.env_file });
 
+    for (frozen.slots) |kv| {
+        const env_key = try core.formatSlotEnvKey(allocator, kv.key);
+        errdefer allocator.free(env_key);
+        try owned.append(allocator, env_key);
+        if (!containsEnvKey(entries.items, env_key)) {
+            try entries.append(allocator, .{ .key = env_key, .value = kv.value });
+        }
+    }
+
     for (frozen.env) |e| {
         if (!core.bindings.isValidEnvKey(e.key)) {
             const msg = try std.fmt.allocPrint(allocator, "skipped binding env '{s}': invalid POSIX key name", .{e.key});
@@ -472,15 +489,171 @@ pub fn materializeRuntimeBindings(
 pub fn cleanupRuntimeNodeDir(
     allocator: std.mem.Allocator,
     io: Io,
-    metafs_home: []const u8,
-    repo_id: []const u8,
+    repo_store: []const u8,
     node_id: []const u8,
 ) void {
-    const rt_root = store.repoRuntimeRoot(allocator, metafs_home, repo_id) catch return;
+    const rt_root = store.projectRuntimeRoot(allocator, repo_store) catch return;
     defer allocator.free(rt_root);
     const canon_rt_root = commands.realPathOwned(allocator, io, rt_root) catch return;
     defer allocator.free(canon_rt_root);
     cow.removeSubtree(canon_rt_root, node_id) catch {};
+}
+
+pub const ReboundFrozenBindings = struct {
+    relocated: bool,
+    frozen: core.FrozenBindings,
+    owned_runtime_dir: ?[]u8 = null,
+    owned_bindings_file: ?[]u8 = null,
+    owned_env_file: ?[]u8 = null,
+    owned_dirs: ?[]core.FrozenDir = null,
+    owned_env: ?[]core.FrozenEnv = null,
+    owned_slots: ?[]core.FrozenSlotKv = null,
+
+    pub fn deinit(self: *ReboundFrozenBindings, allocator: std.mem.Allocator) void {
+        if (self.owned_runtime_dir) |p| allocator.free(p);
+        if (self.owned_bindings_file) |p| allocator.free(p);
+        if (self.owned_env_file) |p| allocator.free(p);
+        if (self.owned_dirs) |dirs| {
+            for (dirs) |d| allocator.free(d.path);
+            allocator.free(dirs);
+        }
+        if (self.owned_env) |entries| {
+            for (entries) |e| allocator.free(e.value);
+            allocator.free(entries);
+        }
+        if (self.owned_slots) |slots| {
+            for (slots) |kv| allocator.free(kv.value);
+            allocator.free(slots);
+        }
+        self.* = undefined;
+    }
+};
+
+fn replacePrefixOwned(
+    allocator: std.mem.Allocator,
+    value: []const u8,
+    old_prefix: []const u8,
+    new_prefix: []const u8,
+) ![]u8 {
+    if (old_prefix.len > 0 and std.mem.startsWith(u8, value, old_prefix)) {
+        const rest = value[old_prefix.len..];
+        if (rest.len == 0 or rest[0] == '/') {
+            return std.fmt.allocPrint(allocator, "{s}{s}", .{ new_prefix, rest });
+        }
+    }
+    return allocator.dupe(u8, value);
+}
+
+/// Recomputes absolute paths in `FrozenBindings` when a repository has moved (`mv /a/repo /b/repo`).
+/// When `runtime_dir` already matches `repo_store`, returns `relocated = false` with zero extra copies.
+pub fn rebindFrozenBindingsForRepoStore(
+    allocator: std.mem.Allocator,
+    repo_store: []const u8,
+    node_id: []const u8,
+    frozen_in: *const core.FrozenBindings,
+) !ReboundFrozenBindings {
+    const new_rt = try store.projectNodeRuntimeDir(allocator, repo_store, node_id);
+    if (std.mem.eql(u8, frozen_in.runtime_dir, new_rt)) {
+        allocator.free(new_rt);
+        return .{
+            .relocated = false,
+            .frozen = frozen_in.*,
+        };
+    }
+    errdefer allocator.free(new_rt);
+
+    const new_bf = try store.projectNodeBindingsJsonPath(allocator, repo_store, node_id);
+    errdefer allocator.free(new_bf);
+    const new_ef = try store.projectNodeBindingsEnvPath(allocator, repo_store, node_id);
+    errdefer allocator.free(new_ef);
+
+    var new_dirs = try allocator.alloc(core.FrozenDir, frozen_in.dirs.len);
+    var dirs_built: usize = 0;
+    errdefer {
+        for (new_dirs[0..dirs_built]) |d| allocator.free(d.path);
+        allocator.free(new_dirs);
+    }
+    for (frozen_in.dirs, 0..) |d, idx| {
+        new_dirs[idx] = .{
+            .name = d.name,
+            .path = try Dir.path.join(allocator, &.{ new_rt, d.name }),
+        };
+        dirs_built += 1;
+    }
+
+    const rt_suffix = try std.fmt.allocPrint(allocator, "/runtime/{s}", .{node_id});
+    defer allocator.free(rt_suffix);
+    const old_repo_store: []const u8 = if (std.mem.endsWith(u8, frozen_in.runtime_dir, rt_suffix))
+        frozen_in.runtime_dir[0 .. frozen_in.runtime_dir.len - rt_suffix.len]
+    else
+        "";
+
+    var new_env = try allocator.alloc(core.FrozenEnv, frozen_in.env.len);
+    var env_built: usize = 0;
+    errdefer {
+        for (new_env[0..env_built]) |e| allocator.free(e.value);
+        allocator.free(new_env);
+    }
+    for (frozen_in.env, 0..) |e, idx| {
+        new_env[idx] = .{
+            .key = e.key,
+            .value = try replacePrefixOwned(allocator, e.value, old_repo_store, repo_store),
+        };
+        env_built += 1;
+    }
+
+    var new_slots = try allocator.alloc(core.FrozenSlotKv, frozen_in.slots.len);
+    var slots_built: usize = 0;
+    errdefer {
+        for (new_slots[0..slots_built]) |kv| allocator.free(kv.value);
+        allocator.free(new_slots);
+    }
+    for (frozen_in.slots, 0..) |kv, idx| {
+        new_slots[idx] = .{
+            .key = kv.key,
+            .value = try replacePrefixOwned(allocator, kv.value, old_repo_store, repo_store),
+        };
+        slots_built += 1;
+    }
+
+    var updated = frozen_in.*;
+    updated.runtime_dir = new_rt;
+    updated.bindings_file = new_bf;
+    updated.env_file = new_ef;
+    updated.dirs = new_dirs;
+    updated.env = new_env;
+    updated.slots = new_slots;
+
+    return .{
+        .relocated = true,
+        .frozen = updated,
+        .owned_runtime_dir = new_rt,
+        .owned_bindings_file = new_bf,
+        .owned_env_file = new_ef,
+        .owned_dirs = new_dirs,
+        .owned_env = new_env,
+        .owned_slots = new_slots,
+    };
+}
+
+/// Refreshes materialized `runtime_dir` / `bindings_file` / `env_file` / `dirs` / `env` / `slots`
+/// paths on disk and returns the rebound `FrozenBindings` when a repository has been moved (`mv /a/repo /b/repo`).
+pub fn refreshBindingsForRelocatedRepo(
+    allocator: std.mem.Allocator,
+    io: Io,
+    repo_store: []const u8,
+    node_id: []const u8,
+    frozen_in: *const core.FrozenBindings,
+) !ReboundFrozenBindings {
+    var rebound = try rebindFrozenBindingsForRepoStore(allocator, repo_store, node_id, frozen_in);
+    errdefer rebound.deinit(allocator);
+    if (!rebound.relocated) return rebound;
+
+    const rt_root = try store.projectRuntimeRoot(allocator, repo_store);
+    defer allocator.free(rt_root);
+    var mat = try materializeRuntimeBindings(allocator, io, rt_root, &rebound.frozen);
+    mat.deinit(allocator);
+    return rebound;
 }
 
 // ---------------------------------------------------------------------------

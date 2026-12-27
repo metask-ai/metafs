@@ -67,6 +67,8 @@ const usage_text =
     \\  metafs sys pool init [--size <40G|512M|...>] [--fs <btrfs|xfs>] [--path <dir>] [--dry-run] [--json]
     \\  metafs sys warm <ws> [--profile <dev|release>] [--target <triple>] [--features <csv>] [--offline] [--jobs N] [--no-slot] [--dry-run] [--json]
     \\  metafs sys lease revoke <slot_id> --ack-unsafe [--dry-run] [--json]
+    \\  metafs sys resources ls [--json]
+    \\  metafs sys resources release <owner_token> [--dry-run] [--json]
     \\
     \\Warning: `metafs sys lease revoke <slot_id> --ack-unsafe` force-removes a lease and may race with live build processes.
     \\
@@ -238,6 +240,8 @@ pub fn runWithEnvCode(
                 .sys_pool_init => |a| @intFromEnum(pool.cmdPoolInit(env, a)),
                 .sys_warm => |a| @intFromEnum(exec_env.cmdWarm(env, a)),
                 .sys_lease_revoke => |a| @intFromEnum(doctor.cmdLeaseRevoke(env, a)),
+                .sys_resources_ls => @intFromEnum(commands.cmdSysResourcesLs(env)),
+                .sys_resources_release => |a| @intFromEnum(commands.cmdSysResourcesRelease(env, a)),
             };
             cw.writer.flush() catch {};
             maybeEmitSilentJsonError(parsed, code, cw.bytes_written, stdout, stderr);

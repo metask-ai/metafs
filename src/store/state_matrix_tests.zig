@@ -533,7 +533,7 @@ test "v3 -> v4 migration: backup, git plan, NULL-safe backfill, op mapping, idem
 
     // Execute migration via initSchemaV2().
     try db.initSchemaV2();
-    try std.testing.expectEqual(@as(i64, 4), try db.getUserVersion());
+    try std.testing.expectEqual(@as(i64, 5), try db.getUserVersion());
     try std.testing.expect(!try db.isV3OrOlder());
 
     // Old tables dropped.
@@ -596,7 +596,7 @@ test "v3 -> v4 migration: backup, git plan, NULL-safe backfill, op mapping, idem
     const leases = try store.listActiveBuildSlots(gpa, &db);
     defer store.freeRecords(store.BuildSlotLeaseRecord, gpa, leases);
     try std.testing.expectEqual(@as(usize, 1), leases.len);
-    try std.testing.expectEqualStrings("zombie-v3", leases[0].command);
+    try std.testing.expectEqual(@as(u32, 1), leases[0].jobs_granted);
 
     // All 5 op_journal rows survived with mapped op_types.
     const ops = try store.listOps(gpa, &db, "r_v3", null, true);
@@ -608,9 +608,9 @@ test "v3 -> v4 migration: backup, git plan, NULL-safe backfill, op mapping, idem
     try std.testing.expectEqual(store.OpType.restore, ops[3].op_type);
     try std.testing.expectEqual(store.OpType.snap, ops[4].op_type);
 
-    // Re-running initSchemaV2 on v4 is a pure idempotent no-op.
+    // Calling initSchemaV2 on migrated v4 upgrades cleanly to v5.
     try db.initSchemaV2();
-    try std.testing.expectEqual(@as(i64, 4), try db.getUserVersion());
+    try std.testing.expectEqual(@as(i64, 5), try db.getUserVersion());
     try std.testing.expectEqual(@as(i64, 2), try db.queryInt("SELECT COUNT(*) FROM workspaces;"));
 }
 
@@ -729,7 +729,7 @@ test "pre-v3 (v1) DB upgrades through v3 cleanly into v4" {
 
     try std.testing.expect(try db.isV3OrOlder());
     try db.initSchemaV2();
-    try std.testing.expectEqual(@as(i64, 4), try db.getUserVersion());
+    try std.testing.expectEqual(@as(i64, 5), try db.getUserVersion());
     try std.testing.expect(!try db.hasTable("clone_nodes"));
 
     var w1 = (try store.getWorkspaceById(gpa, &db, "n_w1")).?;
@@ -847,17 +847,19 @@ test "revokeBuildSlotLocked removes matching lease and returns null when absent"
     try std.testing.expect((try store.revokeBuildSlotLocked(gpa, io, &db, locks_path, 999)) == null);
 
     const s1 = try store.acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .node_id = "ws_rev",
-        .adapter = "zig",
+        .owner_token = "ws_rev",
+        .repo_db = &db,
+        .repo_node_id = "ws_rev",
+        .repo_locks_dir = locks_path,
         .requested_jobs = 1,
-        .command = "rev-1",
         .global_max_jobs_override = 4,
     });
     const s2 = try store.acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .node_id = "ws_rev",
-        .adapter = "rust",
+        .owner_token = "ws_rev",
+        .repo_db = &db,
+        .repo_node_id = "ws_rev",
+        .repo_locks_dir = locks_path,
         .requested_jobs = 2,
-        .command = "rev-2",
         .global_max_jobs_override = 4,
         .lease_mode = .unpooled,
     });
@@ -865,7 +867,7 @@ test "revokeBuildSlotLocked removes matching lease and returns null when absent"
     var revoked = (try store.revokeBuildSlotLocked(gpa, io, &db, locks_path, s1.slot_id)).?;
     defer revoked.deinit(gpa);
     try std.testing.expectEqual(s1.slot_id, revoked.slot_id);
-    try std.testing.expectEqualStrings("ws_rev", revoked.node_id.?);
+    try std.testing.expectEqualStrings("ws_rev", revoked.owner_token.?);
     try std.testing.expect((try store.revokeBuildSlotLocked(gpa, io, &db, locks_path, s1.slot_id)) == null);
 
     const active = try store.listActiveBuildSlots(gpa, &db);
@@ -945,11 +947,11 @@ test "Db.openFileReadOnly and listActiveBuildSlotsReadOnly handle empty, pre-v2,
         const rows = try store.listActiveBuildSlotsReadOnly(gpa, &rdb);
         defer store.freeRecords(store.BuildSlotLeaseRecord, gpa, rows);
         try std.testing.expectEqual(@as(usize, 1), rows.len);
-        try std.testing.expectEqualStrings("zombie-v3", rows[0].command);
+        try std.testing.expectEqual(@as(u32, 1), rows[0].jobs_granted);
         try std.testing.expectEqual(@as(i64, 3), try rdb.getUserVersion());
     }
 
-    // 4. v4 DB read-only (must stay at user_version = 4).
+    // 4. v5 DB read-only (must stay at user_version = 5).
     const v4_path = try std.Io.Dir.path.joinZ(gpa, &.{ dir_abs, "v4.db" });
     defer gpa.free(v4_path);
     {
@@ -957,8 +959,8 @@ test "Db.openFileReadOnly and listActiveBuildSlotsReadOnly handle empty, pre-v2,
         defer wdb.close();
         try wdb.initSchemaV2();
         try wdb.exec(
-            "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command, lease_mode) " ++
-                "VALUES (999999999, 1000, 'ws_1', 'rust', 3, 2700, 10, 10, 'v4-build', 'unpooled');",
+            "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode) " ++
+                "VALUES (999999999, 1000, 'tok_1', 3, 2700, 10, 10, 'unpooled');",
         );
     }
     {
@@ -967,21 +969,21 @@ test "Db.openFileReadOnly and listActiveBuildSlotsReadOnly handle empty, pre-v2,
         const rows = try store.listActiveBuildSlotsReadOnly(gpa, &rdb);
         defer store.freeRecords(store.BuildSlotLeaseRecord, gpa, rows);
         try std.testing.expectEqual(@as(usize, 1), rows.len);
-        try std.testing.expectEqualStrings("v4-build", rows[0].command);
+        try std.testing.expectEqualStrings("tok_1", rows[0].owner_token.?);
         try std.testing.expectEqual(store.LeaseMode.unpooled, rows[0].lease_mode);
-        try std.testing.expectEqual(@as(i64, 4), try rdb.getUserVersion());
+        try std.testing.expectEqual(@as(i64, 5), try rdb.getUserVersion());
     }
 }
 
-test "schema uv > 4 rejected with UnsupportedFutureSchema" {
+test "schema uv > 5 rejected with UnsupportedFutureSchema" {
     var db = try Db.openMemory();
     defer db.close();
-    try db.exec("PRAGMA user_version = 5;");
+    try db.exec("PRAGMA user_version = 6;");
 
     try std.testing.expectError(error.UnsupportedFutureSchema, db.isV3OrOlder());
     try std.testing.expectError(error.UnsupportedFutureSchema, db.migrateV3ToV4InTx());
     try std.testing.expectError(error.UnsupportedFutureSchema, db.initSchemaV2());
-    try std.testing.expectEqual(@as(i64, 5), try db.getUserVersion());
+    try std.testing.expectEqual(@as(i64, 6), try db.getUserVersion());
 }
 
 test "sentinel clone_nodes view created on fresh init, v3->v4 migration, and missing v4 heal" {
@@ -1056,7 +1058,7 @@ test "uv < 4 with workspaces and empty legacy tables self-heals to v4 and sentin
 
     try std.testing.expect(!try db.isV3OrOlder());
     try db.initSchemaV2();
-    try std.testing.expectEqual(@as(i64, 4), try db.getUserVersion());
+    try std.testing.expectEqual(@as(i64, 5), try db.getUserVersion());
     try std.testing.expect(!try db.hasTable("clone_nodes"));
     try std.testing.expect(!try db.hasTable("checkpoints"));
     try std.testing.expect(!try db.hasTable("node_git_refs"));
@@ -1136,9 +1138,10 @@ test "acquireBuildSlot with validate_node_ready rejects needs_doctor op with Nod
     try std.testing.expectError(
         error.NodeBusy,
         store.acquireBuildSlot(gpa, io, &db, locks_dir, .{
-            .node_id = "ws_doc",
-            .adapter = "zig",
-            .command = "build",
+            .owner_token = "ws_doc",
+            .repo_db = &db,
+            .repo_node_id = "ws_doc",
+            .repo_locks_dir = locks_dir,
             .validate_node_ready = true,
             .timeout_ms = 500,
         }),

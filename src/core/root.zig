@@ -8,6 +8,13 @@ pub const bindings = @import("bindings.zig");
 pub const PortPoolConfig = bindings.PortPoolConfig;
 pub const SharedBindingConfig = bindings.SharedBindingConfig;
 pub const BindingsConfig = bindings.BindingsConfig;
+pub const SlotScope = bindings.SlotScope;
+pub const SlotKind = bindings.SlotKind;
+pub const SlotKv = bindings.SlotKv;
+pub const SlotPoolItem = bindings.SlotPoolItem;
+pub const SlotDef = bindings.SlotDef;
+pub const SlotsConfig = bindings.SlotsConfig;
+pub const FrozenSlotKv = bindings.FrozenSlotKv;
 pub const FrozenPort = bindings.FrozenPort;
 pub const FrozenDir = bindings.FrozenDir;
 pub const FrozenShared = bindings.FrozenShared;
@@ -18,6 +25,9 @@ pub const EvaluateInput = bindings.EvaluateInput;
 pub const EvaluatedBindings = bindings.EvaluatedBindings;
 pub const BindingsError = bindings.BindingsError;
 pub const validateBindingsConfig = bindings.validateBindingsConfig;
+pub const validateSlotsConfig = bindings.validateSlotsConfig;
+pub const formatSlotEnvKey = bindings.formatSlotEnvKey;
+pub const expandSlotTemplate = bindings.expandSlotTemplate;
 pub const evaluateBindings = bindings.evaluateBindings;
 
 pub const address = @import("address.zig");
@@ -273,6 +283,7 @@ pub const MetafsConfig = struct {
     paths: PathsConfig = .{},
     build: BuildConfig = .{},
     bindings: ?BindingsConfig = null,
+    slots: ?SlotsConfig = null,
 };
 
 pub const EnvEntry = struct {

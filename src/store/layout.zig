@@ -219,3 +219,108 @@ pub fn nodeBindingsEnvPath(
     try validateIdSegment(node_id);
     return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "runtime", node_id, "bindings.env" });
 }
+
+// ---------------------------------------------------------------------------
+// Project-local `<repo>/.metafs/` plane (RFC_LOCAL_STORAGE_AND_SLOTS.md §1)
+// ---------------------------------------------------------------------------
+
+pub fn projectStoreDir(allocator: std.mem.Allocator, host_root: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ host_root, ".metafs" });
+}
+
+pub fn projectStateDbPath(allocator: std.mem.Allocator, repo_store: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ repo_store, "state.db" });
+}
+
+pub fn projectLocksDir(allocator: std.mem.Allocator, repo_store: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ repo_store, "locks" });
+}
+
+pub fn projectNodesDir(allocator: std.mem.Allocator, repo_store: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ repo_store, "nodes" });
+}
+
+pub fn projectNodeDir(allocator: std.mem.Allocator, ws_root: []const u8, node_id: []const u8) Error![]u8 {
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ ws_root, node_id });
+}
+
+pub fn projectNodeWorkPath(allocator: std.mem.Allocator, ws_root: []const u8, node_id: []const u8) Error![]u8 {
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ ws_root, node_id, "work" });
+}
+
+pub fn projectNodeIndexPath(allocator: std.mem.Allocator, ws_root: []const u8, node_id: []const u8) Error![]u8 {
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ ws_root, node_id, "index" });
+}
+
+pub fn projectNodeRoGitDirPath(allocator: std.mem.Allocator, ws_root: []const u8, node_id: []const u8) Error![]u8 {
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ ws_root, node_id, "ro-gitdir" });
+}
+
+pub fn projectNodeEphemeralPath(allocator: std.mem.Allocator, repo_store: []const u8, node_id: []const u8) Error![]u8 {
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ repo_store, "ephemeral", node_id });
+}
+
+pub fn projectRuntimeRoot(allocator: std.mem.Allocator, repo_store: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ repo_store, "runtime" });
+}
+
+pub fn projectNodeRuntimeDir(allocator: std.mem.Allocator, repo_store: []const u8, node_id: []const u8) Error![]u8 {
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ repo_store, "runtime", node_id });
+}
+
+pub fn projectNodeBindingsJsonPath(allocator: std.mem.Allocator, repo_store: []const u8, node_id: []const u8) Error![]u8 {
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ repo_store, "runtime", node_id, "bindings.json" });
+}
+
+pub fn projectNodeBindingsEnvPath(allocator: std.mem.Allocator, repo_store: []const u8, node_id: []const u8) Error![]u8 {
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ repo_store, "runtime", node_id, "bindings.env" });
+}
+
+pub fn projectShimsDir(allocator: std.mem.Allocator, repo_store: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ repo_store, "shims", "readonly" });
+}
+
+pub fn resolveProjectPath(allocator: std.mem.Allocator, repo_store: []const u8, stored: []const u8) Error![]u8 {
+    if (std.Io.Dir.path.isAbsolute(stored)) return try allocator.dupe(u8, stored);
+    return try std.Io.Dir.path.join(allocator, &.{ repo_store, stored });
+}
+
+pub fn toRelProjectPath(allocator: std.mem.Allocator, repo_store: []const u8, abs_path: []const u8) Error![]u8 {
+    const base = if (repo_store.len > 1 and repo_store[repo_store.len - 1] == '/')
+        repo_store[0 .. repo_store.len - 1]
+    else
+        repo_store;
+    if (std.mem.eql(u8, abs_path, base)) return try allocator.dupe(u8, ".");
+    if (abs_path.len > base.len and abs_path[base.len] == '/' and std.mem.startsWith(u8, abs_path, base)) {
+        return try allocator.dupe(u8, abs_path[base.len + 1 ..]);
+    }
+    return try allocator.dupe(u8, abs_path);
+}
+
+// ---------------------------------------------------------------------------
+// Pure host-global resource plane (`~/.metafs/resources.db`)
+// ---------------------------------------------------------------------------
+
+pub fn hostResourcesDbPath(allocator: std.mem.Allocator, host_home: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ host_home, "resources.db" });
+}
+
+pub fn hostResourcesConfigPath(allocator: std.mem.Allocator, host_home: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ host_home, "resources.json" });
+}
+
+pub fn hostResourcesLocksDir(allocator: std.mem.Allocator, host_home: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ host_home, "locks" });
+}
+
+pub fn hostResourcesLockPath(allocator: std.mem.Allocator, host_home: []const u8) Error![]u8 {
+    return try std.Io.Dir.path.join(allocator, &.{ host_home, "locks", "resources.lock" });
+}

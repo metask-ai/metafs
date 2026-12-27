@@ -454,11 +454,11 @@ pub fn listOps(
     return try out.toOwnedSlice(allocator);
 }
 
-/// Returns `true` if `build_slot_leases` holds any active lease referencing `node_id`.
-pub fn hasActiveBuildLeases(db: *Db, node_id: []const u8) Error!bool {
-    var stmt = try db.prepare("SELECT EXISTS(SELECT 1 FROM build_slot_leases WHERE node_id = ?);");
+/// Returns `true` if `build_slot_leases` holds any active lease referencing `owner_token`.
+pub fn hasActiveBuildLeases(db: *Db, owner_token: []const u8) Error!bool {
+    var stmt = try db.prepare("SELECT EXISTS(SELECT 1 FROM build_slot_leases WHERE owner_token = ?);");
     defer stmt.deinit();
-    try stmt.bindText(1, node_id);
+    try stmt.bindText(1, owner_token);
     if (!try stmt.step()) return error.StepFailed;
     return stmt.columnInt64(0) != 0;
 }

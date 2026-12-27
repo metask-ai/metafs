@@ -861,6 +861,7 @@ fn processDirEntry(
         if (dir_idx != 0) out.needs_fallback = true;
         return;
     }
+    if (dir_idx == 0 and std.mem.eql(u8, meta.name, ".metafs")) return;
 
     if (meta.kind == .directory) {
         if (binarySearchChildDir(dir_info.child_dirs, meta.name)) return;
@@ -948,6 +949,7 @@ fn scanDirWithIterate(
             }
             continue;
         }
+        if (dir_idx == 0 and std.mem.eql(u8, entry.name, ".metafs")) continue;
         const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => {
@@ -1145,6 +1147,7 @@ fn scanDirDarwinBulk(
                     }
                     continue;
                 }
+                if (dir_idx == 0 and std.mem.eql(u8, name, ".metafs")) continue;
 
                 const meta: EntryMeta = if (has_objtype and obj_type == darwin.VDIR) .{
                     .name = name,

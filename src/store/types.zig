@@ -216,6 +216,8 @@ pub const WorkspaceInsert = struct {
     last_export_tree_sha: ?[]const u8 = null,
     build_generation: i64 = 0,
     slot: ?i64 = null,
+    host_alloc_token: ?[]const u8 = null,
+    slot_values_json: []const u8 = "{}",
     created_at_ms: i64,
     updated_at_ms: i64,
     metadata_json: []const u8 = "{}",
@@ -245,6 +247,8 @@ pub const WorkspaceRecord = struct {
     last_export_tree_sha: ?[]u8,
     build_generation: i64,
     slot: ?i64,
+    host_alloc_token: ?[]u8 = null,
+    slot_values_json: []u8 = &.{},
     created_at_ms: i64,
     updated_at_ms: i64,
     metadata_json: []u8,
@@ -265,6 +269,8 @@ pub const WorkspaceRecord = struct {
         freeOpt(allocator, self.last_export_ref);
         freeOpt(allocator, self.last_export_sha);
         freeOpt(allocator, self.last_export_tree_sha);
+        freeOpt(allocator, self.host_alloc_token);
+        if (self.slot_values_json.len > 0) allocator.free(self.slot_values_json);
         allocator.free(self.metadata_json);
     }
 };

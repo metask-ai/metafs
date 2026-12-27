@@ -414,8 +414,8 @@ def main() -> int:
         if fsck.returncode != 0:
             raise RuntimeError(f"git fsck failed (rc={fsck.returncode}): {fsck.stdout}\n{fsck.stderr}")
 
-        # Verify SQLite v2 DDL (`user_version == 4`, zero legacy v1 tables, zero stuck ops).
-        db_path = next(home_dir.rglob("state.db"))
+        # Verify SQLite v2 DDL (`user_version == 5`, zero legacy v1 tables, zero stuck ops).
+        db_path = repo_dir / ".metafs" / "state.db"
         con = sqlite3.connect(str(db_path))
         user_ver = con.execute("PRAGMA user_version").fetchone()[0]
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -435,8 +435,8 @@ def main() -> int:
             if row[0]
         ]
         con.close()
-        if user_ver != 4:
-            raise RuntimeError(f"Expected PRAGMA user_version=4, got {user_ver}")
+        if user_ver != 5:
+            raise RuntimeError(f"Expected PRAGMA user_version=5, got {user_ver}")
         legacy_present = tables & {"clone_nodes", "checkpoints", "node_git_refs"}
         if legacy_present:
             raise RuntimeError(f"Legacy v1 tables present in v2 state.db: {sorted(legacy_present)}")

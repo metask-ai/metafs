@@ -546,8 +546,8 @@ pub fn loadMetafsConfig(
     return parsed;
 }
 
-pub fn ensureCacheRoot(allocator: std.mem.Allocator, io: Io, metafs_home: []const u8) ![]u8 {
-    const cache_dir = try Dir.path.join(allocator, &.{ metafs_home, "cache" });
+pub fn ensureCacheRoot(allocator: std.mem.Allocator, io: Io, repo_store: []const u8) ![]u8 {
+    const cache_dir = try Dir.path.join(allocator, &.{ repo_store, "cache" });
     errdefer allocator.free(cache_dir);
     try Dir.cwd().createDirPath(io, cache_dir);
     return cache_dir;
@@ -555,11 +555,10 @@ pub fn ensureCacheRoot(allocator: std.mem.Allocator, io: Io, metafs_home: []cons
 
 pub fn nodeEphemeralDir(
     allocator: std.mem.Allocator,
-    metafs_home: []const u8,
-    repo_id: []const u8,
+    repo_store: []const u8,
     node_id: []const u8,
 ) ![]u8 {
-    return Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "ephemeral", node_id });
+    return store.projectNodeEphemeralPath(allocator, repo_store, node_id);
 }
 
 pub fn resolveAdaptersForRepo(
@@ -724,6 +723,7 @@ fn refreshRoGitDirForReadonlyShim(
     defer nlock.release();
     var fresh_ws = (store.getWorkspaceById(allocator, &ctx.db, ws.node_id) catch return null) orelse return null;
     defer fresh_ws.deinit(allocator);
+    commands.hydrateWs(allocator, ctx.repo_store, &fresh_ws);
     if (fresh_ws.state != .ready) return null;
     return commands.refreshRoGitDirLocked(allocator, io, ctx, &fresh_ws, environ_map, null, null, warnings_out);
 }
@@ -785,12 +785,12 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
     };
     defer eff.deinit(a);
 
-    const cache_root = ensureCacheRoot(a, env.io, ctx.metafs_home) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create METAFS_HOME/cache", false, "");
+    const cache_root = ensureCacheRoot(a, env.io, ctx.repo_store) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create .metafs/cache", false, "");
     };
     defer a.free(cache_root);
 
-    const eph_dir = nodeEphemeralDir(a, ctx.metafs_home, ctx.repo.repo_id, ws.node_id) catch return .general_error;
+    const eph_dir = nodeEphemeralDir(a, ctx.repo_store, ws.node_id) catch return .general_error;
     defer a.free(eph_dir);
 
     const default_jobs = store.computeGlobalMaxJobs(store.probeHostResources(), eff.cfg.build.mem_per_job_mb);
@@ -842,7 +842,7 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "ro-gitdir unavailable for --git-shim=readonly (fail closed; never falls back to host .git)", false, "run `metafs sys doctor` or verify repository git_dir");
         };
         ro_gitdir_owned = ro_dir;
-        shim_plan_opt = git_shim.prepareReadonlyEnv(a, env.io, ctx.metafs_home, env.environ_map, &ctx.repo, &ws, ro_dir) catch |err| {
+        shim_plan_opt = git_shim.prepareReadonlyEnv(a, env.io, ctx.repo_store, env.environ_map, &ctx.repo, &ws, ro_dir) catch |err| {
             const msg = std.fmt.allocPrint(a, "failed to prepare read-only git shim: {s}", .{@errorName(err)}) catch "failed to prepare read-only git shim";
             defer if (!std.mem.eql(u8, msg, "failed to prepare read-only git shim")) a.free(msg);
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", msg, false, "ensure real git is installed and present in PATH");
@@ -866,6 +866,8 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
         break :blk merged_entries.items;
     } else plan.entries;
 
+    var rebound_opt: ?bindings_cli.ReboundFrozenBindings = null;
+    defer if (rebound_opt) |*rb| rb.deinit(a);
     var binding_env_opt: ?bindings_cli.MergedBindingsEnv = null;
     defer if (binding_env_opt) |*be| be.deinit(a);
     var combined_warnings: std.ArrayList([]const u8) = .empty;
@@ -874,7 +876,11 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
     for (shim_warnings.items) |sw| combined_warnings.append(a, sw) catch {};
 
     const out_entries: []const core.EnvEntry = if (eff.bindings_frozen) |*frozen| blk: {
-        const merged = bindings_cli.mergeBindingsEnv(a, base_entries, frozen) catch {
+        const rb = bindings_cli.refreshBindingsForRelocatedRepo(a, env.io, ctx.repo_store, ws.node_id, frozen) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to refresh relocated workspace bindings", false, "");
+        };
+        rebound_opt = rb;
+        const merged = bindings_cli.mergeBindingsEnv(a, base_entries, &rebound_opt.?.frozen) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to merge workspace binding environment", false, "");
         };
         binding_env_opt = merged;
@@ -973,12 +979,12 @@ fn runExecCore(
     };
     defer eff.deinit(a);
 
-    const cache_root = ensureCacheRoot(a, env.io, ctx.metafs_home) catch {
-        return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create METAFS_HOME/cache", false, "")) };
+    const cache_root = ensureCacheRoot(a, env.io, ctx.repo_store) catch {
+        return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create .metafs/cache", false, "")) };
     };
     defer a.free(cache_root);
 
-    const eph_dir = nodeEphemeralDir(a, ctx.metafs_home, ctx.repo.repo_id, ws.node_id) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+    const eph_dir = nodeEphemeralDir(a, ctx.repo_store, ws.node_id) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
     defer a.free(eph_dir);
 
     if (strict_cache) {
@@ -1027,7 +1033,7 @@ fn runExecCore(
                 return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "ro-gitdir unavailable for --git-shim=readonly (fail closed; never falls back to host .git)", false, "run `metafs sys doctor`")) };
             };
             ro_gitdir_owned = ro_dir;
-            shim_plan_opt = git_shim.prepareReadonlyEnv(a, env.io, ctx.metafs_home, env.environ_map, &ctx.repo, ws, ro_dir) catch |err| {
+            shim_plan_opt = git_shim.prepareReadonlyEnv(a, env.io, ctx.repo_store, env.environ_map, &ctx.repo, ws, ro_dir) catch |err| {
                 const msg = std.fmt.allocPrint(a, "failed to prepare read-only git shim: {s}", .{@errorName(err)}) catch "failed to prepare read-only git shim";
                 defer if (!std.mem.eql(u8, msg, "failed to prepare read-only git shim")) a.free(msg);
                 return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", msg, false, "ensure real git is installed and present in PATH")) };
@@ -1042,29 +1048,27 @@ fn runExecCore(
     const cap_jobs: u32 = if (eff.cfg.build.max_jobs_per_ws > 0) @min(host_max_jobs, eff.cfg.build.max_jobs_per_ws) else host_max_jobs;
     var granted_jobs: u32 = jobs_opt orelse cap_jobs;
 
-    const raw_preview = joinCommandPreview(a, cmd) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
-    defer a.free(raw_preview);
-
+    const ws_token: []const u8 = ws.host_alloc_token orelse ws.node_id;
     var acquired_opt: ?store.AcquiredSlot = null;
     var child_pgid: i64 = 0;
     // Normal completion clears `acquired_opt` via `finalizeBuildSlot` before returning
     // so `ExecOutcome.lease_retained` matches the exact release outcome. This `defer`
     // handles early error exits only.
     defer if (acquired_opt) |slot| {
-        _ = finalizeBuildSlot(env.io, env.stderr, &ctx.db, ctx.locks_dir, slot.slot_id, child_pgid);
+        _ = finalizeBuildSlot(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, slot.slot_id, child_pgid);
     };
 
     if (!dry_run_only) {
-        const primary_adapter: []const u8 = if (eff.enabled.len > 0) eff.enabled[0] else "generic";
         const timeout_ms = std.math.mul(u64, slot_wait_timeout_s, 1000) catch std.math.maxInt(u64);
-        const slot = store.acquireBuildSlot(a, env.io, &ctx.db, ctx.locks_dir, .{
-            .node_id = ws.node_id,
-            .adapter = primary_adapter,
+        const slot = store.acquireBuildSlot(a, env.io, ctx.resDb(), ctx.res_locks_dir, .{
+            .owner_token = ws_token,
+            .repo_db = &ctx.db,
+            .repo_node_id = ws.node_id,
+            .repo_locks_dir = ctx.locks_dir,
             .requested_jobs = jobs_opt,
             .mem_per_job_mb = eff.cfg.build.mem_per_job_mb,
             .max_jobs_per_ws = eff.cfg.build.max_jobs_per_ws,
             .timeout_ms = timeout_ms,
-            .command = raw_preview,
             .lease_mode = lease_mode,
             .validate_node_ready = true,
         }) catch |err| switch (err) {
@@ -1131,6 +1135,8 @@ fn runExecCore(
         break :blk merged_base.items;
     } else plan.entries;
 
+    var rebound_opt: ?bindings_cli.ReboundFrozenBindings = null;
+    defer if (rebound_opt) |*rb| rb.deinit(a);
     var binding_env_opt: ?bindings_cli.MergedBindingsEnv = null;
     defer if (binding_env_opt) |*be| be.deinit(a);
     var binding_probes_opt: ?bindings_cli.ProbedPorts = null;
@@ -1141,10 +1147,15 @@ fn runExecCore(
     for (shim_warnings.items) |sw| exec_warnings.append(a, sw) catch {};
 
     const final_entries: []const core.EnvEntry = if (eff.bindings_frozen) |*frozen| blk: {
-        const merged = bindings_cli.mergeBindingsEnv(a, exec_base_entries, frozen) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+        const rb = if (dry_run_only)
+            bindings_cli.rebindFrozenBindingsForRepoStore(a, ctx.repo_store, ws.node_id, frozen) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) }
+        else
+            bindings_cli.refreshBindingsForRelocatedRepo(a, env.io, ctx.repo_store, ws.node_id, frozen) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+        rebound_opt = rb;
+        const merged = bindings_cli.mergeBindingsEnv(a, exec_base_entries, &rebound_opt.?.frozen) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
         binding_env_opt = merged;
         exec_warnings.appendSlice(a, binding_env_opt.?.warnings) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
-        const probed = bindings_cli.probePorts(a, env.io, frozen.ports) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+        const probed = bindings_cli.probePorts(a, env.io, rebound_opt.?.frozen.ports) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
         binding_probes_opt = probed;
         exec_warnings.appendSlice(a, binding_probes_opt.?.warnings) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
         break :blk binding_env_opt.?.entries;
@@ -1209,8 +1220,8 @@ fn runExecCore(
     if (acquired_opt) |slot| {
         bind_ctx = .{
             .io = env.io,
-            .db = &ctx.db,
-            .locks_dir = ctx.locks_dir,
+            .db = ctx.resDb(),
+            .locks_dir = ctx.res_locks_dir,
             .slot_id = slot.slot_id,
             .out_child_pgid = &child_pgid,
         };
@@ -1238,7 +1249,7 @@ fn runExecCore(
     var lease_retained = false;
     if (acquired_opt) |slot| {
         acquired_opt = null;
-        lease_retained = finalizeBuildSlot(env.io, env.stderr, &ctx.db, ctx.locks_dir, slot.slot_id, child_pgid);
+        lease_retained = finalizeBuildSlot(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, slot.slot_id, child_pgid);
     }
     return .{ .ok = .{
         .exit_code = res.exit_code,
@@ -1383,6 +1394,7 @@ pub fn cmdTry(env: commands.ExecEnv, args: args_mod.TryArgs) u8 {
         };
         ws.deinit(a);
         ws = reloaded;
+        commands.hydrateWs(a, ctx.repo_store, &ws);
 
         const msg = args.message orelse "try pre-snapshot";
         var snap_out = switch (commands.snapWorkspaceLocked(a, env, &ctx, &ws, msg, .try_pre_snap, t_cmd, &snap_op_id, &effects, &owned_strs, &warnings)) {
@@ -1527,35 +1539,107 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
 
     const LeaseJson = struct {
         slot_id: i64,
-        node_id: ?[]const u8,
+        owner_token: ?[]const u8,
+        workspace_name: ?[]const u8,
         holder_pid: i64,
         holder_pgid: i64,
         jobs_granted: u32,
         lease_mode: []const u8,
         acquired_at_ms: i64,
         alive_status: []const u8,
-        command: []const u8,
     };
 
-    const metafs_home = store.resolveMetafsHome(a, env.environ_map) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "could not resolve METAFS_HOME or HOME", false, "set METAFS_HOME or HOME");
-    };
-    defer a.free(metafs_home);
-
-    const db_plain = store.stateDbPath(a, metafs_home) catch return .general_error;
-    defer a.free(db_plain);
-
+    const force_local = std.mem.eql(u8, env.environ_map.get("METAFS_HOST_RESOURCES") orelse "", "local");
     const global_max_jobs = store.computeGlobalMaxJobs(store.probeHostResources(), (core.BuildConfig{}).mem_per_job_mb);
 
-    const exists = blk: {
-        _ = Dir.cwd().statFile(env.io, db_plain, .{ .follow_symlinks = true }) catch |err| switch (err) {
-            error.FileNotFound => break :blk false,
-            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to stat METAFS_HOME/state.db", false, ""),
-        };
-        break :blk true;
-    };
+    var local_db_opt: ?store.Db = null;
+    defer if (local_db_opt) |*ldb| ldb.close();
+    var local_repo_id_opt: ?[]u8 = null;
+    defer if (local_repo_id_opt) |rid| a.free(rid);
 
-    if (!exists) {
+    if (git.discoverRepo(a, env.io, env.cwd) catch null) |disc_val| {
+        var disc = disc_val;
+        defer disc.deinit(a);
+        if (commands.realPathOwned(a, env.io, disc.host_root) catch null) |hr| {
+            defer a.free(hr);
+            if (store.projectStoreDir(a, hr) catch null) |rstore| {
+                defer a.free(rstore);
+                if (store.projectStateDbPath(a, rstore) catch null) |lp| {
+                    defer a.free(lp);
+                    if (a.dupeZ(u8, lp) catch null) |lpz| {
+                        defer a.free(lpz);
+                        if (store.Db.openFileReadOnly(lpz) catch null) |ldb_val| {
+                            var ldb = ldb_val;
+                            if (store.getPrimaryRepo(a, &ldb) catch null) |r_val| {
+                                var r = r_val;
+                                local_repo_id_opt = a.dupe(u8, r.repo_id) catch null;
+                                r.deinit(a);
+                                local_db_opt = ldb;
+                            } else {
+                                ldb.close();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var local_token_to_name = std.StringHashMap([]u8).init(a);
+    defer {
+        var it = local_token_to_name.iterator();
+        while (it.next()) |e| {
+            a.free(e.key_ptr.*);
+            a.free(e.value_ptr.*);
+        }
+        local_token_to_name.deinit();
+    }
+    if (local_db_opt) |*ldb| {
+        if (local_repo_id_opt) |rid| {
+            if (store.listWorkspaces(a, ldb, rid) catch null) |wss| {
+                defer store.freeRecords(store.WorkspaceRecord, a, wss);
+                for (wss) |w| {
+                    const tok_src = w.host_alloc_token orelse w.node_id;
+                    const tk = a.dupe(u8, tok_src) catch continue;
+                    const nm = a.dupe(u8, w.name) catch {
+                        a.free(tk);
+                        continue;
+                    };
+                    if (local_token_to_name.fetchPut(tk, nm) catch null) |old| {
+                        a.free(old.key);
+                        a.free(old.value);
+                    }
+                }
+            }
+        }
+    }
+
+    var host_db_opt: ?store.Db = null;
+    defer if (host_db_opt) |*hdb| hdb.close();
+    if (!force_local) {
+        if (store.resolveMetafsHome(a, env.environ_map) catch null) |metafs_home| {
+            defer a.free(metafs_home);
+            if (store.hostResourcesDbPath(a, metafs_home) catch null) |db_plain| {
+                defer a.free(db_plain);
+                if (Dir.cwd().statFile(env.io, db_plain, .{ .follow_symlinks = true }) catch null) |_| {
+                    const db_path = a.dupeZ(u8, db_plain) catch return .general_error;
+                    defer a.free(db_path);
+                    host_db_opt = store.Db.openFileReadOnly(db_path) catch {
+                        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open METAFS_HOME/resources.db read-only", false, "");
+                    };
+                }
+            }
+        }
+    }
+
+    const query_db_opt: ?*store.Db = if (host_db_opt != null)
+        &host_db_opt.?
+    else if (local_db_opt != null)
+        &local_db_opt.?
+    else
+        null;
+
+    if (query_db_opt == null) {
         if (env.json) {
             return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
                 .global_max_jobs = global_max_jobs,
@@ -1567,15 +1651,7 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         return .ok;
     }
 
-    const db_path = a.dupeZ(u8, db_plain) catch return .general_error;
-    defer a.free(db_path);
-
-    var db = store.Db.openFileReadOnly(db_path) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open METAFS_HOME/state.db read-only", false, "");
-    };
-    defer db.close();
-
-    const rows = store.listActiveBuildSlotsReadOnly(a, &db) catch {
+    const rows = store.listActiveBuildSlotsReadOnly(a, query_db_opt.?) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
     };
     defer store.freeRecords(store.BuildSlotLeaseRecord, a, rows);
@@ -1587,16 +1663,17 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
     for (rows) |s| {
         const status = store.classifyLeaseLiveness(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms);
         if (s.lease_mode == .pooled) used_pooled_jobs += s.jobs_granted;
+        const local_ws_name: ?[]const u8 = if (s.owner_token) |tok| local_token_to_name.get(tok) else null;
         items.append(a, .{
             .slot_id = s.slot_id,
-            .node_id = s.node_id,
+            .owner_token = s.owner_token,
+            .workspace_name = local_ws_name,
             .holder_pid = s.holder_pid,
             .holder_pgid = s.holder_pgid,
             .jobs_granted = s.jobs_granted,
             .lease_mode = s.lease_mode.dbName(),
             .acquired_at_ms = s.acquired_at_ms,
             .alive_status = status.asString(),
-            .command = s.command,
         }) catch return .general_error;
     }
 
@@ -1612,10 +1689,10 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         return .ok;
     }
     env.stdout.print("global_max_jobs={d} used_pooled_jobs={d}\n", .{ global_max_jobs, used_pooled_jobs }) catch return .general_error;
-    env.stdout.writeAll("SLOT\tNODE\tPID\tPGID\tJOBS\tMODE\tSTATUS\tACQUIRED_MS\tCOMMAND\n") catch return .general_error;
+    env.stdout.writeAll("SLOT\tOWNER\tWORKSPACE\tPID\tPGID\tJOBS\tMODE\tSTATUS\tACQUIRED_MS\n") catch return .general_error;
     for (items.items) |it| {
-        env.stdout.print("{d}\t{s}\t{d}\t{d}\t{d}\t{s}\t{s}\t{d}\t{s}\n", .{
-            it.slot_id, it.node_id orelse "-", it.holder_pid, it.holder_pgid, it.jobs_granted, it.lease_mode, it.alive_status, it.acquired_at_ms, it.command,
+        env.stdout.print("{d}\t{s}\t{s}\t{d}\t{d}\t{d}\t{s}\t{s}\t{d}\n", .{
+            it.slot_id, it.owner_token orelse "-", it.workspace_name orelse "external", it.holder_pid, it.holder_pgid, it.jobs_granted, it.lease_mode, it.alive_status, it.acquired_at_ms,
         }) catch return .general_error;
     }
     return .ok;
@@ -1702,7 +1779,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         .effective_rustflags = effective_rustflags,
     });
 
-    const preview_final_dir = Dir.path.join(a, &.{ ctx.metafs_home, "cache", "rust-warm-target", &warm_key }) catch return .general_error;
+    const preview_final_dir = Dir.path.join(a, &.{ ctx.repo_store, "warm", "rust-warm-target", &warm_key }) catch return .general_error;
     defer a.free(preview_final_dir);
 
     const cargo_argv = buildWarmCargoArgv(a, eff_profile, eff_target, eff_features, args.offline, env.environ_map) catch return .general_error;
@@ -1713,8 +1790,9 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     effects.addFacet(a, .ephemeral) catch {};
     effects.addRuntimePath(a, preview_final_dir) catch {};
 
+    const ws_token: []const u8 = ws.host_alloc_token orelse ws.node_id;
     if (env.dry_run) {
-        if (store.hasActiveBuildLeases(&ctx.db, ws.node_id) catch false) {
+        if (store.hasActiveBuildLeases(ctx.resDb(), ws_token) catch false) {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before warming cache");
         }
         if (env.json) {
@@ -1747,39 +1825,42 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         };
         ws.deinit(a);
         ws = reloaded;
+        commands.hydrateWs(a, ctx.repo_store, &ws);
         if (ws.state != .ready) {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "sys warm requires a ready workspace", false, "");
-        }
-
-        var slock = store.BuildSlotsLock.acquire(env.io, ctx.locks_dir) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry");
-        };
-        defer slock.release();
-        ctx.db.beginImmediate() catch return .general_error;
-        var tx_done = false;
-        defer if (!tx_done) ctx.db.rollback();
-        _ = store.reclaimDeadBuildSlots(a, &ctx.db) catch {};
-        if (store.hasActiveBuildLeases(&ctx.db, ws.node_id) catch false) {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before warming cache");
         }
         if (store.hasRecoverableOpForNode(&ctx.db, ws.node_id) catch false) {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "workspace has a pending or needs_doctor op", true, "run `metafs sys doctor --repair`");
         }
-        ctx.db.commit() catch return .general_error;
+
+        const rtok: []const u8 = ws.host_alloc_token orelse ws.node_id;
+        var slock = store.BuildSlotsLock.acquire(env.io, ctx.res_locks_dir) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry");
+        };
+        defer slock.release();
+        const rdb = ctx.resDb();
+        rdb.beginImmediate() catch return .general_error;
+        var tx_done = false;
+        defer if (!tx_done) rdb.rollback();
+        _ = store.reclaimDeadBuildSlots(a, rdb) catch {};
+        if (store.hasActiveBuildLeases(rdb, rtok) catch false) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before warming cache");
+        }
+        rdb.commit() catch return .general_error;
         tx_done = true;
     }
 
-    const cmd_preview = joinCommandPreview(a, cargo_argv) catch return .general_error;
-    defer a.free(cmd_preview);
+    const warm_owner_tok: []const u8 = ws.host_alloc_token orelse ws.node_id;
     const lease_mode: store.LeaseMode = if (args.no_slot) .unpooled else .pooled;
-    const slot = store.acquireBuildSlot(a, env.io, &ctx.db, ctx.locks_dir, .{
-        .node_id = ws.node_id,
-        .adapter = "rust",
+    const slot = store.acquireBuildSlot(a, env.io, ctx.resDb(), ctx.res_locks_dir, .{
+        .owner_token = warm_owner_tok,
+        .repo_db = &ctx.db,
+        .repo_node_id = ws.node_id,
+        .repo_locks_dir = ctx.locks_dir,
         .requested_jobs = args.jobs,
         .mem_per_job_mb = eff.cfg.build.mem_per_job_mb,
         .max_jobs_per_ws = eff.cfg.build.max_jobs_per_ws,
         .timeout_ms = 300_000,
-        .command = cmd_preview,
         .lease_mode = lease_mode,
         .validate_node_ready = true,
     }) catch |err| switch (err) {
@@ -1799,13 +1880,11 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             }
         }
         if (!retain_lease) {
-            store.releaseBuildSlot(env.io, &ctx.db, ctx.locks_dir, slot.slot_id) catch {};
+            store.releaseBuildSlot(env.io, ctx.resDb(), ctx.res_locks_dir, slot.slot_id) catch {};
         }
     }
 
-    const cache_root = ensureCacheRoot(a, env.io, ctx.metafs_home) catch return .general_error;
-    defer a.free(cache_root);
-    const warm_root = Dir.path.join(a, &.{ cache_root, "rust-warm-target" }) catch return .general_error;
+    const warm_root = Dir.path.join(a, &.{ ctx.repo_store, "warm", "rust-warm-target" }) catch return .general_error;
     defer a.free(warm_root);
     Dir.cwd().createDirPath(env.io, warm_root) catch return .general_error;
     const canon_warm_root = commands.realPathOwned(a, env.io, warm_root) catch return .general_error;
@@ -1883,8 +1962,8 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
 
     var bind_ctx: SlotBindCtx = .{
         .io = env.io,
-        .db = &ctx.db,
-        .locks_dir = ctx.locks_dir,
+        .db = ctx.resDb(),
+        .locks_dir = ctx.res_locks_dir,
         .slot_id = slot.slot_id,
         .out_child_pgid = &child_pgid,
     };

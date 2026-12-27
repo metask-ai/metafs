@@ -167,6 +167,8 @@ pub const schema_v2_sql: [:0]const u8 =
     \\    last_export_tree_sha  TEXT,
     \\    build_generation      INTEGER NOT NULL DEFAULT 0 CHECK (build_generation >= 0),
     \\    slot                  INTEGER CHECK (slot IS NULL OR slot >= 0),
+    \\    host_alloc_token      TEXT,
+    \\    slot_values_json      TEXT NOT NULL DEFAULT '{}',
     \\    created_at_ms         INTEGER NOT NULL,
     \\    updated_at_ms         INTEGER NOT NULL,
     \\    metadata_json         TEXT NOT NULL DEFAULT '{}'
@@ -222,28 +224,55 @@ pub const schema_v2_sql: [:0]const u8 =
     \\    PRIMARY KEY (node_id, rel_path)
     \\);
     \\
+    \\CREATE TABLE IF NOT EXISTS project_slot_allocations (
+    \\    pool_name       TEXT NOT NULL,
+    \\    item_key        TEXT NOT NULL,
+    \\    value_json      TEXT NOT NULL,
+    \\    node_id         TEXT NOT NULL,
+    \\    allocated_at_ms INTEGER NOT NULL,
+    \\    PRIMARY KEY (pool_name, item_key)
+    \\);
+    \\
+    \\CREATE INDEX IF NOT EXISTS idx_proj_slot_alloc_node
+    \\    ON project_slot_allocations(node_id);
+    \\
+    \\CREATE TABLE IF NOT EXISTS host_resource_allocations (
+    \\    pool_name       TEXT NOT NULL,
+    \\    item_key        TEXT NOT NULL,
+    \\    value_json      TEXT NOT NULL,
+    \\    owner_token     TEXT NOT NULL,
+    \\    allocated_at_ms INTEGER NOT NULL,
+    \\    PRIMARY KEY (pool_name, item_key)
+    \\);
+    \\
+    \\CREATE INDEX IF NOT EXISTS idx_host_res_owner
+    \\    ON host_resource_allocations(owner_token);
+    \\
+    \\CREATE TABLE IF NOT EXISTS global_config (
+    \\    key        TEXT PRIMARY KEY,
+    \\    value_json TEXT NOT NULL
+    \\);
+    \\
     \\CREATE TABLE IF NOT EXISTS build_slot_leases (
     \\    slot_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    \\    owner_token        TEXT,
     \\    holder_pid         INTEGER NOT NULL,
     \\    pid_start_time_ms  INTEGER NOT NULL,
     \\    holder_pgid        INTEGER NOT NULL DEFAULT 0,
     \\    pgid_start_time_ms INTEGER NOT NULL DEFAULT 0,
-    \\    node_id            TEXT,
-    \\    adapter            TEXT NOT NULL,
     \\    jobs_granted       INTEGER NOT NULL CHECK (jobs_granted > 0),
     \\    mem_budget_mb      INTEGER NOT NULL CHECK (mem_budget_mb >= 0),
     \\    acquired_at_ms     INTEGER NOT NULL,
     \\    heartbeat_at_ms    INTEGER NOT NULL,
-    \\    command            TEXT NOT NULL DEFAULT '',
     \\    lease_mode         TEXT NOT NULL DEFAULT 'pooled' CHECK (lease_mode IN ('pooled', 'unpooled'))
     \\);
     \\
     \\CREATE INDEX IF NOT EXISTS idx_build_slots_pid
     \\    ON build_slot_leases(holder_pid, pid_start_time_ms);
     \\
-    \\CREATE INDEX IF NOT EXISTS idx_build_slots_node
-    \\    ON build_slot_leases(node_id)
-    \\    WHERE node_id IS NOT NULL;
+    \\CREATE INDEX IF NOT EXISTS idx_build_slots_owner
+    \\    ON build_slot_leases(owner_token)
+    \\    WHERE owner_token IS NOT NULL;
     \\
     \\CREATE TABLE IF NOT EXISTS op_journal (
     \\    op_id             TEXT PRIMARY KEY,
@@ -824,16 +853,65 @@ pub const Db = struct {
         return try self.queryInt("PRAGMA user_version;");
     }
 
-    /// Returns `true` when the database contains legacy v0/v1/v2/v3 schema state
-    /// that must pass quiescent migration checks before upgrading to v4.
-    /// Returns `false` for brand-new empty DBs, `user_version == 4` databases, and
-    /// `user_version < 4` databases that already contain `workspaces` (routed to
-    /// `initSchemaV2()` self-healing or `error.MixedSchemaState`).
-    /// Returns `error.UnsupportedFutureSchema` when `user_version > 4`.
+    /// Pure host-global resource ledger DDL (`~/.metafs/resources.db`, `PRAGMA user_version = 1`).
+    /// ZERO project metadata (`repo_id`, `host_root_path`, `node_id`, `adapter`, `command`).
+    pub const host_resources_schema_sql: [:0]const u8 =
+        \\CREATE TABLE IF NOT EXISTS build_slot_leases (
+        \\    slot_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        \\    owner_token        TEXT,
+        \\    holder_pid         INTEGER NOT NULL,
+        \\    pid_start_time_ms  INTEGER NOT NULL,
+        \\    holder_pgid        INTEGER NOT NULL DEFAULT 0,
+        \\    pgid_start_time_ms INTEGER NOT NULL DEFAULT 0,
+        \\    jobs_granted       INTEGER NOT NULL CHECK (jobs_granted > 0),
+        \\    mem_budget_mb      INTEGER NOT NULL CHECK (mem_budget_mb >= 0),
+        \\    acquired_at_ms     INTEGER NOT NULL,
+        \\    heartbeat_at_ms    INTEGER NOT NULL,
+        \\    lease_mode         TEXT NOT NULL DEFAULT 'pooled' CHECK (lease_mode IN ('pooled', 'unpooled'))
+        \\);
+        \\CREATE INDEX IF NOT EXISTS idx_build_slots_pid
+        \\    ON build_slot_leases(holder_pid, pid_start_time_ms);
+        \\CREATE INDEX IF NOT EXISTS idx_build_slots_owner
+        \\    ON build_slot_leases(owner_token)
+        \\    WHERE owner_token IS NOT NULL;
+        \\CREATE TABLE IF NOT EXISTS host_resource_allocations (
+        \\    pool_name       TEXT NOT NULL,
+        \\    item_key        TEXT NOT NULL,
+        \\    value_json      TEXT NOT NULL,
+        \\    owner_token     TEXT NOT NULL,
+        \\    allocated_at_ms INTEGER NOT NULL,
+        \\    PRIMARY KEY (pool_name, item_key)
+        \\);
+        \\CREATE INDEX IF NOT EXISTS idx_host_res_owner
+        \\    ON host_resource_allocations(owner_token);
+        \\CREATE TABLE IF NOT EXISTS global_config (
+        \\    key        TEXT PRIMARY KEY,
+        \\    value_json TEXT NOT NULL
+        \\);
+    ;
+
+    pub fn initHostResourcesSchema(self: *Db) Error!void {
+        const uv = try self.getUserVersion();
+        if (uv > 1) return error.UnsupportedFutureSchema;
+        if (uv == 1 and
+            (try self.hasTable("build_slot_leases")) and
+            (try self.hasTable("host_resource_allocations")))
+        {
+            return;
+        }
+        try self.beginImmediate();
+        var committed = false;
+        defer if (!committed) self.rollback();
+        try self.exec(host_resources_schema_sql);
+        try self.exec("PRAGMA user_version = 1;");
+        try self.commit();
+        committed = true;
+    }
+
     pub fn isV3OrOlder(self: *Db) Error!bool {
         const uv = try self.getUserVersion();
-        if (uv > 4) return error.UnsupportedFutureSchema;
-        if (uv == 4) return false;
+        if (uv > 5) return error.UnsupportedFutureSchema;
+        if (uv == 5 or uv == 4) return false;
         if (try self.hasTable("workspaces")) return false;
         if (uv > 0) return true;
         if ((try self.hasTable("clone_nodes")) or
@@ -1681,34 +1759,125 @@ pub const Db = struct {
         try self.exec("PRAGMA foreign_keys = ON;");
     }
 
-    /// Ensures the database is initialized to schema v4 (`PRAGMA user_version = 4`).
-    /// Idempotent when `user_version == 4` (adding the sentinel `clone_nodes` view if absent);
-    /// rejects `user_version > 4` with `error.UnsupportedFutureSchema`; self-heals downgraded
-    /// `user_version < 4` databases containing `workspaces` (or returns `error.MixedSchemaState`);
-    /// migrates v0/v1/v2/v3 databases via `migrateV3ToV4InTx`.
+    pub fn migrateV4ToV5InTx(self: *Db) Error!void {
+        const has_token = try self.hasColumn("PRAGMA table_info(workspaces);", "host_alloc_token");
+        const has_slots_json = try self.hasColumn("PRAGMA table_info(workspaces);", "slot_values_json");
+        const has_legacy_lease_node = (try self.hasTable("build_slot_leases")) and
+            (try self.hasColumn("PRAGMA table_info(build_slot_leases);", "node_id"));
+
+        try self.beginImmediate();
+        var committed = false;
+        defer if (!committed) self.rollback();
+
+        if (!has_token) {
+            try self.exec("ALTER TABLE workspaces ADD COLUMN host_alloc_token TEXT;");
+        }
+        if (!has_slots_json) {
+            try self.exec("ALTER TABLE workspaces ADD COLUMN slot_values_json TEXT NOT NULL DEFAULT '{}';");
+        }
+        try self.exec(
+            \\CREATE TABLE IF NOT EXISTS project_slot_allocations (
+            \\    pool_name       TEXT NOT NULL,
+            \\    item_key        TEXT NOT NULL,
+            \\    value_json      TEXT NOT NULL,
+            \\    node_id         TEXT NOT NULL,
+            \\    allocated_at_ms INTEGER NOT NULL,
+            \\    PRIMARY KEY (pool_name, item_key)
+            \\);
+            \\CREATE INDEX IF NOT EXISTS idx_proj_slot_alloc_node
+            \\    ON project_slot_allocations(node_id);
+            \\CREATE TABLE IF NOT EXISTS host_resource_allocations (
+            \\    pool_name       TEXT NOT NULL,
+            \\    item_key        TEXT NOT NULL,
+            \\    value_json      TEXT NOT NULL,
+            \\    owner_token     TEXT NOT NULL,
+            \\    allocated_at_ms INTEGER NOT NULL,
+            \\    PRIMARY KEY (pool_name, item_key)
+            \\);
+            \\CREATE INDEX IF NOT EXISTS idx_host_res_owner
+            \\    ON host_resource_allocations(owner_token);
+            \\CREATE TABLE IF NOT EXISTS global_config (
+            \\    key        TEXT PRIMARY KEY,
+            \\    value_json TEXT NOT NULL
+            \\);
+        );
+        if (has_legacy_lease_node) {
+            try self.exec(
+                \\CREATE TABLE build_slot_leases_v5 (
+                \\    slot_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                \\    owner_token        TEXT,
+                \\    holder_pid         INTEGER NOT NULL,
+                \\    pid_start_time_ms  INTEGER NOT NULL,
+                \\    holder_pgid        INTEGER NOT NULL DEFAULT 0,
+                \\    pgid_start_time_ms INTEGER NOT NULL DEFAULT 0,
+                \\    jobs_granted       INTEGER NOT NULL CHECK (jobs_granted > 0),
+                \\    mem_budget_mb      INTEGER NOT NULL CHECK (mem_budget_mb >= 0),
+                \\    acquired_at_ms     INTEGER NOT NULL,
+                \\    heartbeat_at_ms    INTEGER NOT NULL,
+                \\    lease_mode         TEXT NOT NULL DEFAULT 'pooled' CHECK (lease_mode IN ('pooled', 'unpooled'))
+                \\);
+                \\INSERT INTO build_slot_leases_v5 (
+                \\    slot_id, owner_token, holder_pid, pid_start_time_ms, holder_pgid,
+                \\    pgid_start_time_ms, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode
+                \\)
+                \\SELECT
+                \\    slot_id, node_id, holder_pid, pid_start_time_ms, holder_pgid,
+                \\    pgid_start_time_ms, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode
+                \\FROM build_slot_leases;
+                \\DROP TABLE build_slot_leases;
+                \\ALTER TABLE build_slot_leases_v5 RENAME TO build_slot_leases;
+                \\CREATE INDEX IF NOT EXISTS idx_build_slots_pid
+                \\    ON build_slot_leases(holder_pid, pid_start_time_ms);
+                \\CREATE INDEX IF NOT EXISTS idx_build_slots_owner
+                \\    ON build_slot_leases(owner_token)
+                \\    WHERE owner_token IS NOT NULL;
+            );
+        }
+        try self.exec("CREATE VIEW IF NOT EXISTS clone_nodes AS SELECT 1 WHERE 0;");
+        try self.exec("PRAGMA user_version = 5;");
+
+        {
+            var fk_stmt = try self.prepare("PRAGMA foreign_key_check;");
+            defer fk_stmt.deinit();
+            if (try fk_stmt.step()) return error.ConstraintViolation;
+        }
+
+        try self.commit();
+        committed = true;
+    }
+
+    /// Ensures the project database is initialized to schema v5 (`PRAGMA user_version = 5`).
     pub fn initSchemaV2(self: *Db) Error!void {
         const uv = try self.getUserVersion();
-        if (uv > 4) return error.UnsupportedFutureSchema;
-        if (uv == 4 and
+        if (uv > 5) return error.UnsupportedFutureSchema;
+        if (uv == 5 and
             (try self.hasTable("workspaces")) and
             (try self.hasTable("snapshot_cache")) and
-            (try self.hasTable("deleted_workspaces")))
+            (try self.hasTable("deleted_workspaces")) and
+            (try self.hasTable("project_slot_allocations")) and
+            (try self.hasTable("host_resource_allocations")))
         {
             if (!try self.hasObject("clone_nodes")) {
                 try self.exec("CREATE VIEW IF NOT EXISTS clone_nodes AS SELECT 1 WHERE 0;");
             }
             return;
         }
-        if (uv == 4) {
+        if (uv == 4 and (try self.hasTable("workspaces"))) {
+            try self.migrateV4ToV5InTx();
+            return;
+        }
+        if (uv == 5) {
             try self.exec(schema_v2_sql);
             return;
         }
         if (try self.hasTable("workspaces")) {
             try self.healV4SchemaWithWorkspaces();
+            try self.migrateV4ToV5InTx();
             return;
         }
         if (try self.isV3OrOlder()) {
             try self.migrateV3ToV4InTx();
+            try self.migrateV4ToV5InTx();
             return;
         }
 
@@ -1717,7 +1886,7 @@ pub const Db = struct {
         defer if (!committed) self.rollback();
 
         try self.exec(schema_v2_sql);
-        try self.exec("PRAGMA user_version = 4;");
+        try self.exec("PRAGMA user_version = 5;");
 
         {
             var fk_stmt = try self.prepare("PRAGMA foreign_key_check;");

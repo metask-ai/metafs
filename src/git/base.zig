@@ -949,6 +949,7 @@ fn scanNestedGitRecursive(
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (std.mem.eql(u8, entry.name, ".git")) continue;
+        if (rel_dir.len == 0 and std.mem.eql(u8, entry.name, ".metafs")) continue;
 
         const is_dir = switch (entry.kind) {
             .directory => true,

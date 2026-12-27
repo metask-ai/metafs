@@ -59,30 +59,30 @@ pub const BuildSlotLeaseRecord = struct {
     pid_start_time_ms: i64,
     holder_pgid: i64,
     pgid_start_time_ms: i64,
-    node_id: ?[]u8,
-    adapter: []u8,
+    /// Opaque host allocation token (zero project metadata stored in `resources.db`).
+    owner_token: ?[]u8,
     jobs_granted: u32,
     mem_budget_mb: u64,
     acquired_at_ms: i64,
     heartbeat_at_ms: i64,
-    command: []u8,
     lease_mode: LeaseMode,
 
     pub fn deinit(self: *BuildSlotLeaseRecord, allocator: std.mem.Allocator) void {
-        if (self.node_id) |s| allocator.free(s);
-        allocator.free(self.adapter);
-        allocator.free(self.command);
+        if (self.owner_token) |s| allocator.free(s);
     }
 };
 
 pub const SlotRequest = struct {
-    node_id: ?[]const u8 = null,
-    adapter: []const u8,
+    /// Opaque token recorded in pure host `resources.db` (`build_slot_leases.owner_token`).
+    owner_token: ?[]const u8 = null,
+    /// Optional project-plane DB + node_id for pre-lease readiness check (never stored in `resources.db`).
+    repo_db: ?*Db = null,
+    repo_node_id: ?[]const u8 = null,
+    repo_locks_dir: ?[]const u8 = null,
     requested_jobs: ?u32 = null,
     mem_per_job_mb: u32 = 900,
     max_jobs_per_ws: u32 = 0,
     timeout_ms: u64 = 300_000,
-    command: []const u8 = "",
     /// Deterministic override used by tests and explicit pool caps.
     global_max_jobs_override: ?u32 = null,
     lease_mode: LeaseMode = .pooled,
@@ -436,31 +436,29 @@ fn insertBuildSlotRow(
 ) Error!i64 {
     var ins = try db.prepare(
         \\INSERT INTO build_slot_leases (
-        \\    holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
-        \\    node_id, adapter, jobs_granted, mem_budget_mb,
-        \\    acquired_at_ms, heartbeat_at_ms, command, lease_mode
-        \\) VALUES (?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?);
+        \\    owner_token, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
+        \\    jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode
+        \\) VALUES (?, ?, ?, 0, 0, ?, ?, ?, ?, ?);
     );
     defer ins.deinit();
 
-    try ins.bindInt64(1, holder_pid);
-    try ins.bindInt64(2, pid_start_ms);
-    try ins.bindOptText(3, req.node_id);
-    try ins.bindText(4, req.adapter);
-    try ins.bindInt64(5, @intCast(granted));
-    try ins.bindInt64(6, std.math.cast(i64, mem_budget_mb) orelse std.math.maxInt(i64));
+    try ins.bindOptText(1, req.owner_token);
+    try ins.bindInt64(2, holder_pid);
+    try ins.bindInt64(3, pid_start_ms);
+    try ins.bindInt64(4, @intCast(granted));
+    try ins.bindInt64(5, std.math.cast(i64, mem_budget_mb) orelse std.math.maxInt(i64));
+    try ins.bindInt64(6, now_ms);
     try ins.bindInt64(7, now_ms);
-    try ins.bindInt64(8, now_ms);
-    try ins.bindText(9, req.command);
-    try ins.bindText(10, req.lease_mode.dbName());
+    try ins.bindText(8, req.lease_mode.dbName());
     try ins.execDone();
 
     return db.lastInsertRowId();
 }
 
 /// Acquires a global build slot lease under the deadlock-free lock hierarchy:
-/// `NodeLock(node_id)` (when `req.node_id != null`) -> `BuildSlotsLock` -> `BEGIN IMMEDIATE`.
-/// Releases both locks and rolls back before exponential backoff (`20ms -> 50ms -> 100ms -> 250ms`).
+/// `RepoNodeLock(repo_node_id)` -> validate on `repo_db` (closed before touching `db`) ->
+/// `BuildSlotsLock(locks_dir)` -> `BEGIN IMMEDIATE` on `db`.
+/// Releases all locks and rolls back before exponential backoff (`20ms -> 50ms -> 100ms -> 250ms`).
 pub fn acquireBuildSlot(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -468,8 +466,6 @@ pub fn acquireBuildSlot(
     locks_dir: []const u8,
     req: SlotRequest,
 ) Error!AcquiredSlot {
-    if (req.adapter.len == 0) return error.InvalidInput;
-
     const start_mono_ms: i64 = std.Io.Clock.awake.now(io).toMilliseconds();
     const my_pid = currentPid();
     const my_start_opt = getProcessStartTimeMs(my_pid);
@@ -480,11 +476,20 @@ pub fn acquireBuildSlot(
         const global_max = resolveGlobalMaxJobs(req);
 
         {
-            var node_guard: ?lock.NodeLock = if (req.node_id) |nid|
-                try lock.NodeLock.acquire(io, locks_dir, nid)
+            const node_locks_dir = req.repo_locks_dir orelse locks_dir;
+            var node_guard: ?lock.NodeLock = if (req.repo_node_id) |nid|
+                try lock.NodeLock.acquire(io, node_locks_dir, nid)
             else
                 null;
             defer if (node_guard) |*ng| ng.release();
+
+            // Strictly validate readiness on project plane BEFORE opening any tx on `db` (never dual-tx!).
+            if (req.validate_node_ready) {
+                if (req.repo_node_id) |nid| {
+                    const rdb = req.repo_db orelse db;
+                    try validateNodeReadyForBuild(rdb, nid);
+                }
+            }
 
             var guard = try BuildSlotsLock.acquire(io, locks_dir);
             defer guard.release();
@@ -494,12 +499,6 @@ pub fn acquireBuildSlot(
             errdefer if (tx_open) db.rollback();
 
             total_reclaimed += try reclaimDeadBuildSlots(allocator, db);
-
-            if (req.validate_node_ready) {
-                if (req.node_id) |nid| {
-                    try validateNodeReadyForBuild(db, nid);
-                }
-            }
 
             const used_raw = try db.queryInt(
                 "SELECT COALESCE(SUM(jobs_granted), 0) FROM build_slot_leases WHERE lease_mode = 'pooled';",
@@ -636,16 +635,12 @@ pub fn releaseBuildSlot(
 }
 
 fn readBuildSlotRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!BuildSlotLeaseRecord {
-    const lease_mode = try LeaseMode.fromDbName(stmt.columnText(12));
-    const node_id = try stmt.columnOptTextDupe(allocator, 5);
-    errdefer if (node_id) |s| allocator.free(s);
-    const adapter = try stmt.columnTextDupe(allocator, 6);
-    errdefer allocator.free(adapter);
-    const command = try stmt.columnTextDupe(allocator, 11);
-    errdefer allocator.free(command);
+    const lease_mode = try LeaseMode.fromDbName(stmt.columnText(10));
+    const owner_token = try stmt.columnOptTextDupe(allocator, 5);
+    errdefer if (owner_token) |s| allocator.free(s);
 
-    const jobs_raw = stmt.columnInt64(7);
-    const mem_raw = stmt.columnInt64(8);
+    const jobs_raw = stmt.columnInt64(6);
+    const mem_raw = stmt.columnInt64(7);
 
     return .{
         .slot_id = stmt.columnInt64(0),
@@ -653,13 +648,11 @@ fn readBuildSlotRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Erro
         .pid_start_time_ms = stmt.columnInt64(2),
         .holder_pgid = stmt.columnInt64(3),
         .pgid_start_time_ms = stmt.columnInt64(4),
-        .node_id = node_id,
-        .adapter = adapter,
+        .owner_token = owner_token,
         .jobs_granted = @intCast(@max(@as(i64, 1), @min(jobs_raw, std.math.maxInt(u32)))),
         .mem_budget_mb = @intCast(@max(@as(i64, 0), mem_raw)),
-        .acquired_at_ms = stmt.columnInt64(9),
-        .heartbeat_at_ms = stmt.columnInt64(10),
-        .command = command,
+        .acquired_at_ms = stmt.columnInt64(8),
+        .heartbeat_at_ms = stmt.columnInt64(9),
         .lease_mode = lease_mode,
     };
 }
@@ -683,8 +676,8 @@ pub fn revokeBuildSlotLocked(
     var rec = blk: {
         var sel = try db.prepare(
             \\SELECT slot_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
-            \\       node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms,
-            \\       heartbeat_at_ms, command, lease_mode
+            \\       owner_token, jobs_granted, mem_budget_mb, acquired_at_ms,
+            \\       heartbeat_at_ms, lease_mode
             \\FROM build_slot_leases
             \\WHERE slot_id = ?;
         );
@@ -716,8 +709,8 @@ pub fn listActiveBuildSlots(
 ) Error![]BuildSlotLeaseRecord {
     var stmt = try db.prepare(
         \\SELECT slot_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
-        \\       node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms,
-        \\       heartbeat_at_ms, command, lease_mode
+        \\       owner_token, jobs_granted, mem_budget_mb, acquired_at_ms,
+        \\       heartbeat_at_ms, lease_mode
         \\FROM build_slot_leases
         \\ORDER BY slot_id ASC;
     );
@@ -738,8 +731,7 @@ pub fn listActiveBuildSlots(
     return try out.toOwnedSlice(allocator);
 }
 
-/// Read-only listing compatible with pre-v2 schemas missing `holder_pgid`,
-/// `pgid_start_time_ms`, or `lease_mode`, or empty DBs without `build_slot_leases`.
+/// Read-only listing compatible with pure `owner_token` schema and legacy `node_id` schema.
 pub fn listActiveBuildSlotsReadOnly(
     allocator: std.mem.Allocator,
     db: *Db,
@@ -750,20 +742,22 @@ pub fn listActiveBuildSlotsReadOnly(
 
     const has_pgid = try db.hasColumn("PRAGMA table_info(build_slot_leases);", "holder_pgid");
     const has_pgid_start = try db.hasColumn("PRAGMA table_info(build_slot_leases);", "pgid_start_time_ms");
+    const has_owner = try db.hasColumn("PRAGMA table_info(build_slot_leases);", "owner_token");
     const has_mode = try db.hasColumn("PRAGMA table_info(build_slot_leases);", "lease_mode");
 
     const pgid_expr: []const u8 = if (has_pgid) "holder_pgid" else "0";
     const pgid_start_expr: []const u8 = if (has_pgid_start) "pgid_start_time_ms" else "0";
+    const owner_expr: []const u8 = if (has_owner) "owner_token" else "node_id";
     const mode_expr: []const u8 = if (has_mode) "lease_mode" else "'pooled'";
 
     var sql_buf: [512]u8 = undefined;
     const sql = std.fmt.bufPrintZ(
         &sql_buf,
         "SELECT slot_id, holder_pid, pid_start_time_ms, {s}, {s}, " ++
-            "node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, " ++
-            "heartbeat_at_ms, command, {s} " ++
+            "{s}, jobs_granted, mem_budget_mb, acquired_at_ms, " ++
+            "heartbeat_at_ms, {s} " ++
             "FROM build_slot_leases ORDER BY slot_id ASC;",
-        .{ pgid_expr, pgid_start_expr, mode_expr },
+        .{ pgid_expr, pgid_start_expr, owner_expr, mode_expr },
     ) catch return error.PrepareFailed;
 
     var stmt = try db.prepare(sql);
@@ -905,18 +899,17 @@ test "reclaimDeadBuildSlots removes dead PID and mismatched start_time rows only
 
     var ins = try db.prepare(
         \\INSERT INTO build_slot_leases (
-        \\    holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted,
-        \\    mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command
-        \\) VALUES (?, ?, NULL, ?, ?, 900, 1, 1, ?);
+        \\    holder_pid, pid_start_time_ms, owner_token, jobs_granted,
+        \\    mem_budget_mb, acquired_at_ms, heartbeat_at_ms
+        \\) VALUES (?, ?, ?, ?, 900, 1, 1);
     );
     defer ins.deinit();
 
     // Row 1: dead PID.
     try ins.bindInt64(1, 999_999_999);
     try ins.bindInt64(2, 1000);
-    try ins.bindText(3, "zig");
+    try ins.bindText(3, "tok-dead");
     try ins.bindInt64(4, 1);
-    try ins.bindText(5, "dead-pid");
     try ins.execDone();
 
     // Row 2: live PID with stale start time (PID reuse).
@@ -924,9 +917,8 @@ test "reclaimDeadBuildSlots removes dead PID and mismatched start_time rows only
     try ins.clearBindings();
     try ins.bindInt64(1, pid);
     try ins.bindInt64(2, ts + 60_000);
-    try ins.bindText(3, "rust");
+    try ins.bindText(3, "tok-reused");
     try ins.bindInt64(4, 2);
-    try ins.bindText(5, "pid-reused");
     try ins.execDone();
 
     // Row 3: live PID with matching start time (must be preserved).
@@ -934,9 +926,8 @@ test "reclaimDeadBuildSlots removes dead PID and mismatched start_time rows only
     try ins.clearBindings();
     try ins.bindInt64(1, pid);
     try ins.bindInt64(2, ts);
-    try ins.bindText(3, "cpp");
+    try ins.bindText(3, "tok-live");
     try ins.bindInt64(4, 1);
-    try ins.bindText(5, "live-match");
     try ins.execDone();
 
     const reclaimed = try reclaimDeadBuildSlotsLocked(gpa, io, &db, locks_path);
@@ -948,8 +939,7 @@ test "reclaimDeadBuildSlots removes dead PID and mismatched start_time rows only
         gpa.free(remaining);
     }
     try std.testing.expectEqual(@as(usize, 1), remaining.len);
-    try std.testing.expectEqualStrings("cpp", remaining[0].adapter);
-    try std.testing.expectEqualStrings("live-match", remaining[0].command);
+    try std.testing.expectEqualStrings("tok-live", remaining[0].owner_token.?);
     try std.testing.expectEqual(@as(u32, 1), remaining[0].jobs_granted);
 }
 
@@ -967,9 +957,8 @@ test "acquireBuildSlot saturation returns SlotTimeout and releases cleanly" {
     try db.initSchemaV2();
 
     const s1 = try acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .adapter = "zig",
+        .owner_token = "tok-1",
         .requested_jobs = 2,
-        .command = "build-1",
         .global_max_jobs_override = 4,
     });
     defer releaseBuildSlot(io, &db, locks_path, s1.slot_id) catch {};
@@ -978,9 +967,8 @@ test "acquireBuildSlot saturation returns SlotTimeout and releases cleanly" {
     try std.testing.expectEqual(@as(u64, 1800), s1.mem_budget_mb);
 
     const s2 = try acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .adapter = "rust",
+        .owner_token = "tok-2",
         .requested_jobs = 2,
-        .command = "build-2",
         .global_max_jobs_override = 4,
     });
     defer releaseBuildSlot(io, &db, locks_path, s2.slot_id) catch {};
@@ -988,21 +976,19 @@ test "acquireBuildSlot saturation returns SlotTimeout and releases cleanly" {
     try std.testing.expect(s2.slot_id != s1.slot_id);
 
     try std.testing.expectError(error.SlotTimeout, acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .adapter = "cpp",
+        .owner_token = "tok-3",
         .requested_jobs = 1,
         .timeout_ms = 80,
-        .command = "build-3",
         .global_max_jobs_override = 4,
     }));
 
     // Releasing s1 opens 2 jobs; requesting 4 clamps to free=2 and max_jobs_per_ws=1 clamps to 1.
     try releaseBuildSlot(io, &db, locks_path, s1.slot_id);
     const s3 = try acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .adapter = "cpp",
+        .owner_token = "tok-3-retry",
         .requested_jobs = 4,
         .max_jobs_per_ws = 1,
         .timeout_ms = 100,
-        .command = "build-3-retry",
         .global_max_jobs_override = 4,
     });
     defer releaseBuildSlot(io, &db, locks_path, s3.slot_id) catch {};
@@ -1047,14 +1033,13 @@ test "8-thread contention test honors global_max_jobs=4 and leaves 0 leases" {
             var db = try Db.openFile(ctx.db_path);
             defer db.close();
 
-            var cmd_buf: [32]u8 = undefined;
-            const cmd = std.fmt.bufPrint(&cmd_buf, "worker-{d}", .{ctx.tid}) catch return error.InvalidInput;
+            var tok_buf: [32]u8 = undefined;
+            const tok = std.fmt.bufPrint(&tok_buf, "tok-worker-{d}", .{ctx.tid}) catch return error.InvalidInput;
 
             const acquired = try acquireBuildSlot(ctx.allocator, ctx.io, &db, ctx.locks_path, .{
-                .adapter = "zig",
+                .owner_token = tok,
                 .requested_jobs = 1,
                 .timeout_ms = 10_000,
-                .command = cmd,
                 .global_max_jobs_override = 4,
             });
             defer releaseBuildSlot(ctx.io, &db, ctx.locks_path, acquired.slot_id) catch {};
@@ -1126,9 +1111,8 @@ test "unpooled lease bypasses pooled budget and counts as active node lease" {
     );
 
     const pooled = try acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .adapter = "zig",
+        .owner_token = "tok-pooled-fill",
         .requested_jobs = 2,
-        .command = "pooled-fill",
         .global_max_jobs_override = 2,
     });
     defer releaseBuildSlot(io, &db, locks_path, pooled.slot_id) catch {};
@@ -1136,21 +1120,21 @@ test "unpooled lease bypasses pooled budget and counts as active node lease" {
 
     // Pooled pool is full (2/2).
     try std.testing.expectError(error.SlotTimeout, acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .adapter = "zig",
+        .owner_token = "tok-pooled-blocked",
         .requested_jobs = 1,
         .timeout_ms = 40,
-        .command = "pooled-blocked",
         .global_max_jobs_override = 2,
     }));
 
     // Unpooled lease bypasses pooled budget immediately and marks node as leased.
     try std.testing.expect(!try lock.hasActiveBuildLeases(&db, "n_unpooled"));
     const unpooled = try acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .node_id = "n_unpooled",
-        .adapter = "cargo",
+        .owner_token = "n_unpooled",
+        .repo_db = &db,
+        .repo_node_id = "n_unpooled",
+        .repo_locks_dir = locks_path,
         .requested_jobs = 3,
         .timeout_ms = 0,
-        .command = "unpooled-run",
         .global_max_jobs_override = 2,
         .lease_mode = .unpooled,
         .validate_node_ready = true,
@@ -1161,10 +1145,9 @@ test "unpooled lease bypasses pooled budget and counts as active node lease" {
 
     // Unpooled lease without requested_jobs respects max_jobs_per_ws bounded by global_max.
     const unpooled_default = try acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .adapter = "cargo",
+        .owner_token = "tok-unpooled-cap",
         .max_jobs_per_ws = 1,
         .timeout_ms = 0,
-        .command = "unpooled-cap",
         .global_max_jobs_override = 2,
         .lease_mode = .unpooled,
     });
@@ -1174,10 +1157,9 @@ test "unpooled lease bypasses pooled budget and counts as active node lease" {
     // Releasing the pooled slot frees the pooled budget even while unpooled leases exist.
     try releaseBuildSlot(io, &db, locks_path, pooled.slot_id);
     const pooled2 = try acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .adapter = "zig",
+        .owner_token = "tok-pooled-again",
         .requested_jobs = 2,
         .timeout_ms = 40,
-        .command = "pooled-again",
         .global_max_jobs_override = 2,
     });
     defer releaseBuildSlot(io, &db, locks_path, pooled2.slot_id) catch {};
@@ -1221,16 +1203,20 @@ test "acquireBuildSlot validate_node_ready rejects deleting nodes and pending op
 
     // Missing node and deleting node both return NodeNotReady.
     try std.testing.expectError(error.NodeNotReady, acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .node_id = "n_missing",
-        .adapter = "zig",
+        .owner_token = "n_missing",
+        .repo_db = &db,
+        .repo_node_id = "n_missing",
+        .repo_locks_dir = locks_path,
         .requested_jobs = 1,
         .timeout_ms = 0,
         .global_max_jobs_override = 2,
         .validate_node_ready = true,
     }));
     try std.testing.expectError(error.NodeNotReady, acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .node_id = "n_deleting",
-        .adapter = "zig",
+        .owner_token = "n_deleting",
+        .repo_db = &db,
+        .repo_node_id = "n_deleting",
+        .repo_locks_dir = locks_path,
         .requested_jobs = 1,
         .timeout_ms = 0,
         .global_max_jobs_override = 2,
@@ -1240,8 +1226,10 @@ test "acquireBuildSlot validate_node_ready rejects deleting nodes and pending op
     // Even a dead-PID pending op must return NodeBusy so doctor --repair reconciles it first.
     try lock.beginOp(&db, "op_dead_busy", "r_val", "n_busy_dead", .snap, "write", "{}", 999_999_999, 10);
     try std.testing.expectError(error.NodeBusy, acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .node_id = "n_busy_dead",
-        .adapter = "zig",
+        .owner_token = "n_busy_dead",
+        .repo_db = &db,
+        .repo_node_id = "n_busy_dead",
+        .repo_locks_dir = locks_path,
         .requested_jobs = 1,
         .timeout_ms = 0,
         .global_max_jobs_override = 2,
@@ -1251,8 +1239,10 @@ test "acquireBuildSlot validate_node_ready rejects deleting nodes and pending op
     // `needs_doctor` ops must continue to block acquisition until `doctor --repair` finishes them.
     try lock.finishOp(&db, "op_dead_busy", .needs_doctor, "needs doctor", 11);
     try std.testing.expectError(error.NodeBusy, acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .node_id = "n_busy_dead",
-        .adapter = "zig",
+        .owner_token = "n_busy_dead",
+        .repo_db = &db,
+        .repo_node_id = "n_busy_dead",
+        .repo_locks_dir = locks_path,
         .requested_jobs = 1,
         .timeout_ms = 0,
         .global_max_jobs_override = 2,
@@ -1262,8 +1252,10 @@ test "acquireBuildSlot validate_node_ready rejects deleting nodes and pending op
     // Reconciling the op to `aborted` unblocks acquisition on the ready node.
     try lock.finishOp(&db, "op_dead_busy", .aborted, "reconciled", 12);
     const slot = try acquireBuildSlot(gpa, io, &db, locks_path, .{
-        .node_id = "n_busy_dead",
-        .adapter = "zig",
+        .owner_token = "n_busy_dead",
+        .repo_db = &db,
+        .repo_node_id = "n_busy_dead",
+        .repo_locks_dir = locks_path,
         .requested_jobs = 1,
         .timeout_ms = 0,
         .global_max_jobs_override = 2,
@@ -1311,8 +1303,8 @@ test "holder_pgid keeps lease alive across dead holder_pid and reclaims after ch
 
     // Insert a lease with a dead holder_pid (999999), then bind it to the live child PGID.
     try db.exec(
-        "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command) " ++
-            "VALUES (999999, 1000, NULL, 'zig', 1, 900, 1, 1, 'dead-parent-live-pgid');",
+        "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms) " ++
+            "VALUES (999999, 1000, NULL, 1, 900, 1, 1);",
     );
     const slot_id = db.lastInsertRowId();
 

@@ -897,7 +897,7 @@ fn allCandidatesIgnored(
 
         var it = root_dir.iterate();
         while (try it.next(io)) |entry| {
-            if (std.mem.eql(u8, entry.name, ".git")) continue;
+            if (std.mem.eql(u8, entry.name, ".git") or std.mem.eql(u8, entry.name, ".metafs")) continue;
             var matched = false;
             for (patterns) |pat| {
                 const has_slash = std.mem.indexOfScalar(u8, pat, '/') != null;

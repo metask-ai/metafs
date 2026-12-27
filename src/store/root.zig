@@ -14,6 +14,7 @@ pub const checkpoint = @import("checkpoint.zig");
 pub const lock = @import("lock.zig");
 pub const gc = @import("gc.zig");
 pub const slots = @import("slots.zig");
+pub const resources = @import("resources.zig");
 pub const liveness = @import("liveness.zig");
 
 // Core SQLite bindings & database handle
@@ -92,14 +93,37 @@ pub const repoRuntimeRoot = layout.repoRuntimeRoot;
 pub const nodeRuntimeDir = layout.nodeRuntimeDir;
 pub const nodeBindingsJsonPath = layout.nodeBindingsJsonPath;
 pub const nodeBindingsEnvPath = layout.nodeBindingsEnvPath;
+pub const projectStoreDir = layout.projectStoreDir;
+pub const projectStateDbPath = layout.projectStateDbPath;
+pub const projectLocksDir = layout.projectLocksDir;
+pub const projectNodesDir = layout.projectNodesDir;
+pub const projectNodeDir = layout.projectNodeDir;
+pub const projectNodeWorkPath = layout.projectNodeWorkPath;
+pub const projectNodeIndexPath = layout.projectNodeIndexPath;
+pub const projectNodeRoGitDirPath = layout.projectNodeRoGitDirPath;
+pub const projectNodeEphemeralPath = layout.projectNodeEphemeralPath;
+pub const projectRuntimeRoot = layout.projectRuntimeRoot;
+pub const projectNodeRuntimeDir = layout.projectNodeRuntimeDir;
+pub const projectNodeBindingsJsonPath = layout.projectNodeBindingsJsonPath;
+pub const projectNodeBindingsEnvPath = layout.projectNodeBindingsEnvPath;
+pub const projectShimsDir = layout.projectShimsDir;
+pub const resolveProjectPath = layout.resolveProjectPath;
+pub const toRelProjectPath = layout.toRelProjectPath;
+pub const hostResourcesDbPath = layout.hostResourcesDbPath;
+pub const hostResourcesConfigPath = layout.hostResourcesConfigPath;
+pub const hostResourcesLocksDir = layout.hostResourcesLocksDir;
+pub const hostResourcesLockPath = layout.hostResourcesLockPath;
 
 // Repo CRUD
 pub const insertRepo = repo.insertRepo;
 pub const getRepoByRoot = repo.getRepoByRoot;
 pub const getRepoById = repo.getRepoById;
+pub const getPrimaryRepo = repo.getPrimaryRepo;
 
 // Workspaces, deleted_workspaces audit, Layer B1/B2
 pub const insertWorkspace = node.insertWorkspace;
+pub const hydrateWorkspacePaths = node.hydrateWorkspacePaths;
+pub const updateWorkspaceSlotValues = node.updateWorkspaceSlotValues;
 pub const allocateSmallestFreeSlot = node.allocateSmallestFreeSlot;
 pub const getWorkspaceById = node.getWorkspaceById;
 pub const getWorkspaceByName = node.getWorkspaceByName;
@@ -176,6 +200,23 @@ pub const revokeBuildSlotLocked = slots.revokeBuildSlotLocked;
 pub const listActiveBuildSlots = slots.listActiveBuildSlots;
 pub const listActiveBuildSlotsReadOnly = slots.listActiveBuildSlotsReadOnly;
 
+// Pure host-global resource ledger & project-scoped slot allocations
+pub const PortRangeConfig = resources.PortRangeConfig;
+pub const HostResourcesConfig = resources.HostResourcesConfig;
+pub const parseHostResourcesConfig = resources.parseHostResourcesConfig;
+pub const HostResourceLock = resources.HostResourceLock;
+pub const HostAllocationRecord = resources.HostAllocationRecord;
+pub const ProjectAllocationRecord = resources.ProjectAllocationRecord;
+pub const freePoolItem = resources.freePoolItem;
+pub const claimHostPorts = resources.claimHostPorts;
+pub const claimHostPoolItem = resources.claimHostPoolItem;
+pub const releaseAllHostAllocations = resources.releaseAllHostAllocations;
+pub const listHostAllocations = resources.listHostAllocations;
+pub const claimProjectPort = resources.claimProjectPort;
+pub const claimProjectPoolItem = resources.claimProjectPoolItem;
+pub const releaseProjectAllocationsForNode = resources.releaseProjectAllocationsForNode;
+pub const listProjectAllocationsForNode = resources.listProjectAllocationsForNode;
+
 test {
     _ = liveness;
     _ = slots;
@@ -221,7 +262,7 @@ test "schema v4 enforces 4-state check, FK rules, no node_id FK on op_journal/le
 
     try std.testing.expect(!try db.isV3OrOlder());
     try db.initSchemaV2();
-    try std.testing.expectEqual(@as(i64, 4), try db.getUserVersion());
+    try std.testing.expectEqual(@as(i64, 5), try db.getUserVersion());
     try std.testing.expect(!try db.isV3OrOlder());
 
     const mode = (try db.queryTextAlloc(gpa, "PRAGMA journal_mode;")).?;
@@ -231,9 +272,10 @@ test "schema v4 enforces 4-state check, FK rules, no node_id FK on op_journal/le
     const table_count = try db.queryInt(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN (" ++
             "'repos','workspaces','snapshot_cache','node_policy_map'," ++
-            "'node_seed_entries','build_slot_leases','op_journal','deleted_workspaces');",
+            "'node_seed_entries','build_slot_leases','op_journal','deleted_workspaces'," ++
+            "'project_slot_allocations','host_resource_allocations','global_config');",
     );
-    try std.testing.expectEqual(@as(i64, 8), table_count);
+    try std.testing.expectEqual(@as(i64, 11), table_count);
     try std.testing.expect(!try db.hasTable("clone_nodes"));
     try std.testing.expect(!try db.hasTable("checkpoints"));
     try std.testing.expect(!try db.hasTable("node_git_refs"));
@@ -292,13 +334,13 @@ test "schema v4 enforces 4-state check, FK rules, no node_id FK on op_journal/le
             "VALUES ('op_pool', 'r_1', NULL, 'pool', 'scan', 'committed', 125, 3, 3);",
     );
     try db.exec(
-        "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms) " ++
-            "VALUES (123, 1, 'ws_deleted_id', 'zig', 1, 900, 1, 1);",
+        "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms) " ++
+            "VALUES (123, 1, 'tok_deleted_id', 1, 900, 1, 1);",
     );
 
-    // Idempotent initSchemaV2 on v4 returns cleanly.
+    // Idempotent initSchemaV2 on v5 returns cleanly.
     try db.initSchemaV2();
-    try std.testing.expectEqual(@as(i64, 4), try db.getUserVersion());
+    try std.testing.expectEqual(@as(i64, 5), try db.getUserVersion());
 }
 
 fn setupTestRepo(db: *Db) Error![16]u8 {
@@ -585,8 +627,8 @@ test "NodeLock contention, op_journal uniqueness, and hasActiveBuildLeases" {
 
     try std.testing.expect(!try hasActiveBuildLeases(&db, "ws_1"));
     try db.exec(
-        "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command) " ++
-            "VALUES (999, 1000, 'ws_1', 'zig', 2, 1800, 10, 10, 'zig build');",
+        "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms) " ++
+            "VALUES (999, 1000, 'ws_1', 2, 1800, 10, 10);",
     );
     try std.testing.expect(try hasActiveBuildLeases(&db, "ws_1"));
 }

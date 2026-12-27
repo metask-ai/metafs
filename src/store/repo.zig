@@ -95,3 +95,21 @@ pub fn getRepoById(
     if (!try stmt.step()) return null;
     return try readRepoRow(allocator, &stmt);
 }
+
+/// Returns the single repository metadata row stored inside `<repo>/.metafs/state.db`
+/// without matching `host_root_path`, enabling zero-migration `mv <repo>` relocation.
+pub fn getPrimaryRepo(
+    allocator: std.mem.Allocator,
+    db: *Db,
+) Error!?types.RepoRecord {
+    var stmt = try db.prepare(
+        \\SELECT repo_id, host_root_path, git_dir_path, ws_root_path,
+        \\       fs_type, cow_capability, default_adapters, default_excludes, created_at_ms, updated_at_ms
+        \\FROM repos
+        \\ORDER BY created_at_ms ASC
+        \\LIMIT 1;
+    );
+    defer stmt.deinit();
+    if (!try stmt.step()) return null;
+    return try readRepoRow(allocator, &stmt);
+}

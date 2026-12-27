@@ -11,6 +11,8 @@ const git = @import("git");
 const adapter = @import("adapter");
 const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
+const barrier = @import("barrier.zig");
+const bindings_cli = @import("bindings.zig");
 const commands = @import("commands.zig");
 const exec_env = @import("exec_env.zig");
 
@@ -32,6 +34,7 @@ const DoctorOpPayload = struct {
     external: ?bool = null,
     message: ?[]const u8 = null,
     discard_unexported: ?bool = null,
+    host_alloc_token: ?[]const u8 = null,
 };
 
 fn appendFmt(
@@ -167,6 +170,36 @@ fn scanAndRepairTempDirs(
     return .{ .found = found, .removed = removed };
 }
 
+fn releaseHostAllocationsTx(
+    io: Io,
+    ctx: *commands.RepoCtx,
+    token_opt: ?[]const u8,
+) bool {
+    const tok = token_opt orelse return true;
+    if (tok.len == 0) return true;
+    var hlock = store.HostResourceLock.acquire(io, ctx.res_locks_dir) catch return false;
+    defer hlock.release();
+    const rdb = ctx.resDb();
+    rdb.beginImmediate() catch return false;
+    var ok = false;
+    defer if (!ok) rdb.rollback();
+    _ = store.releaseAllHostAllocations(rdb, tok) catch return false;
+    rdb.commit() catch return false;
+    ok = true;
+    return true;
+}
+
+fn releaseNodeResourcesBestEffort(
+    io: Io,
+    ctx: *commands.RepoCtx,
+    node_id: []const u8,
+    token_opt: ?[]const u8,
+) bool {
+    const host_ok = releaseHostAllocationsTx(io, ctx, token_opt);
+    _ = store.releaseProjectAllocationsForNode(&ctx.db, node_id) catch return false;
+    return host_ok;
+}
+
 fn finishDeletingWithEnv(
     allocator: std.mem.Allocator,
     io: Io,
@@ -174,10 +207,13 @@ fn finishDeletingWithEnv(
     environ_map: *const std.process.Environ.Map,
     ws: *const store.WorkspaceRecord,
     op_id_opt: ?[]const u8,
+    token_override: ?[]const u8,
     discarded_unexported: bool,
     effects: *core.EffectsBuilder,
     owned_strs: *std.ArrayList([]u8),
 ) bool {
+    const tok = token_override orelse ws.host_alloc_token;
+    if (!releaseHostAllocationsTx(io, ctx, tok)) return false;
     commands.removeWorkspaceDirs(allocator, io, ctx, ws.node_id, effects, owned_strs) catch return false;
     const deleted_refs = git.deleteNodeRefsAtomic(allocator, io, ctx.repo.git_dir_path, ws.node_id, environ_map) catch return false;
     defer git.freeRefEntries(allocator, deleted_refs);
@@ -209,6 +245,7 @@ fn finishDeletingWithEnv(
         .deleted_at_ms = now,
         .deleted_by_op_id = op_id_opt,
     }) catch return false;
+    _ = store.releaseProjectAllocationsForNode(&ctx.db, ws.node_id) catch return false;
     if (op_id_opt) |oid| {
         store.finishOp(&ctx.db, oid, .committed, null, now) catch {};
     }
@@ -348,8 +385,16 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                 if (fresh_op.node_id) |nid| {
                     var ws_opt = store.getWorkspaceById(a, &ctx.db, nid) catch null;
                     defer if (ws_opt) |*w| w.deinit(a);
+                    if (ws_opt) |*w| commands.hydrateWs(a, ctx.repo_store, w);
+                    if (ws_opt == null or ws_opt.?.state != .ready) {
+                        const tok_opt: ?[]const u8 = pl.host_alloc_token orelse (if (ws_opt) |w| w.host_alloc_token else null);
+                        if (!releaseNodeResourcesBestEffort(env.io, &ctx, nid, tok_opt)) {
+                            final_status = .needs_doctor;
+                            final_msg = "failed to release host/project slot allocations for crashed create";
+                        }
+                    }
                     if (ws_opt) |ws| {
-                        if (ws.state != .ready) {
+                        if (ws.state != .ready and final_status != .needs_doctor) {
                             if (pl.git_ref) |br| {
                                 if (!isValidMetafsRef(br)) {
                                     final_status = .needs_doctor;
@@ -621,8 +666,9 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                     var ws_opt = store.getWorkspaceById(a, &ctx.db, nid) catch null;
                     defer if (ws_opt) |*w| w.deinit(a);
                     if (ws_opt) |*ws| {
+                        commands.hydrateWs(a, ctx.repo_store, ws);
                         if (ws.state == .deleting) {
-                            if (finishDeletingWithEnv(a, env.io, &ctx, env.environ_map, ws, fresh_op.op_id, pl.discard_unexported orelse false, &effects, &owned_strs)) {
+                            if (finishDeletingWithEnv(a, env.io, &ctx, env.environ_map, ws, fresh_op.op_id, pl.host_alloc_token, pl.discard_unexported orelse false, &effects, &owned_strs)) {
                                 deleting_nodes_finished += 1;
                                 ops_reconciled += 1;
                                 continue;
@@ -635,8 +681,13 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                             final_msg = "cleared failed rm op so rm can be retried";
                         }
                     } else {
-                        final_status = .committed;
-                        final_msg = null;
+                        if (releaseNodeResourcesBestEffort(env.io, &ctx, nid, pl.host_alloc_token)) {
+                            final_status = .committed;
+                            final_msg = null;
+                        } else {
+                            final_status = .needs_doctor;
+                            final_msg = "failed releasing host allocations for deleted workspace";
+                        }
                     }
                 }
             },
@@ -690,8 +741,14 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             continue;
         };
         defer fresh_sn.deinit(a);
+        commands.hydrateWs(a, ctx.repo_store, &fresh_sn);
 
         if (fresh_sn.state == .creating) {
+            if (!releaseNodeResourcesBestEffort(env.io, &ctx, fresh_sn.node_id, fresh_sn.host_alloc_token)) {
+                unrepaired_issues += 1;
+                appendFmt(a, &issues, "failed releasing allocations for stuck creating workspace {s}", .{fresh_sn.name});
+                continue;
+            }
             if (git.formatBaseRef(a, fresh_sn.node_id)) |br| {
                 defer a.free(br);
                 if (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, br, env.environ_map) catch null) |sha| {
@@ -708,7 +765,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             stuck_nodes_marked_corrupted += 1;
             stuck_step2_resolved += 1;
         } else if (fresh_sn.state == .deleting) {
-            if (finishDeletingWithEnv(a, env.io, &ctx, env.environ_map, &fresh_sn, null, false, &effects, &owned_strs)) {
+            if (finishDeletingWithEnv(a, env.io, &ctx, env.environ_map, &fresh_sn, null, null, false, &effects, &owned_strs)) {
                 deleting_nodes_finished += 1;
                 stuck_step2_resolved += 1;
             }
@@ -808,10 +865,10 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         temp_removed = tr.removed;
     } else |_| {}
 
-    // 4. Detect & reclaim zombie `build_slot_leases`.
+    // 4. Detect & reclaim zombie `build_slot_leases` in host resource ledger.
     var zombie_slots_found: usize = 0;
     var zombie_slots_reclaimed: usize = 0;
-    if (store.listActiveBuildSlots(a, &ctx.db)) |slots_list| {
+    if (store.listActiveBuildSlots(a, ctx.resDb())) |slots_list| {
         defer {
             for (slots_list) |*s| s.deinit(a);
             a.free(slots_list);
@@ -819,11 +876,11 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         for (slots_list) |s| {
             if (!store.isLeaseRecordAlive(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms)) {
                 zombie_slots_found += 1;
-                appendFmt(a, &issues, "zombie build slot {d} (pid={d}, pgid={d}, adapter={s})", .{ s.slot_id, s.holder_pid, s.holder_pgid, s.adapter });
+                appendFmt(a, &issues, "zombie build slot {d} (pid={d}, pgid={d}, owner_token={s})", .{ s.slot_id, s.holder_pid, s.holder_pgid, s.owner_token orelse "-" });
             }
         }
         if (do_repair and zombie_slots_found > 0) {
-            if (store.reclaimDeadBuildSlotsLocked(a, env.io, &ctx.db, ctx.locks_dir)) |rec| {
+            if (store.reclaimDeadBuildSlotsLocked(a, env.io, ctx.resDb(), ctx.res_locks_dir)) |rec| {
                 zombie_slots_reclaimed = @intCast(rec);
             } else |_| {}
         }
@@ -850,6 +907,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         }
         if (store.listWorkspaces(a, &ctx.db, ctx.repo.repo_id)) |wss| {
             defer store.freeRecords(store.WorkspaceRecord, a, wss);
+            commands.hydrateWsSlice(a, ctx.repo_store, wss);
             for (wss) |w| {
                 if (w.state != .ready) continue;
                 const nd = Dir.path.dirname(w.work_path) orelse continue;
@@ -868,6 +926,55 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                 }
             }
         } else |_| {}
+    }
+
+    // 5b. Verify & repair local `.metafs/` two-layer Git barrier + `<common_git_dir>/info/exclude`,
+    // and refresh `ro-gitdir` / relocated `bindings.{json,env}` on ready workspaces.
+    var barrier_missing: usize = 0;
+    var barrier_repaired: usize = 0;
+    {
+        const common_git_dir = git.resolveCommonGitDir(a, env.io, ctx.repo.git_dir_path, env.environ_map) catch (a.dupe(u8, ctx.repo.git_dir_path) catch "");
+        defer if (common_git_dir.len > 0) a.free(common_git_dir);
+        if (common_git_dir.len > 0) {
+            if (!barrier.verifyLocalMetafsBarrier(a, env.io, common_git_dir, ctx.repo_store, ctx.repo.ws_root_path)) {
+                barrier_missing += 1;
+                appendFmt(a, &issues, "local .metafs Git barrier or info/exclude incomplete", .{});
+                if (do_repair) {
+                    if (barrier.ensureLocalMetafsBarrierAndHygiene(a, env.io, common_git_dir, ctx.repo_store, ctx.repo.ws_root_path)) |_| {
+                        barrier_repaired += 1;
+                        effects.addFacet(a, .runtime) catch {};
+                    } else |err| {
+                        unrepaired_issues += 1;
+                        appendFmt(a, &issues, "failed to repair local .metafs Git barrier: {s}", .{@errorName(err)});
+                    }
+                }
+            }
+        }
+        if (do_repair) {
+            if (store.listWorkspaces(a, &ctx.db, ctx.repo.repo_id)) |wss| {
+                defer store.freeRecords(store.WorkspaceRecord, a, wss);
+                commands.hydrateWsSlice(a, ctx.repo_store, wss);
+                for (wss) |*w| {
+                    if (w.state != .ready) continue;
+                    var nlock_opt = (store.NodeLock.tryAcquire(env.io, ctx.locks_dir, w.node_id) catch null) orelse continue;
+                    defer nlock_opt.release();
+                    if (commands.refreshRoGitDirLocked(a, env.io, &ctx, w, env.environ_map, &effects, &owned_strs, &warnings)) |ro| {
+                        a.free(ro);
+                    }
+                    if (exec_env.decodeNodeEffectiveConfig(a, w.metadata_json) catch null) |pm_val| {
+                        var pm = pm_val;
+                        defer pm.deinit();
+                        if (pm.value.bindings_frozen) |*frozen| {
+                            if (bindings_cli.refreshBindingsForRelocatedRepo(a, env.io, ctx.repo_store, w.node_id, frozen)) |rb_val| {
+                                var rb = rb_val;
+                                defer rb.deinit(a);
+                                if (rb.relocated) effects.addFacet(a, .binding_files) catch {};
+                            } else |_| {}
+                        }
+                    }
+                }
+            } else |_| {}
+        }
     }
 
     // 6. Git-SoT `--rebuild-cache` (one NodeLock at a time; RFC §2.6).
@@ -1070,7 +1177,8 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             stuck_step2_resolved + live_stuck_nodes == stuck.len and
             temp_removed == temp_found and
             zombie_slots_reclaimed == zombie_slots_found and
-            spotlight_repaired == spotlight_missing));
+            spotlight_repaired == spotlight_missing and
+            barrier_repaired == barrier_missing));
 
     if (env.json) {
         return json_mod.emitSuccess(env.stdout, true, t_cmd, doctor_op_id, env.dry_run, .{
@@ -1148,7 +1256,7 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
     defer effects.deinit(a);
 
     if (env.dry_run) {
-        const slots_list = store.listActiveBuildSlots(a, &ctx.db) catch {
+        const slots_list = store.listActiveBuildSlots(a, ctx.resDb()) catch {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
         };
         defer store.freeRecords(store.BuildSlotLeaseRecord, a, slots_list);
@@ -1163,14 +1271,14 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
             return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, null, true, "LEASE_NOT_FOUND", "build slot lease not found", false, "run `metafs leases`", &.{});
         };
         const alive_status = store.classifyLeaseLiveness(rec.holder_pid, rec.pid_start_time_ms, rec.holder_pgid, rec.pgid_start_time_ms);
-        appendFmt(a, &warnings, "AUDIT (dry-run): would force-revoke build slot lease {d} (node={s}, pid={d}, pgid={d}, alive_status={s}, ack_unsafe=true)", .{
-            rec.slot_id, rec.node_id orelse "-", rec.holder_pid, rec.holder_pgid, alive_status.asString(),
+        appendFmt(a, &warnings, "AUDIT (dry-run): would force-revoke build slot lease {d} (owner_token={s}, pid={d}, pgid={d}, alive_status={s}, ack_unsafe=true)", .{
+            rec.slot_id, rec.owner_token orelse "-", rec.holder_pid, rec.holder_pgid, alive_status.asString(),
         });
         effects.addFacet(a, .runtime) catch {};
         if (env.json) {
             return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
                 .slot_id = rec.slot_id,
-                .node_id = rec.node_id,
+                .owner_token = rec.owner_token,
                 .holder_pid = rec.holder_pid,
                 .holder_pgid = rec.holder_pgid,
                 .alive_status = alive_status.asString(),
@@ -1187,7 +1295,7 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
     var op_done = false;
     defer if (!op_done) store.finishOp(&ctx.db, op_id, .aborted, "lease revoke failed", commands.nowMs(env.io)) catch {};
 
-    const revoked_opt = store.revokeBuildSlotLocked(a, env.io, &ctx.db, ctx.locks_dir, args.slot_id) catch {
+    const revoked_opt = store.revokeBuildSlotLocked(a, env.io, ctx.resDb(), ctx.res_locks_dir, args.slot_id) catch {
         return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, op_id, false, "DB_QUERY_FAILED", "failed to revoke build slot lease", true, "retry", &.{});
     };
     var rec = revoked_opt orelse {
@@ -1199,15 +1307,15 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
     op_done = true;
 
     const alive_status = store.classifyLeaseLiveness(rec.holder_pid, rec.pid_start_time_ms, rec.holder_pgid, rec.pgid_start_time_ms);
-    appendFmt(a, &warnings, "AUDIT: force-revoked build slot lease {d} (node={s}, pid={d}, pgid={d}, alive_status={s}, ack_unsafe=true); revoking a live lease may race with running builds", .{
-        rec.slot_id, rec.node_id orelse "-", rec.holder_pid, rec.holder_pgid, alive_status.asString(),
+    appendFmt(a, &warnings, "AUDIT: force-revoked build slot lease {d} (owner_token={s}, pid={d}, pgid={d}, alive_status={s}, ack_unsafe=true); revoking a live lease may race with running builds", .{
+        rec.slot_id, rec.owner_token orelse "-", rec.holder_pid, rec.holder_pgid, alive_status.asString(),
     });
     effects.addFacet(a, .runtime) catch {};
 
     if (env.json) {
         return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id, false, .{
             .slot_id = rec.slot_id,
-            .node_id = rec.node_id,
+            .owner_token = rec.owner_token,
             .holder_pid = rec.holder_pid,
             .holder_pgid = rec.holder_pgid,
             .alive_status = alive_status.asString(),

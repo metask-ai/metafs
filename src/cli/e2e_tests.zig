@@ -70,6 +70,59 @@ const Harness = struct {
         self.tmp.cleanup();
     }
 
+    fn repoStorePath(self: *const Harness, allocator: std.mem.Allocator) ![]u8 {
+        return Dir.path.join(allocator, &.{ self.repo_root, ".metafs" });
+    }
+
+    fn projectDbPath(self: *const Harness, allocator: std.mem.Allocator) ![]u8 {
+        const store = @import("store");
+        const rs = try self.repoStorePath(allocator);
+        defer allocator.free(rs);
+        return store.projectStateDbPath(allocator, rs);
+    }
+
+    fn projectLocksDir(self: *const Harness, allocator: std.mem.Allocator) ![]u8 {
+        const store = @import("store");
+        const rs = try self.repoStorePath(allocator);
+        defer allocator.free(rs);
+        return store.projectLocksDir(allocator, rs);
+    }
+
+    fn resourcesDbPath(self: *const Harness, allocator: std.mem.Allocator) ![]u8 {
+        const store = @import("store");
+        return store.hostResourcesDbPath(allocator, self.metafs_home);
+    }
+
+    fn resourcesLocksDir(self: *const Harness, allocator: std.mem.Allocator) ![]u8 {
+        const store = @import("store");
+        return store.hostResourcesLocksDir(allocator, self.metafs_home);
+    }
+
+    fn getHydratedRepo(self: *const Harness, allocator: std.mem.Allocator, db: *@import("store").Db) !?@import("store").RepoRecord {
+        const store = @import("store");
+        var repo = (try store.getPrimaryRepo(allocator, db)) orelse return null;
+        errdefer repo.deinit(allocator);
+        const rs = try self.repoStorePath(allocator);
+        defer allocator.free(rs);
+        const new_host = try allocator.dupe(u8, self.repo_root);
+        allocator.free(repo.host_root_path);
+        repo.host_root_path = new_host;
+        const new_ws = try store.resolveProjectPath(allocator, rs, repo.ws_root_path);
+        allocator.free(repo.ws_root_path);
+        repo.ws_root_path = new_ws;
+        return repo;
+    }
+
+    fn getHydratedWs(self: *const Harness, allocator: std.mem.Allocator, db: *@import("store").Db, node_id: []const u8) !?@import("store").WorkspaceRecord {
+        const store = @import("store");
+        var ws = (try store.getWorkspaceById(allocator, db, node_id)) orelse return null;
+        errdefer ws.deinit(allocator);
+        const rs = try self.repoStorePath(allocator);
+        defer allocator.free(rs);
+        try store.hydrateWorkspacePaths(allocator, rs, &ws);
+        return ws;
+    }
+
     fn initGitRepo(self: *Harness) !void {
         const a = self.allocator;
         {
@@ -687,25 +740,35 @@ test "E2E 5: restore refuses active build lease (ACTIVE_LEASE) and op_journal su
     }
     defer gpa.free(ws_id);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
 
     // Insert an active (live PID + real start time) build slot lease and verify restore refuses exit 3 (ACTIVE_LEASE).
     {
         var db = try store.Db.openFile(db_z);
         defer db.close();
+        var ws_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
+        defer ws_rec.deinit(gpa);
+        const owner_tok = ws_rec.host_alloc_token orelse ws_id;
+        var rdb = try store.Db.openFile(rdb_z);
+        defer rdb.close();
+        try rdb.initHostResourcesSchema();
         const my_pid = store.currentPid();
         const my_start = store.getProcessStartTimeMs(my_pid) orelse return error.TestUnexpectedResult;
-        var stmt = try db.prepare(
-            "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command) " ++
-                "VALUES (?, ?, ?, 'zig', 1, 512, 1, 1, 'zig build');",
+        var stmt = try rdb.prepare(
+            "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms) " ++
+                "VALUES (?, ?, ?, 1, 512, 1, 1);",
         );
         defer stmt.deinit();
         try stmt.bindInt64(1, my_pid);
         try stmt.bindInt64(2, my_start);
-        try stmt.bindText(3, ws_id);
+        try stmt.bindText(3, owner_tok);
         try stmt.execDone();
     }
     {
@@ -720,9 +783,9 @@ test "E2E 5: restore refuses active build lease (ACTIVE_LEASE) and op_journal su
 
     // Clear lease, rm node, and verify op_journal retains rm row with original node_id (no FK wipe!).
     {
-        var db = try store.Db.openFile(db_z);
-        defer db.close();
-        try db.exec("DELETE FROM build_slot_leases;");
+        var rdb = try store.Db.openFile(rdb_z);
+        defer rdb.close();
+        try rdb.exec("DELETE FROM build_slot_leases;");
     }
     {
         const r = try h.runCli(&.{ "metafs", "rm", "lease-ws", "--json" });
@@ -754,7 +817,7 @@ test "E2E 6: sys doctor --repair recovers dead-PID pending op, stuck creating no
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
@@ -762,7 +825,7 @@ test "E2E 6: sys doctor --repair recovers dead-PID pending op, stuck creating no
     var db = try store.Db.openFile(db_z);
     defer db.close();
 
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
 
     var head_res = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "rev-parse", "HEAD" }, true);
@@ -1222,16 +1285,23 @@ test "E2E 10: exec slot release, exit code 42 passthrough, lease blocks rm/resto
         try std.testing.expectEqual(@as(u8, 42), code);
     }
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    var rdb = try store.Db.openFile(rdb_z);
+    defer rdb.close();
+    try rdb.initHostResourcesSchema();
 
     // Verify 0 leases remain after normal + non-zero exec.
     {
-        const active = try store.listActiveBuildSlots(gpa, &db);
+        const active = try store.listActiveBuildSlots(gpa, &rdb);
         defer {
             for (active) |*s| s.deinit(gpa);
             gpa.free(active);
@@ -1239,23 +1309,26 @@ test "E2E 10: exec slot release, exit code 42 passthrough, lease blocks rm/resto
         try std.testing.expectEqual(@as(usize, 0), active.len);
     }
 
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
+    var exec_ws = (try h.getHydratedWs(gpa, &db, node_id)).?;
+    defer exec_ws.deinit(gpa);
+    const exec_tok = exec_ws.host_alloc_token orelse node_id;
 
     // Insert live saturating lease -> blocks rm, rollback, and exec (--slot-wait-timeout 0 -> exit 6).
     const my_pid = store.currentPid();
     const my_start = store.getProcessStartTimeMs(my_pid) orelse return error.TestUnexpectedResult;
     {
-        var ins = try db.prepare(
+        var ins = try rdb.prepare(
             \\INSERT INTO build_slot_leases (
-            \\    holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted,
-            \\    mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command
-            \\) VALUES (?, ?, ?, 'zig', 999, 1024, 1, 1, 'live-saturate');
+            \\    holder_pid, pid_start_time_ms, owner_token, jobs_granted,
+            \\    mem_budget_mb, acquired_at_ms, heartbeat_at_ms
+            \\) VALUES (?, ?, ?, 999, 1024, 1, 1);
         );
         defer ins.deinit();
         try ins.bindInt64(1, my_pid);
         try ins.bindInt64(2, my_start);
-        try ins.bindText(3, node_id);
+        try ins.bindText(3, exec_tok);
         try ins.execDone();
     }
     {
@@ -1287,12 +1360,12 @@ test "E2E 10: exec slot release, exit code 42 passthrough, lease blocks rm/resto
     }
 
     // Replace live lease with zombie PID lease and remove Spotlight marker on macOS.
-    try db.exec("DELETE FROM build_slot_leases;");
-    try db.exec(
+    try rdb.exec("DELETE FROM build_slot_leases;");
+    try rdb.exec(
         \\INSERT INTO build_slot_leases (
-        \\    holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted,
-        \\    mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command
-        \\) VALUES (999999999, 1000, NULL, 'zig', 4, 1024, 1, 1, 'zombie-build');
+        \\    holder_pid, pid_start_time_ms, owner_token, jobs_granted,
+        \\    mem_budget_mb, acquired_at_ms, heartbeat_at_ms
+        \\) VALUES (999999999, 1000, NULL, 4, 1024, 1, 1);
     );
     const ws_marker = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, ".metadata_never_index" });
     defer gpa.free(ws_marker);
@@ -1554,11 +1627,14 @@ test "E2E 13: tracked build/ & target/ authority, persisted init --exclude, and 
         const cap = j.value.object.get("data").?.object.get("cow_capability").?.string;
         const warnings = j.value.object.get("warnings").?.array.items;
         for (warnings) |w| {
-            try std.testing.expect(std.mem.indexOf(u8, w.string, "exclude") == null);
+            try std.testing.expect(std.mem.indexOf(u8, w.string, "--exclude") == null);
             try std.testing.expect(std.mem.indexOf(u8, w.string, "not persisted") == null);
         }
         if (!std.mem.eql(u8, cap, "copy_fallback")) {
-            try std.testing.expectEqual(@as(usize, 0), warnings.len);
+            for (warnings) |w| {
+                const is_advisory = std.mem.startsWith(u8, w.string, "note: tools that ignore .git/info/exclude");
+                try std.testing.expect(is_advisory);
+            }
         }
     }
 
@@ -1735,13 +1811,13 @@ test "E2E 14: single GC fixed-point leaves 0 refs, pre-clone nested .git skips i
         try std.testing.expectEqualStrings("NESTED_GIT_UNSUPPORTED", err_obj.get("code").?.string);
         try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "bad_vendor/sub") != null);
     }
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
     const remaining_ws = try store.listWorkspaces(gpa, &db, repo_rec.repo_id);
     defer store.freeRecords(store.WorkspaceRecord, gpa, remaining_ws);
@@ -2159,14 +2235,14 @@ test "E2E 18: pooled exec records durable holder_pgid and blocks concurrent roll
     }
     try std.testing.expect(h.fileExists(ws_path, "pg.pid"));
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
-    defer gpa.free(db_plain);
-    const db_z = try gpa.dupeZ(u8, db_plain);
-    defer gpa.free(db_z);
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
     {
-        var db = try store.Db.openFile(db_z);
-        defer db.close();
-        const active = try store.listActiveBuildSlots(gpa, &db);
+        var rdb = try store.Db.openFile(rdb_z);
+        defer rdb.close();
+        const active = try store.listActiveBuildSlots(gpa, &rdb);
         defer {
             for (active) |*s| s.deinit(gpa);
             gpa.free(active);
@@ -2301,15 +2377,15 @@ test "E2E 19: no-.gitignore staging isolation, fork reconcile, non-inherited --c
     try std.testing.expect(!h.fileExists(c_path, "build/out.o"));
 
     // 3. Post-create tracked build/new_src.cpp reconciled on live fork & protected on rollback --clean-build.
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
-    var a_node = (try store.getWorkspaceById(gpa, &db, a_id)).?;
+    var a_node = (try h.getHydratedWs(gpa, &db, a_id)).?;
     defer a_node.deinit(gpa);
 
     try h.writeFile(a_path, "build/new_src.cpp", "int ok() { return 1; }\n");
@@ -2458,7 +2534,9 @@ test "E2E 20: anti-poisoning clean-B0 warm, pure read-only --dry-run, and warm_p
         try std.testing.expect(j.value.object.get("dry_run").?.bool);
         try std.testing.expectEqualStrings("release", j.value.object.get("data").?.object.get("profile").?.string);
     }
-    try std.testing.expect(!h.fileExists(h.metafs_home, "cache/rust-warm-target"));
+    const warm_rs = try h.repoStorePath(gpa);
+    defer gpa.free(warm_rs);
+    try std.testing.expect(!h.fileExists(warm_rs, "warm/rust-warm-target"));
 
     // Real sys warm builds clean B0 release target inside isolated snapshot (ignoring poisoned target/).
     {
@@ -2530,14 +2608,14 @@ test "E2E 21: crash-injection recovery (creating, deleting, needs_doctor snap ad
     defer gpa.free(ready_id);
     defer gpa.free(ready_base_sha);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
 
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
 
     // 1. Mid-creating crash with dead op, orphan base ref, and orphan `.work.tmp.crash`.
@@ -2611,7 +2689,7 @@ test "E2E 21: crash-injection recovery (creating, deleting, needs_doctor snap ad
         try std.testing.expectEqual(@as(i64, 1), data.get("orphan_temp_dirs_removed").?.integer);
     }
     try std.testing.expect(!h.fileExists(repo_rec.ws_root_path, ".work.tmp.crash"));
-    try std.testing.expect((try store.getWorkspaceById(gpa, &db, d_id)) == null);
+    try std.testing.expect((try h.getHydratedWs(gpa, &db, d_id)) == null);
     var adopted_row = (try store.getSnapshotCacheBySeq(gpa, &db, ready_id, 1)).?;
     defer adopted_row.deinit(gpa);
     try std.testing.expectEqualStrings(ready_base_sha, adopted_row.git_commit_sha);
@@ -3167,17 +3245,28 @@ test "E2E 24: read-only warm --dry-run, clean external warm build provenance, an
     try std.testing.expectEqualStrings("metafs_warm_clean_b0_build", mj.value.object.get("provenance").?.string);
 
     // 4. gc --purge-warm-cache preserves .tmp-* while wrapper PID is alive even after child PGID dies.
-    const tmp_sentinel_rel = "cache/rust-warm-target/.tmp-active-test/sentinel.txt";
-    try h.writeFile(h.metafs_home, tmp_sentinel_rel, "live-warm\n");
+    const tmp_sentinel_rel = "warm/rust-warm-target/.tmp-active-test/sentinel.txt";
+    const repo_store = try h.repoStorePath(gpa);
+    defer gpa.free(repo_store);
+    try h.writeFile(repo_store, tmp_sentinel_rel, "live-warm\n");
     const store_mod = @import("store");
-    const db_plain = try store_mod.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
-    const locks_dir = try store_mod.locksDir(gpa, h.metafs_home);
+    const locks_dir = try h.projectLocksDir(gpa);
     defer gpa.free(locks_dir);
     var db = try store_mod.Db.openFile(db_z);
     defer db.close();
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    const rlocks_dir = try h.resourcesLocksDir(gpa);
+    defer gpa.free(rlocks_dir);
+    var rdb = try store_mod.Db.openFile(rdb_z);
+    defer rdb.close();
+    try rdb.initHostResourcesSchema();
     const w_node_id = blk: {
         const r = try h.runCli(&.{ "metafs", "status", "w-warm", "--json" });
         defer gpa.free(r.stdout);
@@ -3187,14 +3276,18 @@ test "E2E 24: read-only warm --dry-run, clean external warm build provenance, an
         break :blk try gpa.dupe(u8, j.value.object.get("data").?.object.get("node_id").?.string);
     };
     defer gpa.free(w_node_id);
-    const active_slot = try store_mod.acquireBuildSlot(gpa, h.io, &db, locks_dir, .{
-        .node_id = w_node_id,
-        .adapter = "rust",
+    var w_rec = (try h.getHydratedWs(gpa, &db, w_node_id)).?;
+    defer w_rec.deinit(gpa);
+    const w_tok = w_rec.host_alloc_token orelse w_node_id;
+    const active_slot = try store_mod.acquireBuildSlot(gpa, h.io, &rdb, rlocks_dir, .{
+        .owner_token = w_tok,
+        .repo_db = &db,
+        .repo_node_id = w_node_id,
+        .repo_locks_dir = locks_dir,
         .requested_jobs = 1,
         .mem_per_job_mb = 256,
         .max_jobs_per_ws = 4,
         .timeout_ms = 5000,
-        .command = "cargo build",
         .lease_mode = .unpooled,
         .validate_node_ready = false,
     });
@@ -3209,7 +3302,7 @@ test "E2E 24: read-only warm --dry-run, clean external warm build provenance, an
     const dead_pgid: i64 = @intCast(dead_child.id orelse return error.TestUnexpectedResult);
     const dead_start_ms = store_mod.getProcessStartTimeMs(dead_pgid) orelse 0;
     _ = try dead_child.wait(h.io);
-    try store_mod.bindBuildSlotToChildPgid(h.io, &db, locks_dir, active_slot.slot_id, dead_pgid, dead_start_ms);
+    try store_mod.bindBuildSlotToChildPgid(h.io, &rdb, rlocks_dir, active_slot.slot_id, dead_pgid, dead_start_ms);
 
     {
         const r = try h.runCli(&.{ "metafs", "sys", "gc", "--purge-warm-cache", "--json" });
@@ -3222,7 +3315,7 @@ test "E2E 24: read-only warm --dry-run, clean external warm build provenance, an
         try std.testing.expect(data.get("purge_warm_cache").?.bool);
         try std.testing.expect(data.get("warm_caches_purged").?.integer >= 1);
     }
-    const still_active = try store_mod.listActiveBuildSlots(gpa, &db);
+    const still_active = try store_mod.listActiveBuildSlots(gpa, &rdb);
     defer store_mod.freeRecords(store_mod.BuildSlotLeaseRecord, gpa, still_active);
     var saw_slot = false;
     for (still_active) |rec| {
@@ -3230,9 +3323,9 @@ test "E2E 24: read-only warm --dry-run, clean external warm build provenance, an
     }
     try std.testing.expect(saw_slot);
     try std.testing.expect(!h.fileExists(cache_dir, "manifest.json"));
-    try std.testing.expect(h.fileExists(h.metafs_home, tmp_sentinel_rel));
+    try std.testing.expect(h.fileExists(repo_store, tmp_sentinel_rel));
 
-    try store_mod.releaseBuildSlot(h.io, &db, locks_dir, active_slot.slot_id);
+    try store_mod.releaseBuildSlot(h.io, &rdb, rlocks_dir, active_slot.slot_id);
     {
         const r = try h.runCli(&.{ "metafs", "sys", "gc", "--purge-warm-cache", "--json" });
         defer gpa.free(r.stdout);
@@ -3243,7 +3336,7 @@ test "E2E 24: read-only warm --dry-run, clean external warm build provenance, an
         const data = try assertV2OkEnvelope(j.value, "sys gc");
         try std.testing.expectEqual(@as(i64, 1), data.get("warm_caches_purged").?.integer);
     }
-    try std.testing.expect(!h.fileExists(h.metafs_home, tmp_sentinel_rel));
+    try std.testing.expect(!h.fileExists(repo_store, tmp_sentinel_rel));
 
     // 5. Concurrent sys gc --purge-warm-cache loop while sys warm builds and promotes manifest.json.
     var stop_gc = std.atomic.Value(bool).init(false);
@@ -3391,14 +3484,14 @@ test "E2E 26: exhaustive CLI v2 command x 4 NodeStates + host rejection matrix" 
         head_sha_buf = git.parseShaHex(head_res.stdout).?;
     }
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
 
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
 
     // Seed creating, deleting, and corrupted workspaces (no pruned, no host_root!).
@@ -3508,14 +3601,14 @@ test "E2E 27: TLA+ bug regressions & full sys doctor OpType recovery matrix" {
     defer gpa.free(parent_work);
     defer gpa.free(parent_base_sha);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
 
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
 
     // Live fork blocked while parent has pending op, without creating head ref.
@@ -3625,7 +3718,7 @@ test "E2E 27: TLA+ bug regressions & full sys doctor OpType recovery matrix" {
     const st_ex = (try db.queryTextAlloc(gpa, "SELECT status FROM op_journal WHERE op_id='op_doc_ex0000001';")).?;
     defer gpa.free(st_ex);
     try std.testing.expectEqualStrings("aborted", st_ex);
-    var live_node = (try store.getWorkspaceById(gpa, &db, "ws_live_create01")).?;
+    var live_node = (try h.getHydratedWs(gpa, &db, "ws_live_create01")).?;
     defer live_node.deinit(gpa);
     try std.testing.expectEqual(core.NodeState.creating, live_node.state);
     // Orphan refs dropped.
@@ -3834,13 +3927,13 @@ test "E2E 29: 50 linear snaps converge to 2 refs, survive host gc, restore, crea
     defer gpa.free(ws_id);
     defer gpa.free(ws_work);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
 
     var seq: usize = 1;
@@ -3939,13 +4032,13 @@ test "E2E 30: restore divergence branch/<seq>, host gc survival, and doctor --re
     defer gpa.free(p_id);
     defer gpa.free(p_work);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
 
     // Build ckpt-1 -> ckpt-2, restore to ckpt-1, snap ckpt-3 (creates branch/2) -> ckpt-4.
@@ -4218,13 +4311,13 @@ test "E2E 31: git-shim default-off, readonly happy path, index invariance, confi
     defer gpa.free(ws_id);
     defer gpa.free(ws_work);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var node_rec = (try store.getWorkspaceById(gpa, &db, ws_id)).?;
+    var node_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
     defer node_rec.deinit(gpa);
     const index_path = node_rec.index_path;
     const index_lock_path = try std.fmt.allocPrint(gpa, "{s}.lock", .{index_path});
@@ -4345,7 +4438,9 @@ test "E2E 31: git-shim default-off, readonly happy path, index invariance, confi
     try std.testing.expect(!h.fileExists(ws_work, ".git"));
 
     // 4. `metafs env --git-shim=readonly --json` and `--format sh` eval.
-    const shim_dir = try Dir.path.join(gpa, &.{ h.metafs_home, "shims", "readonly" });
+    const e31_rs = try h.repoStorePath(gpa);
+    defer gpa.free(e31_rs);
+    const shim_dir = try Dir.path.join(gpa, &.{ e31_rs, "shims", "readonly" });
     defer gpa.free(shim_dir);
     const shim_prefix = try std.fmt.allocPrint(gpa, "{s}:", .{shim_dir});
     defer gpa.free(shim_prefix);
@@ -4491,13 +4586,13 @@ test "E2E 32: git-shim adversarial security matrix blocks mutations/escapes with
     defer gpa.free(ws_id);
     defer gpa.free(ws_work);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var node_rec = (try store.getWorkspaceById(gpa, &db, ws_id)).?;
+    var node_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
     defer node_rec.deinit(gpa);
     const index_path = node_rec.index_path;
     const index_lock_path = try std.fmt.allocPrint(gpa, "{s}.lock", .{index_path});
@@ -4676,15 +4771,15 @@ test "E2E 33: needs_doctor blocks writes, pre-ref fail aborts, sys doctor checks
     defer gpa.free(ws_id);
     defer gpa.free(ws_work);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
-    var node_rec = (try store.getWorkspaceById(gpa, &db, ws_id)).?;
+    var node_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
     defer node_rec.deinit(gpa);
 
     // Build ckpt-1 -> ckpt-2, restore to ckpt-1 so workspace is divergent.
@@ -4863,13 +4958,13 @@ test "E2E 35: Item E regression - bare git diff and status via shim preserve ind
     defer gpa.free(ws_id);
     defer gpa.free(ws_work);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var node_rec = (try store.getWorkspaceById(gpa, &db, ws_id)).?;
+    var node_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
     defer node_rec.deinit(gpa);
     const index_path = node_rec.index_path;
 
@@ -4924,14 +5019,16 @@ test "E2E 36: Item F regression - internal git skips shim exe even when METAFS_G
     }
     defer gpa.free(ws_work);
 
-    // Ensure `$METAFS_HOME/shims/readonly/git` symlink pointing at `test_bin` exists.
+    // Ensure `<repo>/.metafs/shims/readonly/git` symlink pointing at `test_bin` exists.
     {
         var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "env", "shim-unset-ws", "--git-shim=readonly", "--json" });
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), r.exit_code);
     }
 
-    const shim_dir = try Dir.path.join(gpa, &.{ h.metafs_home, "shims", "readonly" });
+    const e34_rs = try h.repoStorePath(gpa);
+    defer gpa.free(e34_rs);
+    const shim_dir = try Dir.path.join(gpa, &.{ e34_rs, "shims", "readonly" });
     defer gpa.free(shim_dir);
     var bad_env = try h.env_map.clone(gpa);
     defer bad_env.deinit();
@@ -4975,14 +5072,14 @@ test "E2E 37: locked orphan base ref fails cmdRm with GIT_FAILED and marks corru
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
 
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
     const head_sha = (try git.readHeadSha(gpa, h.io, h.repo_root, repo_rec.git_dir_path, &h.env_map)).?;
 
@@ -5023,7 +5120,7 @@ test "E2E 37: locked orphan base ref fails cmdRm with GIT_FAILED and marks corru
         try std.testing.expect(std.mem.indexOf(u8, r.stdout, "GIT_FAILED") != null);
     }
 
-    var n_after = (try store.getWorkspaceById(gpa, &db, nid)).?;
+    var n_after = (try h.getHydratedWs(gpa, &db, nid)).?;
     defer n_after.deinit(gpa);
     try std.testing.expect(n_after.state == .corrupted);
     const op_st = (try db.queryTextAlloc(gpa, "SELECT status FROM op_journal WHERE node_id='ws_deadf000000001' ORDER BY started_at_ms DESC LIMIT 1;")).?;
@@ -5043,7 +5140,7 @@ test "E2E 38: leases inspection, --revoke-lease --ack-unsafe, nested pooled exec
     defer h.deinit();
 
     // 1. `metafs leases` before init MUST be read-only and not create METAFS_HOME or state.db.
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const base_dir = Dir.path.dirname(h.metafs_home).?;
     const missing_home = try Dir.path.join(gpa, &.{ base_dir, "nonexistent-metafs-home" });
@@ -5096,7 +5193,7 @@ test "E2E 38: leases inspection, --revoke-lease --ack-unsafe, nested pooled exec
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
     var ws_node = (try store.getWorkspaceByName(gpa, &db, repo_rec.repo_id, "w-lease")).?;
     defer ws_node.deinit(gpa);
@@ -5127,21 +5224,32 @@ test "E2E 38: leases inspection, --revoke-lease --ack-unsafe, nested pooled exec
     // 3. Populate one live lease + one dead lease; verify `metafs leases --json` classifies both.
     const my_pid = store.currentPid();
     const my_start = store.getProcessStartTimeMs(my_pid) orelse return error.TestUnexpectedResult;
-    const locks_dir = try store.locksDir(gpa, h.metafs_home);
+    const locks_dir = try h.projectLocksDir(gpa);
     defer gpa.free(locks_dir);
-    const live_slot = try store.acquireBuildSlot(gpa, h.io, &db, locks_dir, .{
-        .node_id = ws_node.node_id,
-        .adapter = "zig",
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    const rlocks_dir = try h.resourcesLocksDir(gpa);
+    defer gpa.free(rlocks_dir);
+    var rdb = try store.Db.openFile(rdb_z);
+    defer rdb.close();
+    try rdb.initHostResourcesSchema();
+    const w_lease_tok = ws_node.host_alloc_token orelse ws_node.node_id;
+    const live_slot = try store.acquireBuildSlot(gpa, h.io, &rdb, rlocks_dir, .{
+        .owner_token = w_lease_tok,
+        .repo_db = &db,
+        .repo_node_id = ws_node.node_id,
+        .repo_locks_dir = locks_dir,
         .requested_jobs = 1,
-        .command = "live-cmd",
         .global_max_jobs_override = 4,
         .lease_mode = .pooled,
     });
-    try db.exec(
-        "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command, lease_mode) " ++
-            "VALUES (999999999, 1000, 0, 0, NULL, 'rust', 2, 1800, 5, 5, 'dead-cmd', 'pooled');",
+    try rdb.exec(
+        "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode) " ++
+            "VALUES (999999999, 1000, 0, 0, NULL, 2, 1800, 5, 5, 'pooled');",
     );
-    const dead_slot_id = db.lastInsertRowId();
+    const dead_slot_id = rdb.lastInsertRowId();
 
     {
         const r = try h.runCli(&.{ "metafs", "leases", "--json" });
@@ -5195,7 +5303,7 @@ test "E2E 38: leases inspection, --revoke-lease --ack-unsafe, nested pooled exec
         try std.testing.expectEqual(core.ExitCode.state_conflict, r.code);
         try std.testing.expect(std.mem.indexOf(u8, r.stdout, "LEASE_NOT_FOUND") != null);
     }
-    try db.exec("DELETE FROM build_slot_leases;");
+    try rdb.exec("DELETE FROM build_slot_leases;");
 
     // 6. `metafs exec` injects METAFS_LEASE_MODE and METAFS_LEASE_ID.
     {
@@ -5775,14 +5883,14 @@ test "E2E 40: disk space floor guard (DISK_SPACE_LOW), 9-field leases schema, an
     }
     defer gpa.free(parent_id);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
     {
-        var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+        var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
         defer repo_rec.deinit(gpa);
         repo_id = try gpa.dupe(u8, repo_rec.repo_id);
         ws_root = try gpa.dupe(u8, repo_rec.ws_root_path);
@@ -5836,17 +5944,27 @@ test "E2E 40: disk space floor guard (DISK_SPACE_LOW), 9-field leases schema, an
     try std.testing.expectEqual(rt_entries_before, try countEntries(io, rt_root));
 
     // Verify `metafs leases --json` emits all 9 required fields on a live lease.
-    const locks_dir = try store.locksDir(gpa, h.metafs_home);
+    const locks_dir = try h.projectLocksDir(gpa);
     defer gpa.free(locks_dir);
-    const slot = try store.acquireBuildSlot(gpa, io, &db, locks_dir, .{
-        .node_id = parent_id,
-        .adapter = "zig",
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    const rlocks_dir = try h.resourcesLocksDir(gpa);
+    defer gpa.free(rlocks_dir);
+    var rdb = try store.Db.openFile(rdb_z);
+    defer rdb.close();
+    try rdb.initHostResourcesSchema();
+    const slot = try store.acquireBuildSlot(gpa, io, &rdb, rlocks_dir, .{
+        .owner_token = parent_id,
+        .repo_db = &db,
+        .repo_node_id = parent_id,
+        .repo_locks_dir = locks_dir,
         .requested_jobs = 1,
-        .command = "zig build",
         .global_max_jobs_override = 4,
         .lease_mode = .pooled,
     });
-    defer store.releaseBuildSlot(io, &db, locks_dir, slot.slot_id) catch {};
+    defer store.releaseBuildSlot(io, &rdb, rlocks_dir, slot.slot_id) catch {};
     {
         const r = try h.runCli(&.{ "metafs", "leases", "--json" });
         defer gpa.free(r.stdout);
@@ -5856,16 +5974,16 @@ test "E2E 40: disk space floor guard (DISK_SPACE_LOW), 9-field leases schema, an
         defer j.deinit();
         const item = j.value.object.get("data").?.object.get("leases").?.array.items[0].object;
         const required_keys = [_][]const u8{
-            "slot_id", "node_id", "holder_pid", "holder_pgid",
-            "jobs_granted", "lease_mode", "acquired_at_ms", "alive_status", "command",
+            "slot_id", "owner_token", "workspace_name", "holder_pid", "holder_pgid",
+            "jobs_granted", "lease_mode", "acquired_at_ms", "alive_status",
         };
         for (required_keys) |k| {
             try std.testing.expect(item.get(k) != null);
         }
         try std.testing.expectEqual(slot.slot_id, item.get("slot_id").?.integer);
-        try std.testing.expectEqualStrings(parent_id, item.get("node_id").?.string);
+        try std.testing.expectEqualStrings(parent_id, item.get("owner_token").?.string);
         try std.testing.expectEqualStrings("alive", item.get("alive_status").?.string);
-        try std.testing.expectEqualStrings("zig build", item.get("command").?.string);
+        try std.testing.expect(item.get("workspace_name").? == .null or item.get("workspace_name").? == .string);
     }
 
     // Verify `metafs leases --json` reads a pre-v2 DB without mutating its schema.
@@ -5873,7 +5991,7 @@ test "E2E 40: disk space floor guard (DISK_SPACE_LOW), 9-field leases schema, an
     const legacy_home = try Dir.path.join(gpa, &.{ base_dir, "legacy-home" });
     defer gpa.free(legacy_home);
     try Dir.cwd().createDirPath(io, legacy_home);
-    const legacy_db_plain = try store.stateDbPath(gpa, legacy_home);
+    const legacy_db_plain = try store.hostResourcesDbPath(gpa, legacy_home);
     defer gpa.free(legacy_db_plain);
     const legacy_db_z = try gpa.dupeZ(u8, legacy_db_plain);
     defer gpa.free(legacy_db_z);
@@ -5913,7 +6031,7 @@ test "E2E 40: disk space floor guard (DISK_SPACE_LOW), 9-field leases schema, an
         try std.testing.expectEqual(@as(i64, 0), item.get("holder_pgid").?.integer);
         try std.testing.expectEqualStrings("pooled", item.get("lease_mode").?.string);
         try std.testing.expectEqualStrings("dead", item.get("alive_status").?.string);
-        try std.testing.expectEqualStrings("pre-v2-cmd", item.get("command").?.string);
+        try std.testing.expect(item.get("owner_token").? == .null);
     }
     {
         var ldb = try store.Db.openFileReadOnly(legacy_db_z);
@@ -5975,8 +6093,9 @@ test "E2E 41: SQLite v3 -> v4 auto-migration, MIGRATION_REQUIRES_QUIESCENT, pin-
     try git.updateRefCas(gpa, h.io, git_dir, "refs/metafs/nodes/ws_v3_live001/head", p_c1_sha, git.zero_sha, &h.env_map);
     try git.updateRefCas(gpa, h.io, git_dir, "refs/metafs/nodes/ws_v3_live001/pin-2", l_c2_sha, git.zero_sha, &h.env_map);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
+    try Dir.cwd().createDirPath(h.io, Dir.path.dirname(db_plain).?);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     const live_work = try Dir.path.join(gpa, &.{ ws_root, "ws_v3_live001", "work" });
@@ -6167,7 +6286,9 @@ test "E2E 41: SQLite v3 -> v4 auto-migration, MIGRATION_REQUIRES_QUIESCENT, pin-
         try std.testing.expectEqual(@as(usize, 1), del.len);
         try std.testing.expectEqualStrings("old-parent", del[0].object.get("name").?.string);
     }
-    try std.testing.expect(h.fileExists(h.metafs_home, "state.db.v3.bak"));
+    const e41_rs = try h.repoStorePath(gpa);
+    defer gpa.free(e41_rs);
+    try std.testing.expect(h.fileExists(e41_rs, "state.db.v3.bak"));
 
     // Verify Git refs migrated properly: pin-2 -> branch/2, migrated pin created, pruned private refs deleted.
     try std.testing.expect((try git.readRefIfExists(gpa, h.io, git_dir, "refs/metafs/nodes/ws_v3_live001/pin-2", &h.env_map)) == null);
@@ -6177,11 +6298,11 @@ test "E2E 41: SQLite v3 -> v4 auto-migration, MIGRATION_REQUIRES_QUIESCENT, pin-
     try std.testing.expectEqualStrings(&p_c1_sha, &mig_pin);
     try std.testing.expectEqual(@as(usize, 0), try countRefsUnder(gpa, h.io, git_dir, "refs/metafs/nodes/ws_v3_pruned1", &h.env_map));
 
-    // Verify user_version == 4, op_journal survived (mapped checkpoint -> snap), and nullable base_commit_sha became "".
+    // Verify user_version == 5, op_journal survived (mapped checkpoint -> snap), and nullable base_commit_sha became "".
     {
         var db = try store.Db.openFile(db_z);
         defer db.close();
-        try std.testing.expectEqual(@as(i64, 4), try db.queryInt("PRAGMA user_version;"));
+        try std.testing.expectEqual(@as(i64, 5), try db.queryInt("PRAGMA user_version;"));
         const op_t = (try db.queryTextAlloc(gpa, "SELECT op_type FROM op_journal WHERE op_id = 'op_v3_hist01';")).?;
         defer gpa.free(op_t);
         try std.testing.expectEqualStrings("snap", op_t);
@@ -6247,7 +6368,7 @@ test "E2E 42: pin / unpin / refs (0 NodeLock, op_id null, --overwrite-ref), post
     }
 
     // Prove 0 NodeLock: hold exclusive NodeLock on ws-pin while running pin and unpin!
-    const locks_dir = try store.locksDir(gpa, h.metafs_home);
+    const locks_dir = try h.projectLocksDir(gpa);
     defer gpa.free(locks_dir);
     {
         var held = try store.NodeLock.acquire(h.io, locks_dir, ws_id);
@@ -6571,13 +6692,13 @@ test "E2E 44: restore DIRTY_WORKTREE/flags/--clean-ignored/--clean-build and ext
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
 
     const pl = try std.fmt.allocPrint(
@@ -6760,7 +6881,7 @@ test "E2E 45: sys doctor --rebuild-cache enforces Stop Rule 1, Stop Rule 2 (host
     }
 
     // Wipe snapshot_cache completely and rebuild from Git SoT.
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
@@ -6799,7 +6920,7 @@ test "E2E 45: sys doctor --rebuild-cache enforces Stop Rule 1, Stop Rule 2 (host
             try std.testing.expect(!std.mem.eql(u8, row.git_commit_sha, &host2_sha) or row.seq == 0);
         }
         try std.testing.expect(saw_base and saw_s1 and saw_s2 and saw_s3);
-        var n1_ws = (try store.getWorkspaceById(gpa, &db, n1_id)).?;
+        var n1_ws = (try h.getHydratedWs(gpa, &db, n1_id)).?;
         defer n1_ws.deinit(gpa);
         try std.testing.expect(n1_ws.next_seq >= 4);
     }
@@ -6847,13 +6968,13 @@ test "E2E 46: 4-quadrant diff <range> + bare diff <ws> (zero index mutation), im
     }
     try h.writeFile(ws_work, "src.txt", "d-live\n");
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var ws_rec = (try store.getWorkspaceById(gpa, &db, ws_id)).?;
+    var ws_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
     defer ws_rec.deinit(gpa);
     const idx_before = try snapshotFileBytesAndMtime(gpa, h.io, ws_rec.index_path);
     defer gpa.free(idx_before.bytes);
@@ -6883,7 +7004,7 @@ test "E2E 46: 4-quadrant diff <range> + bare diff <ws> (zero index mutation), im
     try std.testing.expectEqual(idx_before.mtime_ns, idx_after.mtime_ns);
 
     // Immutable snapshot export holds 0 NodeLock!
-    const locks_dir = try store.locksDir(gpa, h.metafs_home);
+    const locks_dir = try h.projectLocksDir(gpa);
     defer gpa.free(locks_dir);
     {
         var held = try store.NodeLock.acquire(h.io, locks_dir, ws_id);
@@ -7071,13 +7192,13 @@ test "E2E 47: try batch (success/exit-7/SIGINT/SIGTERM/dry-run) and ro-gitdir (r
         defer r3.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), r3.exit_code);
     }
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var ws_rec = (try store.getWorkspaceById(gpa, &db, ws_id)).?;
+    var ws_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
     defer ws_rec.deinit(gpa);
 
     // Touch binary file without changing content and verify index bytes + mtime stay immutable.
@@ -7117,7 +7238,9 @@ test "E2E 47: try batch (success/exit-7/SIGINT/SIGTERM/dry-run) and ro-gitdir (r
         defer shim_env.deinit();
         var it = eobj.iterator();
         while (it.next()) |kv| try shim_env.put(kv.key_ptr.*, kv.value_ptr.*.string);
-        const shim_git = try Dir.path.join(gpa, &.{ h.metafs_home, "shims", "readonly", "git" });
+        const e48_rs = try h.repoStorePath(gpa);
+        defer gpa.free(e48_rs);
+        const shim_git = try Dir.path.join(gpa, &.{ e48_rs, "shims", "readonly", "git" });
         defer gpa.free(shim_git);
         var sr = try runMetafsSubproc(gpa, h.io, shim_git, ws_work, &shim_env, &.{"status"});
         defer sr.deinit(gpa);
@@ -7234,23 +7357,22 @@ test "E2E 48: exhaustive CLI_V1_REMOVED / FORCE_FLAG_REMOVED exit 2 matrix and -
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
     const store_mod = @import("store");
-    const db_plain = try store_mod.stateDbPath(gpa, h.metafs_home);
-    defer gpa.free(db_plain);
-    const db_z = try gpa.dupeZ(u8, db_plain);
-    defer gpa.free(db_z);
-    const locks_dir = try store_mod.locksDir(gpa, h.metafs_home);
-    defer gpa.free(locks_dir);
-    var db = try store_mod.Db.openFile(db_z);
-    defer db.close();
-    const slot = try store_mod.acquireBuildSlot(gpa, h.io, &db, locks_dir, .{
-        .node_id = null,
-        .adapter = "zig",
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    const rlocks_dir = try h.resourcesLocksDir(gpa);
+    defer gpa.free(rlocks_dir);
+    var rdb = try store_mod.Db.openFile(rdb_z);
+    defer rdb.close();
+    try rdb.initHostResourcesSchema();
+    const slot = try store_mod.acquireBuildSlot(gpa, h.io, &rdb, rlocks_dir, .{
+        .owner_token = null,
         .requested_jobs = 1,
-        .command = "dry-revoke",
         .global_max_jobs_override = 4,
         .lease_mode = .pooled,
     });
-    defer store_mod.releaseBuildSlot(h.io, &db, locks_dir, slot.slot_id) catch {};
+    defer store_mod.releaseBuildSlot(h.io, &rdb, rlocks_dir, slot.slot_id) catch {};
     var slot_buf: [32]u8 = undefined;
     const slot_z = try std.fmt.bufPrintZ(&slot_buf, "{d}", .{slot.slot_id});
 
@@ -7379,8 +7501,9 @@ test "E2E 49: A.1 multi-repo v3->v4 with missing git_dir, atomic backup, and uv>
     try git.updateRefCas(gpa, h.io, live_git_dir, "refs/metafs/nodes/ws_a1_live/head", head_sha, git.zero_sha, &h.env_map);
     try git.updateRefCas(gpa, h.io, live_git_dir, "refs/metafs/nodes/ws_a1_live/pin-2", pin_sha, git.zero_sha, &h.env_map);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
+    try Dir.cwd().createDirPath(h.io, Dir.path.dirname(db_plain).?);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
 
@@ -7444,9 +7567,11 @@ test "E2E 49: A.1 multi-repo v3->v4 with missing git_dir, atomic backup, and uv>
     try std.testing.expectEqual(@as(usize, 0), try countRefsUnder(gpa, h.io, live_git_dir, "refs/metafs/nodes/ws_a1_dead", &h.env_map));
 
     // state.db.v3.bak exists and no state.db.v3.bak.tmp.* remains.
-    try std.testing.expect(h.fileExists(h.metafs_home, "state.db.v3.bak"));
+    const e49_rs = try h.repoStorePath(gpa);
+    defer gpa.free(e49_rs);
+    try std.testing.expect(h.fileExists(e49_rs, "state.db.v3.bak"));
     {
-        var dir = try Dir.cwd().openDir(h.io, h.metafs_home, .{ .iterate = true });
+        var dir = try Dir.cwd().openDir(h.io, e49_rs, .{ .iterate = true });
         defer dir.close(h.io);
         var it = dir.iterate();
         while (try it.next(h.io)) |entry| {
@@ -7477,7 +7602,7 @@ test "E2E 50: A.2 sentinel clone_nodes view, MIXED_SCHEMA_STATE exit 3, and empt
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
@@ -7518,7 +7643,7 @@ test "E2E 50: A.2 sentinel clone_nodes view, MIXED_SCHEMA_STATE exit 3, and empt
     {
         var db = try store.Db.openFile(db_z);
         defer db.close();
-        try std.testing.expectEqual(@as(i64, 4), try db.queryInt("PRAGMA user_version;"));
+        try std.testing.expectEqual(@as(i64, 5), try db.queryInt("PRAGMA user_version;"));
         const obj_type = (try db.queryTextAlloc(gpa, "SELECT type FROM sqlite_master WHERE name = 'clone_nodes';")).?;
         defer gpa.free(obj_type);
         try std.testing.expectEqualStrings("view", obj_type);
@@ -7552,13 +7677,13 @@ test "E2E 51: A.3 doctor --rebuild-cache preserves reachable untagged v0.3.0 row
     }
     defer gpa.free(ws_id);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
 
     // Mint untagged v0.3.0 commits (no MetaFS-* trailers): ckpt-1 on head, ckpt-2 on branch/2, and dead unreachable commit.
@@ -7636,15 +7761,15 @@ test "E2E 52: B.4 gc and doctor --repair skip locked node .work.tmp.* and fresh 
     }
     defer gpa.free(ws_id);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
-    const locks_dir = try store.locksDir(gpa, h.metafs_home);
+    const locks_dir = try h.projectLocksDir(gpa);
     defer gpa.free(locks_dir);
 
     const node_dir = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, ws_id });
@@ -7743,13 +7868,13 @@ test "E2E 53: B.5 restore --discard-changes preserves target-tracked file curren
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
     try h.writeFile(ws_work, "keep.txt", "same-bytes\n");
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var ws_rec = (try store.getWorkspaceById(gpa, &db, ws_id)).?;
+    var ws_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
     defer ws_rec.deinit(gpa);
     try std.testing.expect(ws_rec.index_path.len > 0);
 
@@ -7823,7 +7948,7 @@ test "E2E 54: B.6 rm refuses unexported head/branch/* commits on ready and corru
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "b6-ws", "--json" }, .state_conflict, "UNEXPORTED_CHANGES");
 
     // Flip node to corrupted and confirm rm STILL refuses without --discard-unexported.
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
@@ -7916,13 +8041,13 @@ test "E2E 55: B.7 fork/snapshot dirty+public_base inheritance and export <snapsh
     }
 
     // Remove dirty-p? Keep it or export bare snap SHA: check export <snap> --onto base rejects self/private with MISSING_BASE, --onto head succeeds with op_journal.node_id IS NULL.
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
 
     // Bare private MetaFS-Node commit without origin -> --onto base MUST fail MISSING_BASE.
@@ -8015,13 +8140,13 @@ test "E2E 56: B.8 doctor cursor-next promote/reclaim, non-metafs ref reject, and
     }
     defer gpa.free(id_d);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
 
     // 1. Orphan cursor-next matching ws.cursor_commit_sha -> promoted & reclaimed.
@@ -8082,7 +8207,7 @@ test "E2E 56: B.8 doctor cursor-next promote/reclaim, non-metafs ref reject, and
         try std.testing.expect(!data.get("healthy").?.bool);
         try std.testing.expectEqual(@as(i64, 1), data.get("stuck_nodes_marked_corrupted").?.integer);
     }
-    var wc = (try store.getWorkspaceById(gpa, &db, id_c)).?;
+    var wc = (try h.getHydratedWs(gpa, &db, id_c)).?;
     defer wc.deinit(gpa);
     try std.testing.expectEqual(core.NodeState.corrupted, wc.state);
 }
@@ -8226,7 +8351,7 @@ test "E2E 58: B.10 create --seeds matrix (none/host/<ws>) and rejects non-ready 
         try std.testing.expectEqualStrings("FROM_WS=1\n", got);
     }
     // 4. Rejects non-ready --seeds <ws>.
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
@@ -8268,15 +8393,15 @@ test "E2E 59: B.11 try --json single line on failed auto-restore, exec needs_doc
     defer gpa.free(ws_id);
     defer gpa.free(ws_work);
 
-    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    const db_plain = try h.projectDbPath(gpa);
     defer gpa.free(db_plain);
     const db_z = try gpa.dupeZ(u8, db_plain);
     defer gpa.free(db_z);
     var db = try store.Db.openFile(db_z);
     defer db.close();
-    var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
     defer repo_rec.deinit(gpa);
-    var ws_rec = (try store.getWorkspaceById(gpa, &db, ws_id)).?;
+    var ws_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
     defer ws_rec.deinit(gpa);
 
     // 1. --git-shim=off scrubs inherited GIT_DIR and sets GIT_CEILING_DIRECTORIES so git rev-parse cannot escape work/.
@@ -8484,4 +8609,685 @@ test "E2E 60: B.12 git-shim multi-info/symlinked ro-gitdir/env, UTF-8 JSON sanit
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 126), r.exit_code);
     }
+}
+
+test "E2E 53 (A): two-layer Git barrier survives git clean -fdx, blocks raw git, allows exec, and removes cleanly" {
+    const gpa = std.testing.allocator;
+    const cow = @import("cow");
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    const test_bin = std.mem.span(std.c.getenv("METAFS_TEST_BIN") orelse return error.SkipZigTest);
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "sys", "init", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    var ws_work: []u8 = undefined;
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "create", "bar-ws", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ws_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(ws_work);
+
+    const repo_store = try h.repoStorePath(gpa);
+    defer gpa.free(repo_store);
+    try std.testing.expect(std.mem.startsWith(u8, ws_work, repo_store));
+
+    // Host `git status --porcelain` stays completely clean.
+    {
+        var gs = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "status", "--porcelain" }, true);
+        defer gs.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), gs.exit_code);
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, gs.stdout, " \t\r\n"));
+    }
+
+    // Host `git clean -fdx` skips `<repo>/.metafs/` completely.
+    {
+        var gc = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "clean", "-fdx" }, false);
+        defer gc.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), gc.exit_code);
+    }
+    try std.testing.expect(h.fileExists(repo_store, "state.db"));
+    try std.testing.expect(h.fileExists(ws_work, "src.txt"));
+
+    // Raw `git status` inside `.metafs/` (Layer 1) and `work/` (Layer 2) both exit 128.
+    {
+        var g1 = try git.runGitInCwd(gpa, h.io, repo_store, &.{"status"}, false);
+        defer g1.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 128), g1.exit_code);
+    }
+    {
+        var g2 = try git.runGitInCwd(gpa, h.io, ws_work, &.{"status"}, false);
+        defer g2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 128), g2.exit_code);
+    }
+
+    // `metafs exec --git-shim=readonly -- git status` succeeds (exit 0).
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "bar-ws", "--git-shim=readonly", "--", "git", "status" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    // `rm -rf <repo>` (removeSubtree) succeeds with zero EACCES.
+    const parent = Dir.path.dirname(h.repo_root).?;
+    const repo_base = Dir.path.basename(h.repo_root);
+    try cow.removeSubtree(parent, repo_base);
+    try std.testing.expect(!h.fileExists(parent, repo_base));
+}
+
+test "E2E 54 (B): relocating repository via mv preserves all workspaces and refreshes bindings & ro-gitdir" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    try h.writeFile(h.repo_root, ".metafs.json",
+        \\{
+        \\  "version": 1,
+        \\  "bindings": {
+        \\    "port_pool": { "base": 25000, "stride": 8 },
+        \\    "ports": ["web"],
+        \\    "dirs": ["data"],
+        \\    "env": { "DATA_DIR": "${dirs.data}", "RT_DIR": "${runtime_dir}", "WORK_DIR": "${work_dir}" }
+        \\  }
+        \\}
+    );
+    {
+        var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", ".metafs.json" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    {
+        var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "add bindings" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var old_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "mv-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        old_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(old_work);
+    try h.writeFile(old_work, "src.txt", "before-mv\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "snap", "mv-ws", "-m", "before mv", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    const moved_repo = try Dir.path.join(gpa, &.{ Dir.path.dirname(h.repo_root).?, "moved-repo" });
+    defer gpa.free(moved_repo);
+    try Dir.renameAbsolute(h.repo_root, moved_repo, h.io);
+
+    const moved_store = try Dir.path.join(gpa, &.{ moved_repo, ".metafs" });
+    defer gpa.free(moved_store);
+    const runMoved = struct {
+        fn call(a: std.mem.Allocator, hh: *Harness, cwd: []const u8, argv: []const [:0]const u8) !struct { code: core.ExitCode, stdout: []u8, stderr: []u8 } {
+            var out_aw: Io.Writer.Allocating = .init(a);
+            errdefer out_aw.deinit();
+            var err_aw: Io.Writer.Allocating = .init(a);
+            errdefer err_aw.deinit();
+            const code = cli.runWithEnv(a, hh.io, &hh.env_map, cwd, argv, &out_aw.writer, &err_aw.writer);
+            return .{ .code = code, .stdout = try out_aw.toOwnedSlice(), .stderr = try err_aw.toOwnedSlice() };
+        }
+    }.call;
+
+    // `ls`, `show`, `diff`, `snap` all work in moved repo and expose moved paths.
+    {
+        const r = try runMoved(gpa, &h, moved_repo, &.{ "metafs", "ls", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var new_rt: []u8 = undefined;
+    var new_bf: []u8 = undefined;
+    {
+        const r = try runMoved(gpa, &h, moved_repo, &.{ "metafs", "show", "mv-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        try std.testing.expect(std.mem.startsWith(u8, d.get("work_path").?.string, moved_store));
+        const b = d.get("bindings").?.object;
+        new_rt = try gpa.dupe(u8, b.get("runtime_dir").?.string);
+        new_bf = try gpa.dupe(u8, b.get("bindings_file").?.string);
+        try std.testing.expect(std.mem.startsWith(u8, new_rt, moved_store));
+    }
+    defer gpa.free(new_rt);
+    defer gpa.free(new_bf);
+
+    {
+        const r = try runMoved(gpa, &h, moved_repo, &.{ "metafs", "diff", "mv-ws@base..mv-ws", "--stat", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    const new_work = blk: {
+        const r = try runMoved(gpa, &h, moved_repo, &.{ "metafs", "show", "mv-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        break :blk try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    };
+    defer gpa.free(new_work);
+    try h.writeFile(new_work, "src.txt", "after-mv\n");
+    {
+        const r = try runMoved(gpa, &h, moved_repo, &.{ "metafs", "snap", "mv-ws", "-m", "after mv", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // `exec --git-shim=readonly -- git rev-parse HEAD` succeeds AND refreshes bindings.json on disk!
+    const test_bin = std.mem.span(std.c.getenv("METAFS_TEST_BIN") orelse return error.SkipZigTest);
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, moved_repo, &h.env_map, &.{ "exec", "mv-ws", "--git-shim=readonly", "--", "git", "rev-parse", "HEAD" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    const bf_bytes = try Dir.cwd().readFileAlloc(h.io, new_bf, gpa, .limited(64 * 1024));
+    defer gpa.free(bf_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bf_bytes, moved_store) != null);
+    try std.testing.expect(std.mem.indexOf(u8, bf_bytes, h.repo_root) == null);
+
+    // `export` and `rm` both succeed cleanly after relocation.
+    {
+        const r = try runMoved(gpa, &h, moved_repo, &.{ "metafs", "export", "mv-ws", "--branch", "metafs/mv-out", "-m", "relocated export", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try runMoved(gpa, &h, moved_repo, &.{ "metafs", "rm", "mv-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+}
+
+test "E2E 55 (C): cross-project host port non-collision, zero metadata in resources.db, and sys resources ls/release" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    const base_dir = Dir.path.dirname(h.repo_root).?;
+    const repo_b = try Dir.path.join(gpa, &.{ base_dir, "repo_beta" });
+    defer gpa.free(repo_b);
+    try Dir.cwd().createDirPath(h.io, repo_b);
+    {
+        var r = try git.runGitInCwd(gpa, h.io, repo_b, &.{ "init", "-b", "main" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    const shared_cfg =
+        \\{
+        \\  "version": 1,
+        \\  "bindings": {
+        \\    "port_pool": { "base": 26000, "stride": 8 },
+        \\    "ports": ["app", "metrics"]
+        \\  },
+        \\  "slots": {
+        \\    "debug": { "kind": "port", "scope": "host" }
+        \\  }
+        \\}
+    ;
+    try h.writeFile(h.repo_root, ".metafs.json", shared_cfg);
+    try h.writeFile(repo_b, ".metafs.json", shared_cfg);
+    try h.writeFile(repo_b, "b.txt", "beta\n");
+    inline for (.{ h.repo_root, repo_b }) |rp| {
+        var r1 = try git.runGitInCwd(gpa, h.io, rp, &.{ "add", "." }, false);
+        defer r1.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r1.exit_code);
+        var r2 = try git.runGitInCwd(gpa, h.io, rp, &.{ "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "cfg" }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    const runIn = struct {
+        fn call(a: std.mem.Allocator, hh: *Harness, cwd: []const u8, argv: []const [:0]const u8) !struct { code: core.ExitCode, stdout: []u8, stderr: []u8 } {
+            var out_aw: Io.Writer.Allocating = .init(a);
+            errdefer out_aw.deinit();
+            var err_aw: Io.Writer.Allocating = .init(a);
+            errdefer err_aw.deinit();
+            const code = cli.runWithEnv(a, hh.io, &hh.env_map, cwd, argv, &out_aw.writer, &err_aw.writer);
+            return .{ .code = code, .stdout = try out_aw.toOwnedSlice(), .stderr = try err_aw.toOwnedSlice() };
+        }
+    }.call;
+
+    var repo_a_id: []u8 = undefined;
+    var repo_b_id: []u8 = undefined;
+    {
+        const r = try runIn(gpa, &h, h.repo_root, &.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        repo_a_id = try gpa.dupe(u8, j.value.object.get("data").?.object.get("repo_id").?.string);
+    }
+    defer gpa.free(repo_a_id);
+    {
+        const r = try runIn(gpa, &h, repo_b, &.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        repo_b_id = try gpa.dupe(u8, j.value.object.get("data").?.object.get("repo_id").?.string);
+    }
+    defer gpa.free(repo_b_id);
+
+    var ports: [6]i64 = undefined;
+    var work_a: []u8 = undefined;
+    var work_b: []u8 = undefined;
+    {
+        const r = try runIn(gpa, &h, h.repo_root, &.{ "metafs", "create", "wsA", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        const b = d.get("bindings").?.object;
+        work_a = try gpa.dupe(u8, d.get("work_path").?.string);
+        ports[0] = b.get("ports").?.object.get("app").?.object.get("value").?.integer;
+        ports[1] = b.get("ports").?.object.get("metrics").?.object.get("value").?.integer;
+        ports[2] = try std.fmt.parseInt(i64, b.get("slots").?.object.get("debug").?.string, 10);
+    }
+    defer gpa.free(work_a);
+    {
+        const r = try runIn(gpa, &h, repo_b, &.{ "metafs", "create", "wsB", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        const b = d.get("bindings").?.object;
+        work_b = try gpa.dupe(u8, d.get("work_path").?.string);
+        ports[3] = b.get("ports").?.object.get("app").?.object.get("value").?.integer;
+        ports[4] = b.get("ports").?.object.get("metrics").?.object.get("value").?.integer;
+        ports[5] = try std.fmt.parseInt(i64, b.get("slots").?.object.get("debug").?.string, 10);
+    }
+    defer gpa.free(work_b);
+
+    // ALL 6 ports across both repos and both `bindings.ports` + `slots.debug` must be strictly distinct!
+    for (ports, 0..) |p1, i| {
+        for (ports[i + 1 ..]) |p2| {
+            try std.testing.expect(p1 != p2);
+        }
+    }
+
+    // Privacy invariant: zero project metadata inside `<METAFS_HOME>/resources.db`.
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    {
+        var rdb = try store.Db.openFileReadOnly(rdb_z);
+        defer rdb.close();
+        const allocs = try store.listHostAllocations(gpa, &rdb);
+        defer store.freeRecords(store.HostAllocationRecord, gpa, allocs);
+        try std.testing.expectEqual(@as(usize, 6), allocs.len);
+        const forbidden = [_][]const u8{ repo_a_id, repo_b_id, h.repo_root, repo_b, "repo_beta", work_a, work_b, "wsA", "wsB" };
+        for (allocs) |al| {
+            for (forbidden) |needle| {
+                try std.testing.expect(std.mem.indexOf(u8, al.pool_name, needle) == null);
+                try std.testing.expect(std.mem.indexOf(u8, al.item_key, needle) == null);
+                try std.testing.expect(std.mem.indexOf(u8, al.value_json, needle) == null);
+                try std.testing.expect(std.mem.indexOf(u8, al.owner_token, needle) == null);
+            }
+        }
+    }
+
+    // `sys resources ls --json` shows 6 allocations; `rm wsA` frees 3; `sys resources release` frees orphan.
+    var tok_b: []u8 = undefined;
+    {
+        const r = try runIn(gpa, &h, h.repo_root, &.{ "metafs", "sys", "resources", "ls", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const arr = j.value.object.get("data").?.object.get("allocations").?.array.items;
+        try std.testing.expectEqual(@as(usize, 6), arr.len);
+    }
+    {
+        const r = try runIn(gpa, &h, h.repo_root, &.{ "metafs", "rm", "wsA", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try runIn(gpa, &h, h.repo_root, &.{ "metafs", "sys", "resources", "ls", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const arr = j.value.object.get("data").?.object.get("allocations").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), arr.len);
+        tok_b = try gpa.dupe(u8, arr[0].object.get("owner_token").?.string);
+    }
+    defer gpa.free(tok_b);
+    {
+        const tok_bz = try gpa.dupeZ(u8, tok_b);
+        defer gpa.free(tok_bz);
+        const r = try runIn(gpa, &h, h.repo_root, &.{ "metafs", "sys", "resources", "release", tok_bz, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqual(@as(i64, 3), j.value.object.get("data").?.object.get("released_count").?.integer);
+    }
+}
+
+test "E2E 56 (D): flexible key:value project & host slot pools, template expansion, METAFS_SLOT_*, and SLOT_RESOURCE_EXHAUSTED" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    const test_bin = std.mem.span(std.c.getenv("METAFS_TEST_BIN") orelse return error.SkipZigTest);
+
+    try h.writeFile(h.metafs_home, "resources.json",
+        \\{
+        \\  "port_range": { "min": 27000, "max": 27100 },
+        \\  "pools": {
+        \\    "gpu": ["gpu0", "gpu1"]
+        \\  }
+        \\}
+    );
+    try h.writeFile(h.repo_root, ".metafs.json",
+        \\{
+        \\  "version": 1,
+        \\  "slots": {
+        \\    "db": { "kind": "pool", "scope": "project", "values": ["pg-a", "pg-b"] },
+        \\    "server": { "kind": "pool", "scope": "project", "values": [{"ip":"10.0.1.10","user":"dev1"}, {"ip":"10.0.1.11","user":"dev2"}] },
+        \\    "gpu": { "kind": "pool", "scope": "host", "pool": "gpu" },
+        \\    "api_port": { "kind": "port", "scope": "host" },
+        \\    "ssh_cmd": { "kind": "template", "value": "ssh ${slots.server.user}@${slots.server.ip} -p ${slots.api_port}" },
+        \\    "region": "us-east"
+        \\  }
+        \\}
+    );
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", ".metafs.json" }, false);
+        defer r1.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r1.exit_code);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "slots" }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    var ws1_ip: []u8 = undefined;
+    var ws1_gpu: []u8 = undefined;
+    var ws1_bf: []u8 = undefined;
+    var ws1_ssh: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "s1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const b = j.value.object.get("data").?.object.get("bindings").?.object;
+        const slots = b.get("slots").?.object;
+        ws1_ip = try gpa.dupe(u8, slots.get("server.ip").?.string);
+        ws1_gpu = try gpa.dupe(u8, slots.get("gpu").?.string);
+        ws1_ssh = try gpa.dupe(u8, slots.get("ssh_cmd").?.string);
+        ws1_bf = try gpa.dupe(u8, b.get("bindings_file").?.string);
+        try std.testing.expectEqualStrings("us-east", slots.get("region").?.string);
+        try std.testing.expect(std.mem.startsWith(u8, ws1_ssh, "ssh dev1@10.0.1.10 -p "));
+    }
+    defer gpa.free(ws1_ip);
+    defer gpa.free(ws1_gpu);
+    defer gpa.free(ws1_ssh);
+    defer gpa.free(ws1_bf);
+
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "s2", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const slots = j.value.object.get("data").?.object.get("bindings").?.object.get("slots").?.object;
+        try std.testing.expect(!std.mem.eql(u8, ws1_ip, slots.get("server.ip").?.string));
+        try std.testing.expect(!std.mem.eql(u8, ws1_gpu, slots.get("gpu").?.string));
+    }
+
+    // `show --json`, `ls --json`, `bindings.json`, and `exec -- env` expose slots & METAFS_SLOT_*.
+    {
+        const r = try h.runCli(&.{ "metafs", "show", "s1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings(ws1_ssh, j.value.object.get("data").?.object.get("bindings").?.object.get("slots").?.object.get("ssh_cmd").?.string);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "ls", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const wss = j.value.object.get("data").?.object.get("workspaces").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), wss.len);
+        try std.testing.expectEqualStrings("us-east", wss[0].object.get("slots").?.object.get("region").?.string);
+    }
+    const bf_raw = try Dir.cwd().readFileAlloc(h.io, ws1_bf, gpa, .limited(64 * 1024));
+    defer gpa.free(bf_raw);
+    try std.testing.expect(std.mem.indexOf(u8, bf_raw, ws1_ssh) != null);
+    {
+        var er = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "s1", "--no-slot", "--", "env" });
+        defer er.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), er.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, er.stdout, "METAFS_SLOT_REGION=us-east") != null);
+        try std.testing.expect(std.mem.indexOf(u8, er.stdout, "METAFS_SLOT_SERVER_IP=10.0.1.10") != null);
+        try std.testing.expect(std.mem.indexOf(u8, er.stdout, "METAFS_SLOT_GPU=gpu0") != null);
+    }
+
+    // 3rd workspace fails closed with SLOT_RESOURCE_EXHAUSTED.
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "create", "s3", "--json" }, .state_conflict, "SLOT_RESOURCE_EXHAUSTED");
+
+    // Removing s1 frees its pool items so s3 now succeeds and reuses them.
+    {
+        const r = try h.runCli(&.{ "metafs", "rm", "s1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "s3", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const slots = j.value.object.get("data").?.object.get("bindings").?.object.get("slots").?.object;
+        try std.testing.expectEqualStrings("10.0.1.10", slots.get("server.ip").?.string);
+        try std.testing.expectEqualStrings("gpu0", slots.get("gpu").?.string);
+    }
+}
+
+test "E2E 57 (E): strict sandbox fallback via METAFS_HOST_RESOURCES=local and unwritable METAFS_HOME" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    const test_bin = std.mem.span(std.c.getenv("METAFS_TEST_BIN") orelse return error.SkipZigTest);
+    const base_dir = Dir.path.dirname(h.metafs_home).?;
+    const ro_home = try Dir.path.join(gpa, &.{ base_dir, "ro_metafs_home" });
+    defer gpa.free(ro_home);
+    try Dir.cwd().createDirPath(h.io, ro_home);
+
+    // 1. Explicit METAFS_HOST_RESOURCES=local.
+    {
+        var env = try h.env_map.clone(gpa);
+        defer env.deinit();
+        try env.put("METAFS_HOME", ro_home);
+        try env.put("METAFS_HOST_RESOURCES", "local");
+        var r_init = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &env, &.{ "sys", "init", "--json" });
+        defer r_init.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_init.exit_code);
+        var r_cr = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &env, &.{ "create", "loc-ws", "--json" });
+        defer r_cr.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_cr.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, r_cr.stdout, "LOCAL_RESOURCE_POOL_FALLBACK") != null);
+        var r_env = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &env, &.{ "env", "loc-ws", "--json" });
+        defer r_env.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_env.exit_code);
+        var r_ex = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &env, &.{ "exec", "loc-ws", "--", "true" });
+        defer r_ex.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_ex.exit_code);
+        var r_ls = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &env, &.{ "leases", "--json" });
+        defer r_ls.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_ls.exit_code);
+        var r_rm = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &env, &.{ "rm", "loc-ws", "--json" });
+        defer r_rm.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_rm.exit_code);
+        try std.testing.expect(!h.fileExists(ro_home, "resources.db"));
+    }
+
+    // 2. Unwritable read-only METAFS_HOME (0555) falls back cleanly with LOCAL_RESOURCE_POOL_FALLBACK.
+    if (@hasDecl(std.c, "chmod") and (!@hasDecl(std.c, "geteuid") or std.c.geteuid() != 0)) {
+        const ro_z = try gpa.dupeZ(u8, ro_home);
+        defer gpa.free(ro_z);
+        _ = std.c.chmod(ro_z.ptr, 0o555);
+        defer _ = std.c.chmod(ro_z.ptr, 0o755);
+
+        var env = try h.env_map.clone(gpa);
+        defer env.deinit();
+        try env.put("METAFS_HOME", ro_home);
+        var r_cr = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &env, &.{ "create", "ro-ws", "--json" });
+        defer r_cr.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_cr.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, r_cr.stdout, "LOCAL_RESOURCE_POOL_FALLBACK") != null);
+        try std.testing.expect(!h.fileExists(ro_home, "resources.db"));
+    }
+}
+
+test "E2E 58 (F): sys doctor --repair recovers two-DB crashed create & rm ops and repairs corrupted barrier" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    const db_plain = try h.projectDbPath(gpa);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
+    defer repo_rec.deinit(gpa);
+
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    var rdb = try store.Db.openFile(rdb_z);
+    defer rdb.close();
+    try rdb.initHostResourcesSchema();
+
+    // Inject crashed `create` op + `creating` workspace + claimed host & project allocations.
+    try db.exec(
+        "INSERT INTO workspaces (node_id, repo_id, name, state, backend_used, work_path, index_path, base_commit_sha, cursor_commit_sha, origin_kind, host_alloc_token, created_at_ms, updated_at_ms) " ++
+            "VALUES ('ws_dead_cr', (SELECT repo_id FROM repos LIMIT 1), 'dead-cr', 'creating', 'clonefile', 'nodes/ws_dead_cr/work', 'nodes/ws_dead_cr/index', '', '', 'host', 'tok_dead_cr', 1, 1);",
+    );
+    try db.exec(
+        "INSERT INTO project_slot_allocations (pool_name, item_key, value_json, node_id, allocated_at_ms) " ++
+            "VALUES ('db', 'pg-a', '\"pg-a\"', 'ws_dead_cr', 1);",
+    );
+    try store.beginOp(&db, "op_dead_cr", repo_rec.repo_id, "ws_dead_cr", .create, "clone_tree", "{\"host_alloc_token\":\"tok_dead_cr\"}", 999_999_999, 1);
+    try rdb.exec(
+        "INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, allocated_at_ms) " ++
+            "VALUES ('__ports__', '28000', '{\"port\":28000}', 'tok_dead_cr', 1);",
+    );
+
+    // Inject crashed `rm` op + `deleting` workspace + claimed host & project allocations.
+    try db.exec(
+        "INSERT INTO workspaces (node_id, repo_id, name, state, backend_used, work_path, index_path, base_commit_sha, cursor_commit_sha, origin_kind, host_alloc_token, created_at_ms, updated_at_ms) " ++
+            "VALUES ('ws_dead_rm', (SELECT repo_id FROM repos LIMIT 1), 'dead-rm', 'deleting', 'clonefile', 'nodes/ws_dead_rm/work', 'nodes/ws_dead_rm/index', '0000000000000000000000000000000000000000', '0000000000000000000000000000000000000000', 'host', 'tok_dead_rm', 1, 1);",
+    );
+    try db.exec(
+        "INSERT INTO project_slot_allocations (pool_name, item_key, value_json, node_id, allocated_at_ms) " ++
+            "VALUES ('db', 'pg-b', '\"pg-b\"', 'ws_dead_rm', 1);",
+    );
+    try store.beginOp(&db, "op_dead_rm", repo_rec.repo_id, "ws_dead_rm", .rm, "deleting", "{\"host_alloc_token\":\"tok_dead_rm\"}", 999_999_999, 2);
+    try rdb.exec(
+        "INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, allocated_at_ms) " ++
+            "VALUES ('__ports__', '28001', '{\"port\":28001}', 'tok_dead_rm', 2);",
+    );
+
+    // Corrupt Layer-2 barrier file.
+    const l2_path = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, ".git" });
+    defer gpa.free(l2_path);
+    const l2_z = try gpa.dupeZ(u8, l2_path);
+    defer gpa.free(l2_z);
+    if (@hasDecl(std.c, "chmod")) _ = std.c.chmod(l2_z.ptr, 0o644);
+    try Dir.cwd().writeFile(h.io, .{ .sub_path = l2_path, .data = "corrupted\n" });
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV2OkEnvelope(j.value, "sys doctor");
+        try std.testing.expect(data.get("healthy").?.bool);
+    }
+
+    try std.testing.expectEqual(@as(i64, 0), try rdb.queryInt("SELECT COUNT(*) FROM host_resource_allocations;"));
+    try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM project_slot_allocations;"));
+    var cr_after = (try h.getHydratedWs(gpa, &db, "ws_dead_cr")).?;
+    defer cr_after.deinit(gpa);
+    try std.testing.expectEqual(core.NodeState.corrupted, cr_after.state);
+    try std.testing.expect((try h.getHydratedWs(gpa, &db, "ws_dead_rm")) == null);
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM deleted_workspaces WHERE node_id = 'ws_dead_rm';"));
+    const l2_after = try Dir.cwd().readFileAlloc(h.io, l2_path, gpa, .limited(256));
+    defer gpa.free(l2_after);
+    try std.testing.expect(std.mem.indexOf(u8, l2_after, "not a git repository") != null);
 }

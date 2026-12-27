@@ -13,6 +13,183 @@ pub const BindingsError = error{
     OutOfMemory,
 };
 
+pub const SlotScope = enum {
+    project,
+    host,
+};
+
+pub const SlotKind = enum {
+    pool,
+    port,
+    template,
+    @"const",
+};
+
+pub const SlotKv = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+pub const FrozenSlotKv = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+/// Finite pool item: either a scalar string ("10.0.1.10") or flat key:value map ({"ip":"10.0.1.10","user":"dev1"}).
+pub const SlotPoolItem = union(enum) {
+    scalar: []const u8,
+    map: []const SlotKv,
+
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!SlotPoolItem {
+        const val = try std.json.innerParse(std.json.Value, allocator, source, options);
+        return parseFromValue(allocator, val) catch error.UnexpectedToken;
+    }
+
+    pub fn jsonStringify(self: SlotPoolItem, jws: anytype) !void {
+        switch (self) {
+            .scalar => |s| try jws.write(s),
+            .map => |kvs| {
+                try jws.beginObject();
+                for (kvs) |kv| {
+                    try jws.objectField(kv.key);
+                    try jws.write(kv.value);
+                }
+                try jws.endObject();
+            },
+        }
+    }
+
+    pub fn parseFromValue(allocator: std.mem.Allocator, val: std.json.Value) !SlotPoolItem {
+        switch (val) {
+            .string => |s| return .{ .scalar = try allocator.dupe(u8, s) },
+            .object => |obj| {
+                if (obj.count() == 0) return error.InvalidConfig;
+                var kvs: std.ArrayList(SlotKv) = .empty;
+                var it = obj.iterator();
+                while (it.next()) |entry| {
+                    if (!isValidBindingName(entry.key_ptr.*)) return error.InvalidConfig;
+                    const v_str = switch (entry.value_ptr.*) {
+                        .string => |s| try allocator.dupe(u8, s),
+                        .integer => |n| try std.fmt.allocPrint(allocator, "{d}", .{n}),
+                        .bool => |b| try allocator.dupe(u8, if (b) "true" else "false"),
+                        else => return error.InvalidConfig,
+                    };
+                    try kvs.append(allocator, .{
+                        .key = try allocator.dupe(u8, entry.key_ptr.*),
+                        .value = v_str,
+                    });
+                }
+                return .{ .map = try kvs.toOwnedSlice(allocator) };
+            },
+            else => return error.InvalidConfig,
+        }
+    }
+};
+
+pub const SlotDef = struct {
+    kind: SlotKind = .@"const",
+    scope: ?SlotScope = null,
+    values: []const SlotPoolItem = &.{},
+    pool: ?[]const u8 = null,
+    value: ?[]const u8 = null,
+    template: ?[]const u8 = null,
+
+    pub fn effectiveScope(self: SlotDef) SlotScope {
+        if (self.scope) |s| return s;
+        return switch (self.kind) {
+            .port => .host,
+            .pool, .template, .@"const" => .project,
+        };
+    }
+
+    pub fn effectiveTemplate(self: SlotDef) ?[]const u8 {
+        return self.template orelse self.value;
+    }
+
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!SlotDef {
+        const val = try std.json.innerParse(std.json.Value, allocator, source, options);
+        switch (val) {
+            .string => |s| return .{
+                .kind = .@"const",
+                .scope = .project,
+                .value = try allocator.dupe(u8, s),
+            },
+            .object => |obj| {
+                const kind_raw = if (obj.get("kind")) |kv| switch (kv) {
+                    .string => |s| s,
+                    else => return error.UnexpectedToken,
+                } else return error.MissingField;
+                const kind = std.meta.stringToEnum(SlotKind, kind_raw) orelse return error.InvalidEnumTag;
+                var scope: ?SlotScope = null;
+                if (obj.get("scope")) |sv| {
+                    const s_raw = switch (sv) {
+                        .string => |s| s,
+                        else => return error.UnexpectedToken,
+                    };
+                    scope = std.meta.stringToEnum(SlotScope, s_raw) orelse return error.InvalidEnumTag;
+                }
+                var values: []const SlotPoolItem = &.{};
+                if (obj.get("values")) |vv| {
+                    const arr = switch (vv) {
+                        .array => |a| a,
+                        else => return error.UnexpectedToken,
+                    };
+                    const out = try allocator.alloc(SlotPoolItem, arr.items.len);
+                    for (arr.items, 0..) |item_val, idx| {
+                        out[idx] = SlotPoolItem.parseFromValue(allocator, item_val) catch return error.UnexpectedToken;
+                    }
+                    values = out;
+                }
+                const pool = if (obj.get("pool")) |pv| switch (pv) {
+                    .string => |s| try allocator.dupe(u8, s),
+                    else => return error.UnexpectedToken,
+                } else null;
+                const value = if (obj.get("value")) |vv| switch (vv) {
+                    .string => |s| try allocator.dupe(u8, s),
+                    else => return error.UnexpectedToken,
+                } else null;
+                const template = if (obj.get("template")) |tv| switch (tv) {
+                    .string => |s| try allocator.dupe(u8, s),
+                    else => return error.UnexpectedToken,
+                } else null;
+                // Reject unknown fields to keep `.metafs.json` strict.
+                var it = obj.iterator();
+                while (it.next()) |entry| {
+                    const k = entry.key_ptr.*;
+                    if (!std.mem.eql(u8, k, "kind") and
+                        !std.mem.eql(u8, k, "scope") and
+                        !std.mem.eql(u8, k, "values") and
+                        !std.mem.eql(u8, k, "pool") and
+                        !std.mem.eql(u8, k, "value") and
+                        !std.mem.eql(u8, k, "template"))
+                    {
+                        return error.UnknownField;
+                    }
+                }
+                return .{
+                    .kind = kind,
+                    .scope = scope,
+                    .values = values,
+                    .pool = pool,
+                    .value = value,
+                    .template = template,
+                };
+            },
+            else => return error.UnexpectedToken,
+        }
+    }
+};
+
+pub const SlotsConfig = std.json.ArrayHashMap(SlotDef);
+
 pub const PortPoolConfig = struct {
     base: u16 = 20000,
     stride: u16 = 16,
@@ -52,7 +229,7 @@ pub const FrozenEnv = struct {
     value: []const u8,
 };
 
-/// Deterministic slice-based snapshot persisted inside `clone_nodes.metadata_json`.
+/// Deterministic slice-based snapshot persisted inside `workspaces.metadata_json`.
 pub const FrozenBindings = struct {
     slot: i64,
     namespace: []const u8,
@@ -65,6 +242,7 @@ pub const FrozenBindings = struct {
     dirs: []const FrozenDir = &.{},
     shared: []const FrozenShared = &.{},
     env: []const FrozenEnv = &.{},
+    slots: []const FrozenSlotKv = &.{},
 };
 
 pub const ResolvedSharedInput = struct {
@@ -82,6 +260,10 @@ pub const EvaluateInput = struct {
     bindings_file: []const u8,
     env_file: []const u8,
     resolved_shared: ?[]const ResolvedSharedInput = null,
+    /// Optional host-unique port overrides (indexed 1:1 with `cfg.ports`).
+    allocated_ports: ?[]const FrozenPort = null,
+    /// Flat resolved `slots` key-value pairs (scalar or flattened `name.subkey`).
+    allocated_slots: []const SlotKv = &.{},
 };
 
 pub const EvaluatedBindings = struct {
@@ -111,6 +293,11 @@ pub const EvaluatedBindings = struct {
             allocator.free(e.value);
         }
         allocator.free(self.frozen.env);
+        for (self.frozen.slots) |kv| {
+            allocator.free(kv.key);
+            allocator.free(kv.value);
+        }
+        allocator.free(self.frozen.slots);
         for (self.warnings) |w| allocator.free(w);
         allocator.free(self.warnings);
         self.* = undefined;
@@ -150,14 +337,37 @@ fn sliceContains(items: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
+fn hasNoControlChars(s: []const u8) bool {
+    for (s) |ch| {
+        if (ch == 0 or ch == '\r' or ch == '\n') return false;
+    }
+    return true;
+}
+
+fn validateSlotKeySyntax(slot_key: []const u8) bool {
+    if (slot_key.len == 0) return false;
+    var it = std.mem.splitScalar(u8, slot_key, '.');
+    while (it.next()) |part| {
+        if (!isValidBindingName(part)) return false;
+    }
+    return true;
+}
+
 fn validateTemplateToken(cfg: *const BindingsConfig, token: []const u8) error{InvalidConfig}!void {
     if (token.len == 0) return error.InvalidConfig;
     if (std.mem.eql(u8, token, "slot") or
+        std.mem.eql(u8, token, "slot_index") or
         std.mem.eql(u8, token, "namespace") or
         std.mem.eql(u8, token, "ws_name") or
         std.mem.eql(u8, token, "node_id") or
-        std.mem.eql(u8, token, "work_dir"))
+        std.mem.eql(u8, token, "work_dir") or
+        std.mem.eql(u8, token, "runtime_dir"))
     {
+        return;
+    }
+    if (std.mem.startsWith(u8, token, "slots.")) {
+        const key = token["slots.".len..];
+        if (!validateSlotKeySyntax(key)) return error.InvalidConfig;
         return;
     }
     if (std.mem.startsWith(u8, token, "ports.")) {
@@ -176,6 +386,101 @@ fn validateTemplateToken(cfg: *const BindingsConfig, token: []const u8) error{In
         return;
     }
     return error.InvalidConfig;
+}
+
+/// Validates a declarative `SlotsConfig` map from `.metafs.json`.
+pub fn validateSlotsConfig(slots: *const SlotsConfig) error{InvalidConfig}!void {
+    const keys = slots.map.keys();
+    const vals = slots.map.values();
+    for (keys, vals, 0..) |name, def, idx| {
+        if (!isValidBindingName(name)) return error.InvalidConfig;
+        for (keys[0..idx]) |prev| {
+            if (std.mem.eql(u8, prev, name)) return error.InvalidConfig;
+        }
+        switch (def.kind) {
+            .@"const" => {
+                const v = def.value orelse return error.InvalidConfig;
+                if (!hasNoControlChars(v)) return error.InvalidConfig;
+            },
+            .port => {
+                if (def.values.len != 0 or def.pool != null) return error.InvalidConfig;
+            },
+            .pool => {
+                const eff_scope = def.effectiveScope();
+                if (eff_scope == .host) {
+                    if (def.pool) |pn| {
+                        if (!isValidBindingName(pn)) return error.InvalidConfig;
+                    } else if (def.values.len == 0) {
+                        return error.InvalidConfig;
+                    }
+                } else {
+                    if (def.values.len == 0) return error.InvalidConfig;
+                }
+                for (def.values) |item| {
+                    switch (item) {
+                        .scalar => |s| {
+                            if (s.len == 0 or !hasNoControlChars(s)) return error.InvalidConfig;
+                        },
+                        .map => |kvs| {
+                            if (kvs.len == 0) return error.InvalidConfig;
+                            for (kvs, 0..) |kv, ki| {
+                                if (!isValidBindingName(kv.key) or !hasNoControlChars(kv.value)) return error.InvalidConfig;
+                                for (kvs[0..ki]) |pkv| {
+                                    if (std.mem.eql(u8, pkv.key, kv.key)) return error.InvalidConfig;
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+            .template => {
+                const tmpl = def.effectiveTemplate() orelse return error.InvalidConfig;
+                if (tmpl.len == 0) return error.InvalidConfig;
+                const empty_bindings: BindingsConfig = .{};
+                try validateTemplate(&empty_bindings, tmpl);
+            },
+        }
+    }
+}
+
+/// Converts a slot name (and optional subkey) into `METAFS_SLOT_<UPPER_KEY>`.
+pub fn formatSlotEnvKey(allocator: std.mem.Allocator, slot_key: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "METAFS_SLOT_");
+    for (slot_key) |ch| {
+        if (ch >= 'a' and ch <= 'z') {
+            try out.append(allocator, ch - 32);
+        } else if ((ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9')) {
+            try out.append(allocator, ch);
+        } else {
+            try out.append(allocator, '_');
+        }
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn findSlotKv(slots: []const SlotKv, key: []const u8) ?[]const u8 {
+    for (slots) |kv| {
+        if (std.mem.eql(u8, kv.key, key)) return kv.value;
+    }
+    return null;
+}
+
+/// Expands a slot template string (`${slot_index}`, `${namespace}`, `${ws_name}`, `${node_id}`,
+/// `${work_dir}`, `${runtime_dir}`, `${slots.<key>}`).
+pub fn expandSlotTemplate(
+    allocator: std.mem.Allocator,
+    template: []const u8,
+    slot_str: []const u8,
+    namespace: []const u8,
+    ws_name: []const u8,
+    node_id: []const u8,
+    work_dir: []const u8,
+    runtime_dir: []const u8,
+    slots: []const SlotKv,
+) BindingsError![]u8 {
+    return expandTemplate(allocator, template, slot_str, namespace, ws_name, node_id, work_dir, runtime_dir, &.{}, &.{}, &.{}, slots);
 }
 
 fn validateTemplate(cfg: *const BindingsConfig, template: []const u8) error{InvalidConfig}!void {
@@ -302,9 +607,11 @@ fn expandTemplate(
     ws_name: []const u8,
     node_id: []const u8,
     work_dir: []const u8,
+    runtime_dir: []const u8,
     ports: []const FrozenPort,
     dirs: []const FrozenDir,
     shared: []const FrozenShared,
+    slots: []const SlotKv,
 ) BindingsError![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -316,7 +623,7 @@ fn expandTemplate(
             const start = i + 2;
             const end = std.mem.indexOfScalarPos(u8, template, start, '}') orelse return error.InvalidConfig;
             const token = template[start..end];
-            if (std.mem.eql(u8, token, "slot")) {
+            if (std.mem.eql(u8, token, "slot") or std.mem.eql(u8, token, "slot_index")) {
                 try out.appendSlice(allocator, slot_str);
             } else if (std.mem.eql(u8, token, "namespace")) {
                 try out.appendSlice(allocator, namespace);
@@ -326,6 +633,12 @@ fn expandTemplate(
                 try out.appendSlice(allocator, node_id);
             } else if (std.mem.eql(u8, token, "work_dir")) {
                 try out.appendSlice(allocator, work_dir);
+            } else if (std.mem.eql(u8, token, "runtime_dir")) {
+                try out.appendSlice(allocator, runtime_dir);
+            } else if (std.mem.startsWith(u8, token, "slots.")) {
+                const key = token["slots.".len..];
+                const val = findSlotKv(slots, key) orelse return error.InvalidConfig;
+                try out.appendSlice(allocator, val);
             } else if (std.mem.startsWith(u8, token, "ports.")) {
                 const name = token["ports.".len..];
                 const val = findFrozenPort(ports, name) orelse return error.InvalidConfig;
@@ -367,9 +680,11 @@ pub fn evaluateBindings(
     const offset = std.math.mul(u64, slot_u64, @as(u64, cfg.port_pool.stride)) catch return error.InvalidConfig;
     const port_base_u64 = std.math.add(u64, @as(u64, cfg.port_pool.base), offset) catch return error.InvalidConfig;
     if (port_base_u64 > 65535) return error.InvalidConfig;
-    const port_base: u16 = @intCast(port_base_u64);
+    var port_base: u16 = @intCast(port_base_u64);
 
-    if (cfg.ports.len > 0) {
+    if (input.allocated_ports) |ov| {
+        if (ov.len > 0) port_base = ov[0].value;
+    } else if (cfg.ports.len > 0) {
         const last_offset: u64 = @intCast(cfg.ports.len - 1);
         const max_port_u64 = std.math.add(u64, port_base_u64, last_offset) catch return error.InvalidConfig;
         if (max_port_u64 > 65535) return error.InvalidConfig;
@@ -398,22 +713,39 @@ pub fn evaluateBindings(
         for (ports_list.items) |p| allocator.free(p.name);
         ports_list.deinit(allocator);
     }
-    for (cfg.ports, 0..) |name, idx| {
-        const pval: u16 = @intCast(port_base_u64 + idx);
-        const name_dup = try allocator.dupe(u8, name);
-        errdefer allocator.free(name_dup);
-        try ports_list.append(allocator, .{ .name = name_dup, .value = pval });
-        if (ephemeralRangeLabel(pval)) |label| {
-            const msg = try std.fmt.allocPrint(
-                allocator,
-                "binding port '{s}' ({d}) falls inside {s}",
-                .{ name, pval, label },
-            );
-            errdefer allocator.free(msg);
-            try warnings.append(allocator, msg);
+    if (input.allocated_ports) |ov| {
+        for (ov) |p| {
+            const name_dup = try allocator.dupe(u8, p.name);
+            errdefer allocator.free(name_dup);
+            try ports_list.append(allocator, .{ .name = name_dup, .value = p.value });
+            if (ephemeralRangeLabel(p.value)) |label| {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "binding port '{s}' ({d}) falls inside {s}",
+                    .{ p.name, p.value, label },
+                );
+                errdefer allocator.free(msg);
+                try warnings.append(allocator, msg);
+            }
+        }
+    } else {
+        for (cfg.ports, 0..) |name, idx| {
+            const pval: u16 = @intCast(port_base_u64 + idx);
+            const name_dup = try allocator.dupe(u8, name);
+            errdefer allocator.free(name_dup);
+            try ports_list.append(allocator, .{ .name = name_dup, .value = pval });
+            if (ephemeralRangeLabel(pval)) |label| {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "binding port '{s}' ({d}) falls inside {s}",
+                    .{ name, pval, label },
+                );
+                errdefer allocator.free(msg);
+                try warnings.append(allocator, msg);
+            }
         }
     }
-    if (cfg.ports.len == 0) {
+    if (ports_list.items.len == 0) {
         if (ephemeralRangeLabel(port_base)) |label| {
             const msg = try std.fmt.allocPrint(
                 allocator,
@@ -463,6 +795,22 @@ pub fn evaluateBindings(
         try shared_list.append(allocator, .{ .name = name_dup, .path = path_dup, .mode = mode_dup });
     }
 
+    var slots_list: std.ArrayList(FrozenSlotKv) = .empty;
+    errdefer {
+        for (slots_list.items) |kv| {
+            allocator.free(kv.key);
+            allocator.free(kv.value);
+        }
+        slots_list.deinit(allocator);
+    }
+    for (input.allocated_slots) |kv| {
+        const k_dup = try allocator.dupe(u8, kv.key);
+        errdefer allocator.free(k_dup);
+        const v_dup = try allocator.dupe(u8, kv.value);
+        errdefer allocator.free(v_dup);
+        try slots_list.append(allocator, .{ .key = k_dup, .value = v_dup });
+    }
+
     var env_list: std.ArrayList(FrozenEnv) = .empty;
     errdefer {
         for (env_list.items) |e| {
@@ -484,9 +832,11 @@ pub fn evaluateBindings(
             input.ws_name,
             input.node_id,
             input.work_dir,
+            input.runtime_dir,
             ports_list.items,
             dirs_list.items,
             shared_list.items,
+            input.allocated_slots,
         );
         errdefer allocator.free(val);
         try env_list.append(allocator, .{ .key = key_dup, .value = val });
@@ -522,6 +872,14 @@ pub fn evaluateBindings(
         }
         allocator.free(env_owned);
     }
+    const slots_owned = try slots_list.toOwnedSlice(allocator);
+    errdefer {
+        for (slots_owned) |kv| {
+            allocator.free(kv.key);
+            allocator.free(kv.value);
+        }
+        allocator.free(slots_owned);
+    }
     const warnings_owned = try warnings.toOwnedSlice(allocator);
 
     return .{
@@ -537,6 +895,7 @@ pub fn evaluateBindings(
             .dirs = dirs_owned,
             .shared = shared_owned,
             .env = env_owned,
+            .slots = slots_owned,
         },
         .warnings = warnings_owned,
     };
@@ -775,4 +1134,52 @@ test "evaluateBindings computes deterministic slot values, overflows, and epheme
     try std.testing.expectEqualStrings(eval.frozen.namespace, round_trip.value.namespace);
     try std.testing.expectEqual(eval.frozen.ports[0].value, round_trip.value.ports[0].value);
     try std.testing.expectEqualStrings(eval.frozen.env[0].value, round_trip.value.env[0].value);
+}
+
+test "SlotsConfig parses const shorthand, scalar/object pools, port, template, and rejects invalid defs" {
+    const gpa = std.testing.allocator;
+    const raw =
+        \\{
+        \\  "region": "us-west-2",
+        \\  "server_ip": { "kind": "pool", "values": ["10.0.0.1", "10.0.0.2"] },
+        \\  "server": { "kind": "pool", "scope": "project", "values": [{ "ip": "10.0.1.1", "user": "dev1" }] },
+        \\  "gpu": { "kind": "pool", "scope": "host", "pool": "gpu" },
+        \\  "debug_port": { "kind": "port" },
+        \\  "dsn": { "kind": "template", "value": "ssh://${slots.server.user}@${slots.server.ip}/${ws_name}" }
+        \\}
+    ;
+    var parsed = try std.json.parseFromSlice(SlotsConfig, gpa, raw, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    try validateSlotsConfig(&parsed.value);
+
+    try std.testing.expectEqual(SlotKind.@"const", parsed.value.map.get("region").?.kind);
+    try std.testing.expectEqual(SlotScope.host, parsed.value.map.get("debug_port").?.effectiveScope());
+    try std.testing.expectEqual(SlotScope.project, parsed.value.map.get("server_ip").?.effectiveScope());
+
+    const slots_kv = [_]SlotKv{
+        .{ .key = "server.ip", .value = "10.0.1.1" },
+        .{ .key = "server.user", .value = "dev1" },
+    };
+    const expanded = try expandSlotTemplate(
+        gpa,
+        parsed.value.map.get("dsn").?.effectiveTemplate().?,
+        "0",
+        "ws_0",
+        "feat-a",
+        "ws_1",
+        "/w",
+        "/rt",
+        &slots_kv,
+    );
+    defer gpa.free(expanded);
+    try std.testing.expectEqualStrings("ssh://dev1@10.0.1.1/feat-a", expanded);
+
+    const env_key = try formatSlotEnvKey(gpa, "server.ip");
+    defer gpa.free(env_key);
+    try std.testing.expectEqualStrings("METAFS_SLOT_SERVER_IP", env_key);
+
+    // Invalid empty project pool must fail validation.
+    var bad = try std.json.parseFromSlice(SlotsConfig, gpa, "{\"p\":{\"kind\":\"pool\",\"values\":[]}}", .{ .allocate = .alloc_always });
+    defer bad.deinit();
+    try std.testing.expectError(error.InvalidConfig, validateSlotsConfig(&bad.value));
 }

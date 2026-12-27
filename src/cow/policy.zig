@@ -68,11 +68,19 @@ fn isExcludedRule(rule: PolicyRule) bool {
     };
 }
 
-/// Root-anchored `.git` exclusion only: preserves O(1) directory short-circuiting for clean
-/// subtrees and keeps nested `.git` files/dirs visible to `git.detectNestedGitDirs` so submodules
-/// and nested repos are explicitly rejected/warned instead of silently flattened into plain files.
+/// Root-anchored `.git` and `.metafs` exclusions only: preserves O(1) directory short-circuiting
+/// for clean subtrees, keeps nested `.git` files/dirs visible to `git.detectNestedGitDirs`, and
+/// prevents recursive cloning into `<repo>/.metafs/`.
 fn isBuiltinGit(norm_path: []const u8) bool {
     return std.mem.eql(u8, norm_path, ".git") or std.mem.startsWith(u8, norm_path, ".git/");
+}
+
+fn isBuiltinMetafs(norm_path: []const u8) bool {
+    return std.mem.eql(u8, norm_path, ".metafs") or std.mem.startsWith(u8, norm_path, ".metafs/");
+}
+
+fn isBuiltinReserved(norm_path: []const u8) bool {
+    return isBuiltinGit(norm_path) or isBuiltinMetafs(norm_path);
 }
 
 fn equalsOrInsidePrefix(path: []const u8, prefix: []const u8) bool {
@@ -222,10 +230,10 @@ fn ruleMayMatchInsideDir(norm_dir: []const u8, raw_pattern: []const u8) bool {
     return true;
 }
 
-/// Classify a relative POSIX path against builtin `.git` and `policy.rules`.
+/// Classify a relative POSIX path against builtin `.git`/`.metafs` and `policy.rules`.
 pub fn classifyPath(rel_path: []const u8, policy: *const CompiledPolicy) PolicyKind {
     const norm = normalizeRelPath(rel_path);
-    if (isBuiltinGit(norm)) return .excluded_git;
+    if (isBuiltinReserved(norm)) return .excluded_git;
 
     for (policy.rules) |rule| {
         if (pathMatchesRulePattern(norm, rule.rel_pattern)) {
@@ -238,7 +246,7 @@ pub fn classifyPath(rel_path: []const u8, policy: *const CompiledPolicy) PolicyK
 /// Return true if `rel_path` must be skipped before cloning.
 pub fn isExcluded(rel_path: []const u8, policy: *const CompiledPolicy) bool {
     const norm = normalizeRelPath(rel_path);
-    if (isBuiltinGit(norm)) return true;
+    if (isBuiltinReserved(norm)) return true;
 
     for (policy.rules) |rule| {
         if (!isExcludedRule(rule)) continue;
@@ -254,9 +262,9 @@ pub fn isExcluded(rel_path: []const u8, policy: *const CompiledPolicy) bool {
 /// and `isExcluded(d + "/" + child)` is `false` for every possible `child`.
 pub fn dirMayContainExcluded(rel_dir: []const u8, policy: *const CompiledPolicy) bool {
     const norm_dir = normalizeRelPath(rel_dir);
-    // Root directory always contains the builtin `.git` exclusion candidate.
+    // Root directory always contains the builtin `.git` and `.metafs` exclusion candidates.
     if (norm_dir.len == 0) return true;
-    if (isBuiltinGit(norm_dir)) return true;
+    if (isBuiltinReserved(norm_dir)) return true;
 
     for (policy.rules) |rule| {
         if (!isExcludedRule(rule)) continue;
@@ -273,10 +281,14 @@ test "policy excludes builtin .git, exact/prefix rules, and basename globs" {
     };
     const policy: CompiledPolicy = .{ .rules = &rules };
 
-    // Builtin .git
+    // Builtin .git and root .metafs
     try std.testing.expect(isExcluded(".git", &policy));
     try std.testing.expect(isExcluded(".git/HEAD", &policy));
     try std.testing.expectEqual(PolicyKind.excluded_git, classifyPath(".git/index", &policy));
+    try std.testing.expect(isExcluded(".metafs", &policy));
+    try std.testing.expect(isExcluded(".metafs/nodes/ws_1/work/a", &policy));
+    try std.testing.expect(dirMayContainExcluded(".metafs", &policy));
+    try std.testing.expect(!isExcluded("src/.metafs", &policy));
 
     // Exact / prefix rules
     try std.testing.expect(isExcluded("build", &policy));
