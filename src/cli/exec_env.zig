@@ -59,6 +59,7 @@ pub const BarrierSpawnOptions = struct {
     install_signals: bool = false,
     bind_ctx: ?*anyopaque = null,
     bind_cb: ?BindChildFn = null,
+    diag_errno: ?*c_int = null,
 };
 
 pub const BarrierSpawnResult = struct {
@@ -358,6 +359,7 @@ fn spawnWithLaunchBarrier(
     }
     closeFd(&go_pipe[1]);
     if (!go_ok) {
+        if (opts.diag_errno) |p| p.* = -1;
         closeFd(&exec_err_pipe[0]);
         _ = waitpidRetry(pid);
         return error.ExecFailed;
@@ -378,6 +380,7 @@ fn spawnWithLaunchBarrier(
     }
     closeFd(&exec_err_pipe[0]);
     if (err_read > 0) {
+        if (opts.diag_errno) |p| p.* = exec_errno;
         _ = waitpidRetry(pid);
         return error.ExecFailed;
     }
@@ -1055,6 +1058,7 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
         bind_cb = bindSlotCb;
     }
 
+    var diag_errno: c_int = 0;
     const res = spawnWithLaunchBarrier(a, env.io, .{
         .argv = built_argv.argv,
         .cwd = node.work_path,
@@ -1062,6 +1066,7 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
         .install_signals = install_signals,
         .bind_ctx = if (bind_cb != null) &bind_ctx else null,
         .bind_cb = bind_cb,
+        .diag_errno = &diag_errno,
     }) catch |err| switch (err) {
         error.SlotBindFailed => {
             return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "SLOT_BIND_FAILED", "failed to bind build slot to child process group; child was terminated before exec", true, "retry or run `metafs doctor --repair`"));
@@ -1070,7 +1075,10 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
             return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "WAIT_FAILED", "failed waiting for child process", false, ""));
         },
         else => {
-            const msg = std.fmt.allocPrint(a, "failed to spawn '{s}': {s}", .{ built_argv.argv[0], @errorName(err) }) catch "failed to spawn child command";
+            const msg = if (diag_errno != 0)
+                std.fmt.allocPrint(a, "failed to spawn '{s}': {s} (errno={d})", .{ built_argv.argv[0], @errorName(err), diag_errno }) catch "failed to spawn child command"
+            else
+                std.fmt.allocPrint(a, "failed to spawn '{s}': {s}", .{ built_argv.argv[0], @errorName(err) }) catch "failed to spawn child command";
             defer if (!std.mem.eql(u8, msg, "failed to spawn child command")) a.free(msg);
             return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "SPAWN_FAILED", msg, false, "check that command exists in PATH"));
         },

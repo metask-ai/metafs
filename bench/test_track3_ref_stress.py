@@ -4,7 +4,8 @@
 Spawns concurrent workspace nodes performing linear checkpoints, randomized rollback
 divergences (triggering on-demand `pin-<seq>` creation), `fork --at` children, and
 `rm --force` on half the nodes WHILE a background thread continuously runs
-`git pack-refs --all && git gc --prune=now` on the host repo. Also verifies a
+`git pack-refs --all && git gc` on the host repo (pass `--prune-now-concurrent`
+to switch the background loop to `git gc --prune=now`). Also verifies a
 50-linear-checkpoint control node stays at <= 2 refs, `git fsck --strict --full`
 exits 0 with zero lost objects, surviving nodes & forks read back exact contents,
 final cleanup leaves 0 `refs/metafs` refs, and host HEAD/status stay untouched.

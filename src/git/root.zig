@@ -69,9 +69,13 @@ pub const scanIgnoredSeeds = seeds.scanIgnoredSeeds;
 
 // Status, diff, tree SHA, and checkpoints
 pub const DiffSummary = checkpoint.DiffSummary;
+pub const DiffTier = checkpoint.DiffTier;
 pub const DiffResult = checkpoint.DiffResult;
+pub const CheckpointTier = checkpoint.CheckpointTier;
 pub const CheckpointRefTarget = checkpoint.CheckpointRefTarget;
 pub const CheckpointResult = checkpoint.CheckpointResult;
+pub const discoverRepoRootWithEnv = base.discoverRepoRootWithEnv;
+pub const discoverRepoWithEnv = base.discoverRepoWithEnv;
 pub const currentWorkTreeSha = checkpoint.currentWorkTreeSha;
 pub const isWorkTreeCleanAgainst = checkpoint.isWorkTreeCleanAgainst;
 pub const diffWorkspace = checkpoint.diffWorkspace;

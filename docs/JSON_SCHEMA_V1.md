@@ -233,7 +233,7 @@ When `dry_run == true`:
 - `adapters`: `string[]`
 - `build_jobs`: `integer`
 - `missing_required_tools`: `boolean`
-- `git_shim`: `"off" | "readonly"` (additive; when `"readonly"`, `env` prepends `$METAFS_HOME/shims/readonly` to `PATH` and includes `METAFS_GIT_SHIM_*` vars — `MODE`, `DIR`, `GIT_DIR`, `WORK_TREE`, `INDEX_FILE`, `REAL_GIT`, `NODE_ID`, `WS_NAME` — with zero ambient `GIT_DIR`, `GIT_WORK_TREE`, or `GIT_INDEX_FILE` leakage; `"off"` leaves `PATH` unchanged)
+- `git_shim`: `"off" | "readonly"` (additive; when `"readonly"`, `env` prepends `$METAFS_HOME/shims/readonly` to `PATH` and includes `METAFS_GIT_SHIM_*` vars — `MODE`, `DIR`, `GIT_DIR`, `WORK_TREE`, `INDEX_FILE`, `REAL_GIT`, `NODE_ID`, `WS_NAME` — with zero ambient `GIT_DIR`, `GIT_WORK_TREE`, or `GIT_INDEX_FILE` leakage; `"off"` leaves `PATH` unchanged. Injects `--no-ext-diff`/`--no-textconv` for diff-family commands and `--no-textconv` for `blame`, blocks bundled `grep -*O*`, `--textconv`, and `cat-file --filters`. Host/global `filter.<driver>.clean`/`.smudge` config matched by `.gitattributes` on `status`/`diff`/`blame` is outside the shim's rewrite boundary.)
 - `env`: `Record<string, string>`
 
 ### `exec` (`metafs exec <ws> [flags] [--git-shim=readonly|off] --dry-run --json -- <cmd...>`)

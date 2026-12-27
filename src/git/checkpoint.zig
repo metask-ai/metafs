@@ -16,14 +16,29 @@ pub const DiffSummary = struct {
     has_unmerged: bool = false,
 };
 
+pub const DiffTier = enum {
+    index_fast_clean,
+    index_fast_dirty,
+    git_ls_fast,
+    slow_fallback,
+};
+
 pub const DiffResult = struct {
     summary: DiffSummary,
     patch: []u8,
+    tier: DiffTier = .slow_fallback,
 
     pub fn deinit(self: *DiffResult, allocator: std.mem.Allocator) void {
         allocator.free(self.patch);
         self.* = undefined;
     }
+};
+
+pub const CheckpointTier = enum {
+    tier0_clean,
+    tier1_inplace,
+    tier2_incremental,
+    tier3_slow_fallback,
 };
 
 pub const CheckpointRefTarget = struct {
@@ -39,6 +54,7 @@ pub const CheckpointResult = struct {
     git_ref: []u8,
     unchanged: bool,
     files_changed: u64,
+    tier: CheckpointTier = .tier3_slow_fallback,
 
     pub fn deinit(self: *CheckpointResult, allocator: std.mem.Allocator) void {
         allocator.free(self.git_ref);
@@ -438,7 +454,7 @@ pub fn diffWorkspace(
         if (stat_only) {
             const summary = parseDiffStatSummary(diff_res.stdout) orelse break :blk null;
             const patch = try allocator.dupe(u8, diff_res.stdout);
-            break :blk .{ .summary = summary, .patch = patch };
+            break :blk .{ .summary = summary, .patch = patch, .tier = .git_ls_fast };
         }
 
         var summary: DiffSummary = .{ .has_unmerged = false };
@@ -452,7 +468,7 @@ pub fn diffWorkspace(
             allocator.free(p_res.stderr);
             break :pblk p_res.stdout;
         };
-        break :blk .{ .summary = summary, .patch = patch };
+        break :blk .{ .summary = summary, .patch = patch, .tier = .git_ls_fast };
     };
     if (fast_result) |res| return res;
 
@@ -528,7 +544,7 @@ fn diffWorkspaceIndexFast(
     if (!std.mem.eql(u8, &root_hex, &against_tree)) return null;
 
     if (scan.dirty.len == 0 and scan.untracked.len == 0) {
-        return .{ .summary = .{}, .patch = try allocator.dupe(u8, "") };
+        return .{ .summary = .{}, .patch = try allocator.dupe(u8, ""), .tier = .index_fast_clean };
     }
 
     const cands = try buildIgnoreCandidates(allocator, scan.untracked);
@@ -538,7 +554,7 @@ fn diffWorkspaceIndexFast(
         var ci = runner.checkIgnoreBatch(allocator, io, env, cands) catch return null;
         defer ci.deinit(allocator);
         if (!ci.all_ignored) return null;
-        return .{ .summary = .{}, .patch = try allocator.dupe(u8, "") };
+        return .{ .summary = .{}, .patch = try allocator.dupe(u8, ""), .tier = .index_fast_clean };
     }
 
     const dirty_paths = (try collectDirtyPathsBounded(allocator, &parsed, scan.dirty)) orelse return null;
@@ -586,6 +602,7 @@ fn diffWorkspaceIndexFast(
         return .{
             .summary = summary,
             .patch = try allocator.dupe(u8, diff_res.stdout),
+            .tier = .index_fast_dirty,
         };
     }
 
@@ -651,7 +668,7 @@ fn diffWorkspaceIndexFast(
         try allocator.dupe(u8, "")
     else
         try allocator.dupe(u8, patch_res.stdout);
-    return .{ .summary = summary, .patch = patch };
+    return .{ .summary = summary, .patch = patch, .tier = .index_fast_dirty };
 }
 
 pub fn diffWorkspaceSlow(
@@ -709,6 +726,7 @@ pub fn diffWorkspaceSlow(
     return .{
         .summary = summary,
         .patch = patch,
+        .tier = .slow_fallback,
     };
 }
 
@@ -785,6 +803,7 @@ fn finalizeCheckpointCommit(
     parent_tree_sha: [40]u8,
     tree_sha: [40]u8,
     known_files_changed: ?u64,
+    tier: CheckpointTier,
     message: []const u8,
 ) !CheckpointResult {
     if (std.mem.eql(u8, &tree_sha, &parent_tree_sha)) {
@@ -794,6 +813,7 @@ fn finalizeCheckpointCommit(
             .git_ref = git_ref,
             .unchanged = true,
             .files_changed = 0,
+            .tier = tier,
         };
     }
 
@@ -870,6 +890,7 @@ fn finalizeCheckpointCommit(
         .git_ref = git_ref,
         .unchanged = false,
         .files_changed = files_changed,
+        .tier = tier,
     };
 }
 
@@ -1066,6 +1087,7 @@ fn createCheckpointAtRefOnce(
                         .git_ref = git_ref,
                         .unchanged = true,
                         .files_changed = 0,
+                        .tier = .tier0_clean,
                     };
                 }
             }
@@ -1140,6 +1162,7 @@ fn createCheckpointAtRefOnce(
                                         parent_tree_sha,
                                         patch.tree_sha,
                                         known_changed,
+                                        .tier1_inplace,
                                         message,
                                     );
                                 }
@@ -1229,6 +1252,7 @@ fn createCheckpointAtRefOnce(
                             parent_tree_sha,
                             tree_sha,
                             null,
+                            .tier2_incremental,
                             message,
                         );
                     }
@@ -1312,6 +1336,7 @@ fn createCheckpointSlowWithRef(
         parent_tree_sha,
         tree_sha,
         null,
+        .tier3_slow_fallback,
         message,
     );
 }

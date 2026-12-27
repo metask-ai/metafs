@@ -54,13 +54,22 @@ pub const CopyIndexFn = *const fn (io: Io, src_index_path: []const u8, dst_index
 const max_index_bytes: usize = 128 * 1024 * 1024;
 
 pub fn discoverRepo(allocator: std.mem.Allocator, io: Io, start_path: []const u8) !RepoInfo {
-    var top_res = try runner.runGitInCwd(allocator, io, start_path, &.{ "rev-parse", "--show-toplevel" }, true);
+    return discoverRepoWithEnv(allocator, io, start_path, null);
+}
+
+pub fn discoverRepoWithEnv(
+    allocator: std.mem.Allocator,
+    io: Io,
+    start_path: []const u8,
+    base_environ: ?*const std.process.Environ.Map,
+) !RepoInfo {
+    var top_res = try runner.runGitInCwdWithEnv(allocator, io, start_path, &.{ "rev-parse", "--show-toplevel" }, true, base_environ);
     defer top_res.deinit(allocator);
     if (top_res.exit_code != 0) return error.NotAGitRepo;
     const host_root = try allocator.dupe(u8, runner.trimAsciiRight(top_res.stdout));
     errdefer allocator.free(host_root);
 
-    var gd_res = try runner.runGitInCwd(allocator, io, start_path, &.{ "rev-parse", "--path-format=absolute", "--git-dir" }, true);
+    var gd_res = try runner.runGitInCwdWithEnv(allocator, io, start_path, &.{ "rev-parse", "--path-format=absolute", "--git-dir" }, true, base_environ);
     defer gd_res.deinit(allocator);
     if (gd_res.exit_code != 0) return error.NotAGitRepo;
     const git_dir = try allocator.dupe(u8, runner.trimAsciiRight(gd_res.stdout));
@@ -68,7 +77,7 @@ pub fn discoverRepo(allocator: std.mem.Allocator, io: Io, start_path: []const u8
 
     var head_sha: ?[40]u8 = null;
     {
-        var head_res = try runner.runHostGit(allocator, io, host_root, git_dir, &.{ "rev-parse", "--verify", "-q", "HEAD" }, true);
+        var head_res = try runner.runHostGitWithEnv(allocator, io, host_root, git_dir, &.{ "rev-parse", "--verify", "-q", "HEAD" }, true, base_environ);
         defer head_res.deinit(allocator);
         if (head_res.exit_code == 0) {
             head_sha = runner.parseShaHex(head_res.stdout) orelse return error.InvalidSha;
@@ -80,7 +89,7 @@ pub fn discoverRepo(allocator: std.mem.Allocator, io: Io, start_path: []const u8
     var head_branch_ref: ?[]u8 = null;
     errdefer if (head_branch_ref) |r| allocator.free(r);
     {
-        var sym_res = try runner.runHostGit(allocator, io, host_root, git_dir, &.{ "symbolic-ref", "-q", "HEAD" }, true);
+        var sym_res = try runner.runHostGitWithEnv(allocator, io, host_root, git_dir, &.{ "symbolic-ref", "-q", "HEAD" }, true, base_environ);
         defer sym_res.deinit(allocator);
         if (sym_res.exit_code == 0) {
             const trimmed = runner.trimAsciiRight(sym_res.stdout);
@@ -92,7 +101,7 @@ pub fn discoverRepo(allocator: std.mem.Allocator, io: Io, start_path: []const u8
         }
     }
 
-    const host_dirty_state = try detectHostDirtyState(allocator, io, host_root, git_dir);
+    const host_dirty_state = try detectHostDirtyStateWithEnv(allocator, io, host_root, git_dir, base_environ);
 
     return .{
         .host_root = host_root,
@@ -107,6 +116,15 @@ pub fn discoverRepo(allocator: std.mem.Allocator, io: Io, start_path: []const u8
 /// Zero `git` subprocesses for normal `.git` directories; falls back to a single
 /// `git rev-parse --show-toplevel` for linked worktrees / submodules (`.git` file).
 pub fn discoverRepoRoot(allocator: std.mem.Allocator, io: Io, start_path: []const u8) ![]u8 {
+    return discoverRepoRootWithEnv(allocator, io, start_path, null);
+}
+
+pub fn discoverRepoRootWithEnv(
+    allocator: std.mem.Allocator,
+    io: Io,
+    start_path: []const u8,
+    base_environ: ?*const std.process.Environ.Map,
+) ![]u8 {
     const canonical_z = try Dir.cwd().realPathFileAlloc(io, start_path, allocator);
     defer allocator.free(canonical_z);
 
@@ -127,7 +145,7 @@ pub fn discoverRepoRoot(allocator: std.mem.Allocator, io: Io, start_path: []cons
         cur = Dir.path.dirname(cur) orelse return error.NotAGitRepo;
     }
 
-    var top_res = try runner.runGitInCwd(allocator, io, cur, &.{ "rev-parse", "--show-toplevel" }, true);
+    var top_res = try runner.runGitInCwdWithEnv(allocator, io, cur, &.{ "rev-parse", "--show-toplevel" }, true, base_environ);
     defer top_res.deinit(allocator);
     if (top_res.exit_code != 0) return error.NotAGitRepo;
     return allocator.dupe(u8, runner.trimAsciiRight(top_res.stdout));
@@ -190,10 +208,20 @@ pub fn detectHostDirtyState(
     host_root: []const u8,
     git_dir: []const u8,
 ) !core.HostDirtyState {
+    return detectHostDirtyStateWithEnv(allocator, io, host_root, git_dir, null);
+}
+
+pub fn detectHostDirtyStateWithEnv(
+    allocator: std.mem.Allocator,
+    io: Io,
+    host_root: []const u8,
+    git_dir: []const u8,
+    base_environ: ?*const std.process.Environ.Map,
+) !core.HostDirtyState {
     const mr_state = try detectHostMergeRebaseState(allocator, io, git_dir);
     if (mr_state != .clean) return mr_state;
 
-    var status_res = try runner.runHostGit(allocator, io, host_root, git_dir, &.{ "status", "--porcelain" }, true);
+    var status_res = try runner.runHostGitWithEnv(allocator, io, host_root, git_dir, &.{ "status", "--porcelain" }, true, base_environ);
     defer status_res.deinit(allocator);
     if (status_res.exit_code != 0) return error.GitFailed;
 

@@ -203,7 +203,7 @@ fn openMetafsHomeAndDb(allocator: std.mem.Allocator, io: Io, environ_map: *const
 
 pub fn openRepoContextOrErr(env: ExecEnv, cmd: []const u8) RepoCtxResult {
     const a = env.allocator;
-    const discovered_root = git.discoverRepoRoot(a, env.io, env.cwd) catch {
+    const discovered_root = git.discoverRepoRootWithEnv(a, env.io, env.cwd, env.environ_map) catch {
         return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, cmd, "NOT_A_GIT_REPO", "current directory is not inside a git repository", false, "cd into a git repository and retry") };
     };
     defer a.free(discovered_root);
@@ -1230,7 +1230,7 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "init";
 
-    var info = git.discoverRepo(a, env.io, env.cwd) catch {
+    var info = git.discoverRepoWithEnv(a, env.io, env.cwd, env.environ_map) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "NOT_A_GIT_REPO", "current directory is not inside a git repository", false, "run inside a git working tree");
     };
     defer info.deinit(a);

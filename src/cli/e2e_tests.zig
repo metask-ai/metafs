@@ -4038,6 +4038,11 @@ test "E2E 29: 50 linear checkpoints converge to 2 refs, survive host gc, rollbac
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), r.exit_code);
     }
+    {
+        var fsck = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "fsck", "--strict", "--full" }, true);
+        defer fsck.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), fsck.exit_code);
+    }
 
     for ([_]usize{ 1, 25, 50 }) |target_seq| {
         const sel = try std.fmt.allocPrintSentinel(gpa, "ckpt-{d}", .{target_seq}, 0);
@@ -4245,6 +4250,25 @@ test "E2E 30: rollback divergence pin, host gc survival, and 3 new doctor --repa
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    // Right after `rm div-p`, surviving refs must match between SQLite `node_git_refs` and host `.git`.
+    {
+        const sql_cnt_q = try std.fmt.allocPrintSentinel(gpa, "SELECT CAST(COUNT(*) AS TEXT) FROM node_git_refs WHERE node_id='{s}';", .{p_id}, 0);
+        defer gpa.free(sql_cnt_q);
+        const sql_cnt_s = (try db.queryTextAlloc(gpa, sql_cnt_q)).?;
+        defer gpa.free(sql_cnt_s);
+        const sql_cnt = try std.fmt.parseInt(usize, sql_cnt_s, 10);
+        const git_cnt = try countRefsUnder(gpa, h.io, repo_rec.git_dir_path, p_prefix, &h.env_map);
+        try std.testing.expect(git_cnt >= 2);
+        try std.testing.expectEqual(git_cnt, sql_cnt);
+        const pin2_ref = try git.formatHiddenPinRef(gpa, p_id, 2);
+        defer gpa.free(pin2_ref);
+        var p2_check = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "rev-parse", "--verify", "-q", pin2_ref }, true, &h.env_map);
+        defer p2_check.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), p2_check.exit_code);
+        var p4_check = try git.runBareGit(gpa, h.io, repo_rec.git_dir_path, &.{ "rev-parse", "--verify", "-q", pin4_ref }, true, &h.env_map);
+        defer p4_check.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), p4_check.exit_code);
     }
     // Host pack-refs + gc: children & pinned ckpt-2 / ckpt-3 must survive!
     {
@@ -4546,14 +4570,20 @@ test "E2E 31: git-shim default-off, readonly happy path, index invariance, confi
     defer host_after.deinit(gpa);
     try host_before.expectEqual(host_after);
 
-    // 3. `metafs checkpoint` called from inside a shimmed shell uses real git (runner strips shim).
+    // 3. `metafs` commands called from inside a shimmed shell use real git (runner strips shim).
     // `cd "$HOST_ROOT"` is needed because `metafs exec` runs the child with cwd=<ws>/work (zero `.git`).
     try ro_env.put("REAL_METAFS_BIN", test_bin);
     try ro_env.put("HOST_ROOT", h.repo_root);
     {
+        const shimmed_metafs_script =
+            \\set -eu
+            \\cd "$HOST_ROOT"
+            \\"$REAL_METAFS_BIN" status shim-ws --json >/dev/null
+            \\"$REAL_METAFS_BIN" diff shim-ws --stat --json >/dev/null
+            \\"$REAL_METAFS_BIN" checkpoint shim-ws -m from-shimmed-shell --json
+        ;
         var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &ro_env, &.{
-            "exec", "shim-ws", "--git-shim=readonly", "--", "sh", "-c",
-            "cd \"$HOST_ROOT\" && \"$REAL_METAFS_BIN\" checkpoint shim-ws -m from-shimmed-shell --json",
+            "exec", "shim-ws", "--git-shim=readonly", "--", "sh", "-c", shimmed_metafs_script,
         });
         defer r.deinit(gpa);
         if (r.exit_code != 0) {
@@ -4592,8 +4622,8 @@ test "E2E 31: git-shim default-off, readonly happy path, index invariance, confi
         try std.testing.expectEqual(@as(u8, 0), r.exit_code);
         const eval_script = try std.fmt.allocPrint(
             gpa,
-            "set -eu\n{s}\ntest \"$(git rev-parse --show-toplevel)\" = \"{s}\"\nset +e\ngit commit -m nope >/dev/null 2>&1\nrc=$?\ntest \"$rc\" -eq 126\n",
-            .{ r.stdout, ws_work },
+            "set -eu\n{s}\ntest \"$(git rev-parse --show-toplevel)\" = \"{s}\"\n(cd \"{s}\" && \"{s}\" rollback shim-ws --to ckpt-1 --json >/dev/null)\nset +e\ngit commit -m nope >/dev/null 2>&1\nrc=$?\ntest \"$rc\" -eq 126\n",
+            .{ r.stdout, ws_work, h.repo_root, test_bin },
         );
         defer gpa.free(eval_script);
         const sh_res = try std.process.run(gpa, h.io, .{
@@ -4631,30 +4661,56 @@ test "E2E 31: git-shim default-off, readonly happy path, index invariance, confi
         try std.testing.expectEqual(@as(u8, 2), r.exit_code);
     }
 
-    // 6. Verify host `.git/config` `diff.external` is neutralized by injected `--no-ext-diff`.
+    // 6. Verify host `.git/config` `diff.external` and `diff.<driver>.textconv` are neutralized.
     const ext_marker = try Dir.path.join(gpa, &.{ h.metafs_home, "ext_diff_ran" });
     defer gpa.free(ext_marker);
+    const tc_marker = try Dir.path.join(gpa, &.{ h.metafs_home, "textconv_ran" });
+    defer gpa.free(tc_marker);
     const ext_script = try Dir.path.join(gpa, &.{ h.metafs_home, "evil_ext_diff.sh" });
     defer gpa.free(ext_script);
+    const tc_script = try Dir.path.join(gpa, &.{ h.metafs_home, "evil_textconv.sh" });
+    defer gpa.free(tc_script);
     const ext_script_body = try std.fmt.allocPrint(gpa, "#!/bin/sh\necho ran > '{s}'\nexit 0\n", .{ext_marker});
     defer gpa.free(ext_script_body);
+    const tc_script_body = try std.fmt.allocPrint(gpa, "#!/bin/sh\necho ran > '{s}'\ncat \"$1\"\n", .{tc_marker});
+    defer gpa.free(tc_script_body);
     try Dir.cwd().writeFile(h.io, .{ .sub_path = ext_script, .data = ext_script_body });
+    try Dir.cwd().writeFile(h.io, .{ .sub_path = tc_script, .data = tc_script_body });
     const ext_script_z = try gpa.dupeZ(u8, ext_script);
     defer gpa.free(ext_script_z);
+    const tc_script_z = try gpa.dupeZ(u8, tc_script);
+    defer gpa.free(tc_script_z);
     try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(ext_script_z.ptr, 0o755));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(tc_script_z.ptr, 0o755));
     {
         var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "config", "diff.external", ext_script }, false);
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "config", "diff.evild.textconv", tc_script }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
     }
+    try h.writeFile(ws_work, ".gitattributes", "*.txt diff=evild\n");
     try h.writeFile(ws_work, "src.txt", "v2-ext-diff-check\n");
-    {
-        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "shim-ws", "--git-shim=readonly", "--", "git", "diff" });
+    const neutral_cmds = [_][]const u8{
+        "git diff",
+        "git log -p -n 1",
+        "git show HEAD",
+        "git diff-tree -p HEAD",
+        "git blame src.txt",
+        "git grep -eFOO src.txt || test $? -eq 1",
+        "git grep -neFOO src.txt || test $? -eq 1",
+    };
+    for (neutral_cmds) |cmd_str| {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "shim-ws", "--git-shim=readonly", "--", "sh", "-c", cmd_str });
         defer r.deinit(gpa);
+        if (r.exit_code != 0) {
+            std.debug.print("E2E 31 step 6 failed `{s}`: rc={d} stderr={s}\n", .{ cmd_str, r.exit_code, r.stderr });
+        }
         try std.testing.expectEqual(@as(u8, 0), r.exit_code);
-        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "v2-ext-diff-check") != null);
     }
     try std.testing.expect(Dir.cwd().statFile(h.io, ext_marker, .{ .follow_symlinks = false }) == error.FileNotFound);
+    try std.testing.expect(Dir.cwd().statFile(h.io, tc_marker, .{ .follow_symlinks = false }) == error.FileNotFound);
 }
 
 test "E2E 32: git-shim adversarial security matrix blocks mutations/escapes with exit 126 and scrubs attacker env" {
@@ -4737,8 +4793,19 @@ test "E2E 32: git-shim adversarial security matrix blocks mutations/escapes with
         "git -c core.hooksPath=/tmp status",
         "git --no-pager reset --hard",
         "git diff --ext-diff",
+        "git diff --textconv",
+        "git log --textconv -n 1",
+        "git show --textconv HEAD",
+        "git diff-tree --textconv HEAD",
+        "git blame --textconv src.txt",
         "git diff --no-index src.txt src.txt",
         "git grep -O sh a",
+        "git grep -nOsh a",
+        "git grep -iOsh a",
+        "git grep -e adv -nOsh",
+        "git grep --textconv adv",
+        "git cat-file --textconv HEAD:src.txt",
+        "git cat-file --filters HEAD:src.txt",
     };
     for (static_blocked) |cmd_str| {
         var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{

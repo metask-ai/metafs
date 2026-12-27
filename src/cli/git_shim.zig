@@ -261,7 +261,6 @@ fn isPureReadonlySubcommand(subcmd: []const u8) bool {
         std.mem.eql(u8, subcmd, "describe") or
         std.mem.eql(u8, subcmd, "shortlog") or
         std.mem.eql(u8, subcmd, "ls-tree") or
-        std.mem.eql(u8, subcmd, "cat-file") or
         std.mem.eql(u8, subcmd, "show-ref") or
         std.mem.eql(u8, subcmd, "for-each-ref") or
         std.mem.eql(u8, subcmd, "check-ignore");
@@ -345,6 +344,47 @@ fn validateBranchArgs(rest: []const []const u8) ValidationResult {
     return .allow;
 }
 
+fn isTextconvFlag(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "--textconv") or std.mem.startsWith(u8, tok, "--textconv=");
+}
+
+fn isGrepValueShortFlag(ch: u8) bool {
+    return ch == 'e' or ch == 'f' or ch == 'C' or ch == 'B' or ch == 'A' or ch == 'm';
+}
+
+fn validateGrepArgs(rest: []const []const u8) ValidationResult {
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const tok = rest[i];
+        if (std.mem.eql(u8, tok, "--")) break;
+        if (std.mem.eql(u8, tok, "--open-files-in-pager") or std.mem.startsWith(u8, tok, "--open-files-in-pager=")) {
+            return .{ .reject = "`git grep -O/--open-files-in-pager` is blocked in readonly git shim mode" };
+        }
+        if (std.mem.eql(u8, tok, "--no-index")) {
+            return .{ .reject = "`git grep --no-index` is blocked in readonly git shim mode" };
+        }
+        if (isTextconvFlag(tok)) {
+            return .{ .reject = "`git grep --textconv` is blocked in readonly git shim mode" };
+        }
+        if (tok.len >= 2 and tok[0] == '-' and tok[1] != '-') {
+            var j: usize = 1;
+            while (j < tok.len) : (j += 1) {
+                const ch = tok[j];
+                if (ch == 'O') {
+                    return .{ .reject = "`git grep -O/--open-files-in-pager` is blocked in readonly git shim mode" };
+                }
+                if (isGrepValueShortFlag(ch)) {
+                    if (j + 1 == tok.len and i + 1 < rest.len) {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return .allow;
+}
+
 /// Pure fail-closed allowlist validator for git arguments under `--git-shim=readonly`.
 pub fn validateArgs(user_args: []const []const u8) ValidationResult {
     var idx: usize = 0;
@@ -387,8 +427,11 @@ pub fn validateArgs(user_args: []const []const u8) ValidationResult {
             if (std.mem.eql(u8, tok, "--output") or std.mem.startsWith(u8, tok, "--output=")) {
                 return .{ .reject = "`--output` is blocked in readonly git shim mode" };
             }
-            if (std.mem.eql(u8, tok, "--ext-diff")) {
+            if (std.mem.eql(u8, tok, "--ext-diff") or std.mem.startsWith(u8, tok, "--ext-diff=")) {
                 return .{ .reject = "`--ext-diff` is blocked in readonly git shim mode" };
+            }
+            if (isTextconvFlag(tok)) {
+                return .{ .reject = "`--textconv` is blocked in readonly git shim mode" };
             }
             if (is_diff and std.mem.eql(u8, tok, "--no-index")) {
                 return .{ .reject = "`git diff --no-index` is blocked in readonly git shim mode" };
@@ -403,20 +446,25 @@ pub fn validateArgs(user_args: []const []const u8) ValidationResult {
             if (std.mem.eql(u8, tok, "--output") or std.mem.startsWith(u8, tok, "--output=")) {
                 return .{ .reject = "`git blame --output` is blocked in readonly git shim mode" };
             }
+            if (isTextconvFlag(tok)) {
+                return .{ .reject = "`git blame --textconv` is blocked in readonly git shim mode" };
+            }
         }
         return .allow;
     }
 
     if (std.mem.eql(u8, subcmd, "grep")) {
+        return validateGrepArgs(rest);
+    }
+
+    if (std.mem.eql(u8, subcmd, "cat-file")) {
         for (rest) |tok| {
             if (std.mem.eql(u8, tok, "--")) break;
-            if (std.mem.eql(u8, tok, "-O") or std.mem.startsWith(u8, tok, "-O") or
-                std.mem.eql(u8, tok, "--open-files-in-pager") or std.mem.startsWith(u8, tok, "--open-files-in-pager="))
-            {
-                return .{ .reject = "`git grep -O/--open-files-in-pager` is blocked in readonly git shim mode" };
+            if (isTextconvFlag(tok)) {
+                return .{ .reject = "`git cat-file --textconv` is blocked in readonly git shim mode" };
             }
-            if (std.mem.eql(u8, tok, "--no-index")) {
-                return .{ .reject = "`git grep --no-index` is blocked in readonly git shim mode" };
+            if (std.mem.eql(u8, tok, "--filters") or std.mem.startsWith(u8, tok, "--filters=")) {
+                return .{ .reject = "`git cat-file --filters` is blocked in readonly git shim mode" };
             }
         }
         return .allow;
@@ -456,18 +504,31 @@ fn isDiffFamilySubcommand(subcmd: []const u8) bool {
         std.mem.eql(u8, subcmd, "diff-tree");
 }
 
-/// Returns the subcommand index when `user_args` invokes a diff-family command so
-/// `runExec` can inject `--no-ext-diff` immediately after it. Note: `-c diff.external=`
-/// cannot be used because Git treats empty string as an executable path and errors out
-/// with `error: cannot run : No such file or directory`.
-fn diffFamilySubcommandIndex(user_args: []const []const u8) ?usize {
+const InjectedFlags = struct {
+    subcmd_idx: usize,
+    flags: []const [:0]const u8,
+};
+
+const diff_family_injected_flags: []const [:0]const u8 = &.{ "--no-ext-diff", "--no-textconv" };
+const blame_injected_flags: []const [:0]const u8 = &.{"--no-textconv"};
+
+/// Returns the subcommand index and neutralizing flags to inject immediately after it.
+/// Note: `-c diff.external=` cannot be used because Git treats empty string as an executable
+/// path and errors out with `error: cannot run : No such file or directory`.
+fn injectedFlagsForSubcommand(user_args: []const []const u8) ?InjectedFlags {
     var idx: usize = 0;
     while (idx < user_args.len) : (idx += 1) {
         const tok = user_args[idx];
         if (isAllowedZeroArgGlobalFlag(tok)) continue;
         if (isInfoOnlyGlobalFlag(tok)) return null;
         if (std.mem.startsWith(u8, tok, "-")) return null;
-        return if (isDiffFamilySubcommand(tok)) idx else null;
+        if (isDiffFamilySubcommand(tok)) {
+            return .{ .subcmd_idx = idx, .flags = diff_family_injected_flags };
+        }
+        if (std.mem.eql(u8, tok, "blame")) {
+            return .{ .subcmd_idx = idx, .flags = blame_injected_flags };
+        }
+        return null;
     }
     return null;
 }
@@ -622,8 +683,8 @@ pub fn runExec(
         pinned_built += 1;
     }
 
-    const no_ext_diff_idx = diffFamilySubcommandIndex(slice_args);
-    const extra_flag_count: usize = if (no_ext_diff_idx != null) 1 else 0;
+    const injected_plan = injectedFlagsForSubcommand(slice_args);
+    const extra_flag_count: usize = if (injected_plan) |p| p.flags.len else 0;
     const total_argv = 1 + pinned_readonly_args.len + user_args.len + extra_flag_count;
     const argv_ptrs = allocator.allocSentinel(?[*:0]const u8, total_argv, null) catch {
         stderr.writeAll("metafs git-shim (readonly): out of memory\n") catch {};
@@ -638,14 +699,16 @@ pub fn runExec(
         argv_ptrs[out_i] = s.ptr;
         out_i += 1;
     }
-    if (no_ext_diff_idx) |sub_i| {
-        for (user_args[0 .. sub_i + 1]) |s| {
+    if (injected_plan) |plan| {
+        for (user_args[0 .. plan.subcmd_idx + 1]) |s| {
             argv_ptrs[out_i] = s.ptr;
             out_i += 1;
         }
-        argv_ptrs[out_i] = "--no-ext-diff";
-        out_i += 1;
-        for (user_args[sub_i + 1 ..]) |s| {
+        for (plan.flags) |flag| {
+            argv_ptrs[out_i] = flag.ptr;
+            out_i += 1;
+        }
+        for (user_args[plan.subcmd_idx + 1 ..]) |s| {
             argv_ptrs[out_i] = s.ptr;
             out_i += 1;
         }
@@ -726,6 +789,15 @@ test "validateArgs enforces strict fail-closed allowlist" {
     try expectAllow(&.{ "shortlog", "-sn" });
     try expectAllow(&.{ "ls-tree", "HEAD" });
     try expectAllow(&.{ "cat-file", "-p", "HEAD" });
+    try expectAllow(&.{ "cat-file", "-t", "HEAD" });
+    try expectAllow(&.{ "cat-file", "--", "--filters" });
+    try expectAllow(&.{ "grep", "-eFOO", "a" });
+    try expectAllow(&.{ "grep", "-neFOO", "a" });
+    try expectAllow(&.{ "grep", "-e", "-O", "a" });
+    try expectAllow(&.{ "grep", "-f", "/tmp/pats", "a" });
+    try expectAllow(&.{ "grep", "-f/tmp/patsO", "a" });
+    try expectAllow(&.{ "grep", "-C2", "a" });
+    try expectAllow(&.{ "grep", "-m", "5", "a" });
     try expectAllow(&.{"show-ref"});
     try expectAllow(&.{"for-each-ref"});
     try expectAllow(&.{ "check-ignore", "foo" });
@@ -769,9 +841,22 @@ test "validateArgs enforces strict fail-closed allowlist" {
     try expectReject(&.{ "blame", "--output", "/tmp/x", "a" });
     try expectReject(&.{ "grep", "-O", "sh", "a" });
     try expectReject(&.{ "grep", "-Osh", "a" });
+    try expectReject(&.{ "grep", "-nOsh", "a" });
+    try expectReject(&.{ "grep", "-iOsh -c x", "a" });
+    try expectReject(&.{ "grep", "-lO", "a" });
+    try expectReject(&.{ "grep", "-e", "foo", "-nOsh", "a" });
     try expectReject(&.{ "grep", "--open-files-in-pager", "sh", "a" });
     try expectReject(&.{ "grep", "--open-files-in-pager=sh", "a" });
     try expectReject(&.{ "grep", "--no-index", "a" });
+    try expectReject(&.{ "grep", "--textconv", "a" });
+    try expectReject(&.{ "diff", "--textconv" });
+    try expectReject(&.{ "log", "--textconv" });
+    try expectReject(&.{ "show", "--textconv", "HEAD" });
+    try expectReject(&.{ "diff-tree", "--textconv", "HEAD" });
+    try expectReject(&.{ "blame", "--textconv", "a" });
+    try expectReject(&.{ "cat-file", "--textconv", "HEAD:a" });
+    try expectReject(&.{ "cat-file", "--filters", "HEAD:a" });
+    try expectReject(&.{ "cat-file", "--batch", "--filters" });
 
     // Branch strict read-only allowlist vs mutating / positional creates.
     try expectAllow(&.{"branch"});
@@ -824,5 +909,95 @@ test "validateArgs enforces strict fail-closed allowlist" {
     };
     for (blocked) |cmd| {
         try expectReject(&.{cmd});
+    }
+}
+
+test "resolveRealGitPath skips shim dir and self-referencing symlinks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const shim_dir = try Dir.path.join(gpa, &.{ root, "shim" });
+    defer gpa.free(shim_dir);
+    const loop_dir = try Dir.path.join(gpa, &.{ root, "loop" });
+    defer gpa.free(loop_dir);
+    const real_dir = try Dir.path.join(gpa, &.{ root, "real" });
+    defer gpa.free(real_dir);
+    try Dir.cwd().createDirPath(io, shim_dir);
+    try Dir.cwd().createDirPath(io, loop_dir);
+    try Dir.cwd().createDirPath(io, real_dir);
+
+    const canon_self = try resolveCanonSelfExe(gpa, io);
+    defer gpa.free(canon_self);
+
+    const shim_git = try Dir.path.join(gpa, &.{ shim_dir, "git" });
+    defer gpa.free(shim_git);
+    try Dir.cwd().symLink(io, canon_self, shim_git, .{});
+
+    const loop_git = try Dir.path.join(gpa, &.{ loop_dir, "git" });
+    defer gpa.free(loop_git);
+    try Dir.cwd().symLink(io, canon_self, loop_git, .{});
+
+    const fake_real = try Dir.path.join(gpa, &.{ real_dir, "git" });
+    defer gpa.free(fake_real);
+    try Dir.cwd().writeFile(io, .{ .sub_path = fake_real, .data = "#!/bin/sh\nexit 0\n" });
+    const fake_real_z = try gpa.dupeZ(u8, fake_real);
+    defer gpa.free(fake_real_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(fake_real_z.ptr, 0o755));
+
+    const path_val = try std.fmt.allocPrint(gpa, "relative/dir:{s}:{s}:{s}", .{ shim_dir, loop_dir, real_dir });
+    defer gpa.free(path_val);
+    var emap = std.process.Environ.Map.init(gpa);
+    defer emap.deinit();
+    try emap.put("PATH", path_val);
+
+    const found = try resolveRealGitPath(gpa, io, &emap, shim_dir, canon_self);
+    defer gpa.free(found);
+    try std.testing.expectEqualStrings(fake_real, found);
+
+    // Without real_dir, must return error.GitNotFound instead of looping back to self.
+    const loop_only = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ shim_dir, loop_dir });
+    defer gpa.free(loop_only);
+    try emap.put("PATH", loop_only);
+    try std.testing.expectError(error.GitNotFound, resolveRealGitPath(gpa, io, &emap, shim_dir, canon_self));
+}
+
+test "ensureReadonlyGitShim atomically replaces stale symlink with zero leftover tmp" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const metafs_home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(metafs_home);
+
+    const shim_dir = try Dir.path.join(gpa, &.{ metafs_home, "shims", "readonly" });
+    defer gpa.free(shim_dir);
+    try Dir.cwd().createDirPath(io, shim_dir);
+
+    const git_link = try Dir.path.join(gpa, &.{ shim_dir, "git" });
+    defer gpa.free(git_link);
+    try Dir.cwd().symLink(io, "/nonexistent/stale/metafs", git_link, .{});
+
+    const returned_dir = try ensureReadonlyGitShim(gpa, io, metafs_home);
+    defer gpa.free(returned_dir);
+    try std.testing.expectEqualStrings(shim_dir, returned_dir);
+
+    const canon_self = try resolveCanonSelfExe(gpa, io);
+    defer gpa.free(canon_self);
+    var link_buf: [Dir.max_path_bytes]u8 = undefined;
+    const n = try Dir.cwd().readLink(io, git_link, &link_buf);
+    try std.testing.expectEqualStrings(canon_self, link_buf[0..n]);
+
+    // Verify no leftover `.git.tmp.*` entries in shim_dir.
+    var d = try Dir.cwd().openDir(io, shim_dir, .{ .iterate = true });
+    defer d.close(io);
+    var it = d.iterate();
+    while (try it.next(io)) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry.name, ".git.tmp."));
     }
 }

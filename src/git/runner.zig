@@ -965,9 +965,21 @@ pub fn runGitInCwd(
     args: []const []const u8,
     optional_locks_zero: bool,
 ) !RunResult {
+    return runGitInCwdWithEnv(allocator, io, cwd_path, args, optional_locks_zero, null);
+}
+
+/// Runs `git` in `cwd` while stripping any active `METAFS_GIT_SHIM_*` wrapper from `base_environ`.
+pub fn runGitInCwdWithEnv(
+    allocator: std.mem.Allocator,
+    io: Io,
+    cwd_path: []const u8,
+    args: []const []const u8,
+    optional_locks_zero: bool,
+    base_environ: ?*const std.process.Environ.Map,
+) !RunResult {
     var env_map = try buildEnvironMap(
         allocator,
-        null,
+        base_environ,
         null,
         null,
         null,
@@ -975,11 +987,15 @@ pub fn runGitInCwd(
     );
     defer env_map.deinit();
 
+    const git_exe_opt = resolveUnshimmedGitExe(allocator, io, base_environ, &env_map) catch null;
+    defer if (git_exe_opt) |p| allocator.free(p);
+    const git_exe: []const u8 = git_exe_opt orelse "git";
+
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
 
     try argv.appendSlice(allocator, &.{
-        "git",
+        git_exe,
         "-c",
         "core.quotepath=false",
         "-c",

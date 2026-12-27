@@ -2202,6 +2202,8 @@ fn assertDiffAndCheckpointEquivalence(
     repo: *TestRepo,
     parent_sha: [40]u8,
     node_prefix: []const u8,
+    expected_diff_tier: ?git.DiffTier,
+    expected_ckpt_tier: ?git.CheckpointTier,
 ) !void {
     // 1. Diff equivalence (both stat_only = true and false).
     for ([_]bool{ true, false }) |stat_only| {
@@ -2209,6 +2211,9 @@ fn assertDiffAndCheckpointEquivalence(
         defer fast.deinit(gpa);
         var slow = try git.checkpoint.diffWorkspaceSlow(gpa, io, repo.env, parent_sha, stat_only);
         defer slow.deinit(gpa);
+        if (expected_diff_tier) |dt| {
+            try std.testing.expectEqual(dt, fast.tier);
+        }
         try std.testing.expectEqual(slow.summary, fast.summary);
         try std.testing.expectEqualStrings(slow.patch, fast.patch);
     }
@@ -2238,6 +2243,9 @@ fn assertDiffAndCheckpointEquivalence(
     var slow_ckpt = try git.checkpoint.createCheckpointSlow(gpa, io, slow_env, slow_node, 1, &parent_sha, "equiv");
     defer slow_ckpt.deinit(gpa);
 
+    if (expected_ckpt_tier) |ct| {
+        try std.testing.expectEqual(ct, fast_ckpt.tier);
+    }
     try std.testing.expectEqual(slow_ckpt.unchanged, fast_ckpt.unchanged);
     try std.testing.expectEqual(slow_ckpt.files_changed, fast_ckpt.files_changed);
     try std.testing.expectEqualSlices(u8, &slow_ckpt.tree_sha, &fast_ckpt.tree_sha);
@@ -2281,7 +2289,7 @@ test "index_fast eq 1: racy-git same-second equal-byte overwrite" {
         .modify_timestamp = .{ .new = idx_st.mtime },
     });
 
-    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq1");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq1", .index_fast_dirty, .tier1_inplace);
 }
 
 test "index_fast eq 2: deleted tracked file and deleted tracked subdirectory" {
@@ -2309,7 +2317,7 @@ test "index_fast eq 2: deleted tracked file and deleted tracked subdirectory" {
     try Dir.cwd().deleteFile(io, gone_abs);
     try Dir.cwd().deleteTree(io, sub_abs);
 
-    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq2");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq2", .index_fast_dirty, .tier2_incremental);
 }
 
 test "index_fast eq 3: file <-> symlink typechanges and symlink target edit" {
@@ -2347,7 +2355,7 @@ test "index_fast eq 3: file <-> symlink typechanges and symlink target edit" {
     try Dir.cwd().deleteFile(io, l_edit_ws);
     try Dir.cwd().symLink(io, "new_target", l_edit_ws, .{});
 
-    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq3");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq3", .index_fast_dirty, .tier2_incremental);
 }
 
 test "index_fast eq 4: mode-only changes 0644 <-> 0755 and 0645 staying 100644 per S_IXUSR" {
@@ -2394,7 +2402,7 @@ test "index_fast eq 4: mode-only changes 0644 <-> 0755 and 0645 staying 100644 p
         }
     }
 
-    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq4");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq4", .index_fast_dirty, .tier1_inplace);
 }
 
 test "index_fast eq 5: Tier 1 git tree sort-order corner case (foo, foo-bar, foo.txt, foo/inner.txt, foo0)" {
@@ -2431,7 +2439,7 @@ test "index_fast eq 5: Tier 1 git tree sort-order corner case (foo, foo-bar, foo
     try repo.writeWsFile(gpa, io, "foo0", "zero updated\n");
     try repo.writeWsFile(gpa, io, "dir/foo", "file updated\n");
 
-    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq5");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq5", .index_fast_dirty, .tier1_inplace);
 
     // Verify root TREE cache-tree was updated accurately in-place.
     var parsed = git.index_fast.parseIndex(gpa, io, repo.env).?;
@@ -2473,7 +2481,7 @@ test "index_fast eq 6: nested .gitignore rules, negation !keep.txt, and .gitigno
     try repo.writeWsFile(gpa, io, "sub/noise.tmp", "ignored\n");
     try repo.writeWsFile(gpa, io, "sub/important.tmp", "kept\n");
 
-    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq6a");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq6a", .slow_fallback, .tier3_slow_fallback);
 
     // Editing .gitignore must force fallback (needs_fallback = true).
     try repo.writeWsFile(gpa, io, "sub/.gitignore", "*.tmp\n");
@@ -2484,7 +2492,7 @@ test "index_fast eq 6: nested .gitignore rules, negation !keep.txt, and .gitigno
         defer scan.deinit(gpa);
         try std.testing.expect(scan.needs_fallback);
     }
-    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq6b");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq6b", .git_ls_fast, .tier3_slow_fallback);
 }
 
 test "index_fast eq 7: ephemeral_excludes (top-level build/, nested out/cache, sibling out/keep.txt)" {
@@ -2507,7 +2515,7 @@ test "index_fast eq 7: ephemeral_excludes (top-level build/, nested out/cache, s
     try repo.writeWsFile(gpa, io, "out/cache/item.bin", "nested eph\n");
     try repo.writeWsFile(gpa, io, "out/keep.txt", "tracked sibling\n");
 
-    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq7");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq7", .slow_fallback, .tier3_slow_fallback);
 }
 
 test "index_fast eq 8: special characters in filenames (spaces, [a], *, ?)" {
@@ -2533,7 +2541,7 @@ test "index_fast eq 8: special characters in filenames (spaces, [a], *, ?)" {
     try repo.writeWsFile(gpa, io, "star*.txt", "st1\n");
     try repo.writeWsFile(gpa, io, "quest?.txt", "q1\n");
 
-    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq8");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq8", .index_fast_dirty, .tier1_inplace);
 }
 
 test "index_fast eq 9: idempotent empty checkpoint and touched-but-identical file" {
@@ -2558,6 +2566,7 @@ test "index_fast eq 9: idempotent empty checkpoint and touched-but-identical fil
         defer c0.deinit(gpa);
         try std.testing.expect(c0.unchanged);
         try std.testing.expectEqual(@as(u64, 0), c0.files_changed);
+        try std.testing.expectEqual(git.CheckpointTier.tier0_clean, c0.tier);
     }
 
     // 2. Rewrite with identical bytes and future mtime so stat cache misses (Tier 1 actual_changed == 0).
@@ -2573,7 +2582,7 @@ test "index_fast eq 9: idempotent empty checkpoint and touched-but-identical fil
     });
 
     try std.testing.expect(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &b0.base_commit_sha));
-    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq9");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq9", .index_fast_clean, .tier0_clean);
 }
 
 test "index_fast eq 10: post-rollback TREE validity and anti-stale bumped_mtime_ns preservation" {
@@ -2669,6 +2678,7 @@ test "index_fast eq 11: unmerged, corrupt, and missing index fallback" {
     try std.testing.expect(git.index_fast.parseIndex(gpa, io, repo.env) == null);
     var missing_diff = try git.diffWorkspace(gpa, io, repo.env, &head_sha, true);
     defer missing_diff.deinit(gpa);
+    try std.testing.expectEqual(git.DiffTier.slow_fallback, missing_diff.tier);
     var missing_slow = try git.checkpoint.diffWorkspaceSlow(gpa, io, repo.env, head_sha, true);
     defer missing_slow.deinit(gpa);
     try std.testing.expectEqual(missing_slow.summary, missing_diff.summary);
@@ -2776,5 +2786,194 @@ test "createCheckpointAtRef linear CAS advance, stale expected_old_sha, and dive
         try std.testing.expectEqual(@as(u8, 0), rev_head.exit_code);
         try std.testing.expectEqual(c4.commit_sha, git.parseShaHex(rev_head.stdout).?);
     }
+}
+
+test "index_fast eq 12: >256 dirty and >256 untracked caps fall back cleanly to Tier 3" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. >256 dirty tracked files.
+    {
+        var repo = try TestRepo.init(gpa, io);
+        defer repo.deinit(gpa);
+
+        var i: usize = 0;
+        while (i < 260) : (i += 1) {
+            const rel = try std.fmt.allocPrint(gpa, "bulk/f{d:0>3}.txt", .{i});
+            defer gpa.free(rel);
+            try repo.writeHostFile(gpa, io, rel, "v0\n");
+        }
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+        const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+        try repo.copyHostToWs(gpa, io);
+        const b0 = try git.freezeBase(gpa, io, repo.env, "n_eq12d", repo.host_path, head_sha, null);
+        try ensureValidTreeCache(gpa, io, repo.env);
+
+        i = 0;
+        while (i < 260) : (i += 1) {
+            const rel = try std.fmt.allocPrint(gpa, "bulk/f{d:0>3}.txt", .{i});
+            defer gpa.free(rel);
+            try repo.writeWsFile(gpa, io, rel, "v1\n");
+        }
+        {
+            var parsed = git.index_fast.parseIndex(gpa, io, repo.env).?;
+            defer parsed.deinit(gpa);
+            var scan = try git.index_fast.scanWorkTree(gpa, io, repo.env, &parsed);
+            defer scan.deinit(gpa);
+            try std.testing.expect(scan.needs_fallback);
+        }
+        try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq12d", .git_ls_fast, .tier3_slow_fallback);
+    }
+
+    // 2. >256 untracked files.
+    {
+        var repo = try TestRepo.init(gpa, io);
+        defer repo.deinit(gpa);
+
+        try repo.writeHostFile(gpa, io, "keep.txt", "v0\n");
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+        const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+        try repo.copyHostToWs(gpa, io);
+        const b0 = try git.freezeBase(gpa, io, repo.env, "n_eq12u", repo.host_path, head_sha, null);
+        try ensureValidTreeCache(gpa, io, repo.env);
+
+        var i: usize = 0;
+        while (i < 260) : (i += 1) {
+            const rel = try std.fmt.allocPrint(gpa, "u{d:0>3}.txt", .{i});
+            defer gpa.free(rel);
+            try repo.writeWsFile(gpa, io, rel, "new\n");
+        }
+        {
+            var parsed = git.index_fast.parseIndex(gpa, io, repo.env).?;
+            defer parsed.deinit(gpa);
+            var scan = try git.index_fast.scanWorkTree(gpa, io, repo.env, &parsed);
+            defer scan.deinit(gpa);
+            try std.testing.expect(scan.needs_fallback);
+        }
+        try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq12u", .slow_fallback, .tier3_slow_fallback);
+    }
+}
+
+test "index_fast eq 13: v3 index (skip-worktree) rejected and falls back cleanly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, "a.txt", "v0\n");
+    try repo.writeHostFile(gpa, io, "b.txt", "b0\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "n_eq13", repo.host_path, head_sha, null);
+    try ensureValidTreeCache(gpa, io, repo.env);
+
+    // Setting skip-worktree upgrades the index header to DIRC v3.
+    var sw = try git.runExtGit(gpa, io, repo.env, &.{ "update-index", "--skip-worktree", "a.txt" }, false);
+    defer sw.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), sw.exit_code);
+    try std.testing.expect(git.index_fast.parseIndex(gpa, io, repo.env) == null);
+
+    try repo.writeWsFile(gpa, io, "b.txt", "b1\n");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq13", .git_ls_fast, .tier3_slow_fallback);
+}
+
+test "index_fast eq 14: partial TREE invalidation (root_tree_sha == null, sibling subtree -1)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, "a/one.txt", "a0\n");
+    try repo.writeHostFile(gpa, io, "b/two.txt", "b0\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "n_eq14", repo.host_path, head_sha, null);
+    try ensureValidTreeCache(gpa, io, repo.env);
+
+    // Update `a/one.txt` in index without `write-tree`, invalidating root and `a` while leaving `b` cached.
+    try repo.writeWsFile(gpa, io, "a/one.txt", "a1\n");
+    var ui = try git.runExtGit(gpa, io, repo.env, &.{ "update-index", "a/one.txt" }, false);
+    defer ui.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), ui.exit_code);
+    {
+        var parsed = git.index_fast.parseIndex(gpa, io, repo.env).?;
+        defer parsed.deinit(gpa);
+        try std.testing.expect(parsed.root_tree_sha == null);
+        const root_tc = parsed.tree_cache.get("").?;
+        try std.testing.expectEqual(@as(i32, -1), root_tc.entry_count);
+        const a_tc = parsed.tree_cache.get("a").?;
+        try std.testing.expectEqual(@as(i32, -1), a_tc.entry_count);
+        const b_tc = parsed.tree_cache.get("b").?;
+        try std.testing.expectEqual(@as(i32, 1), b_tc.entry_count);
+        try std.testing.expect(!git.index_fast.isTier1Eligible(repo.env, &parsed, &.{}));
+    }
+
+    try repo.writeWsFile(gpa, io, "b/two.txt", "b1\n");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq14", .git_ls_fast, .tier2_incremental);
+}
+
+test "index_fast eq 15: interleaved files and subdir entries (src/a.txt, src/b/x.txt, src/c.txt)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, "src/a.txt", "a0\n");
+    try repo.writeHostFile(gpa, io, "src/b/x.txt", "x0\n");
+    try repo.writeHostFile(gpa, io, "src/c.txt", "c0\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "n_eq15", repo.host_path, head_sha, null);
+    try ensureValidTreeCache(gpa, io, repo.env);
+
+    try repo.writeWsFile(gpa, io, "src/a.txt", "a1\n");
+    try repo.writeWsFile(gpa, io, "src/b/x.txt", "x1\n");
+    try repo.writeWsFile(gpa, io, "src/c.txt", "c1\n");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq15", .index_fast_dirty, .tier1_inplace);
+}
+
+test "index_fast eq 16: core.autocrlf=true matches slow reference" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "config", "core.autocrlf", "true" });
+    try repo.writeHostFile(gpa, io, "line.txt", "alpha\r\nbeta\r\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "n_eq16", repo.host_path, head_sha, null);
+    try ensureValidTreeCache(gpa, io, repo.env);
+
+    // 1. Rewrite with CRLF matching committed LF blob + bumped mtime so stat cache misses.
+    const line_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "line.txt" });
+    defer gpa.free(line_abs);
+    const idx_st = try Dir.cwd().statFile(io, repo.index_path, .{ .follow_symlinks = false });
+    const later = Io.Timestamp.fromNanoseconds(idx_st.mtime.toNanoseconds() + 5_000_000_000);
+    try repo.writeWsFile(gpa, io, "line.txt", "alpha\r\nbeta\r\n");
+    try Dir.cwd().setTimestamps(io, line_abs, .{
+        .follow_symlinks = false,
+        .access_timestamp = .unchanged,
+        .modify_timestamp = .{ .new = later },
+    });
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq16a", null, null);
+
+    // 2. Real content change with CRLF endings.
+    try repo.writeWsFile(gpa, io, "line.txt", "alpha\r\ngamma\r\n");
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq16b", null, null);
 }
 
