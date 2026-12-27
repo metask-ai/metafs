@@ -184,10 +184,11 @@ fn buildNodeGcAction(
 ) Error!?types.GcRefAction {
     const ckpts = try checkpoint.listCheckpoints(allocator, db, node_id);
     defer types.freeRecords(types.CheckpointRecord, allocator, ckpts);
-    if (ckpts.len == 0) return null;
 
     const refs = try checkpoint.listNodeGitRefs(allocator, db, node_id);
     defer types.freeRecords(types.NodeGitRefRecord, allocator, refs);
+
+    if (ckpts.len == 0 and refs.len == 0) return null;
 
     var ckpt_map: std.StringHashMapUnmanaged(*const types.CheckpointRecord) = .empty;
     defer ckpt_map.deinit(allocator);
@@ -238,7 +239,7 @@ fn buildNodeGcAction(
             const is_base = r.ref_kind == .base;
             if ((pass == 0 and is_base) or (pass == 1 and !is_base)) continue;
 
-            if (r.tip_checkpoint_id == null) {
+            if (r.tip_checkpoint_id == null or !ckpt_map.contains(r.tip_checkpoint_id.?)) {
                 const nid = try allocator.dupe(u8, node_id);
                 errdefer allocator.free(nid);
                 const g_ref = try allocator.dupe(u8, r.ref_name);

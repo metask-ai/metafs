@@ -88,19 +88,26 @@ const stripped_metafs_git_shim_keys: []const []const u8 = &.{
     "METAFS_GIT_SHIM_WS_NAME",
 };
 
-/// Removes exact colon-separated segments equal to `dir_to_strip` from `path_val`.
+fn trimTrailingSlashesExceptRoot(p: []const u8) []const u8 {
+    var end = p.len;
+    while (end > 1 and p[end - 1] == '/') : (end -= 1) {}
+    return p[0..end];
+}
+
+/// Removes colon-separated segments equal to `dir_to_strip` (ignoring trailing slashes) from `path_val`.
 pub fn stripPathDir(
     allocator: std.mem.Allocator,
     path_val: []const u8,
     dir_to_strip: []const u8,
 ) ![]u8 {
     if (dir_to_strip.len == 0) return allocator.dupe(u8, path_val);
+    const norm_strip = trimTrailingSlashesExceptRoot(dir_to_strip);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var first = true;
     var it = std.mem.splitScalar(u8, path_val, ':');
     while (it.next()) |seg| {
-        if (std.mem.eql(u8, seg, dir_to_strip)) continue;
+        if (seg.len > 0 and std.mem.eql(u8, trimTrailingSlashesExceptRoot(seg), norm_strip)) continue;
         if (!first) try out.append(allocator, ':');
         first = false;
         try out.appendSlice(allocator, seg);
@@ -135,12 +142,33 @@ fn resolveUnshimmedGitExe(
 ) !?[]u8 {
     if (!hasShimEnv(base_environ)) return null;
 
+    const shim_git_canon: ?[]u8 = blk: {
+        const base = base_environ orelse break :blk null;
+        const sd = base.get("METAFS_GIT_SHIM_DIR") orelse break :blk null;
+        if (sd.len == 0) break :blk null;
+        const sg = Dir.path.join(allocator, &.{ sd, "git" }) catch break :blk null;
+        defer allocator.free(sg);
+        break :blk Dir.cwd().realPathFileAlloc(io, sg, allocator) catch null;
+    };
+    defer if (shim_git_canon) |p| allocator.free(p);
+
     if (env_map.get("PATH")) |path_val| {
         var it = std.mem.splitScalar(u8, path_val, ':');
         while (it.next()) |dir| {
             if (dir.len == 0 or !Dir.path.isAbsolute(dir)) continue;
             const cand = try Dir.path.join(allocator, &.{ dir, "git" });
-            if (isExecutableGitFile(io, cand)) return cand;
+            if (isExecutableGitFile(io, cand)) {
+                if (shim_git_canon) |sgc| {
+                    if (Dir.cwd().realPathFileAlloc(io, cand, allocator)) |cc| {
+                        defer allocator.free(cc);
+                        if (std.mem.eql(u8, cc, sgc)) {
+                            allocator.free(cand);
+                            continue;
+                        }
+                    } else |_| {}
+                }
+                return cand;
+            }
             allocator.free(cand);
         }
     }
@@ -1139,6 +1167,7 @@ pub fn deleteRefCas(
     git_dir: []const u8,
     ref_name: []const u8,
     expected_old_sha: [40]u8,
+    base_environ: ?*const std.process.Environ.Map,
 ) !void {
     try validateRefArg(ref_name);
     var attempt: usize = 0;
@@ -1159,7 +1188,7 @@ pub fn deleteRefCas(
                 &expected_old_sha,
             },
             false,
-            null,
+            base_environ,
         );
         defer res.deinit(allocator);
 
@@ -1313,10 +1342,14 @@ pub const TempIndex = struct {
 pub fn createTempIndexCopy(allocator: std.mem.Allocator, io: Io, env: GitEnv) !TempIndex {
     const seq = temp_index_counter.fetchAdd(1, .monotonic);
     const now_ns = Io.Clock.real.now(io).toNanoseconds();
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.ro.{x}.{x}", .{
+    var rnd: [4]u8 = undefined;
+    io.random(&rnd);
+    const rnd_hex = std.fmt.bytesToHex(rnd, .lower);
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.ro.{x}.{x}.{s}", .{
         env.index_file,
         @as(u128, @bitCast(@as(i128, now_ns))),
         seq,
+        &rnd_hex,
     });
     errdefer {
         Dir.cwd().deleteFile(io, tmp_path) catch {};

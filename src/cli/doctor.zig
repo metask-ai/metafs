@@ -73,7 +73,7 @@ fn cleanupOrphanPinRef(
     const pin_sha = git.parseShaHex(pin_sha_str) orelse return false;
     const cur_sha = resolveRefIfExists(allocator, io, git_dir, pin_ref, base_env) orelse return true;
     if (!std.mem.eql(u8, &cur_sha, &pin_sha)) return false;
-    git.deleteRefCas(allocator, io, git_dir, pin_ref, pin_sha) catch |err| switch (err) {
+    git.deleteRefCas(allocator, io, git_dir, pin_ref, pin_sha, base_env) catch |err| switch (err) {
         error.CasMismatch => return resolveRefIfExists(allocator, io, git_dir, pin_ref, base_env) == null,
         else => return false,
     };
@@ -128,6 +128,16 @@ fn hasCheckpointWithRef(
     return false;
 }
 
+fn appendIssueFmt(
+    allocator: std.mem.Allocator,
+    issues: *std.ArrayList([]u8),
+    comptime fmt: []const u8,
+    args: anytype,
+) void {
+    const msg = std.fmt.allocPrint(allocator, fmt, args) catch return;
+    issues.append(allocator, msg) catch allocator.free(msg);
+}
+
 fn scanAndRepairTempDirs(
     allocator: std.mem.Allocator,
     io: Io,
@@ -145,7 +155,7 @@ fn scanAndRepairTempDirs(
     while (root_it.next(io) catch null) |entry| {
         if (std.mem.startsWith(u8, entry.name, ".work.tmp.")) {
             found += 1;
-            if (issues.append(allocator, std.fmt.allocPrint(allocator, "orphan temp dir: {s}", .{entry.name}) catch continue)) |_| {} else |_| {}
+            appendIssueFmt(allocator, issues, "orphan temp dir: {s}", .{entry.name});
             if (repair) {
                 cow.removeSubtree(canon_ws_root, entry.name) catch continue;
                 removed += 1;
@@ -162,7 +172,7 @@ fn scanAndRepairTempDirs(
             const rel = std.fmt.allocPrint(allocator, "{s}/{s}", .{ entry.name, sub_entry.name }) catch continue;
             defer allocator.free(rel);
             found += 1;
-            if (issues.append(allocator, std.fmt.allocPrint(allocator, "orphan temp dir: {s}", .{rel}) catch continue)) |_| {} else |_| {}
+            appendIssueFmt(allocator, issues, "orphan temp dir: {s}", .{rel});
             if (repair) {
                 cow.removeSubtree(canon_ws_root, rel) catch continue;
                 removed += 1;
@@ -210,9 +220,9 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         }
         dead_ops_found += 1;
 
-        if (issues.append(a, std.fmt.allocPrint(a, "recoverable op {s} ({s}, status={s}, pid={d})", .{
+        appendIssueFmt(a, &issues, "recoverable op {s} ({s}, status={s}, pid={d})", .{
             op.op_id, op.op_type.dbName(), op.status.dbName(), op.pid,
-        }) catch continue)) |_| {} else |_| {}
+        });
 
         if (!do_repair) continue;
 
@@ -353,7 +363,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                             if (pl.old_sha) |old_sha_str| {
                                 if (git.parseShaHex(old_sha_str)) |old_sha| {
                                     const ref_gone = blk: {
-                                        git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, old_sha) catch |err| switch (err) {
+                                        git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, old_sha, env.environ_map) catch |err| switch (err) {
                                             error.CasMismatch => break :blk resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, git_ref, env.environ_map) == null,
                                             else => break :blk false,
                                         };
@@ -559,7 +569,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                                 }
                             } else {
                                 const revert_ok = if (expected_is_zero) blk: {
-                                    git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, ref_sha) catch break :blk false;
+                                    git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, ref_sha, env.environ_map) catch break :blk false;
                                     orphan_refs_deleted += 1;
                                     break :blk true;
                                 } else blk: {
@@ -579,7 +589,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                     if (resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, git_ref, env.environ_map)) |ref_sha| {
                         const in_db = if (op.node_id) |nid| hasCheckpointWithRef(a, &ctx.db, nid, git_ref) else false;
                         if (!in_db) {
-                            if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, ref_sha)) |_| {
+                            if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, ref_sha, env.environ_map)) |_| {
                                 orphan_refs_deleted += 1;
                             } else |_| {
                                 final_status = .needs_doctor;
@@ -611,9 +621,9 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             if (store.isPidAlive(p.pid)) continue;
         }
         dead_stuck_found += 1;
-        if (issues.append(a, std.fmt.allocPrint(a, "stuck node {s} ({s}, state={s})", .{
+        appendIssueFmt(a, &issues, "stuck node {s} ({s}, state={s})", .{
             sn.name, sn.node_id, sn.state.asString(),
-        }) catch continue)) |_| {} else |_| {}
+        });
 
         if (!do_repair) continue;
 
@@ -626,8 +636,9 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             defer a.free(br);
             if (sn.state == .creating and !hasCheckpointWithRef(a, &ctx.db, sn.node_id, br)) {
                 if (resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, br, env.environ_map)) |sha| {
-                    git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, br, sha) catch {};
-                    orphan_refs_deleted += 1;
+                    if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, br, sha, env.environ_map)) |_| {
+                        orphan_refs_deleted += 1;
+                    } else |_| {}
                 }
             }
         }
@@ -657,9 +668,9 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         for (slots_list) |s| {
             if (!store.isLeaseRecordAlive(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms)) {
                 zombie_slots_found += 1;
-                if (issues.append(a, std.fmt.allocPrint(a, "zombie build slot {d} (pid={d}, pgid={d}, adapter={s})", .{
+                appendIssueFmt(a, &issues, "zombie build slot {d} (pid={d}, pgid={d}, adapter={s})", .{
                     s.slot_id, s.holder_pid, s.holder_pgid, s.adapter,
-                }) catch continue)) |_| {} else |_| {}
+                });
             }
         }
         if (do_repair and zombie_slots_found > 0) {
@@ -701,7 +712,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                 const exists = (Dir.cwd().statFile(env.io, mp, .{ .follow_symlinks = false }) catch null) != null;
                 if (!exists) {
                     spotlight_missing += 1;
-                    if (issues.append(a, std.fmt.allocPrint(a, "missing Spotlight marker: {s}", .{mp}) catch continue)) |_| {} else |_| {}
+                    appendIssueFmt(a, &issues, "missing Spotlight marker: {s}", .{mp});
                     if (do_repair) {
                         if (Dir.cwd().createFile(env.io, mp, .{ .truncate = false })) |f_val| {
                             var f = f_val;

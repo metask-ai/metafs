@@ -825,7 +825,16 @@ test "findGcRefActions collapses 50-ckpt chains, rewinds pinned ancestors, delet
         defer store.freeRecords(store.PurgeableTombstone, gpa, tombs);
         try std.testing.expectEqual(@as(usize, 0), tombs.len);
         try std.testing.expectError(error.StateConflict, store.deleteTombstoneNodeRow(&db, "n_refonly"));
-        try store.deleteNodeGitRef(&db, "refs/metafs/nodes/n_refonly/head");
+
+        // findGcRefActions MUST surface the orphan 0-checkpoint ref so `metafs gc` can reclaim it.
+        const orphan_acts = try store.findGcRefActions(gpa, &db, &repo_id);
+        defer store.freeRecords(store.GcRefAction, gpa, orphan_acts);
+        try std.testing.expectEqual(@as(usize, 1), orphan_acts.len);
+        try std.testing.expectEqual(store.GcRefActionKind.delete_ref, orphan_acts[0].action);
+        try std.testing.expectEqualStrings("refs/metafs/nodes/n_refonly/head", orphan_acts[0].git_ref.?);
+        try std.testing.expectEqual(@as(usize, 0), orphan_acts[0].checkpoint_ids.len);
+        try store.finalizeGcRefAction(&db, orphan_acts[0].action, orphan_acts[0].git_ref, null, null, &.{}, 2);
+
         const tombs2 = try store.findPurgeableTombstones(gpa, &db, &repo_id);
         defer store.freeRecords(store.PurgeableTombstone, gpa, tombs2);
         try std.testing.expectEqual(@as(usize, 1), tombs2.len);

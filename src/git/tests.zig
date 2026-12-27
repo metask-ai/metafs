@@ -732,9 +732,9 @@ test "deleteRefCas rejects wrong SHA and succeeds on exact SHA" {
 
     try std.testing.expectError(
         error.CasMismatch,
-        git.deleteRefCas(gpa, io, repo.git_dir, base_ref, wrong_sha),
+        git.deleteRefCas(gpa, io, repo.git_dir, base_ref, wrong_sha, null),
     );
-    try git.deleteRefCas(gpa, io, repo.git_dir, base_ref, b0.base_commit_sha);
+    try git.deleteRefCas(gpa, io, repo.git_dir, base_ref, b0.base_commit_sha, null);
 
     // Ref must now be absent.
     var check = try git.runBareGit(gpa, io, repo.git_dir, &.{ "rev-parse", "--verify", "-q", base_ref }, true, null);

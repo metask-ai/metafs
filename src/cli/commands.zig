@@ -1658,7 +1658,7 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
     var base_ref_sha_written: ?[40]u8 = null;
     defer if (!finalized) {
         if (base_ref_sha_written) |bsha| {
-            git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, base_ref, bsha) catch {};
+            git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, base_ref, bsha, env.environ_map) catch {};
         }
         const fail_ts = nowMs(env.io);
         store.transitionNodeState(&ctx.db, node_id, .creating, .corrupted, null, fail_ts) catch {};
@@ -2489,7 +2489,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
     var child_base_ref_written = false;
     defer if (!finalized) {
         if (child_base_ref_written) {
-            git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, child_base_ref, origin_commit_sha) catch {};
+            git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, child_base_ref, origin_commit_sha, env.environ_map) catch {};
         }
         const fail_ts = nowMs(env.io);
         store.transitionNodeState(&ctx.db, child_id, .creating, .corrupted, null, fail_ts) catch {};
@@ -2583,7 +2583,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
                 }
             }
         }
-        const parent_idx = parent.index_path.?;
+        const parent_idx = parent.index_path orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "parent workspace lacks external index_path", false, "");
         cow.cloneFilePreserveMtime(parent_idx, child_index) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INDEX_COPY_FAILED", "failed to copy parent index", false, "");
         };
@@ -3051,9 +3051,10 @@ pub fn cmdDiff(env: ExecEnv, args: args_mod.DiffArgs) core.ExitCode {
         },
     };
 
+    const idx_path = node.index_path orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "workspace node lacks external index_path", false, "");
     var diff_eph = loadNodeEphemeralExcludes(a, &ctx.db, node.node_id) catch return .general_error;
     defer diff_eph.deinit(a);
-    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map, diff_eph.patterns);
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, idx_path, env.environ_map, diff_eph.patterns);
     var res = git.diffWorkspace(a, env.io, g_env, target_sha, args.stat_only) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "DIFF_FAILED", "failed to compute diff", false, "");
     };
@@ -3155,12 +3156,15 @@ pub fn cmdCheckpoint(env: ExecEnv, args: args_mod.CheckpointArgs) core.ExitCode 
         store.finishOp(&ctx.db, op_id, fail_status, fail_msg, nowMs(env.io)) catch {};
     };
 
+    const idx_path = fresh.index_path orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "workspace node lacks external index_path", false, "");
     var ckpt_eph = loadNodeEphemeralExcludes(a, &ctx.db, fresh.node_id) catch return .general_error;
     defer ckpt_eph.deinit(a);
-    const g_env = makeGitEnv(ctx.repo.git_dir_path, fresh.work_path, fresh.index_path.?, env.environ_map, ckpt_eph.patterns);
-    var res = git.createCheckpointAtRef(a, env.io, g_env, fresh.node_id, plan.gitTarget(), parent_commit_sha, args.message) catch {
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, fresh.work_path, idx_path, env.environ_map, ckpt_eph.patterns);
+    var res = git.createCheckpointAtRef(a, env.io, g_env, fresh.node_id, plan.gitTarget(), parent_commit_sha, args.message) catch |err| {
         if (plan.pin_ref != null) ref_published = true;
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKPOINT_FAILED", "failed to create git checkpoint", false, "");
+        const err_msg = std.fmt.allocPrint(a, "failed to create git checkpoint ({s})", .{@errorName(err)}) catch "failed to create git checkpoint";
+        defer if (err_msg.ptr != "failed to create git checkpoint".ptr) a.free(err_msg);
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKPOINT_FAILED", err_msg, false, "");
     };
     defer res.deinit(a);
     if (!res.unchanged) ref_published = true;
@@ -3413,7 +3417,8 @@ pub fn cmdRollback(env: ExecEnv, args: args_mod.RollbackArgs) core.ExitCode {
     }
 
     // Do NOT pass ephemeral_excludes into rollbackWorkspace; rollback classifies ephemeral paths directly.
-    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map, &.{});
+    const idx_path = node.index_path orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "workspace node lacks external index_path", false, "");
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, idx_path, env.environ_map, &.{});
     var rb_report = git.rollbackWorkspace(
         a,
         env.io,
@@ -3617,9 +3622,10 @@ pub fn cmdCommit(env: ExecEnv, args: args_mod.CommitArgs) core.ExitCode {
         store.finishOp(&ctx.db, op_id, fail_status, fail_msg, nowMs(env.io)) catch {};
     };
 
+    const idx_path = node.index_path orelse return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "workspace node lacks external index_path", false, "");
     var commit_eph = loadNodeEphemeralExcludes(a, &ctx.db, node.node_id) catch return .general_error;
     defer commit_eph.deinit(a);
-    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, node.index_path.?, env.environ_map, commit_eph.patterns);
+    const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, idx_path, env.environ_map, commit_eph.patterns);
     var res = git.exportBranch(
         a,
         env.io,
@@ -3730,6 +3736,7 @@ fn runGcPass(
     db: *store.Db,
     repo: *const store.RepoRecord,
     locks_dir: []const u8,
+    base_environ: *const std.process.Environ.Map,
     filter_node_id: ?[]const u8,
     lock_nodes: bool,
     purge_tombstones: bool,
@@ -3838,9 +3845,9 @@ fn runGcPass(
                         const g_ref = item.act.git_ref orelse break :blk false;
                         const old_s = item.act.old_sha orelse break :blk false;
                         const expected_sha = git.parseShaHex(old_s) orelse break :blk false;
-                        git.deleteRefCas(allocator, io, repo.git_dir_path, g_ref, expected_sha) catch |err| switch (err) {
+                        git.deleteRefCas(allocator, io, repo.git_dir_path, g_ref, expected_sha, base_environ) catch |err| switch (err) {
                             error.CasMismatch => {
-                                var check = git.runBareGit(allocator, io, repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", g_ref }, true, null) catch break :blk false;
+                                var check = git.runBareGit(allocator, io, repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", g_ref }, true, base_environ) catch break :blk false;
                                 defer check.deinit(allocator);
                                 break :blk check.exit_code == 1;
                             },
@@ -3854,9 +3861,9 @@ fn runGcPass(
                         const new_s = item.act.new_sha orelse break :blk false;
                         const old_sha = git.parseShaHex(old_s) orelse break :blk false;
                         const new_sha = git.parseShaHex(new_s) orelse break :blk false;
-                        git.updateRefCas(allocator, io, repo.git_dir_path, g_ref, new_sha, old_sha, null) catch |err| switch (err) {
+                        git.updateRefCas(allocator, io, repo.git_dir_path, g_ref, new_sha, old_sha, base_environ) catch |err| switch (err) {
                             error.CasMismatch => {
-                                var check = git.runBareGit(allocator, io, repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", g_ref }, true, null) catch break :blk false;
+                                var check = git.runBareGit(allocator, io, repo.git_dir_path, &.{ "rev-parse", "--verify", "-q", g_ref }, true, base_environ) catch break :blk false;
                                 defer check.deinit(allocator);
                                 if (check.exit_code != 0) break :blk false;
                                 const cur = git.parseShaHex(check.stdout) orelse break :blk false;
@@ -3996,13 +4003,15 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
                 var rm_eph = loadNodeEphemeralExcludes(a, &ctx.db, node.node_id) catch return .general_error;
                 defer rm_eph.deinit(a);
                 const g_env = makeGitEnv(ctx.repo.git_dir_path, node.work_path, idx_path, env.environ_map, rm_eph.patterns);
-                const cur_tree = git.currentWorkTreeSha(a, env.io, g_env) catch {
+                const matches_base = git.isWorkTreeCleanAgainst(a, env.io, g_env, base_sha) catch {
                     return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to check workspace cleanliness", false, "pass --force to remove anyway");
                 };
-                const base_parsed = git.parseShaHex(base_sha) orelse return .git_conflict;
-                const base_tree = git.resolveTreeSha(a, env.io, ctx.repo.git_dir_path, base_parsed, env.environ_map) catch return .git_conflict;
-                const matches_base = std.mem.eql(u8, &cur_tree, &base_tree);
-                const matches_export = if (node.last_export_tree_sha) |et| std.mem.eql(u8, &cur_tree, et) else false;
+                const matches_export = if (!matches_base) blk: {
+                    const et = node.last_export_tree_sha orelse break :blk false;
+                    break :blk git.isWorkTreeCleanAgainst(a, env.io, g_env, et) catch {
+                        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to check workspace cleanliness", false, "pass --force to remove anyway");
+                    };
+                } else false;
                 if (!matches_base and !matches_export) {
                     return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "UNEXPORTED_CHANGES", "workspace has unexported changes", false, "export with `metafs commit` or pass --force");
                 }
@@ -4103,7 +4112,7 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
                 defer r.deinit(a);
                 if (r.exit_code == 0) {
                     if (git.parseShaHex(r.stdout)) |sha| {
-                        git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, base_ref_rm, sha) catch {};
+                        git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, base_ref_rm, sha, env.environ_map) catch {};
                     }
                 }
             }
@@ -4156,7 +4165,7 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         committed = true;
     }
 
-    const gc_stats = runGcPass(a, env.io, &ctx.db, &ctx.repo, ctx.locks_dir, node.node_id, false, false, false) catch GcStats{};
+    const gc_stats = runGcPass(a, env.io, &ctx.db, &ctx.repo, ctx.locks_dir, env.environ_map, node.node_id, false, false, false) catch GcStats{};
 
     if (env.json) {
         json_mod.writeOk(env.stdout, t_cmd, .{
@@ -4253,7 +4262,7 @@ pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
     };
     defer ctx.deinit(a);
 
-    const stats = runGcPass(a, env.io, &ctx.db, &ctx.repo, ctx.locks_dir, null, true, args.purge_tombstones, env.dry_run) catch {
+    const stats = runGcPass(a, env.io, &ctx.db, &ctx.repo, ctx.locks_dir, env.environ_map, null, true, args.purge_tombstones, env.dry_run) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "GC_FAILED", "garbage collection pass failed", false, "");
     };
 
