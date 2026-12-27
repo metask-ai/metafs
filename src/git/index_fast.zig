@@ -1519,7 +1519,7 @@ fn writeLooseObject(
     var rnd: [4]u8 = undefined;
     io.random(&rnd);
     const rnd_hex = std.fmt.bytesToHex(rnd, .lower);
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}/.tmp_metafs_{x}_{x}_{s}", .{ subdir, now_ns, seq, &rnd_hex });
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}/tmp_obj_metafs_{x}_{x}_{s}", .{ subdir, now_ns, seq, &rnd_hex });
     defer allocator.free(tmp_path);
 
     const perms: File.Permissions = if (comptime builtin.os.tag == .windows)

@@ -278,7 +278,7 @@ pub fn isWorkTreeCleanAgainst(
             const target_tree = index_fast.resolveCommitTreeShaFast(allocator, io, env.git_dir, sha) orelse
                 try runner.resolveTreeSha(allocator, io, env.git_dir, sha, env.base_environ);
 
-            if (std.mem.eql(u8, &root_hex, &target_tree)) {
+            if (std.mem.eql(u8, &root_hex, &target_tree)) fast_clean: {
                 var scan = try index_fast.scanWorkTree(allocator, io, env, &parsed);
                 defer scan.deinit(allocator);
                 if (!scan.needs_fallback) {
@@ -287,7 +287,25 @@ pub fn isWorkTreeCleanAgainst(
                         defer if (cands.len > 0) allocator.free(cands);
                         var ci = try runner.checkIgnoreBatch(allocator, io, env, cands);
                         defer ci.deinit(allocator);
-                        if (!ci.all_ignored) return false;
+                        if (!ci.all_ignored) {
+                            var only_dirs = true;
+                            for (ci.non_ignored) |ni| {
+                                var matched_dir = false;
+                                for (scan.untracked) |u| {
+                                    if (std.mem.eql(u8, u.rel_path, ni)) {
+                                        matched_dir = u.is_dir;
+                                        break;
+                                    }
+                                }
+                                if (!matched_dir) {
+                                    only_dirs = false;
+                                    break;
+                                }
+                            }
+                            if (!only_dirs) return false;
+                            // Only non-ignored directory candidates remain; fall through to `git ls-files --no-empty-directory`.
+                            break :fast_clean;
+                        }
                     }
                     if (scan.dirty.len == 0) return true;
 

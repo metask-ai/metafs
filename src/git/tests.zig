@@ -3400,3 +3400,40 @@ test "Item B4 regression: parseTreeExtNode enforces recursion depth limit" {
     try std.testing.expect(parsed.root_tree_sha == null);
 }
 
+test "Group 3.1: classifyRefUpdateFailure prioritizes .lock over expected and tightens CAS match" {
+    try std.testing.expectEqual(
+        git.runner.RefUpdateFailure.transient_lock,
+        git.runner.classifyRefUpdateFailure("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': Unable to create '/repo/.git/refs/metafs/nodes/n1/head.lock': File exists (expected retry)"),
+    );
+    try std.testing.expectEqual(
+        git.runner.RefUpdateFailure.cas_mismatch,
+        git.runner.classifyRefUpdateFailure("fatal: cannot lock ref 'refs/metafs/nodes/n1/head': is at 1111 but expected 2222"),
+    );
+    try std.testing.expectEqual(
+        git.runner.RefUpdateFailure.fatal,
+        git.runner.classifyRefUpdateFailure("fatal: unexpected internal error"),
+    );
+}
+
+test "Group 3.3: isWorkTreeCleanAgainst ignores untracked empty dir and flags non-empty dir" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.writeHostFile(gpa, io, "a.txt", "v0\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "n_g33", repo.host_path, head_sha, null);
+
+    const empty_dir = try Dir.path.join(gpa, &.{ repo.ws_path, "empty_dir" });
+    defer gpa.free(empty_dir);
+    try Dir.cwd().createDirPath(io, empty_dir);
+    try std.testing.expect(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &b0.base_commit_sha));
+
+    try repo.writeWsFile(gpa, io, "empty_dir/a.txt", "dirty\n");
+    try std.testing.expect(!(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &b0.base_commit_sha)));
+}
+

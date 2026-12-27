@@ -1102,7 +1102,7 @@ pub fn formatHiddenPinRef(
     return std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/pin-{d}", .{ node_id, seq });
 }
 
-const RefUpdateFailure = enum {
+pub const RefUpdateFailure = enum {
     cas_mismatch,
     object_pruned,
     transient_lock,
@@ -1124,24 +1124,24 @@ pub fn isObjectPrunedStderr(stderr: []const u8) bool {
         std.mem.indexOf(u8, stderr, "missing tree") != null;
 }
 
-fn classifyRefUpdateFailure(stderr: []const u8) RefUpdateFailure {
+pub fn classifyRefUpdateFailure(stderr: []const u8) RefUpdateFailure {
+    // Transient `.lock` contention (checked BEFORE CAS so messages containing "expected"
+    // alongside a `.lock` path are still retried rather than misclassified as CAS mismatch).
+    if ((std.mem.indexOf(u8, stderr, "Unable to create") != null or
+        std.mem.indexOf(u8, stderr, "cannot lock ref") != null) and
+        std.mem.indexOf(u8, stderr, ".lock") != null)
+    {
+        return .transient_lock;
+    }
     // Genuine CAS mismatches fail immediately without retry.
     if (std.mem.indexOf(u8, stderr, "is at ") != null or
         std.mem.indexOf(u8, stderr, "but expected") != null or
-        std.mem.indexOf(u8, stderr, "expected") != null or
         std.mem.indexOf(u8, stderr, "reference already exists") != null)
     {
         return .cas_mismatch;
     }
     if (isObjectPrunedStderr(stderr)) {
         return .object_pruned;
-    }
-    // Transient `.lock` contention (e.g. concurrent `git pack-refs --all && git gc --prune=now`).
-    if ((std.mem.indexOf(u8, stderr, "Unable to create") != null or
-        std.mem.indexOf(u8, stderr, "cannot lock ref") != null) and
-        std.mem.indexOf(u8, stderr, ".lock") != null)
-    {
-        return .transient_lock;
     }
     if (std.mem.indexOf(u8, stderr, "cannot lock ref") != null) {
         return .cas_mismatch;
