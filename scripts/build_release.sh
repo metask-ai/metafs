@@ -53,7 +53,7 @@ for target in "${TARGETS[@]}"; do
   pkg_name="metafs-${VERSION}-${target}"
   tar_path="$DIST_DIR/${pkg_name}.tar.gz"
 
-  mkdir -p "$stage_dir/$pkg_name/docs"
+  mkdir -p "$stage_dir/$pkg_name/docs" "$stage_dir/$pkg_name/skills/metafs"
   zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dgit-commit="$GIT_COMMIT" -p "$prefix_dir" --prefix-exe-dir bin
 
   cp "$prefix_dir/bin/metafs" "$stage_dir/$pkg_name/metafs"
@@ -65,6 +65,7 @@ for target in "${TARGETS[@]}"; do
   cp "$REPO_ROOT/CHANGELOG.md" "$stage_dir/$pkg_name/CHANGELOG.md"
   cp "$REPO_ROOT/DESIGN.md" "$stage_dir/$pkg_name/DESIGN.md"
   cp "$REPO_ROOT/docs/JSON_SCHEMA_V1.md" "$stage_dir/$pkg_name/docs/JSON_SCHEMA_V1.md"
+  cp "$REPO_ROOT/skills/metafs/SKILL.md" "$stage_dir/$pkg_name/skills/metafs/SKILL.md"
 
   COPYFILE_DISABLE=1 tar -C "$stage_dir" -czf "$tar_path" "$pkg_name"
   rm -rf "$stage_dir" "$prefix_dir"
