@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "core": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
+      ],
+      "tools": {
+        "metafs_overview": {
+          "eager": true
+        },
+        "metafs_prepare_worker": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

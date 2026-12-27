@@ -1,0 +1,16 @@
+{
+  "name": "metafs",
+  "displayName": "MetaFS",
+  "version": "1.0.0",
+  "description": "Replace slow cold git worktrees for parallel AI agents and swarms with sub-second CoW MetaFS workspaces, dynamic port/dir bindings, pooled build leases, and safe host isolation.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "MetaFS"
+  },
+  "repository": "https://github.com/metask-ai/metafs",
+  "suggestedPrompts": [
+    "Show MetaFS workspace overview, active leases, and host cleanliness",
+    "Prepare isolated MetaFS workspaces for parallel swarm workers without git worktrees",
+    "Initialize MetaFS in this repository and explain the four-surface isolation workflow"
+  ]
+}
