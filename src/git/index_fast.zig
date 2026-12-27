@@ -817,9 +817,15 @@ fn checkFileDirty(
     const mtime_sec_changed = meta.mtime_sec != @as(i64, entry.mtime_sec);
     const mtime_nsec_changed = (!shared.env.check_stat_minimal) and (meta.mtime_nsec != @as(i64, entry.mtime_nsec));
 
-    if (!size_changed and !mtime_sec_changed and !mtime_nsec_changed) {
-        // Racy-git guard: re-hash when entry mtime is in or after index mtime second (or zero).
-        if (@as(i64, entry.mtime_sec) >= shared.parsed.index_mtime_sec or entry.mtime_sec == 0) {
+    if (!size_changed) {
+        // Re-hash on racy-git entries OR stat-dirty same-size entries (prevents false
+        // positives when read-only `git diff` runs with `-c diff.autoRefreshIndex=false`,
+        // notably on touched-but-identical binary files).
+        const needs_rehash = mtime_sec_changed or
+            mtime_nsec_changed or
+            @as(i64, entry.mtime_sec) >= shared.parsed.index_mtime_sec or
+            entry.mtime_sec == 0;
+        if (needs_rehash) {
             if (shared.parsed.has_gitattributes or meta.size > max_racy_hash_bytes) {
                 return .modified_regular;
             }

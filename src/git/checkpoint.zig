@@ -295,17 +295,14 @@ pub fn isWorkTreeCleanAgainst(
                         defer allocator.free(dirty_paths);
                         var args: std.ArrayList([]const u8) = .empty;
                         defer args.deinit(allocator);
-                        try args.ensureTotalCapacity(allocator, 5 + dirty_paths.len);
-                        args.appendSliceAssumeCapacity(&.{ "diff", "--no-ext-diff", "--quiet", &sha, "--" });
+                        try args.ensureTotalCapacity(allocator, 9 + dirty_paths.len);
+                        args.appendSliceAssumeCapacity(&.{ "-c", "diff.autoRefreshIndex=false", "diff", "--no-color", "--no-ext-diff", "--numstat", "-z", &sha, "--" });
                         args.appendSliceAssumeCapacity(dirty_paths);
 
                         var diff_res = try runner.runExtGitLiteral(allocator, io, env, args.items, true);
                         defer diff_res.deinit(allocator);
-                        return switch (diff_res.exit_code) {
-                            0 => true,
-                            1 => false,
-                            else => error.GitFailed,
-                        };
+                        if (diff_res.exit_code != 0) return error.GitFailed;
+                        return diff_res.stdout.len == 0;
                     }
                 }
             }
@@ -318,12 +315,38 @@ pub fn isWorkTreeCleanAgainst(
     }
 
     {
-        var diff_res = try runner.runExtGit(allocator, io, env, &.{ "diff", "--no-ext-diff", "--quiet", &sha, "--" }, true);
+        var diff_res = try runner.runExtGit(
+            allocator,
+            io,
+            env,
+            &.{ "-c", "diff.autoRefreshIndex=false", "diff", "--no-color", "--no-ext-diff", "--numstat", "-z", &sha, "--" },
+            true,
+        );
         defer diff_res.deinit(allocator);
-        switch (diff_res.exit_code) {
-            0 => {},
-            1 => return false,
-            else => return error.GitFailed,
+        if (diff_res.exit_code != 0) return error.GitFailed;
+        if (diff_res.stdout.len > 0) {
+            var binary_only = true;
+            var it = std.mem.splitScalar(u8, diff_res.stdout, 0);
+            while (it.next()) |rec| {
+                if (rec.len == 0) continue;
+                if (!std.mem.startsWith(u8, rec, "-\t-\t")) {
+                    binary_only = false;
+                    break;
+                }
+            }
+            if (!binary_only) return false;
+            // With `diff.autoRefreshIndex=false`, Git emits `-\t-\t<file>` for touched-but-identical
+            // binaries; patch mode emits empty stdout unless bytes actually differ.
+            var patch_res = try runner.runExtGit(
+                allocator,
+                io,
+                env,
+                &.{ "-c", "diff.autoRefreshIndex=false", "diff", "--no-color", "--no-ext-diff", &sha, "--" },
+                true,
+            );
+            defer patch_res.deinit(allocator);
+            if (patch_res.exit_code != 0) return error.GitFailed;
+            if (patch_res.stdout.len > 0) return false;
         }
     }
 
@@ -428,9 +451,9 @@ pub fn diffWorkspace(
     }
 
     const fast_diff_args: []const []const u8 = if (stat_only)
-        &.{ "diff", "--no-color", "--no-ext-diff", "--stat", &sha, "--" }
+        &.{ "-c", "diff.autoRefreshIndex=false", "diff", "--no-color", "--no-ext-diff", "--stat", &sha, "--" }
     else
-        &.{ "diff", "--no-color", "--no-ext-diff", "--numstat", "-z", &sha, "--" };
+        &.{ "-c", "diff.autoRefreshIndex=false", "diff", "--no-color", "--no-ext-diff", "--numstat", "-z", &sha, "--" };
 
     var ls_ctx: GitCmdCtx = .{
         .allocator = allocator,
@@ -489,7 +512,7 @@ pub fn diffWorkspace(
         const patch: []u8 = if (summary.files_changed == 0)
             try allocator.dupe(u8, "")
         else pblk: {
-            var p_res = try runner.runExtGit(allocator, io, env, &.{ "diff", "--no-color", "--no-ext-diff", &sha, "--" }, true);
+            var p_res = try runner.runExtGit(allocator, io, env, &.{ "-c", "diff.autoRefreshIndex=false", "diff", "--no-color", "--no-ext-diff", &sha, "--" }, true);
             errdefer p_res.deinit(allocator);
             if (p_res.exit_code != 0) return error.GitFailed;
             allocator.free(p_res.stderr);
@@ -605,8 +628,8 @@ fn diffWorkspaceIndexFast(
     if (stat_only) {
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(allocator);
-        try args.ensureTotalCapacity(allocator, 6 + dirty_paths.len);
-        args.appendSliceAssumeCapacity(&.{ "diff", "--no-color", "--no-ext-diff", "--stat", &sha, "--" });
+        try args.ensureTotalCapacity(allocator, 8 + dirty_paths.len);
+        args.appendSliceAssumeCapacity(&.{ "-c", "diff.autoRefreshIndex=false", "diff", "--no-color", "--no-ext-diff", "--stat", &sha, "--" });
         args.appendSliceAssumeCapacity(dirty_paths);
 
         var diff_res = try runner.runExtGitLiteral(allocator, io, env, args.items, true);
@@ -635,14 +658,14 @@ fn diffWorkspaceIndexFast(
 
     var num_args: std.ArrayList([]const u8) = .empty;
     defer num_args.deinit(allocator);
-    try num_args.ensureTotalCapacity(allocator, 7 + dirty_paths.len);
-    num_args.appendSliceAssumeCapacity(&.{ "diff", "--no-color", "--no-ext-diff", "--numstat", "-z", &sha, "--" });
+    try num_args.ensureTotalCapacity(allocator, 9 + dirty_paths.len);
+    num_args.appendSliceAssumeCapacity(&.{ "-c", "diff.autoRefreshIndex=false", "diff", "--no-color", "--no-ext-diff", "--numstat", "-z", &sha, "--" });
     num_args.appendSliceAssumeCapacity(dirty_paths);
 
     var patch_args: std.ArrayList([]const u8) = .empty;
     defer patch_args.deinit(allocator);
-    try patch_args.ensureTotalCapacity(allocator, 5 + dirty_paths.len);
-    patch_args.appendSliceAssumeCapacity(&.{ "diff", "--no-color", "--no-ext-diff", &sha, "--" });
+    try patch_args.ensureTotalCapacity(allocator, 7 + dirty_paths.len);
+    patch_args.appendSliceAssumeCapacity(&.{ "-c", "diff.autoRefreshIndex=false", "diff", "--no-color", "--no-ext-diff", &sha, "--" });
     patch_args.appendSliceAssumeCapacity(dirty_paths);
 
     var num_ctx: GitCmdCtx = .{

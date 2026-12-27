@@ -255,10 +255,7 @@ fn isInfoOnlyGlobalFlag(tok: []const u8) bool {
 fn isPureReadonlySubcommand(subcmd: []const u8) bool {
     return std.mem.eql(u8, subcmd, "rev-parse") or
         std.mem.eql(u8, subcmd, "ls-files") or
-        std.mem.eql(u8, subcmd, "rev-list") or
         std.mem.eql(u8, subcmd, "merge-base") or
-        std.mem.eql(u8, subcmd, "describe") or
-        std.mem.eql(u8, subcmd, "shortlog") or
         std.mem.eql(u8, subcmd, "ls-tree") or
         std.mem.eql(u8, subcmd, "show-ref") or
         std.mem.eql(u8, subcmd, "for-each-ref") or
@@ -384,7 +381,6 @@ fn isGrepValueShortFlag(ch: u8) bool {
 
 fn validateStatusArgs(rest: []const []const u8) ValidationResult {
     for (rest) |tok| {
-        if (std.mem.eql(u8, tok, "--")) break;
         if (isLongOptPrefix(tok, "--verbose", "--v".len)) {
             return .{ .reject = "`git status -v/--verbose` is blocked in readonly git shim mode (use `git status` and `git diff`)" };
         }
@@ -407,22 +403,21 @@ fn validateGrepArgs(rest: []const []const u8) ValidationResult {
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const tok = rest[i];
-        if (std.mem.eql(u8, tok, "--")) break;
         if (isLongOptPrefix(tok, "--open-files-in-pager", "--op".len)) {
-            return .{ .reject = "`git grep -O/--open-files-in-pager` is blocked in readonly git shim mode" };
+            return .{ .reject = "`git grep -O/--open-files-in-pager` is blocked in readonly git shim mode (pass patterns via `git grep -e <pattern>`)" };
         }
         if (isNoIndexFlag(tok)) {
-            return .{ .reject = "`git grep --no-index` is blocked in readonly git shim mode" };
+            return .{ .reject = "`git grep --no-index` is blocked in readonly git shim mode (pass patterns via `git grep -e <pattern>`)" };
         }
         if (isTextconvFlag(tok, "--textc".len)) {
-            return .{ .reject = "`git grep --textconv` is blocked in readonly git shim mode" };
+            return .{ .reject = "`git grep --textconv` is blocked in readonly git shim mode (pass patterns via `git grep -e <pattern>`)" };
         }
         if (tok.len >= 2 and tok[0] == '-' and tok[1] != '-') {
             var j: usize = 1;
             while (j < tok.len) : (j += 1) {
                 const ch = tok[j];
                 if (ch == 'O') {
-                    return .{ .reject = "`git grep -O/--open-files-in-pager` is blocked in readonly git shim mode" };
+                    return .{ .reject = "`git grep -O/--open-files-in-pager` is blocked in readonly git shim mode (pass patterns via `git grep -e <pattern>`)" };
                 }
                 if (isGrepValueShortFlag(ch)) {
                     if (j + 1 == tok.len and i + 1 < rest.len) {
@@ -465,9 +460,8 @@ pub fn validateArgs(user_args: []const []const u8) ValidationResult {
 
     // Defense-in-depth across ALL subcommands: block `--help` (which spawns `man`/`MANPAGER`/`web.browser`;
     // `-h` remains allowed for inline usage) and `--output` (which writes files via revision/diff parsers,
-    // including `rev-list` and `shortlog`).
+    // including `rev-list` and `shortlog`). Do not break on `--` because value-taking options can swallow it.
     for (rest) |tok| {
-        if (std.mem.eql(u8, tok, "--")) break;
         if (isHelpLongFlag(tok)) {
             return .{ .reject = "`--help` on git subcommands is blocked in readonly mode (use `-h` for inline usage)" };
         }
@@ -477,6 +471,30 @@ pub fn validateArgs(user_args: []const []const u8) ValidationResult {
     }
 
     if (isPureReadonlySubcommand(subcmd)) {
+        return .allow;
+    }
+
+    if (std.mem.eql(u8, subcmd, "describe")) {
+        for (rest) |tok| {
+            if (isLongOptPrefix(tok, "--dirty", "--di".len)) {
+                return .{ .reject = "`git describe --dirty` is blocked in readonly git shim mode" };
+            }
+            if (isLongOptPrefix(tok, "--broken", "--b".len)) {
+                return .{ .reject = "`git describe --broken` is blocked in readonly git shim mode" };
+            }
+        }
+        return .allow;
+    }
+
+    if (std.mem.eql(u8, subcmd, "rev-list") or std.mem.eql(u8, subcmd, "shortlog")) {
+        for (rest) |tok| {
+            if (isExtDiffFlag(tok)) {
+                return .{ .reject = "`--ext-diff` is blocked in readonly git shim mode" };
+            }
+            if (isTextconvFlag(tok, "--textc".len)) {
+                return .{ .reject = "`--textconv` is blocked in readonly git shim mode" };
+            }
+        }
         return .allow;
     }
 
@@ -491,7 +509,6 @@ pub fn validateArgs(user_args: []const []const u8) ValidationResult {
     {
         const is_diff = std.mem.eql(u8, subcmd, "diff");
         for (rest) |tok| {
-            if (std.mem.eql(u8, tok, "--")) break;
             if (isExtDiffFlag(tok)) {
                 return .{ .reject = "`--ext-diff` is blocked in readonly git shim mode" };
             }
@@ -507,7 +524,6 @@ pub fn validateArgs(user_args: []const []const u8) ValidationResult {
 
     if (std.mem.eql(u8, subcmd, "blame")) {
         for (rest) |tok| {
-            if (std.mem.eql(u8, tok, "--")) break;
             if (isTextconvFlag(tok, "--textc".len)) {
                 return .{ .reject = "`git blame --textconv` is blocked in readonly git shim mode" };
             }
@@ -521,7 +537,6 @@ pub fn validateArgs(user_args: []const []const u8) ValidationResult {
 
     if (std.mem.eql(u8, subcmd, "cat-file")) {
         for (rest) |tok| {
-            if (std.mem.eql(u8, tok, "--")) break;
             if (isTextconvFlag(tok, "--t".len)) {
                 return .{ .reject = "`git cat-file --textconv` is blocked in readonly git shim mode" };
             }
@@ -559,6 +574,7 @@ const pinned_readonly_args: []const []const u8 = &.{
     "-c", "gc.auto=0",
     "-c", "maintenance.auto=false",
     "-c", "core.writeCommitGraph=false",
+    "-c", "diff.autoRefreshIndex=false",
 };
 
 fn isScrubbedExternalExecEnv(key: []const u8) bool {
@@ -867,7 +883,7 @@ test "validateArgs enforces strict fail-closed allowlist" {
     try expectAllow(&.{ "cat-file", "-t", "HEAD" });
     try expectAllow(&.{ "cat-file", "--follow-symlinks", "-p", "HEAD:a" });
     try expectAllow(&.{ "cat-file", "--filter=blob:none", "--batch-check" });
-    try expectAllow(&.{ "cat-file", "--", "--filters" });
+    try expectAllow(&.{ "describe", "--tags", "--always" });
     try expectAllow(&.{ "grep", "--text", "foo" });
     try expectAllow(&.{ "grep", "--or", "-e", "a", "-e", "b" });
     try expectAllow(&.{ "diff", "--exit-code", "HEAD" });
@@ -878,6 +894,8 @@ test "validateArgs enforces strict fail-closed allowlist" {
     try expectAllow(&.{ "grep", "-eFOO", "a" });
     try expectAllow(&.{ "grep", "-neFOO", "a" });
     try expectAllow(&.{ "grep", "-e", "-O", "a" });
+    try expectAllow(&.{ "grep", "-e", "-O", "foo" });
+    try expectAllow(&.{ "grep", "--regexp=-O", "foo" });
     try expectAllow(&.{ "grep", "-f", "/tmp/pats", "a" });
     try expectAllow(&.{ "grep", "-f/tmp/patsO", "a" });
     try expectAllow(&.{ "grep", "-C2", "a" });
@@ -887,8 +905,6 @@ test "validateArgs enforces strict fail-closed allowlist" {
     try expectAllow(&.{ "check-ignore", "foo" });
     try expectAllow(&.{ "diff-tree", "HEAD" });
     try expectAllow(&.{ "blame", "src.txt" });
-    try expectAllow(&.{ "diff", "--", "--output=/tmp/not-a-flag" });
-    try expectAllow(&.{ "grep", "foo", "--", "-O" });
 
     // Blocked global bypass flags.
     try expectReject(&.{ "-C", "/tmp/host", "status" });
@@ -964,6 +980,29 @@ test "validateArgs enforces strict fail-closed allowlist" {
     try expectReject(&.{ "status", "--help" });
     try expectReject(&.{ "diff", "--help" });
     try expectReject(&.{ "log", "--help" });
+
+    // Item E: full-token dangerous-option scan (no `--` break) + describe/rev-list/shortlog.
+    try expectReject(&.{ "diff", "--", "--output=/tmp/pwn" });
+    try expectReject(&.{ "diff", "-S", "--", "--output=/tmp/pwn" });
+    try expectReject(&.{ "log", "--", "--ext-diff" });
+    try expectReject(&.{ "show", "--", "--textconv" });
+    try expectReject(&.{ "blame", "--", "--textconv" });
+    try expectReject(&.{ "cat-file", "--", "--filters" });
+    try expectReject(&.{ "cat-file", "--", "--t" });
+    try expectReject(&.{ "status", "--", "-v" });
+    try expectReject(&.{ "status", "--", "--verbose" });
+    try expectReject(&.{ "grep", "foo", "--", "-O" });
+    try expectReject(&.{ "grep", "-e", "--", "-Osh" });
+    try expectReject(&.{ "grep", "-e", "--", "--open-files-in-pager=sh" });
+    try expectReject(&.{ "rev-list", "--", "--output=/tmp/pwn" });
+    try expectReject(&.{ "rev-list", "-p", "--ext-diff" });
+    try expectReject(&.{ "shortlog", "--", "--output=/tmp/pwn" });
+    try expectReject(&.{ "describe", "--dirty" });
+    try expectReject(&.{ "describe", "--dir" });
+    try expectReject(&.{ "describe", "--di" });
+    try expectReject(&.{ "describe", "--broken" });
+    try expectReject(&.{ "describe", "--b" });
+    try expectReject(&.{ "describe", "--", "--dirty" });
 
     // Branch strict read-only allowlist vs mutating / positional creates.
     try expectAllow(&.{"branch"});

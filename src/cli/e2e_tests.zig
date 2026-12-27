@@ -5140,3 +5140,69 @@ test "E2E 34: Item D regression - reject ws_root inside/equal to repo and --from
         try std.testing.expect(std.mem.indexOf(u8, r.stdout, "INVALID_FROM") != null);
     }
 }
+
+test "E2E 35: Item E regression - bare git diff and status via shim preserve index bytes and mtime after touch" {
+    const gpa = std.testing.allocator;
+    const store = @import("store");
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "init", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    var ws_id: []u8 = undefined;
+    var ws_work: []u8 = undefined;
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "create", "touch-ws", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        ws_id = try gpa.dupe(u8, d.get("node_id").?.string);
+        ws_work = try gpa.dupe(u8, d.get("work_path").?.string);
+    }
+    defer gpa.free(ws_id);
+    defer gpa.free(ws_work);
+
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+    var node_rec = (try store.getNodeById(gpa, &db, ws_id)).?;
+    defer node_rec.deinit(gpa);
+    const index_path = node_rec.index_path.?;
+
+    // Bump tracked clean file mtime by +5s (same content) to trigger Git's diff autoRefreshIndex.
+    const src_abs = try Dir.path.join(gpa, &.{ ws_work, "src.txt" });
+    defer gpa.free(src_abs);
+    const src_st = try Dir.cwd().statFile(h.io, src_abs, .{ .follow_symlinks = false });
+    const bumped_ns: i128 = @as(i128, @intCast(src_st.mtime.toNanoseconds())) + 5_000_000_000;
+    try Dir.cwd().setTimestamps(h.io, src_abs, .{
+        .access_timestamp = .unchanged,
+        .modify_timestamp = .{ .new = .fromNanoseconds(@intCast(bumped_ns)) },
+    });
+
+    const idx_before = try snapshotFileBytesAndMtime(gpa, h.io, index_path);
+    defer gpa.free(idx_before.bytes);
+
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "touch-ws", "--git-shim=readonly", "--", "sh", "-c", "git diff && git status --short",
+        });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    const idx_after = try snapshotFileBytesAndMtime(gpa, h.io, index_path);
+    defer gpa.free(idx_after.bytes);
+    try std.testing.expectEqualSlices(u8, idx_before.bytes, idx_after.bytes);
+    try std.testing.expectEqual(idx_before.mtime_ns, idx_after.mtime_ns);
+}

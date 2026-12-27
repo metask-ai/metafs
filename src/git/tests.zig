@@ -2581,7 +2581,25 @@ test "index_fast eq 9: idempotent empty checkpoint and touched-but-identical fil
         .modify_timestamp = .{ .new = later },
     });
 
+    const idx_bytes_before = try Dir.cwd().readFileAlloc(io, repo.index_path, gpa, .limited(8 * 1024 * 1024));
+    defer gpa.free(idx_bytes_before);
+    const idx_mtime_before = idx_st.mtime.toNanoseconds();
+
     try std.testing.expect(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &b0.base_commit_sha));
+    {
+        var d_stat = try git.diffWorkspace(gpa, io, repo.env, &b0.base_commit_sha, true);
+        defer d_stat.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 0), d_stat.summary.files_changed);
+        var d_full = try git.diffWorkspace(gpa, io, repo.env, &b0.base_commit_sha, false);
+        defer d_full.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 0), d_full.summary.files_changed);
+    }
+    const idx_bytes_after = try Dir.cwd().readFileAlloc(io, repo.index_path, gpa, .limited(8 * 1024 * 1024));
+    defer gpa.free(idx_bytes_after);
+    const idx_st_after = try Dir.cwd().statFile(io, repo.index_path, .{ .follow_symlinks = false });
+    try std.testing.expectEqualSlices(u8, idx_bytes_before, idx_bytes_after);
+    try std.testing.expectEqual(idx_mtime_before, idx_st_after.mtime.toNanoseconds());
+
     try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq9", .index_fast_clean, .tier0_clean);
 }
 
