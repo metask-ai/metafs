@@ -144,3 +144,45 @@ pub fn nodeEphemeralPath(
     try validateIdSegment(node_id);
     return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "ephemeral", node_id });
 }
+
+pub fn repoRuntimeRoot(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    repo_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(repo_id);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "runtime" });
+}
+
+pub fn nodeRuntimeDir(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    repo_id: []const u8,
+    node_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(repo_id);
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "runtime", node_id });
+}
+
+pub fn nodeBindingsJsonPath(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    repo_id: []const u8,
+    node_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(repo_id);
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "runtime", node_id, "bindings.json" });
+}
+
+pub fn nodeBindingsEnvPath(
+    allocator: std.mem.Allocator,
+    metafs_home: []const u8,
+    repo_id: []const u8,
+    node_id: []const u8,
+) Error![]u8 {
+    try validateIdSegment(repo_id);
+    try validateIdSegment(node_id);
+    return try std.Io.Dir.path.join(allocator, &.{ metafs_home, "repos", repo_id, "runtime", node_id, "bindings.env" });
+}

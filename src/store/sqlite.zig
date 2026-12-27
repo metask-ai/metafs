@@ -159,6 +159,7 @@ pub const schema_v1_sql: [:0]const u8 =
     \\    updated_at_ms        INTEGER NOT NULL,
     \\    pruned_at_ms         INTEGER,
     \\    metadata_json        TEXT NOT NULL DEFAULT '{}',
+    \\    slot                 INTEGER CHECK (slot IS NULL OR slot >= 0),
     \\    CHECK (
     \\        (node_kind = 'host_root' AND parent_node_id IS NULL AND depth = 0 AND origin_checkpoint_id IS NULL)
     \\        OR
@@ -283,6 +284,12 @@ pub const schema_v1_sql: [:0]const u8 =
     \\    ON op_journal(node_id)
     \\    WHERE status = 'pending' AND node_id IS NOT NULL;
 ;
+
+/// Partial unique index enforcing active workspace slot uniqueness per repository.
+/// Executed outside `schema_v1_sql` so v2 -> v3 upgrades run `ALTER TABLE` first.
+pub const active_slot_index_sql: [:0]const u8 =
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_clone_nodes_active_slot " ++
+    "ON clone_nodes(repo_id, slot) WHERE state != 'pruned' AND slot IS NOT NULL;";
 
 fn mapStepError(rc: c_int) Error {
     return switch (rc & 0xff) {
@@ -739,11 +746,14 @@ pub const Db = struct {
         const has_checkpoints = try self.hasTable("checkpoints");
         const has_legacy_unique = has_checkpoints and (try self.hasUniqueGitRefIndex());
         const has_node_git_refs = try self.hasTable("node_git_refs");
+        const has_clone_nodes = try self.hasTable("clone_nodes");
+        const has_slot_col = !has_clone_nodes or (try self.hasColumn("PRAGMA table_info(clone_nodes);", "slot"));
 
-        // Already migrated to v2: do NOT backfill `node_git_refs`, or a deleted
+        // Already migrated to v3: do NOT backfill `node_git_refs`, or a deleted
         // `.../head` row could be resurrected while GC removes a pruned node's pins.
-        if (uv >= 2 and !has_legacy_unique and has_node_git_refs) {
+        if (uv >= 3 and !has_legacy_unique and has_node_git_refs and has_slot_col) {
             try self.exec(schema_v1_sql);
+            try self.exec(active_slot_index_sql);
             return;
         }
 
@@ -773,11 +783,18 @@ pub const Db = struct {
             );
         }
 
-        if (has_checkpoints and has_legacy_unique) {
-            try self.rebuildCheckpointsDropGitRefUniqueSql();
+        // Only run v0/v1 -> v2 checkpoint rebuild and node_git_refs backfill when not already v2.
+        if (uv < 2 or has_legacy_unique or !has_node_git_refs) {
+            if (has_checkpoints and has_legacy_unique) {
+                try self.rebuildCheckpointsDropGitRefUniqueSql();
+            }
+            try self.ensureNodeGitRefsAndBackfill();
         }
-        try self.ensureNodeGitRefsAndBackfill();
-        try self.exec("PRAGMA user_version = 2;");
+        if (!try self.hasColumn("PRAGMA table_info(clone_nodes);", "slot")) {
+            try self.exec("ALTER TABLE clone_nodes ADD COLUMN slot INTEGER CHECK (slot IS NULL OR slot >= 0);");
+        }
+        try self.exec(active_slot_index_sql);
+        try self.exec("PRAGMA user_version = 3;");
 
         try self.commit();
         committed = true;

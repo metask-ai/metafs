@@ -12,6 +12,7 @@ const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
 const commands = @import("commands.zig");
 const git_shim = @import("git_shim.zig");
+const bindings_cli = @import("bindings.zig");
 
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -33,6 +34,8 @@ pub const NodeEffectiveConfig = struct {
     build: core.BuildConfig = .{},
     seed_include: []const []const u8 = &.{},
     ephemeral_exclude: []const []const u8 = &.{},
+    bindings_spec: ?core.BindingsConfig = null,
+    bindings_frozen: ?core.FrozenBindings = null,
 };
 
 pub const warm_provenance: []const u8 = "metafs_warm_clean_b0_build";
@@ -572,6 +575,7 @@ const EffectiveNodeState = struct {
     parsed_host_cfg: ?std.json.Parsed(core.MetafsConfig) = null,
     cfg: core.MetafsConfig = .{},
     enabled: [][]u8,
+    bindings_frozen: ?core.FrozenBindings = null,
 
     fn deinit(self: *EffectiveNodeState, allocator: std.mem.Allocator) void {
         adapter.deinitAdapterIds(allocator, self.enabled);
@@ -607,8 +611,10 @@ fn loadEffectiveNodeState(
                     .ephemeral_exclude = pn.value.ephemeral_exclude,
                 },
                 .build = pn.value.build,
+                .bindings = pn.value.bindings_spec,
             },
             .enabled = enabled,
+            .bindings_frozen = pn.value.bindings_frozen,
         };
     }
 
@@ -790,7 +796,7 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
 
     var merged_entries: std.ArrayList(core.EnvEntry) = .empty;
     defer merged_entries.deinit(a);
-    const out_entries: []const core.EnvEntry = if (shim_plan_opt) |sp| blk: {
+    const base_entries: []const core.EnvEntry = if (shim_plan_opt) |sp| blk: {
         for (plan.entries) |entry| {
             var overridden = false;
             for (sp.entries) |se| {
@@ -806,6 +812,21 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
         merged_entries.appendSlice(a, sp.entries) catch return .general_error;
         break :blk merged_entries.items;
     } else plan.entries;
+
+    var binding_env_opt: ?bindings_cli.MergedBindingsEnv = null;
+    defer if (binding_env_opt) |*be| be.deinit(a);
+    var combined_warnings: std.ArrayList([]const u8) = .empty;
+    defer combined_warnings.deinit(a);
+    combined_warnings.appendSlice(a, plan.warnings) catch return .general_error;
+
+    const out_entries: []const core.EnvEntry = if (eff.bindings_frozen) |*frozen| blk: {
+        const merged = bindings_cli.mergeBindingsEnv(a, base_entries, frozen) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "ENV_BINDINGS_FAILED", "failed to merge workspace binding environment", false, "");
+        };
+        binding_env_opt = merged;
+        combined_warnings.appendSlice(a, binding_env_opt.?.warnings) catch return .general_error;
+        break :blk binding_env_opt.?.entries;
+    } else base_entries;
 
     const eff_fmt: adapter.EnvFormat = if (env.json) .json else args.format;
     const formatted = adapter.formatEnv(a, out_entries, eff_fmt) catch {
@@ -826,10 +847,10 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
             .missing_required_tools = plan.missing_required_tools,
             .git_shim = eff_git_shim.asString(),
             .env = parsed_map.value,
-        }, plan.warnings) catch return .general_error;
+        }, combined_warnings.items) catch return .general_error;
     } else {
         env.stdout.writeAll(formatted) catch return .general_error;
-        for (plan.warnings) |w| {
+        for (combined_warnings.items) |w| {
             env.stderr.print("warning: {s}\n", .{w}) catch {};
         }
     }
@@ -1000,6 +1021,47 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
     };
     defer plan.deinit(a);
 
+    var merged_base: std.ArrayList(core.EnvEntry) = .empty;
+    defer merged_base.deinit(a);
+    const exec_base_entries: []const core.EnvEntry = if (shim_plan_opt) |sp| blk: {
+        for (plan.entries) |entry| {
+            var overridden = false;
+            for (sp.entries) |se| {
+                if (std.mem.eql(u8, entry.key, se.key)) {
+                    overridden = true;
+                    break;
+                }
+            }
+            if (!overridden) {
+                merged_base.append(a, entry) catch return @intFromEnum(core.ExitCode.general_error);
+            }
+        }
+        merged_base.appendSlice(a, sp.entries) catch return @intFromEnum(core.ExitCode.general_error);
+        break :blk merged_base.items;
+    } else plan.entries;
+
+    var binding_env_opt: ?bindings_cli.MergedBindingsEnv = null;
+    defer if (binding_env_opt) |*be| be.deinit(a);
+    var binding_probes_opt: ?bindings_cli.ProbedPorts = null;
+    defer if (binding_probes_opt) |*bp| bp.deinit(a);
+    var exec_warnings: std.ArrayList([]const u8) = .empty;
+    defer exec_warnings.deinit(a);
+    exec_warnings.appendSlice(a, plan.warnings) catch return @intFromEnum(core.ExitCode.general_error);
+
+    const final_entries: []const core.EnvEntry = if (eff.bindings_frozen) |*frozen| blk: {
+        const merged = bindings_cli.mergeBindingsEnv(a, exec_base_entries, frozen) catch {
+            return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "ENV_BINDINGS_FAILED", "failed to merge workspace binding environment", false, ""));
+        };
+        binding_env_opt = merged;
+        exec_warnings.appendSlice(a, binding_env_opt.?.warnings) catch return @intFromEnum(core.ExitCode.general_error);
+        const probed = bindings_cli.probePorts(a, env.io, frozen.ports) catch {
+            return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "PORT_PROBE_FAILED", "failed to probe workspace binding ports", false, ""));
+        };
+        binding_probes_opt = probed;
+        exec_warnings.appendSlice(a, binding_probes_opt.?.warnings) catch return @intFromEnum(core.ExitCode.general_error);
+        break :blk binding_env_opt.?.entries;
+    } else exec_base_entries;
+
     if (env.dry_run) {
         if (env.json) {
             json_mod.writeOk(env.stdout, t_cmd, .{
@@ -1009,28 +1071,26 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
                 .no_slot = args.no_slot,
                 .git_shim = eff_git_shim.asString(),
                 .command = cmd_preview,
-            }, plan.warnings) catch return @intFromEnum(core.ExitCode.general_error);
+            }, exec_warnings.items) catch return @intFromEnum(core.ExitCode.general_error);
         } else {
             env.stdout.print("dry-run exec {s} [jobs={d}, no_slot={}]: {s}\n", .{
                 node.name, granted_jobs, args.no_slot, cmd_preview,
             }) catch return @intFromEnum(core.ExitCode.general_error);
+            for (exec_warnings.items) |w| {
+                env.stderr.print("warning: {s}\n", .{w}) catch {};
+            }
         }
         return 0;
     }
 
-    for (plan.warnings) |w| {
+    for (exec_warnings.items) |w| {
         env.stderr.print("warning: {s}\n", .{w}) catch {};
     }
 
     var child_env = env.environ_map.clone(a) catch return @intFromEnum(core.ExitCode.general_error);
     defer child_env.deinit();
-    for (plan.entries) |entry| {
+    for (final_entries) |entry| {
         child_env.put(entry.key, entry.value) catch return @intFromEnum(core.ExitCode.general_error);
-    }
-    if (shim_plan_opt) |sp| {
-        for (sp.entries) |entry| {
-            child_env.put(entry.key, entry.value) catch return @intFromEnum(core.ExitCode.general_error);
-        }
     }
 
     const install_signals = !builtin.is_test;

@@ -258,6 +258,7 @@ pub const CloneNodeInsert = struct {
     updated_at_ms: i64,
     pruned_at_ms: ?i64 = null,
     metadata_json: []const u8 = "{}",
+    slot: ?i64 = null,
 };
 
 pub const CloneNodeRecord = struct {
@@ -286,6 +287,7 @@ pub const CloneNodeRecord = struct {
     updated_at_ms: i64,
     pruned_at_ms: ?i64,
     metadata_json: []u8,
+    slot: ?i64,
 
     pub fn deinit(self: *CloneNodeRecord, allocator: std.mem.Allocator) void {
         allocator.free(self.node_id);

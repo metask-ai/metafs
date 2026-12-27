@@ -36,6 +36,7 @@ pub const Error = sqlite.Error;
 pub const Db = sqlite.Db;
 pub const Stmt = sqlite.Stmt;
 pub const schema_v1_sql = sqlite.schema_v1_sql;
+pub const active_slot_index_sql = sqlite.active_slot_index_sql;
 pub const sqliteVersion = sqlite.sqliteVersion;
 pub const isThreadsafe = sqlite.isThreadsafe;
 pub const isLoadExtensionOmitted = sqlite.isLoadExtensionOmitted;
@@ -89,6 +90,10 @@ pub const nodeDir = layout.nodeDir;
 pub const nodeIndexPath = layout.nodeIndexPath;
 pub const nodeWorkPath = layout.nodeWorkPath;
 pub const nodeEphemeralPath = layout.nodeEphemeralPath;
+pub const repoRuntimeRoot = layout.repoRuntimeRoot;
+pub const nodeRuntimeDir = layout.nodeRuntimeDir;
+pub const nodeBindingsJsonPath = layout.nodeBindingsJsonPath;
+pub const nodeBindingsEnvPath = layout.nodeBindingsEnvPath;
 
 // Repo CRUD
 pub const insertRepo = repo.insertRepo;
@@ -97,6 +102,7 @@ pub const getRepoById = repo.getRepoById;
 
 // Clone node, Layer B1/B2, tree query, seed fallback resolver
 pub const insertNode = node.insertNode;
+pub const allocateSmallestFreeSlot = node.allocateSmallestFreeSlot;
 pub const getNodeById = node.getNodeById;
 pub const getNodeByName = node.getNodeByName;
 pub const listNodes = node.listNodes;

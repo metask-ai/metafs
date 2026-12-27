@@ -16,6 +16,7 @@ pub const exec_env = @import("exec_env.zig");
 pub const doctor = @import("doctor.zig");
 pub const pool = @import("pool.zig");
 pub const git_shim = @import("git_shim.zig");
+pub const bindings = @import("bindings.zig");
 
 pub const VersionData = struct {
     version: []const u8,
@@ -353,5 +354,6 @@ test "unknown flag returns usage_or_config with JSON error envelope" {
 test {
     _ = pool;
     _ = git_shim;
+    _ = bindings;
     _ = @import("e2e_tests.zig");
 }

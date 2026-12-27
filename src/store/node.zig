@@ -16,7 +16,7 @@ const node_select_cols =
     "depth, state, backend_used, work_path, ephemeral_root_path, index_path, " ++
     "base_commit_sha, host_head_sha, public_base_sha, host_dirty_state, " ++
     "active_checkpoint_id, last_export_ref, last_export_sha, last_export_tree_sha, " ++
-    "build_generation, created_at_ms, updated_at_ms, pruned_at_ms, metadata_json";
+    "build_generation, created_at_ms, updated_at_ms, pruned_at_ms, metadata_json, slot";
 
 fn validateNodeInsert(input: types.CloneNodeInsert) Error!void {
     if (input.node_id.len == 0 or input.repo_id.len == 0 or input.name.len == 0 or input.work_path.len == 0) {
@@ -25,13 +25,16 @@ fn validateNodeInsert(input: types.CloneNodeInsert) Error!void {
     if (input.depth < 0 or input.build_generation < 0) return error.InvalidInput;
     switch (input.node_kind) {
         .host_root => {
-            if (input.parent_node_id != null or input.depth != 0 or input.origin_checkpoint_id != null) {
+            if (input.parent_node_id != null or input.depth != 0 or input.origin_checkpoint_id != null or input.slot != null) {
                 return error.InvalidInput;
             }
         },
         .workspace => {
             if (input.parent_node_id == null or input.depth < 1) {
                 return error.InvalidInput;
+            }
+            if (input.slot) |s| {
+                if (s < 0) return error.InvalidInput;
             }
         },
     }
@@ -104,6 +107,7 @@ fn readNodeRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!typ
         .updated_at_ms = stmt.columnInt64(22),
         .pruned_at_ms = stmt.columnOptInt64(23),
         .metadata_json = metadata_json,
+        .slot = stmt.columnOptInt64(25),
     };
 }
 
@@ -115,8 +119,8 @@ pub fn insertNode(db: *Db, input: types.CloneNodeInsert) Error!void {
         \\    depth, state, backend_used, work_path, ephemeral_root_path, index_path,
         \\    base_commit_sha, host_head_sha, public_base_sha, host_dirty_state,
         \\    active_checkpoint_id, last_export_ref, last_export_sha, last_export_tree_sha,
-        \\    build_generation, created_at_ms, updated_at_ms, pruned_at_ms, metadata_json
-        \\) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        \\    build_generation, created_at_ms, updated_at_ms, pruned_at_ms, metadata_json, slot
+        \\) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
     );
     defer stmt.deinit();
 
@@ -145,7 +149,33 @@ pub fn insertNode(db: *Db, input: types.CloneNodeInsert) Error!void {
     try stmt.bindInt64(23, input.updated_at_ms);
     try stmt.bindOptInt64(24, input.pruned_at_ms);
     try stmt.bindText(25, input.metadata_json);
+    try stmt.bindOptInt64(26, input.slot);
     try stmt.execDone();
+}
+
+/// Returns the smallest free non-negative workspace slot (`0, 1, 2, ...`) for `repo_id`.
+/// Call inside a `BEGIN IMMEDIATE` transaction before `insertNode`.
+pub fn allocateSmallestFreeSlot(db: *Db, repo_id: []const u8) Error!i64 {
+    if (repo_id.len == 0) return error.InvalidInput;
+    var stmt = try db.prepare(
+        "SELECT slot FROM clone_nodes " ++
+            "WHERE repo_id = ? AND state != 'pruned' AND slot IS NOT NULL " ++
+            "ORDER BY slot ASC;",
+    );
+    defer stmt.deinit();
+    try stmt.bindText(1, repo_id);
+
+    var candidate: i64 = 0;
+    while (try stmt.step()) {
+        const used = stmt.columnInt64(0);
+        if (used < candidate) continue;
+        if (used == candidate) {
+            candidate = std.math.add(i64, candidate, 1) catch return error.StateConflict;
+        } else {
+            break;
+        }
+    }
+    return candidate;
 }
 
 pub fn getNodeById(

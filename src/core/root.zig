@@ -4,6 +4,22 @@
 const std = @import("std");
 const build_options = @import("build_options");
 
+pub const bindings = @import("bindings.zig");
+pub const PortPoolConfig = bindings.PortPoolConfig;
+pub const SharedBindingConfig = bindings.SharedBindingConfig;
+pub const BindingsConfig = bindings.BindingsConfig;
+pub const FrozenPort = bindings.FrozenPort;
+pub const FrozenDir = bindings.FrozenDir;
+pub const FrozenShared = bindings.FrozenShared;
+pub const FrozenEnv = bindings.FrozenEnv;
+pub const FrozenBindings = bindings.FrozenBindings;
+pub const ResolvedSharedInput = bindings.ResolvedSharedInput;
+pub const EvaluateInput = bindings.EvaluateInput;
+pub const EvaluatedBindings = bindings.EvaluatedBindings;
+pub const BindingsError = bindings.BindingsError;
+pub const validateBindingsConfig = bindings.validateBindingsConfig;
+pub const evaluateBindings = bindings.evaluateBindings;
+
 pub const app_version: []const u8 = "0.2.0";
 pub const git_commit: []const u8 = build_options.git_commit;
 pub const schema_version: u32 = 1;
@@ -207,6 +223,7 @@ pub const MetafsConfig = struct {
     adapters: AdapterConfig = .{},
     paths: PathsConfig = .{},
     build: BuildConfig = .{},
+    bindings: ?BindingsConfig = null,
 };
 
 pub const EnvEntry = struct {
@@ -387,4 +404,8 @@ test "GitShimMode enum and MetafsConfig git_shim default and explicit readonly" 
     var explicit = try parseConfig(gpa, "{\"git_shim\":\"readonly\"}");
     defer explicit.deinit();
     try std.testing.expectEqualStrings("readonly", explicit.value.git_shim);
+}
+
+test {
+    _ = bindings;
 }

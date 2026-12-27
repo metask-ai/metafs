@@ -12,6 +12,7 @@ const adapter = @import("adapter");
 const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
 const exec_env = @import("exec_env.zig");
+const bindings_cli = @import("bindings.zig");
 
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -1536,6 +1537,7 @@ const CreateData = struct {
     seed_files_count: usize,
     adapters: []const []const u8,
     rust_warm_seeded: bool,
+    bindings: bindings_cli.BindingsJsonView,
     duration_ms: i64,
 };
 
@@ -1594,6 +1596,13 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "POLICY_LOAD_FAILED", "failed to load repository policy", false, ""),
     };
     defer policy.deinit(a);
+
+    const cfg_val = policy.cfgValue();
+    if (cfg_val.bindings) |*bcfg| {
+        core.validateBindingsConfig(bcfg) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid bindings configuration in .metafs.json", false, "check bindings port_pool, ports, dirs, shared, and env templates");
+        };
+    }
 
     const host_head_sha = git.readHeadSha(a, env.io, ctx.repo.host_root_path, ctx.repo.git_dir_path, env.environ_map) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_DISCOVER_FAILED", "failed to inspect host git HEAD", false, "");
@@ -1699,7 +1708,8 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
     const base_ref = git.formatHiddenBaseRef(a, node_id) catch return .general_error;
     defer a.free(base_ref);
 
-    // Reserve node name + pending journal entry (with full recovery payload) in a short BEGIN IMMEDIATE tx.
+    // Reserve node name + slot + pending journal entry (with full recovery payload) in a short BEGIN IMMEDIATE tx.
+    var allocated_slot: i64 = 0;
     {
         ctx.db.beginImmediate() catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin transaction", true, "retry");
@@ -1712,6 +1722,10 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
             dup.deinit(a);
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "an active workspace with this name already exists", false, "choose another name or remove the existing workspace");
         }
+
+        allocated_slot = store.allocateSmallestFreeSlot(&ctx.db, ctx.repo.repo_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to allocate workspace slot", true, "retry");
+        };
 
         const now = nowMs(env.io);
         store.insertNode(&ctx.db, .{
@@ -1728,6 +1742,7 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
             .index_path = index_path,
             .created_at_ms = now,
             .updated_at_ms = now,
+            .slot = allocated_slot,
         }) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "failed to reserve workspace node", false, "retry with a unique name");
         };
@@ -1775,6 +1790,7 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
             fail_ts,
         ) catch {};
         cleanupPartialNodeDir(a, ctx.repo.ws_root_path, node_id);
+        bindings_cli.cleanupRuntimeNodeDir(a, env.io, ctx.metafs_home, ctx.repo.repo_id, node_id);
     };
 
     Dir.cwd().createDirPath(env.io, node_dir) catch {
@@ -1847,7 +1863,6 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
 
     // Opt-in Rust warm_target_cow seeding keyed by v2 manifest (b0_tree_sha, Cargo.lock, rustc -vV, profile, target, features, rustflags).
     var rust_warm_seeded = false;
-    const cfg_val = policy.cfgValue();
     if (isAdapterEnabled(policy.enabled_adapters, "rust") and cfg_val.adapters.rust.warm_target_cow) {
         if (!hasActiveEphemeralRule(policy.rules, "target")) {
             if (a.dupe(u8, "rust warm_target_cow skipped: target/ contains tracked files")) |w| {
@@ -1970,6 +1985,56 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         }
     }
 
+    const runtime_root = store.repoRuntimeRoot(a, ctx.metafs_home, ctx.repo.repo_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to compute runtime root", false, "");
+    defer a.free(runtime_root);
+    const runtime_dir = store.nodeRuntimeDir(a, ctx.metafs_home, ctx.repo.repo_id, node_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to compute runtime dir", false, "");
+    defer a.free(runtime_dir);
+    const bindings_file = store.nodeBindingsJsonPath(a, ctx.metafs_home, ctx.repo.repo_id, node_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to compute bindings.json path", false, "");
+    defer a.free(bindings_file);
+    const env_file = store.nodeBindingsEnvPath(a, ctx.metafs_home, ctx.repo.repo_id, node_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to compute bindings.env path", false, "");
+    defer a.free(env_file);
+
+    const bindings_spec_eff: core.BindingsConfig = cfg_val.bindings orelse .{};
+    var norm_shared = bindings_cli.normalizeSharedBindings(a, env.io, ctx.repo.host_root_path, &bindings_spec_eff) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "BINDINGS_FAILED", "failed to normalize shared binding paths", false, "");
+    };
+    defer norm_shared.deinit(a);
+    for (norm_shared.warnings) |sw| {
+        if (a.dupe(u8, sw)) |w| {
+            create_warnings.append(a, w) catch a.free(w);
+        } else |_| {}
+    }
+
+    var eval_bindings = core.evaluateBindings(a, &bindings_spec_eff, .{
+        .slot = allocated_slot,
+        .ws_name = args.name,
+        .node_id = node_id,
+        .work_dir = work_path,
+        .runtime_dir = runtime_dir,
+        .bindings_file = bindings_file,
+        .env_file = env_file,
+        .resolved_shared = norm_shared.items,
+    }) catch |err| switch (err) {
+        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid bindings configuration for allocated slot", false, "adjust bindings port_pool base/stride"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to evaluate bindings", false, ""),
+    };
+    defer eval_bindings.deinit(a);
+    for (eval_bindings.warnings) |bw| {
+        if (a.dupe(u8, bw)) |w| {
+            create_warnings.append(a, w) catch a.free(w);
+        } else |_| {}
+    }
+
+    var mat_bindings = bindings_cli.materializeRuntimeBindings(a, env.io, runtime_root, &eval_bindings.frozen) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "BINDINGS_MATERIALIZE_FAILED", "failed to materialize runtime bindings", false, "");
+    };
+    defer mat_bindings.deinit(a);
+    for (mat_bindings.warnings) |mw| {
+        if (a.dupe(u8, mw)) |w| {
+            create_warnings.append(a, w) catch a.free(w);
+        } else |_| {}
+    }
+
     const node_eff_cfg_json = exec_env.encodeNodeEffectiveConfig(a, .{
         .schema_version = 1,
         .git_shim = cfg_val.git_shim,
@@ -1978,6 +2043,8 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         .build = cfg_val.build,
         .seed_include = cfg_val.paths.seed_include,
         .ephemeral_exclude = cfg_val.paths.ephemeral_exclude,
+        .bindings_spec = cfg_val.bindings,
+        .bindings_frozen = eval_bindings.frozen,
     }) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize node effective config", false, "");
     defer a.free(node_eff_cfg_json);
 
@@ -2072,6 +2139,7 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
         .seed_files_count = seed_entries.len,
         .adapters = policy.enabled_adapters,
         .rust_warm_seeded = rust_warm_seeded,
+        .bindings = .{ .frozen = &eval_bindings.frozen, .probes = mat_bindings.probes },
         .duration_ms = dur,
     };
     if (env.json) {
@@ -2105,6 +2173,7 @@ const ForkData = struct {
     seed_origin: []const u8,
     seed_files_count: usize,
     copied_build_dirs: []const []const u8,
+    bindings: bindings_cli.BindingsJsonView,
     duration_ms: i64,
 };
 
@@ -2208,6 +2277,16 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         inherited_entries.items
     else
         legacy_policy_opt.?.policy_entries;
+
+    const child_bindings_spec_opt: ?core.BindingsConfig = if (parsed_parent_meta) |pm|
+        pm.value.bindings_spec
+    else
+        legacy_policy_opt.?.cfgValue().bindings;
+    if (child_bindings_spec_opt) |*bcfg| {
+        core.validateBindingsConfig(bcfg) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid bindings configuration", false, "check bindings port_pool, ports, dirs, shared, and env templates");
+        };
+    }
 
     var parent_eph_pats: std.ArrayList([]const u8) = .empty;
     defer parent_eph_pats.deinit(a);
@@ -2548,6 +2627,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
     const child_base_ref = git.formatHiddenBaseRef(a, child_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to format child base ref", false, "");
     defer a.free(child_base_ref);
 
+    var child_slot: i64 = 0;
     {
         ctx.db.beginImmediate() catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin fork reservation", true, "retry");
         var committed = false;
@@ -2566,6 +2646,10 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "parent workspace became busy concurrently; run metafs doctor --repair or retry", true, "run `metafs doctor --repair`");
         }
 
+        child_slot = store.allocateSmallestFreeSlot(&ctx.db, ctx.repo.repo_id) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to allocate child workspace slot", true, "retry");
+        };
+
         const now = nowMs(env.io);
         store.insertNode(&ctx.db, .{
             .node_id = child_id,
@@ -2581,6 +2665,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             .index_path = child_index,
             .created_at_ms = now,
             .updated_at_ms = now,
+            .slot = child_slot,
         }) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "failed to reserve child node", false, "");
         };
@@ -2622,6 +2707,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             fail_ts,
         ) catch {};
         cleanupPartialNodeDir(a, ctx.repo.ws_root_path, child_id);
+        bindings_cli.cleanupRuntimeNodeDir(a, env.io, ctx.metafs_home, ctx.repo.repo_id, child_id);
     };
 
     Dir.cwd().createDirPath(env.io, child_dir) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create child directory", false, "");
@@ -2817,6 +2903,85 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         } else |_| {}
     }
 
+    const child_rt_root = store.repoRuntimeRoot(a, ctx.metafs_home, ctx.repo.repo_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to compute runtime root", false, "");
+    defer a.free(child_rt_root);
+    const child_rt_dir = store.nodeRuntimeDir(a, ctx.metafs_home, ctx.repo.repo_id, child_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to compute child runtime dir", false, "");
+    defer a.free(child_rt_dir);
+    const child_bindings_file = store.nodeBindingsJsonPath(a, ctx.metafs_home, ctx.repo.repo_id, child_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to compute child bindings.json path", false, "");
+    defer a.free(child_bindings_file);
+    const child_env_file = store.nodeBindingsEnvPath(a, ctx.metafs_home, ctx.repo.repo_id, child_id) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to compute child bindings.env path", false, "");
+    defer a.free(child_env_file);
+
+    const child_bindings_spec_eff: core.BindingsConfig = child_bindings_spec_opt orelse .{};
+    var child_norm_shared = bindings_cli.normalizeSharedBindings(a, env.io, ctx.repo.host_root_path, &child_bindings_spec_eff) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "BINDINGS_FAILED", "failed to normalize shared binding paths", false, "");
+    };
+    defer child_norm_shared.deinit(a);
+    for (child_norm_shared.warnings) |sw| {
+        if (a.dupe(u8, sw)) |w| {
+            warnings.append(a, w) catch a.free(w);
+        } else |_| {}
+    }
+
+    var child_eval_bindings = core.evaluateBindings(a, &child_bindings_spec_eff, .{
+        .slot = child_slot,
+        .ws_name = args.child,
+        .node_id = child_id,
+        .work_dir = child_work,
+        .runtime_dir = child_rt_dir,
+        .bindings_file = child_bindings_file,
+        .env_file = child_env_file,
+        .resolved_shared = child_norm_shared.items,
+    }) catch |err| switch (err) {
+        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid bindings configuration for allocated child slot", false, "adjust bindings port_pool base/stride"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to evaluate child bindings", false, ""),
+    };
+    defer child_eval_bindings.deinit(a);
+    for (child_eval_bindings.warnings) |bw| {
+        if (a.dupe(u8, bw)) |w| {
+            warnings.append(a, w) catch a.free(w);
+        } else |_| {}
+    }
+
+    var child_mat_bindings = bindings_cli.materializeRuntimeBindings(a, env.io, child_rt_root, &child_eval_bindings.frozen) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "BINDINGS_MATERIALIZE_FAILED", "failed to materialize child runtime bindings", false, "");
+    };
+    defer child_mat_bindings.deinit(a);
+    for (child_mat_bindings.warnings) |mw| {
+        if (a.dupe(u8, mw)) |w| {
+            warnings.append(a, w) catch a.free(w);
+        } else |_| {}
+    }
+
+    const child_eff_cfg: exec_env.NodeEffectiveConfig = if (parsed_parent_meta) |pm| .{
+        .schema_version = pm.value.schema_version,
+        .git_shim = pm.value.git_shim,
+        .adapters = pm.value.adapters,
+        .rust = pm.value.rust,
+        .build = pm.value.build,
+        .seed_include = pm.value.seed_include,
+        .ephemeral_exclude = pm.value.ephemeral_exclude,
+        .bindings_spec = child_bindings_spec_opt,
+        .bindings_frozen = child_eval_bindings.frozen,
+    } else blk: {
+        const lcfg = legacy_policy_opt.?.cfgValue();
+        break :blk .{
+            .schema_version = 1,
+            .git_shim = lcfg.git_shim,
+            .adapters = legacy_policy_opt.?.enabled_adapters,
+            .rust = lcfg.adapters.rust,
+            .build = lcfg.build,
+            .seed_include = lcfg.paths.seed_include,
+            .ephemeral_exclude = lcfg.paths.ephemeral_exclude,
+            .bindings_spec = child_bindings_spec_opt,
+            .bindings_frozen = child_eval_bindings.frozen,
+        };
+    };
+    const child_eff_cfg_json = exec_env.encodeNodeEffectiveConfig(a, child_eff_cfg) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to serialize child effective config", false, "");
+    };
+    defer a.free(child_eff_cfg_json);
+
     ensureZeroRefCas(a, env.io, ctx.repo.git_dir_path, child_base_ref, &origin_commit_sha, env.environ_map) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_UPDATE_FAILED", "failed to create child base ref", false, "");
     };
@@ -2865,7 +3030,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         if (actual_backend_used != child_backend_used) {
             store.updateNodeBackendUsed(&ctx.db, child_id, actual_backend_used, now) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_UPDATE_FAILED", "failed to persist runtime fork backend_used", false, "");
         }
-        store.updateNodeMetadata(&ctx.db, child_id, parent.metadata_json, now) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_UPDATE_FAILED", "failed to persist child effective config", false, "");
+        store.updateNodeMetadata(&ctx.db, child_id, child_eff_cfg_json, now) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_UPDATE_FAILED", "failed to persist child effective config", false, "");
         store.finishOp(&ctx.db, op_id, .committed, null, now) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to finalize fork op", false, "");
         ctx.db.commit() catch return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit fork tx", true, "retry");
         committed = true;
@@ -2887,6 +3052,7 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
         .seed_origin = seed_origin_str,
         .seed_files_count = seed_count,
         .copied_build_dirs = copied_build_dirs.items,
+        .bindings = .{ .frozen = &child_eval_bindings.frozen, .probes = child_mat_bindings.probes },
         .duration_ms = dur,
     };
     if (env.json) {
@@ -3114,6 +3280,24 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
     else
         false;
 
+    var parsed_meta = exec_env.decodeNodeEffectiveConfig(a, node.metadata_json) catch null;
+    defer if (parsed_meta) |*pm| pm.deinit();
+
+    var probed_opt: ?bindings_cli.ProbedPorts = null;
+    defer if (probed_opt) |*p| p.deinit(a);
+    var status_bindings: ?bindings_cli.BindingsJsonView = null;
+    var status_warnings: []const []const u8 = &.{};
+    if (node.slot != null) {
+        if (parsed_meta) |*pm| {
+            if (pm.value.bindings_frozen) |*frozen| {
+                const probed = bindings_cli.probePorts(a, env.io, frozen.ports) catch return .general_error;
+                probed_opt = probed;
+                status_bindings = .{ .frozen = frozen, .probes = probed_opt.?.statuses };
+                status_warnings = probed_opt.?.warnings;
+            }
+        }
+    }
+
     if (env.json) {
         json_mod.writeOk(env.stdout, t_cmd, .{
             .node_id = node.node_id,
@@ -3133,11 +3317,15 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
             .export_fresh = export_fresh,
             .last_export_ref = node.last_export_ref,
             .seed_files_count = seeds.len,
-        }, &.{}) catch return .general_error;
+            .bindings = status_bindings,
+        }, status_warnings) catch return .general_error;
     } else {
         env.stdout.print("{s} [{s}] depth={d} changed={d} (+{d}/-{d}) export_fresh={} seeds={d}\n", .{
             node.name, node.state.asString(), node.depth, diff_res.summary.files_changed, diff_res.summary.additions, diff_res.summary.deletions, export_fresh, seeds.len,
         }) catch return .general_error;
+        for (status_warnings) |w| {
+            env.stderr.print("warning: {s}\n", .{w}) catch {};
+        }
     }
     return .ok;
 }
@@ -4313,6 +4501,28 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
     };
 
     cow.removeSubtree(canon_ws_root, node.node_id) catch {};
+
+    const rt_root = store.repoRuntimeRoot(a, ctx.metafs_home, ctx.repo.repo_id) catch return .general_error;
+    defer a.free(rt_root);
+    const canon_rt_root_opt: ?[]u8 = realPathOwned(a, env.io, rt_root) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => {
+            store.transitionNodeState(&ctx.db, node.node_id, .pruning, .corrupted, null, nowMs(env.io)) catch {};
+            store.finishOp(&ctx.db, op_id, .needs_doctor, "failed to resolve runtime_root", nowMs(env.io)) catch {};
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve runtime_root", false, "");
+        },
+    };
+    defer if (canon_rt_root_opt) |p| a.free(p);
+    if (canon_rt_root_opt) |canon_rt_root| {
+        cow.removeSubtree(canon_rt_root, node.node_id) catch |err| switch (err) {
+            error.NotFound => {},
+            else => {
+                store.transitionNodeState(&ctx.db, node.node_id, .pruning, .corrupted, null, nowMs(env.io)) catch {};
+                store.finishOp(&ctx.db, op_id, .needs_doctor, "failed to remove runtime dir", nowMs(env.io)) catch {};
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REMOVE_FAILED", "failed to safely delete workspace runtime directory", false, "");
+            },
+        };
+    }
 
     {
         const now = nowMs(env.io);
