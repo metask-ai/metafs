@@ -11,6 +11,9 @@
         },
         "metafs_prepare_worker": {
           "eager": true
+        },
+        "metafs_studio": {
+          "eager": true
         }
       }
     }

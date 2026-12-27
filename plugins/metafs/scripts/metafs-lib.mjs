@@ -137,6 +137,23 @@ export async function runGitPorcelain(cwd, timeoutMs = 3000) {
   }
 }
 
+export function extractDeletedWorkspaces(lsData) {
+  if (Array.isArray(lsData?.deleted_workspaces)) return lsData.deleted_workspaces;
+  if (Array.isArray(lsData?.deleted)) return lsData.deleted;
+  return [];
+}
+
+export function extractRefsAndPins(refsData) {
+  const refs = refsData && typeof refsData === "object" && !Array.isArray(refsData) ? refsData : {};
+  let pins = [];
+  if (Array.isArray(refs.refs)) {
+    pins = refs.refs.filter((r) => r && typeof r === "object" && r.kind === "pin");
+  } else if (Array.isArray(refs.pins)) {
+    pins = refs.pins;
+  }
+  return { refs, pins };
+}
+
 export function isMetaFsRepoSync(startDir) {
   const gitRoot = findGitRoot(startDir);
   if (!gitRoot) return { initialized: false, gitRoot: null, bin: null, lsRes: null };
