@@ -7,12 +7,26 @@ const std = @import("std");
 const core = @import("core");
 const store = @import("store");
 const git = @import("git");
-const commands = @import("commands.zig");
 
 const Io = std.Io;
 const Dir = Io.Dir;
 
 var shim_tmp_counter: std.atomic.Value(u64) = .init(0);
+
+pub const RoGitDirStatus = union(enum) {
+    /// Canonical absolute `ro-gitdir` path (caller frees).
+    ok: []u8,
+    /// Refresh failed, but valid previous `ro-gitdir/{HEAD,commondir}` remain on disk.
+    stale: struct { code: []const u8, message: []const u8 },
+    /// `ro-gitdir` could not be created/validated and no valid previous copy exists.
+    unavailable: struct { code: []const u8, message: []const u8 },
+};
+
+fn realPathOwned(allocator: std.mem.Allocator, io: Io, path: []const u8) ![]u8 {
+    const z = try Dir.cwd().realPathFileAlloc(io, path, allocator);
+    defer allocator.free(z);
+    return try allocator.dupe(u8, z);
+}
 
 pub const ReadonlyEnvPlan = struct {
     entries: []core.EnvEntry,
@@ -44,7 +58,233 @@ fn isExecutableFile(io: Io, path_z: [:0]const u8) bool {
 fn resolveCanonSelfExe(allocator: std.mem.Allocator, io: Io) ![]u8 {
     const self_exe = try std.process.executablePathAlloc(io, allocator);
     defer allocator.free(self_exe);
-    return commands.realPathOwned(allocator, io, self_exe);
+    return realPathOwned(allocator, io, self_exe);
+}
+
+fn trimSingleTrailingNewline(bytes: []const u8) []const u8 {
+    if (bytes.len > 0 and bytes[bytes.len - 1] == '\n') return bytes[0 .. bytes.len - 1];
+    return bytes;
+}
+
+fn hasNoControlNewlineOrNul(s: []const u8) bool {
+    for (s) |ch| {
+        if (ch == 0 or ch == '\n' or ch == '\r') return false;
+    }
+    return true;
+}
+
+/// Validates that `ro_git_dir` itself is a real directory (not a symlink) and that
+/// `ro_git_dir/HEAD` and `ro_git_dir/commondir` exist as readable regular files
+/// (never symlinks) containing a 40-hex commit SHA and an absolute path.
+/// Returns `null` when valid, or a static reason string on failure.
+fn verifyRoGitDirFiles(allocator: std.mem.Allocator, io: Io, ro_git_dir: []const u8) ?[]const u8 {
+    const ro_dir_trimmed = trimTrailingSlashesExceptRoot(ro_git_dir);
+    const dir_st = Dir.cwd().statFile(io, ro_dir_trimmed, .{ .follow_symlinks = false }) catch {
+        return "ro-gitdir directory is missing or inaccessible";
+    };
+    if (dir_st.kind != .directory) {
+        return "ro-gitdir path is not a directory";
+    }
+
+    const head_path = Dir.path.join(allocator, &.{ ro_git_dir, "HEAD" }) catch return "out of memory validating ro-gitdir/HEAD";
+    defer allocator.free(head_path);
+    const head_st = Dir.cwd().statFile(io, head_path, .{ .follow_symlinks = false }) catch {
+        return "ro-gitdir/HEAD is missing";
+    };
+    if (head_st.kind != .file) {
+        return "ro-gitdir/HEAD is not a regular file";
+    }
+    const head_bytes = Dir.cwd().readFileAlloc(io, head_path, allocator, .limited(128)) catch {
+        return "ro-gitdir/HEAD is unreadable";
+    };
+    defer allocator.free(head_bytes);
+    const head_sha = trimSingleTrailingNewline(head_bytes);
+    if (!core.isFullHexSha(head_sha)) {
+        return "ro-gitdir/HEAD does not contain a valid 40-hex commit SHA";
+    }
+
+    const common_path = Dir.path.join(allocator, &.{ ro_git_dir, "commondir" }) catch return "out of memory validating ro-gitdir/commondir";
+    defer allocator.free(common_path);
+    const common_st = Dir.cwd().statFile(io, common_path, .{ .follow_symlinks = false }) catch {
+        return "ro-gitdir/commondir is missing";
+    };
+    if (common_st.kind != .file) {
+        return "ro-gitdir/commondir is not a regular file";
+    }
+    const common_bytes = Dir.cwd().readFileAlloc(io, common_path, allocator, .limited(Dir.max_path_bytes + 2)) catch {
+        return "ro-gitdir/commondir is unreadable";
+    };
+    defer allocator.free(common_bytes);
+    const common_val = trimSingleTrailingNewline(common_bytes);
+    if (common_val.len == 0 or !Dir.path.isAbsolute(common_val) or !hasNoControlNewlineOrNul(common_val)) {
+        return "ro-gitdir/commondir does not contain a valid absolute path";
+    }
+    return null;
+}
+
+fn fileMatchesContentAndMode0444(
+    allocator: std.mem.Allocator,
+    io: Io,
+    path: []const u8,
+    expected: []const u8,
+) bool {
+    const st = Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    if (st.kind != .file) return false;
+    if ((st.permissions.toMode() & 0o777) != 0o444) return false;
+    if (st.size != expected.len) return false;
+    const actual = Dir.cwd().readFileAlloc(io, path, allocator, .limited(expected.len + 1)) catch return false;
+    defer allocator.free(actual);
+    return std.mem.eql(u8, actual, expected);
+}
+
+fn writeAtomicReadOnlyFile(
+    allocator: std.mem.Allocator,
+    io: Io,
+    dir_path: []const u8,
+    file_name: []const u8,
+    contents: []const u8,
+) !void {
+    const pid = std.c.getpid();
+    const seq = shim_tmp_counter.fetchAdd(1, .monotonic);
+    const tmp_name = try std.fmt.allocPrint(allocator, ".{s}.tmp.{d}.{d}", .{ file_name, pid, seq });
+    defer allocator.free(tmp_name);
+    const tmp_path = try Dir.path.join(allocator, &.{ dir_path, tmp_name });
+    defer allocator.free(tmp_path);
+    const final_path = try Dir.path.join(allocator, &.{ dir_path, file_name });
+    defer allocator.free(final_path);
+
+    var f = try Dir.cwd().createFile(io, tmp_path, .{ .truncate = true, .permissions = .fromMode(0o600) });
+    errdefer Dir.cwd().deleteFile(io, tmp_path) catch {};
+    {
+        defer f.close(io);
+        try f.writeStreamingAll(io, contents);
+        try f.setPermissions(io, .fromMode(0o444));
+    }
+    try Dir.renameAbsolute(tmp_path, final_path, io);
+}
+
+fn roGitDirFailStatus(allocator: std.mem.Allocator, io: Io, ro_dir_path: []const u8, msg: []const u8) RoGitDirStatus {
+    if (verifyRoGitDirFiles(allocator, io, ro_dir_path) == null) {
+        return .{ .stale = .{ .code = "RO_GITDIR_STALE", .message = msg } };
+    }
+    return .{ .unavailable = .{ .code = "RO_GITDIR_UNAVAILABLE", .message = msg } };
+}
+
+/// Atomically maintains `<node_dir>/ro-gitdir/` (mode `0755`) containing read-only
+/// (`0444`) `HEAD` (`<40-hex>\n`) and `commondir` (`<canonical common_git_dir>\n`).
+/// Never fails the caller; returns `.stale` when a valid previous copy remains on disk,
+/// or `.unavailable` otherwise.
+pub fn ensureRoGitDir(
+    allocator: std.mem.Allocator,
+    io: Io,
+    node_dir: []const u8,
+    cursor_commit_sha: []const u8,
+    common_git_dir: []const u8,
+) RoGitDirStatus {
+    if (!core.isFullHexSha(cursor_commit_sha)) {
+        return .{ .unavailable = .{
+            .code = "RO_GITDIR_UNAVAILABLE",
+            .message = "cursor commit SHA is not a valid 40-char lowercase hex SHA",
+        } };
+    }
+
+    const ro_dir_path = Dir.path.join(allocator, &.{ node_dir, "ro-gitdir" }) catch {
+        return .{ .unavailable = .{ .code = "RO_GITDIR_UNAVAILABLE", .message = "out of memory constructing ro-gitdir path" } };
+    };
+    defer allocator.free(ro_dir_path);
+
+    if (common_git_dir.len == 0 or !Dir.path.isAbsolute(common_git_dir) or !hasNoControlNewlineOrNul(common_git_dir)) {
+        return roGitDirFailStatus(allocator, io, ro_dir_path, "common git dir path is empty, relative, or invalid");
+    }
+
+    const canon_common = realPathOwned(allocator, io, common_git_dir) catch {
+        return roGitDirFailStatus(allocator, io, ro_dir_path, "failed to canonicalize common git dir path");
+    };
+    defer allocator.free(canon_common);
+    if (!hasNoControlNewlineOrNul(canon_common)) {
+        return roGitDirFailStatus(allocator, io, ro_dir_path, "canonical common git dir contains invalid control characters");
+    }
+
+    const ro_dir_trimmed = trimTrailingSlashesExceptRoot(ro_dir_path);
+    if (Dir.cwd().statFile(io, ro_dir_trimmed, .{ .follow_symlinks = false })) |st| {
+        if (st.kind != .directory) {
+            return .{ .unavailable = .{
+                .code = "RO_GITDIR_UNAVAILABLE",
+                .message = "ro-gitdir path is not a directory",
+            } };
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return roGitDirFailStatus(allocator, io, ro_dir_path, "failed to stat ro-gitdir directory"),
+    }
+
+    Dir.cwd().createDirPath(io, ro_dir_path) catch {
+        return roGitDirFailStatus(allocator, io, ro_dir_path, "failed to create ro-gitdir directory");
+    };
+    const post_dir_st = Dir.cwd().statFile(io, ro_dir_trimmed, .{ .follow_symlinks = false }) catch {
+        return roGitDirFailStatus(allocator, io, ro_dir_path, "failed to stat ro-gitdir directory");
+    };
+    if (post_dir_st.kind != .directory) {
+        return .{ .unavailable = .{
+            .code = "RO_GITDIR_UNAVAILABLE",
+            .message = "ro-gitdir path is not a directory",
+        } };
+    }
+    const canon_ro_dir = realPathOwned(allocator, io, ro_dir_path) catch {
+        return roGitDirFailStatus(allocator, io, ro_dir_path, "failed to canonicalize ro-gitdir directory");
+    };
+    errdefer allocator.free(canon_ro_dir);
+
+    var d = Dir.cwd().openDir(io, canon_ro_dir, .{ .follow_symlinks = false }) catch {
+        allocator.free(canon_ro_dir);
+        return roGitDirFailStatus(allocator, io, ro_dir_path, "failed to open ro-gitdir directory");
+    };
+    d.setPermissions(io, .fromMode(0o755)) catch {
+        d.close(io);
+        allocator.free(canon_ro_dir);
+        return roGitDirFailStatus(allocator, io, ro_dir_path, "failed to set ro-gitdir directory mode 0755");
+    };
+    d.close(io);
+
+    const head_expected = std.fmt.allocPrint(allocator, "{s}\n", .{cursor_commit_sha}) catch {
+        allocator.free(canon_ro_dir);
+        return roGitDirFailStatus(allocator, io, ro_dir_path, "out of memory formatting ro-gitdir/HEAD");
+    };
+    defer allocator.free(head_expected);
+
+    const common_expected = std.fmt.allocPrint(allocator, "{s}\n", .{canon_common}) catch {
+        allocator.free(canon_ro_dir);
+        return roGitDirFailStatus(allocator, io, ro_dir_path, "out of memory formatting ro-gitdir/commondir");
+    };
+    defer allocator.free(common_expected);
+
+    const head_path = Dir.path.join(allocator, &.{ canon_ro_dir, "HEAD" }) catch {
+        allocator.free(canon_ro_dir);
+        return roGitDirFailStatus(allocator, io, ro_dir_path, "out of memory constructing ro-gitdir/HEAD path");
+    };
+    defer allocator.free(head_path);
+
+    const common_path = Dir.path.join(allocator, &.{ canon_ro_dir, "commondir" }) catch {
+        allocator.free(canon_ro_dir);
+        return roGitDirFailStatus(allocator, io, ro_dir_path, "out of memory constructing ro-gitdir/commondir path");
+    };
+    defer allocator.free(common_path);
+
+    if (!fileMatchesContentAndMode0444(allocator, io, head_path, head_expected)) {
+        writeAtomicReadOnlyFile(allocator, io, canon_ro_dir, "HEAD", head_expected) catch {
+            allocator.free(canon_ro_dir);
+            return roGitDirFailStatus(allocator, io, ro_dir_path, "failed to atomically write ro-gitdir/HEAD");
+        };
+    }
+
+    if (!fileMatchesContentAndMode0444(allocator, io, common_path, common_expected)) {
+        writeAtomicReadOnlyFile(allocator, io, canon_ro_dir, "commondir", common_expected) catch {
+            allocator.free(canon_ro_dir);
+            return roGitDirFailStatus(allocator, io, ro_dir_path, "failed to atomically write ro-gitdir/commondir");
+        };
+    }
+
+    return .{ .ok = canon_ro_dir };
 }
 
 /// Ensures `$METAFS_HOME/shims/readonly/git` exists as a symlink to the canonical
@@ -95,7 +335,7 @@ pub fn resolveRealGitPath(
     canon_self_exe: []const u8,
 ) ![]u8 {
     const path_env = environ_map.get("PATH") orelse return error.GitNotFound;
-    const canon_shim_dir: ?[]u8 = commands.realPathOwned(allocator, io, shim_dir) catch null;
+    const canon_shim_dir: ?[]u8 = realPathOwned(allocator, io, shim_dir) catch null;
     defer if (canon_shim_dir) |p| allocator.free(p);
 
     var it = std.mem.splitScalar(u8, path_env, ':');
@@ -105,7 +345,7 @@ pub fn resolveRealGitPath(
         if (std.mem.eql(u8, dir, shim_dir)) continue;
 
         if (canon_shim_dir) |cs| {
-            const canon_dir_opt = commands.realPathOwned(allocator, io, dir) catch null;
+            const canon_dir_opt = realPathOwned(allocator, io, dir) catch null;
             if (canon_dir_opt) |cd| {
                 defer allocator.free(cd);
                 if (std.mem.eql(u8, cd, cs)) continue;
@@ -121,7 +361,7 @@ pub fn resolveRealGitPath(
             continue;
         }
 
-        const cand_canon = commands.realPathOwned(allocator, io, cand) catch {
+        const cand_canon = realPathOwned(allocator, io, cand) catch {
             allocator.free(cand);
             continue;
         };
@@ -137,16 +377,25 @@ pub fn resolveRealGitPath(
 
 /// Ensures the readonly shim symlink exists, resolves real `git`, and returns the
 /// env entries to inject into `metafs env` / `metafs exec`. Never emits `GIT_DIR`,
-/// `GIT_WORK_TREE`, or `GIT_INDEX_FILE`.
+/// `GIT_WORK_TREE`, or `GIT_INDEX_FILE`, and never falls back to `repo.git_dir_path`.
 pub fn prepareReadonlyEnv(
     allocator: std.mem.Allocator,
     io: Io,
     metafs_home: []const u8,
     environ_map: *const std.process.Environ.Map,
     repo: *const store.RepoRecord,
-    node: *const store.CloneNodeRecord,
+    ws: *const store.WorkspaceRecord,
+    ro_git_dir: []const u8,
 ) !ReadonlyEnvPlan {
-    const index_path = node.index_path orelse return error.MissingIndex;
+    _ = repo;
+    if (ws.index_path.len == 0) return error.MissingIndex;
+    if (ro_git_dir.len == 0 or !Dir.path.isAbsolute(ro_git_dir)) return error.MissingRoGitDir;
+
+    if (verifyRoGitDirFiles(allocator, io, ro_git_dir) != null) {
+        return error.MissingRoGitDir;
+    }
+    const canon_ro_git_dir = realPathOwned(allocator, io, ro_git_dir) catch return error.MissingRoGitDir;
+    errdefer allocator.free(canon_ro_git_dir);
 
     const shim_dir = try ensureReadonlyGitShim(allocator, io, metafs_home);
     errdefer allocator.free(shim_dir);
@@ -181,17 +430,18 @@ pub fn prepareReadonlyEnv(
     filled = 2;
     owned_values[2] = try allocator.dupe(u8, shim_dir);
     filled = 3;
-    owned_values[3] = try allocator.dupe(u8, repo.git_dir_path);
+    owned_values[3] = canon_ro_git_dir;
     filled = 4;
-    owned_values[4] = try allocator.dupe(u8, node.work_path);
+    // ownership transferred into owned_values[3]
+    owned_values[4] = try allocator.dupe(u8, ws.work_path);
     filled = 5;
-    owned_values[5] = try allocator.dupe(u8, index_path);
+    owned_values[5] = try allocator.dupe(u8, ws.index_path);
     filled = 6;
     owned_values[6] = try allocator.dupe(u8, real_git);
     filled = 7;
-    owned_values[7] = try allocator.dupe(u8, node.node_id);
+    owned_values[7] = try allocator.dupe(u8, ws.node_id);
     filled = 8;
-    owned_values[8] = try allocator.dupe(u8, node.name);
+    owned_values[8] = try allocator.dupe(u8, ws.name);
     filled = 9;
 
     const entries = try allocator.alloc(core.EnvEntry, 9);
@@ -437,6 +687,9 @@ pub fn validateArgs(user_args: []const []const u8) ValidationResult {
     var saw_info_flag = false;
     while (idx < user_args.len) : (idx += 1) {
         const tok = user_args[idx];
+        if (saw_info_flag) {
+            return .{ .reject = "info flags (--version/-v/--help/-h) cannot be combined with other flags or subcommands" };
+        }
         if (isAllowedZeroArgGlobalFlag(tok)) continue;
         if (isInfoOnlyGlobalFlag(tok)) {
             saw_info_flag = true;
@@ -450,9 +703,6 @@ pub fn validateArgs(user_args: []const []const u8) ValidationResult {
 
     if (idx >= user_args.len) {
         return .allow;
-    }
-    if (saw_info_flag) {
-        return .{ .reject = "info flags (--version/-v/--help/-h) are only allowed without a subcommand" };
     }
 
     const subcmd = user_args[idx];
@@ -556,7 +806,7 @@ pub fn validateArgs(user_args: []const []const u8) ValidationResult {
 
 fn writeBlocked(stderr: *Io.Writer, reason: []const u8) u8 {
     stderr.print(
-        "metafs git-shim (readonly): blocked: {s}\nUse MetaFS commands instead: metafs checkpoint | metafs rollback | metafs fork | metafs commit\n",
+        "metafs git-shim (readonly): blocked: {s}\nUse MetaFS commands instead: metafs snap | metafs restore | metafs fork | metafs export\n",
         .{reason},
     ) catch {};
     return 126;
@@ -589,7 +839,9 @@ fn isDiffFamilySubcommand(subcmd: []const u8) bool {
     return std.mem.eql(u8, subcmd, "diff") or
         std.mem.eql(u8, subcmd, "log") or
         std.mem.eql(u8, subcmd, "show") or
-        std.mem.eql(u8, subcmd, "diff-tree");
+        std.mem.eql(u8, subcmd, "diff-tree") or
+        std.mem.eql(u8, subcmd, "rev-list") or
+        std.mem.eql(u8, subcmd, "shortlog");
 }
 
 const InjectedFlags = struct {
@@ -598,7 +850,7 @@ const InjectedFlags = struct {
 };
 
 const diff_family_injected_flags: []const [:0]const u8 = &.{ "--no-ext-diff", "--no-textconv" };
-const blame_injected_flags: []const [:0]const u8 = &.{"--no-textconv"};
+const no_textconv_injected_flags: []const [:0]const u8 = &.{"--no-textconv"};
 
 /// Returns the subcommand index and neutralizing flags to inject immediately after it.
 /// Note: `-c diff.external=` cannot be used because Git treats empty string as an executable
@@ -613,12 +865,67 @@ fn injectedFlagsForSubcommand(user_args: []const []const u8) ?InjectedFlags {
         if (isDiffFamilySubcommand(tok)) {
             return .{ .subcmd_idx = idx, .flags = diff_family_injected_flags };
         }
-        if (std.mem.eql(u8, tok, "blame")) {
-            return .{ .subcmd_idx = idx, .flags = blame_injected_flags };
+        if (std.mem.eql(u8, tok, "blame") or std.mem.eql(u8, tok, "grep")) {
+            return .{ .subcmd_idx = idx, .flags = no_textconv_injected_flags };
         }
         return null;
     }
     return null;
+}
+
+/// Builds the scrubbed `envp` list for `execve`: drops every `GIT_*`, `METAFS_GIT_SHIM_*`,
+/// and pager/browser var, strips `shim_dir` from `PATH`, and pins readonly/non-interactive vars.
+fn buildScrubbedEnv(
+    allocator: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    shim_dir: []const u8,
+    canon_git_dir: []const u8,
+    work_tree: []const u8,
+    index_file: []const u8,
+) !std.ArrayList([:0]u8) {
+    var envp_z: std.ArrayList([:0]u8) = .empty;
+    errdefer {
+        for (envp_z.items) |item| allocator.free(item);
+        envp_z.deinit(allocator);
+    }
+
+    var it = environ_map.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        if (std.mem.startsWith(u8, key, "GIT_") or
+            std.mem.startsWith(u8, key, "METAFS_GIT_SHIM_") or
+            isScrubbedExternalExecEnv(key))
+        {
+            continue;
+        }
+        if (std.mem.eql(u8, key, "PATH") and shim_dir.len > 0) {
+            const stripped = try git.runner.stripPathDir(allocator, kv.value_ptr.*, shim_dir);
+            defer allocator.free(stripped);
+            const pair = try std.fmt.allocPrintSentinel(allocator, "PATH={s}", .{stripped}, 0);
+            errdefer allocator.free(pair);
+            try envp_z.append(allocator, pair);
+            continue;
+        }
+        const pair = try std.fmt.allocPrintSentinel(allocator, "{s}={s}", .{ key, kv.value_ptr.* }, 0);
+        errdefer allocator.free(pair);
+        try envp_z.append(allocator, pair);
+    }
+
+    const injected = [_]core.EnvEntry{
+        .{ .key = "GIT_DIR", .value = canon_git_dir },
+        .{ .key = "GIT_WORK_TREE", .value = work_tree },
+        .{ .key = "GIT_INDEX_FILE", .value = index_file },
+        .{ .key = "GIT_OPTIONAL_LOCKS", .value = "0" },
+        .{ .key = "GIT_NO_LAZY_FETCH", .value = "1" },
+        .{ .key = "GIT_TERMINAL_PROMPT", .value = "0" },
+    };
+    for (injected) |e| {
+        const pair = try std.fmt.allocPrintSentinel(allocator, "{s}={s}", .{ e.key, e.value }, 0);
+        errdefer allocator.free(pair);
+        try envp_z.append(allocator, pair);
+    }
+
+    return envp_z;
 }
 
 /// Multi-call entrypoint executed when invoked via `.../shims/readonly/git` or
@@ -646,12 +953,21 @@ pub fn runExec(
         return writeBlocked(stderr, "incomplete METAFS_GIT_SHIM_* environment");
     }
 
-    const cwd_canon = commands.realPathOwned(allocator, io, cwd) catch {
+    if (verifyRoGitDirFiles(allocator, io, git_dir)) |reason| {
+        return writeBlocked(stderr, reason);
+    }
+
+    const canon_git_dir = realPathOwned(allocator, io, git_dir) catch {
+        return writeBlocked(stderr, "ro-gitdir is missing or inaccessible");
+    };
+    defer allocator.free(canon_git_dir);
+
+    const cwd_canon = realPathOwned(allocator, io, cwd) catch {
         return writeBlocked(stderr, "failed to canonicalize current working directory");
     };
     defer allocator.free(cwd_canon);
 
-    const wt_canon = commands.realPathOwned(allocator, io, work_tree) catch {
+    const wt_canon = realPathOwned(allocator, io, work_tree) catch {
         return writeBlocked(stderr, "failed to canonicalize workspace work tree");
     };
     defer allocator.free(wt_canon);
@@ -665,7 +981,7 @@ pub fn runExec(
     };
     defer allocator.free(canon_self_exe);
 
-    const canon_real_git = commands.realPathOwned(allocator, io, real_git) catch {
+    const canon_real_git = realPathOwned(allocator, io, real_git) catch {
         return writeBlocked(stderr, "failed to resolve METAFS_GIT_SHIM_REAL_GIT");
     };
     defer allocator.free(canon_real_git);
@@ -686,66 +1002,13 @@ pub fn runExec(
         .reject => |reason| return writeBlocked(stderr, reason),
     }
 
-    // Build scrubbed environment: drop EVERY GIT_* and METAFS_GIT_SHIM_* key, strip shim_dir from PATH.
-    var envp_z: std.ArrayList([:0]u8) = .empty;
+    var envp_z = buildScrubbedEnv(allocator, environ_map, shim_dir, canon_git_dir, work_tree, index_file) catch {
+        stderr.writeAll("metafs git-shim (readonly): out of memory\n") catch {};
+        return 127;
+    };
     defer {
         for (envp_z.items) |item| allocator.free(item);
         envp_z.deinit(allocator);
-    }
-
-    var it = environ_map.iterator();
-    while (it.next()) |kv| {
-        const key = kv.key_ptr.*;
-        if (std.mem.startsWith(u8, key, "GIT_") or
-            std.mem.startsWith(u8, key, "METAFS_GIT_SHIM_") or
-            isScrubbedExternalExecEnv(key))
-        {
-            continue;
-        }
-        if (std.mem.eql(u8, key, "PATH") and shim_dir.len > 0) {
-            const stripped = git.runner.stripPathDir(allocator, kv.value_ptr.*, shim_dir) catch {
-                stderr.writeAll("metafs git-shim (readonly): out of memory\n") catch {};
-                return 127;
-            };
-            defer allocator.free(stripped);
-            const pair = std.fmt.allocPrintSentinel(allocator, "PATH={s}", .{stripped}, 0) catch {
-                stderr.writeAll("metafs git-shim (readonly): out of memory\n") catch {};
-                return 127;
-            };
-            envp_z.append(allocator, pair) catch {
-                allocator.free(pair);
-                stderr.writeAll("metafs git-shim (readonly): out of memory\n") catch {};
-                return 127;
-            };
-            continue;
-        }
-        const pair = std.fmt.allocPrintSentinel(allocator, "{s}={s}", .{ key, kv.value_ptr.* }, 0) catch {
-            stderr.writeAll("metafs git-shim (readonly): out of memory\n") catch {};
-            return 127;
-        };
-        envp_z.append(allocator, pair) catch {
-            allocator.free(pair);
-            stderr.writeAll("metafs git-shim (readonly): out of memory\n") catch {};
-            return 127;
-        };
-    }
-
-    const injected = [_]core.EnvEntry{
-        .{ .key = "GIT_DIR", .value = git_dir },
-        .{ .key = "GIT_WORK_TREE", .value = work_tree },
-        .{ .key = "GIT_INDEX_FILE", .value = index_file },
-        .{ .key = "GIT_OPTIONAL_LOCKS", .value = "0" },
-    };
-    for (injected) |e| {
-        const pair = std.fmt.allocPrintSentinel(allocator, "{s}={s}", .{ e.key, e.value }, 0) catch {
-            stderr.writeAll("metafs git-shim (readonly): out of memory\n") catch {};
-            return 127;
-        };
-        envp_z.append(allocator, pair) catch {
-            allocator.free(pair);
-            stderr.writeAll("metafs git-shim (readonly): out of memory\n") catch {};
-            return 127;
-        };
     }
 
     const envp_ptrs = allocator.allocSentinel(?[*:0]const u8, envp_z.items.len, null) catch {
@@ -863,6 +1126,12 @@ test "validateArgs enforces strict fail-closed allowlist" {
     try expectAllow(&.{ "--no-pager", "--version" });
     try expectReject(&.{ "--help", "commit" });
     try expectReject(&.{ "--version", "status" });
+    try expectReject(&.{ "--version", "--help" });
+    try expectReject(&.{ "-v", "-h" });
+    try expectReject(&.{ "--version", "--version" });
+    try expectReject(&.{ "-h", "--help" });
+    try expectReject(&.{ "--no-pager", "--version", "--help" });
+    try expectReject(&.{ "--version", "--no-pager" });
 
     // Allowed zero-arg global flags + read-only subcommands.
     try expectAllow(&.{ "--no-pager", "log", "-n", "5", "--oneline" });
@@ -1146,4 +1415,316 @@ test "ensureReadonlyGitShim atomically replaces stale symlink with zero leftover
     while (try it.next(io)) |entry| {
         try std.testing.expect(!std.mem.startsWith(u8, entry.name, ".git.tmp."));
     }
+}
+
+test "ensureRoGitDir creates 0755 dir, 0444 HEAD/commondir, refreshes atomically, skips idempotent, and rejects bad SHA" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const node_dir = try Dir.path.join(gpa, &.{ root, "node1" });
+    defer gpa.free(node_dir);
+    const common_dir = try Dir.path.join(gpa, &.{ root, "repo.git" });
+    defer gpa.free(common_dir);
+    try Dir.cwd().createDirPath(io, node_dir);
+    try Dir.cwd().createDirPath(io, common_dir);
+
+    const sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Invalid SHAs return .unavailable without creating ro-gitdir.
+    inline for (.{ "", "not-a-sha", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }) |bad_sha| {
+        const res = ensureRoGitDir(gpa, io, node_dir, bad_sha, common_dir);
+        try std.testing.expect(res == .unavailable);
+        try std.testing.expectEqualStrings("RO_GITDIR_UNAVAILABLE", res.unavailable.code);
+    }
+    const ro_path_expected = try Dir.path.join(gpa, &.{ node_dir, "ro-gitdir" });
+    defer gpa.free(ro_path_expected);
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, ro_path_expected, .{}));
+
+    // Initial creation: dir 0755, HEAD and commondir 0444 with exact trailing newlines.
+    const r1 = ensureRoGitDir(gpa, io, node_dir, sha_a, common_dir);
+    try std.testing.expect(r1 == .ok);
+    defer gpa.free(r1.ok);
+    const canon_ro = r1.ok;
+    const canon_expected = try realPathOwned(gpa, io, ro_path_expected);
+    defer gpa.free(canon_expected);
+    try std.testing.expectEqualStrings(canon_expected, canon_ro);
+
+    const dir_st = try Dir.cwd().statFile(io, canon_ro, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), dir_st.permissions.toMode() & 0o777);
+
+    const head_path = try Dir.path.join(gpa, &.{ canon_ro, "HEAD" });
+    defer gpa.free(head_path);
+    const common_file_path = try Dir.path.join(gpa, &.{ canon_ro, "commondir" });
+    defer gpa.free(common_file_path);
+
+    const head_st_1 = try Dir.cwd().statFile(io, head_path, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), head_st_1.permissions.toMode() & 0o777);
+    const common_st_1 = try Dir.cwd().statFile(io, common_file_path, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), common_st_1.permissions.toMode() & 0o777);
+
+    const head_data_1 = try Dir.cwd().readFileAlloc(io, head_path, gpa, .limited(128));
+    defer gpa.free(head_data_1);
+    try std.testing.expectEqualStrings(sha_a ++ "\n", head_data_1);
+
+    const canon_common = try realPathOwned(gpa, io, common_dir);
+    defer gpa.free(canon_common);
+    const expected_common_data = try std.fmt.allocPrint(gpa, "{s}\n", .{canon_common});
+    defer gpa.free(expected_common_data);
+    const actual_common_data = try Dir.cwd().readFileAlloc(io, common_file_path, gpa, .limited(Dir.max_path_bytes + 2));
+    defer gpa.free(actual_common_data);
+    try std.testing.expectEqualStrings(expected_common_data, actual_common_data);
+
+    // Idempotent call skips rewriting both HEAD and commondir (inode unchanged).
+    const r2 = ensureRoGitDir(gpa, io, node_dir, sha_a, common_dir);
+    try std.testing.expect(r2 == .ok);
+    defer gpa.free(r2.ok);
+    const head_st_2 = try Dir.cwd().statFile(io, head_path, .{ .follow_symlinks = false });
+    const common_st_2 = try Dir.cwd().statFile(io, common_file_path, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(head_st_1.inode, head_st_2.inode);
+    try std.testing.expectEqual(common_st_1.inode, common_st_2.inode);
+
+    // Atomic refresh A -> B updates HEAD (0444) while keeping commondir untouched.
+    const r3 = ensureRoGitDir(gpa, io, node_dir, sha_b, common_dir);
+    try std.testing.expect(r3 == .ok);
+    defer gpa.free(r3.ok);
+    const head_st_3 = try Dir.cwd().statFile(io, head_path, .{ .follow_symlinks = false });
+    const common_st_3 = try Dir.cwd().statFile(io, common_file_path, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), head_st_3.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(common_st_1.inode, common_st_3.inode);
+    const head_data_3 = try Dir.cwd().readFileAlloc(io, head_path, gpa, .limited(128));
+    defer gpa.free(head_data_3);
+    try std.testing.expectEqualStrings(sha_b ++ "\n", head_data_3);
+
+    // Verify no leftover temp files.
+    var d = try Dir.cwd().openDir(io, canon_ro, .{ .iterate = true });
+    defer d.close(io);
+    var it = d.iterate();
+    while (try it.next(io)) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry.name, "."));
+    }
+
+    // Stale fallback when valid ro-gitdir exists and refresh target common_git_dir fails.
+    const bad_common = try Dir.path.join(gpa, &.{ root, "missing.git" });
+    defer gpa.free(bad_common);
+    const r_stale = ensureRoGitDir(gpa, io, node_dir, sha_b, bad_common);
+    try std.testing.expect(r_stale == .stale);
+    try std.testing.expectEqualStrings("RO_GITDIR_STALE", r_stale.stale.code);
+
+    // Unavailable fallback when no ro-gitdir exists yet and node_dir cannot be created.
+    const blocker_file = try Dir.path.join(gpa, &.{ root, "file_blocker" });
+    defer gpa.free(blocker_file);
+    try Dir.cwd().writeFile(io, .{ .sub_path = blocker_file, .data = "x" });
+    const r_unavail = ensureRoGitDir(gpa, io, blocker_file, sha_b, common_dir);
+    try std.testing.expect(r_unavail == .unavailable);
+    try std.testing.expectEqualStrings("RO_GITDIR_UNAVAILABLE", r_unavail.unavailable.code);
+}
+
+test "runExec fails closed with exit 126 when ro-gitdir is missing or corrupt" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const wt = try Dir.path.join(gpa, &.{ root, "work" });
+    defer gpa.free(wt);
+    const idx = try Dir.path.join(gpa, &.{ root, "index" });
+    defer gpa.free(idx);
+    const missing_ro = try Dir.path.join(gpa, &.{ root, "missing-ro-gitdir" });
+    defer gpa.free(missing_ro);
+    const fake_git = try Dir.path.join(gpa, &.{ root, "fake-git" });
+    defer gpa.free(fake_git);
+    try Dir.cwd().createDirPath(io, wt);
+    try Dir.cwd().writeFile(io, .{ .sub_path = fake_git, .data = "#!/bin/sh\nexit 0\n" });
+
+    var emap = std.process.Environ.Map.init(gpa);
+    defer emap.deinit();
+    try emap.put("METAFS_GIT_SHIM_MODE", "readonly");
+    try emap.put("METAFS_GIT_SHIM_GIT_DIR", missing_ro);
+    try emap.put("METAFS_GIT_SHIM_WORK_TREE", wt);
+    try emap.put("METAFS_GIT_SHIM_INDEX_FILE", idx);
+    try emap.put("METAFS_GIT_SHIM_REAL_GIT", fake_git);
+
+    var err_buf: [512]u8 = undefined;
+    var err_w: Io.Writer = .fixed(&err_buf);
+    const argv = [_][:0]const u8{"status"};
+    try std.testing.expectEqual(@as(u8, 126), runExec(gpa, io, &emap, wt, &argv, &err_w));
+    try std.testing.expect(std.mem.indexOf(u8, err_w.buffered(), "ro-gitdir") != null);
+
+    // Partial ro-gitdir (HEAD present, commondir missing) also fails closed with 126.
+    const partial_ro = try Dir.path.join(gpa, &.{ root, "partial-ro" });
+    defer gpa.free(partial_ro);
+    try Dir.cwd().createDirPath(io, partial_ro);
+    const head_p = try Dir.path.join(gpa, &.{ partial_ro, "HEAD" });
+    defer gpa.free(head_p);
+    try Dir.cwd().writeFile(io, .{ .sub_path = head_p, .data = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" });
+    try emap.put("METAFS_GIT_SHIM_GIT_DIR", partial_ro);
+    err_w = .fixed(&err_buf);
+    try std.testing.expectEqual(@as(u8, 126), runExec(gpa, io, &emap, wt, &argv, &err_w));
+    try std.testing.expect(std.mem.indexOf(u8, err_w.buffered(), "commondir") != null);
+
+    // Symlink HEAD fails closed with 126.
+    const sym_ro = try Dir.path.join(gpa, &.{ root, "sym-ro" });
+    defer gpa.free(sym_ro);
+    try Dir.cwd().createDirPath(io, sym_ro);
+    const sym_head = try Dir.path.join(gpa, &.{ sym_ro, "HEAD" });
+    defer gpa.free(sym_head);
+    try Dir.cwd().symLink(io, head_p, sym_head, .{});
+    const sym_common = try Dir.path.join(gpa, &.{ root, "sym-ro", "commondir" });
+    defer gpa.free(sym_common);
+    const sym_common_data = try std.fmt.allocPrint(gpa, "{s}\n", .{root});
+    defer gpa.free(sym_common_data);
+    try Dir.cwd().writeFile(io, .{ .sub_path = sym_common, .data = sym_common_data });
+    try emap.put("METAFS_GIT_SHIM_GIT_DIR", sym_ro);
+    err_w = .fixed(&err_buf);
+    try std.testing.expectEqual(@as(u8, 126), runExec(gpa, io, &emap, wt, &argv, &err_w));
+    try std.testing.expect(std.mem.indexOf(u8, err_w.buffered(), "regular file") != null);
+
+    // Symlinked ro-gitdir itself fails closed with 126 (even if target is a valid ro-gitdir).
+    const real_ro = try Dir.path.join(gpa, &.{ root, "real-ro" });
+    defer gpa.free(real_ro);
+    try Dir.cwd().createDirPath(io, real_ro);
+    const real_head = try Dir.path.join(gpa, &.{ real_ro, "HEAD" });
+    defer gpa.free(real_head);
+    try Dir.cwd().writeFile(io, .{ .sub_path = real_head, .data = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" });
+    const real_common = try Dir.path.join(gpa, &.{ real_ro, "commondir" });
+    defer gpa.free(real_common);
+    try Dir.cwd().writeFile(io, .{ .sub_path = real_common, .data = sym_common_data });
+
+    const sym_ro_dir = try Dir.path.join(gpa, &.{ root, "sym-ro-dir" });
+    defer gpa.free(sym_ro_dir);
+    try Dir.cwd().symLink(io, real_ro, sym_ro_dir, .{});
+    try emap.put("METAFS_GIT_SHIM_GIT_DIR", sym_ro_dir);
+    err_w = .fixed(&err_buf);
+    try std.testing.expectEqual(@as(u8, 126), runExec(gpa, io, &emap, wt, &argv, &err_w));
+    try std.testing.expect(std.mem.indexOf(u8, err_w.buffered(), "not a directory") != null);
+
+    // Trailing slash on symlinked ro-gitdir is also rejected.
+    const sym_ro_dir_slash = try std.fmt.allocPrint(gpa, "{s}/", .{sym_ro_dir});
+    defer gpa.free(sym_ro_dir_slash);
+    try emap.put("METAFS_GIT_SHIM_GIT_DIR", sym_ro_dir_slash);
+    err_w = .fixed(&err_buf);
+    try std.testing.expectEqual(@as(u8, 126), runExec(gpa, io, &emap, wt, &argv, &err_w));
+    try std.testing.expect(std.mem.indexOf(u8, err_w.buffered(), "not a directory") != null);
+}
+
+test "injectedFlagsForSubcommand neutralizes rev-list, shortlog, grep, blame, and diff family" {
+    const rev_list = injectedFlagsForSubcommand(&.{ "--no-pager", "rev-list", "HEAD" }).?;
+    try std.testing.expectEqual(@as(usize, 1), rev_list.subcmd_idx);
+    try std.testing.expectEqual(@as(usize, 2), rev_list.flags.len);
+    try std.testing.expectEqualStrings("--no-ext-diff", rev_list.flags[0]);
+    try std.testing.expectEqualStrings("--no-textconv", rev_list.flags[1]);
+
+    const shortlog = injectedFlagsForSubcommand(&.{ "shortlog", "-sn", "HEAD" }).?;
+    try std.testing.expectEqual(@as(usize, 0), shortlog.subcmd_idx);
+    try std.testing.expectEqual(@as(usize, 2), shortlog.flags.len);
+    try std.testing.expectEqualStrings("--no-ext-diff", shortlog.flags[0]);
+    try std.testing.expectEqualStrings("--no-textconv", shortlog.flags[1]);
+
+    const grep_plan = injectedFlagsForSubcommand(&.{ "grep", "needle" }).?;
+    try std.testing.expectEqual(@as(usize, 0), grep_plan.subcmd_idx);
+    try std.testing.expectEqual(@as(usize, 1), grep_plan.flags.len);
+    try std.testing.expectEqualStrings("--no-textconv", grep_plan.flags[0]);
+
+    const blame_plan = injectedFlagsForSubcommand(&.{ "blame", "a.zig" }).?;
+    try std.testing.expectEqual(@as(usize, 1), blame_plan.flags.len);
+    try std.testing.expectEqualStrings("--no-textconv", blame_plan.flags[0]);
+
+    const diff_plan = injectedFlagsForSubcommand(&.{ "diff", "HEAD" }).?;
+    try std.testing.expectEqual(@as(usize, 2), diff_plan.flags.len);
+    try std.testing.expect(injectedFlagsForSubcommand(&.{"status"}) == null);
+    try std.testing.expect(injectedFlagsForSubcommand(&.{"--version"}) == null);
+}
+
+test "ensureRoGitDir rejects symlinked ro-gitdir as unavailable" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const node_dir = try Dir.path.join(gpa, &.{ root, "node-sym" });
+    defer gpa.free(node_dir);
+    const real_target = try Dir.path.join(gpa, &.{ root, "real-target" });
+    defer gpa.free(real_target);
+    const common_dir = try Dir.path.join(gpa, &.{ root, "repo.git" });
+    defer gpa.free(common_dir);
+    try Dir.cwd().createDirPath(io, node_dir);
+    try Dir.cwd().createDirPath(io, real_target);
+    try Dir.cwd().createDirPath(io, common_dir);
+
+    const sym_ro = try Dir.path.join(gpa, &.{ node_dir, "ro-gitdir" });
+    defer gpa.free(sym_ro);
+    try Dir.cwd().symLink(io, real_target, sym_ro, .{});
+
+    const sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const res = ensureRoGitDir(gpa, io, node_dir, sha_a, common_dir);
+    try std.testing.expect(res == .unavailable);
+    try std.testing.expectEqualStrings("RO_GITDIR_UNAVAILABLE", res.unavailable.code);
+
+    // Ensure symlink target was not populated with HEAD/commondir.
+    const leaked_head = try Dir.path.join(gpa, &.{ real_target, "HEAD" });
+    defer gpa.free(leaked_head);
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, leaked_head, .{}));
+}
+
+test "buildScrubbedEnv scrubs pre-existing GIT_* vars and pins GIT_OPTIONAL_LOCKS, GIT_NO_LAZY_FETCH, GIT_TERMINAL_PROMPT" {
+    const gpa = std.testing.allocator;
+    var emap = std.process.Environ.Map.init(gpa);
+    defer emap.deinit();
+    try emap.put("PATH", "/tmp/shim:/usr/bin:/bin");
+    try emap.put("HOME", "/tmp/home");
+    try emap.put("GIT_OPTIONAL_LOCKS", "1");
+    try emap.put("GIT_NO_LAZY_FETCH", "0");
+    try emap.put("GIT_TERMINAL_PROMPT", "1");
+    try emap.put("GIT_CONFIG_COUNT", "1");
+    try emap.put("METAFS_GIT_SHIM_MODE", "readonly");
+    try emap.put("PAGER", "less");
+
+    var envp = try buildScrubbedEnv(gpa, &emap, "/tmp/shim", "/tmp/ro", "/tmp/wt", "/tmp/idx");
+    defer {
+        for (envp.items) |item| gpa.free(item);
+        envp.deinit(gpa);
+    }
+
+    var count_optional_locks: usize = 0;
+    var count_no_lazy_fetch: usize = 0;
+    var count_terminal_prompt: usize = 0;
+    var saw_path = false;
+    var saw_home = false;
+    for (envp.items) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry, "GIT_CONFIG_COUNT="));
+        try std.testing.expect(!std.mem.startsWith(u8, entry, "METAFS_GIT_SHIM_"));
+        try std.testing.expect(!std.mem.startsWith(u8, entry, "PAGER="));
+        if (std.mem.startsWith(u8, entry, "GIT_OPTIONAL_LOCKS=")) {
+            count_optional_locks += 1;
+            try std.testing.expectEqualStrings("GIT_OPTIONAL_LOCKS=0", entry);
+        } else if (std.mem.startsWith(u8, entry, "GIT_NO_LAZY_FETCH=")) {
+            count_no_lazy_fetch += 1;
+            try std.testing.expectEqualStrings("GIT_NO_LAZY_FETCH=1", entry);
+        } else if (std.mem.startsWith(u8, entry, "GIT_TERMINAL_PROMPT=")) {
+            count_terminal_prompt += 1;
+            try std.testing.expectEqualStrings("GIT_TERMINAL_PROMPT=0", entry);
+        } else if (std.mem.startsWith(u8, entry, "PATH=")) {
+            saw_path = true;
+            try std.testing.expectEqualStrings("PATH=/usr/bin:/bin", entry);
+        } else if (std.mem.eql(u8, entry, "HOME=/tmp/home")) {
+            saw_home = true;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), count_optional_locks);
+    try std.testing.expectEqual(@as(usize, 1), count_no_lazy_fetch);
+    try std.testing.expectEqual(@as(usize, 1), count_terminal_prompt);
+    try std.testing.expect(saw_path);
+    try std.testing.expect(saw_home);
 }

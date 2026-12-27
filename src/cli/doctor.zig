@@ -1,6 +1,6 @@
-//! Crash recovery diagnostics and idempotent repair (`metafs doctor [--repair] [--dry-run] [--json]`).
-//! Reconciles dead-PID `pending`/`needs_doctor` journal ops, stuck `creating`/`pruning` nodes,
-//! orphaned published checkpoint/base Git refs, and stray `.work.tmp.*` staging directories.
+//! Crash recovery diagnostics, Git-SoT cache rebuild, and unsafe lease revocation
+//! (`metafs sys doctor [--repair] [--rebuild-cache] [--dry-run] [--json]`,
+//!  `metafs sys lease revoke <slot_id> --ack-unsafe [--dry-run] [--json]`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -18,135 +18,78 @@ const Io = std.Io;
 const Dir = Io.Dir;
 
 const DoctorOpPayload = struct {
-    seq: ?i64 = null,
+    seq: ?u64 = null,
     git_ref: ?[]const u8 = null,
     expected_old_sha: ?[]const u8 = null,
     proposed_sha: ?[]const u8 = null,
-    parent_checkpoint_id: ?[]const u8 = null,
-    checkpoint_id: ?[]const u8 = null,
-    checkpoint_ids: ?[]const []const u8 = null,
-    old_sha: ?[]const u8 = null,
-    new_sha: ?[]const u8 = null,
-    new_tip_checkpoint_id: ?[]const u8 = null,
+    parent_sha: ?[]const u8 = null,
     pin_ref: ?[]const u8 = null,
     pin_sha: ?[]const u8 = null,
-    pin_checkpoint_id: ?[]const u8 = null,
-    action: ?[]const u8 = null,
+    cursor_ref: ?[]const u8 = null,
+    cursor_next_ref: ?[]const u8 = null,
+    old_sha: ?[]const u8 = null,
+    new_sha: ?[]const u8 = null,
+    external: ?bool = null,
     message: ?[]const u8 = null,
+    discard_unexported: ?bool = null,
 };
 
-fn inferNodeGitRefKind(ref_name: []const u8) store.NodeGitRefKind {
-    if (std.mem.endsWith(u8, ref_name, "/base")) return .base;
-    if (std.mem.endsWith(u8, ref_name, "/head")) return .head;
-    if (std.mem.indexOf(u8, ref_name, "/pin-") != null) return .pin;
-    return .legacy_ckpt;
-}
-
-fn isRefRegisteredInDb(
+fn appendFmt(
     allocator: std.mem.Allocator,
-    db: *store.Db,
-    node_id: []const u8,
-    ref_name: []const u8,
-) bool {
-    const refs = store.listNodeGitRefs(allocator, db, node_id) catch return false;
-    defer store.freeRecords(store.NodeGitRefRecord, allocator, refs);
-    for (refs) |r| {
-        if (std.mem.eql(u8, r.ref_name, ref_name)) return true;
-    }
-    return false;
-}
-
-fn cleanupOrphanPinRef(
-    allocator: std.mem.Allocator,
-    io: Io,
-    db: *store.Db,
-    git_dir: []const u8,
-    base_env: *const std.process.Environ.Map,
-    node_id: []const u8,
-    pin_ref_opt: ?[]const u8,
-    pin_sha_opt: ?[]const u8,
-    orphan_refs_deleted: *usize,
-) bool {
-    const pin_ref = pin_ref_opt orelse return true;
-    if (isRefRegisteredInDb(allocator, db, node_id, pin_ref)) return true;
-    const pin_sha_str = pin_sha_opt orelse return false;
-    const pin_sha = git.parseShaHex(pin_sha_str) orelse return false;
-    const cur_sha = resolveRefIfExists(allocator, io, git_dir, pin_ref, base_env) orelse return true;
-    if (!std.mem.eql(u8, &cur_sha, &pin_sha)) return false;
-    git.deleteRefCas(allocator, io, git_dir, pin_ref, pin_sha, base_env) catch |err| switch (err) {
-        error.CasMismatch => return resolveRefIfExists(allocator, io, git_dir, pin_ref, base_env) == null,
-        else => return false,
-    };
-    orphan_refs_deleted.* += 1;
-    return true;
-}
-
-fn deleteCheckpointIdsIdempotent(
-    allocator: std.mem.Allocator,
-    db: *store.Db,
-    cids: []const []const u8,
-) bool {
-    for (cids) |cid| {
-        if (store.deleteCheckpointRow(db, cid)) |_| {
-            continue;
-        } else |_| {
-            const maybe_ckpt = store.getCheckpointById(allocator, db, cid) catch return false;
-            if (maybe_ckpt) |existing_val| {
-                var existing = existing_val;
-                existing.deinit(allocator);
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-fn resolveRefIfExists(
-    allocator: std.mem.Allocator,
-    io: Io,
-    git_dir: []const u8,
-    ref_name: []const u8,
-    base_env: *const std.process.Environ.Map,
-) ?[40]u8 {
-    var res = git.runBareGit(allocator, io, git_dir, &.{ "rev-parse", "--verify", "-q", ref_name }, true, base_env) catch return null;
-    defer res.deinit(allocator);
-    if (res.exit_code != 0) return null;
-    return git.parseShaHex(res.stdout);
-}
-
-fn hasCheckpointWithRef(
-    allocator: std.mem.Allocator,
-    db: *store.Db,
-    node_id: []const u8,
-    git_ref: []const u8,
-) bool {
-    const ckpts = store.listCheckpoints(allocator, db, node_id) catch return false;
-    defer store.freeRecords(store.CheckpointRecord, allocator, ckpts);
-    for (ckpts) |c| {
-        if (std.mem.eql(u8, c.git_ref, git_ref)) return true;
-    }
-    return false;
-}
-
-fn appendIssueFmt(
-    allocator: std.mem.Allocator,
-    issues: *std.ArrayList([]u8),
+    list: *std.ArrayList([]u8),
     comptime fmt: []const u8,
     args: anytype,
 ) void {
     const msg = std.fmt.allocPrint(allocator, fmt, args) catch return;
-    issues.append(allocator, msg) catch allocator.free(msg);
+    list.append(allocator, msg) catch allocator.free(msg);
+}
+
+fn isValidMetafsRef(ref_name: []const u8) bool {
+    return ref_name.len > "refs/metafs/".len and
+        std.mem.startsWith(u8, ref_name, "refs/metafs/") and
+        !std.mem.startsWith(u8, ref_name, "-") and
+        std.mem.indexOfScalar(u8, ref_name, 0) == null;
+}
+
+fn reloadRecoverableOpById(
+    allocator: std.mem.Allocator,
+    db: *store.Db,
+    repo_id: []const u8,
+    op_id: []const u8,
+) ?store.OpJournalRecord {
+    const ops = store.listRecoverableOps(allocator, db, repo_id) catch return null;
+    var match_idx: ?usize = null;
+    for (ops, 0..) |op, i| {
+        if (std.mem.eql(u8, op.op_id, op_id)) {
+            match_idx = i;
+            break;
+        }
+    }
+    const idx = match_idx orelse {
+        store.freeRecords(store.OpJournalRecord, allocator, ops);
+        return null;
+    };
+    const found = ops[idx];
+    for (ops, 0..) |*op, i| {
+        if (i != idx) op.deinit(allocator);
+    }
+    allocator.free(ops);
+    return found;
 }
 
 fn scanAndRepairTempDirs(
     allocator: std.mem.Allocator,
     io: Io,
     canon_ws_root: []const u8,
+    locks_dir: []const u8,
+    now_ms: i64,
     repair: bool,
     issues: *std.ArrayList([]u8),
+    warnings: *std.ArrayList([]u8),
 ) struct { found: usize, removed: usize } {
     var found: usize = 0;
     var removed: usize = 0;
+    const root_temp_min_age_ms: i64 = 3_600_000;
 
     var root_dir = Dir.cwd().openDir(io, canon_ws_root, .{ .iterate = true, .follow_symlinks = false }) catch return .{ .found = 0, .removed = 0 };
     defer root_dir.close(io);
@@ -154,8 +97,12 @@ fn scanAndRepairTempDirs(
     var root_it = root_dir.iterate();
     while (root_it.next(io) catch null) |entry| {
         if (std.mem.startsWith(u8, entry.name, ".work.tmp.")) {
+            const st = root_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            const mtime_ms: i64 = st.mtime.toMilliseconds();
+            const age_ms = std.math.sub(i64, now_ms, mtime_ms) catch continue;
+            if (age_ms < root_temp_min_age_ms) continue;
             found += 1;
-            appendIssueFmt(allocator, issues, "orphan temp dir: {s}", .{entry.name});
+            appendFmt(allocator, issues, "orphan temp dir: {s}", .{entry.name});
             if (repair) {
                 cow.removeSubtree(canon_ws_root, entry.name) catch continue;
                 removed += 1;
@@ -163,16 +110,53 @@ fn scanAndRepairTempDirs(
             continue;
         }
         if (entry.kind != .directory) continue;
-        // Also inspect `<ws_root>/<node_id>/.work.tmp.*`.
         var sub_dir = root_dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
         defer sub_dir.close(io);
+
+        var temp_names: std.ArrayList([]u8) = .empty;
+        defer {
+            for (temp_names.items) |nm| allocator.free(nm);
+            temp_names.deinit(allocator);
+        }
         var sub_it = sub_dir.iterate();
         while (sub_it.next(io) catch null) |sub_entry| {
             if (!std.mem.startsWith(u8, sub_entry.name, ".work.tmp.")) continue;
-            const rel = std.fmt.allocPrint(allocator, "{s}/{s}", .{ entry.name, sub_entry.name }) catch continue;
+            const dup = allocator.dupe(u8, sub_entry.name) catch continue;
+            temp_names.append(allocator, dup) catch allocator.free(dup);
+        }
+        if (temp_names.items.len == 0) continue;
+
+        var nlock_opt: ?store.NodeLock = null;
+        defer if (nlock_opt) |*l| l.release();
+
+        var need_lock = repair;
+        if (!repair) {
+            const lfname = std.fmt.allocPrint(allocator, "{s}.lock", .{entry.name}) catch null;
+            defer if (lfname) |f| allocator.free(f);
+            if (lfname) |fname| {
+                if (Dir.path.join(allocator, &.{ locks_dir, "nodes", fname })) |lpath| {
+                    defer allocator.free(lpath);
+                    if ((Dir.cwd().statFile(io, lpath, .{ .follow_symlinks = false }) catch null) != null) {
+                        need_lock = true;
+                    }
+                } else |_| {}
+            }
+        }
+        if (need_lock) {
+            nlock_opt = (store.NodeLock.tryAcquire(io, locks_dir, entry.name) catch {
+                appendFmt(allocator, warnings, "skipped temp dir scan for locked workspace {s}", .{entry.name});
+                continue;
+            }) orelse {
+                appendFmt(allocator, warnings, "skipped temp dir scan for locked workspace {s}", .{entry.name});
+                continue;
+            };
+        }
+
+        for (temp_names.items) |tname| {
+            const rel = std.fmt.allocPrint(allocator, "{s}/{s}", .{ entry.name, tname }) catch continue;
             defer allocator.free(rel);
             found += 1;
-            appendIssueFmt(allocator, issues, "orphan temp dir: {s}", .{rel});
+            appendFmt(allocator, issues, "orphan temp dir: {s}", .{rel});
             if (repair) {
                 cow.removeSubtree(canon_ws_root, rel) catch continue;
                 removed += 1;
@@ -183,23 +167,65 @@ fn scanAndRepairTempDirs(
     return .{ .found = found, .removed = removed };
 }
 
+fn finishDeletingWithEnv(
+    allocator: std.mem.Allocator,
+    io: Io,
+    ctx: *commands.RepoCtx,
+    environ_map: *const std.process.Environ.Map,
+    ws: *const store.WorkspaceRecord,
+    op_id_opt: ?[]const u8,
+    discarded_unexported: bool,
+    effects: *core.EffectsBuilder,
+    owned_strs: *std.ArrayList([]u8),
+) bool {
+    commands.removeWorkspaceDirs(allocator, io, ctx, ws.node_id, effects, owned_strs) catch return false;
+    const deleted_refs = git.deleteNodeRefsAtomic(allocator, io, ctx.repo.git_dir_path, ws.node_id, environ_map) catch return false;
+    defer git.freeRefEntries(allocator, deleted_refs);
+    for (deleted_refs) |r| {
+        const rs = commands.ownStr(allocator, owned_strs, r.name) catch "";
+        const ss = commands.ownStr(allocator, owned_strs, &r.sha) catch "";
+        effects.addRefDeleted(allocator, .{ .ref = rs, .old_sha = ss }) catch {};
+    }
+    const now = commands.nowMs(io);
+    ctx.db.beginImmediate() catch return false;
+    var ok = false;
+    defer if (!ok) ctx.db.rollback();
+    store.completeWorkspaceDeletion(&ctx.db, .{
+        .node_id = ws.node_id,
+        .repo_id = ctx.repo.repo_id,
+        .name = ws.name,
+        .origin_commit_sha = ws.origin_commit_sha,
+        .origin_kind = ws.origin_kind,
+        .origin_source_node_id = ws.origin_source_node_id,
+        .origin_source_name = ws.origin_source_name,
+        .base_commit_sha = ws.base_commit_sha,
+        .last_cursor_commit_sha = if (ws.cursor_commit_sha.len > 0) ws.cursor_commit_sha else null,
+        .last_export_ref = ws.last_export_ref,
+        .last_export_sha = ws.last_export_sha,
+        .born_dirty = ws.born_dirty,
+        .discarded_unexported = discarded_unexported,
+        .slot_released = ws.slot,
+        .created_at_ms = ws.created_at_ms,
+        .deleted_at_ms = now,
+        .deleted_by_op_id = op_id_opt,
+    }) catch return false;
+    if (op_id_opt) |oid| {
+        store.finishOp(&ctx.db, oid, .committed, null, now) catch {};
+    }
+    ctx.db.commit() catch return false;
+    ok = true;
+    const nid_s = commands.ownStr(allocator, owned_strs, ws.node_id) catch "";
+    const name_s = commands.ownStr(allocator, owned_strs, ws.name) catch "";
+    effects.addWorkspaceMutated(allocator, .{ .node_id = nid_s, .name = name_s, .action = .deleted }) catch {};
+    effects.addFacet(allocator, .versioned) catch {};
+    effects.addFacet(allocator, .runtime) catch {};
+    effects.addFacet(allocator, .git_refs) catch {};
+    return true;
+}
+
 pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode {
     const a = env.allocator;
-    const t_cmd = "doctor";
-
-    if (args.revoke_lease != null and !args.ack_unsafe) {
-        return json_mod.emitError(
-            env.stdout,
-            env.stderr,
-            env.json,
-            .usage_or_config,
-            t_cmd,
-            "ACK_UNSAFE_REQUIRED",
-            "refusing --revoke-lease without --ack-unsafe; force-revoking a live lease may race with running builds",
-            false,
-            "inspect `metafs leases` first, then pass `--revoke-lease <slot_id> --ack-unsafe` only if you accept racing live processes",
-        );
-    }
+    const t_cmd = "sys doctor";
 
     var ctx = switch (commands.openRepoContextOrErr(env, t_cmd)) {
         .ok => |c| c,
@@ -208,15 +234,15 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
     defer ctx.deinit(a);
 
     const do_repair = args.repair and !env.dry_run;
-    var ops_reconciled: usize = 0;
-    var dead_ops_found: usize = 0;
-    var orphan_refs_deleted: usize = 0;
-    var checkpoints_adopted: usize = 0;
-    var stuck_nodes_marked: usize = 0;
-    var dead_stuck_found: usize = 0;
     var live_pending_ops: usize = 0;
-    var revoked_slot_id: ?i64 = null;
-    var lease_revoked = false;
+    var ops_reconciled: usize = 0;
+    var cursor_next_reclaimed: usize = 0;
+    var cursor_next_promoted: usize = 0;
+    var stuck_nodes_marked_corrupted: usize = 0;
+    var deleting_nodes_finished: usize = 0;
+    var cache_nodes_rebuilt: usize = 0;
+    var cache_rows_rebuilt: usize = 0;
+    var unrepaired_issues: usize = 0;
 
     var issues: std.ArrayList([]u8) = .empty;
     defer {
@@ -228,517 +254,561 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         for (warnings.items) |s| a.free(s);
         warnings.deinit(a);
     }
-
-    if (args.revoke_lease) |slot_id| {
-        if (env.dry_run) {
-            const slots_list = store.listActiveBuildSlots(a, &ctx.db) catch {
-                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
-            };
-            defer store.freeRecords(store.BuildSlotLeaseRecord, a, slots_list);
-            var matched: ?store.BuildSlotLeaseRecord = null;
-            for (slots_list) |s| {
-                if (s.slot_id == slot_id) {
-                    matched = s;
-                    break;
-                }
-            }
-            const rec = matched orelse {
-                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "LEASE_NOT_FOUND", "build slot lease not found", false, "run `metafs leases` to inspect current slot IDs");
-            };
-            const alive_status = store.classifyLeaseLiveness(rec.holder_pid, rec.pid_start_time_ms, rec.holder_pgid, rec.pgid_start_time_ms);
-            appendIssueFmt(a, &warnings, "AUDIT (dry-run): would force-revoke build slot lease {d} (node={s}, pid={d}, pgid={d}, mode={s}, alive_status={s}, ack_unsafe=true); revoking a live lease may race with running builds", .{
-                rec.slot_id,
-                rec.node_id orelse "-",
-                rec.holder_pid,
-                rec.holder_pgid,
-                rec.lease_mode.dbName(),
-                alive_status.asString(),
-            });
-            revoked_slot_id = slot_id;
-            lease_revoked = false;
-        } else {
-            const revoked_opt = store.revokeBuildSlotLocked(a, env.io, &ctx.db, ctx.locks_dir, slot_id) catch {
-                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REVOKE_LEASE_FAILED", "failed to revoke build slot lease", true, "retry");
-            };
-            var rec = revoked_opt orelse {
-                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "LEASE_NOT_FOUND", "build slot lease not found", false, "run `metafs leases` to inspect current slot IDs");
-            };
-            defer rec.deinit(a);
-            const alive_status = store.classifyLeaseLiveness(rec.holder_pid, rec.pid_start_time_ms, rec.holder_pgid, rec.pgid_start_time_ms);
-            appendIssueFmt(a, &warnings, "AUDIT: force-revoked build slot lease {d} (node={s}, pid={d}, pgid={d}, mode={s}, alive_status={s}, ack_unsafe=true); revoking a live lease may race with running builds", .{
-                rec.slot_id,
-                rec.node_id orelse "-",
-                rec.holder_pid,
-                rec.holder_pgid,
-                rec.lease_mode.dbName(),
-                alive_status.asString(),
-            });
-            revoked_slot_id = slot_id;
-            lease_revoked = true;
-        }
+    var cache_trailer_mismatches: std.ArrayList([]u8) = .empty;
+    defer {
+        for (cache_trailer_mismatches.items) |s| a.free(s);
+        cache_trailer_mismatches.deinit(a);
     }
+    var duplicate_seq_conflicts: std.ArrayList([]u8) = .empty;
+    defer {
+        for (duplicate_seq_conflicts.items) |s| a.free(s);
+        duplicate_seq_conflicts.deinit(a);
+    }
+    var effects: core.EffectsBuilder = .empty;
+    defer effects.deinit(a);
+    var owned_strs: std.ArrayList([]u8) = .empty;
+    defer commands.freeOwnedStrs(a, &owned_strs);
+
+    var doctor_op_id: ?[]u8 = null;
+    defer if (doctor_op_id) |o| a.free(o);
+    if ((do_repair or (args.rebuild_cache and !env.dry_run))) {
+        const oid = store.generateId(a, "op", env.io) catch return .general_error;
+        doctor_op_id = oid;
+        store.beginOp(&ctx.db, oid, ctx.repo.repo_id, null, .doctor, "reconcile", "{}", commands.currentPid(), commands.nowMs(env.io)) catch {};
+    }
+    defer if (doctor_op_id) |oid| {
+        store.finishOp(&ctx.db, oid, .committed, null, commands.nowMs(env.io)) catch {};
+    };
 
     // 1. Reconcile recoverable (`pending` + `needs_doctor`) op_journal entries.
     const ops = store.listRecoverableOps(a, &ctx.db, ctx.repo.repo_id) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list recoverable op_journal entries", false, "");
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to list recoverable op_journal entries", false, "");
     };
     defer store.freeRecords(store.OpJournalRecord, a, ops);
 
+    var ops_found: usize = 0;
     for (ops) |op| {
+        if (doctor_op_id) |did| {
+            if (std.mem.eql(u8, op.op_id, did)) continue;
+        }
+        ops_found += 1;
         if (op.status == .pending and store.isOpHolderAlive(op.pid, op.pid_start_time_ms)) {
             live_pending_ops += 1;
             continue;
         }
-        dead_ops_found += 1;
-
-        appendIssueFmt(a, &issues, "recoverable op {s} ({s}, status={s}, pid={d})", .{
-            op.op_id, op.op_type.dbName(), op.status.dbName(), op.pid,
+        appendFmt(a, &issues, "recoverable op {s} ({s}, step={s}, status={s}, pid={d})", .{
+            op.op_id, op.op_type.dbName(), op.step, op.status.dbName(), op.pid,
         });
 
         if (!do_repair) continue;
 
         var nlock_opt: ?store.NodeLock = null;
         if (op.node_id) |nid| {
-            nlock_opt = (store.NodeLock.tryAcquire(env.io, ctx.locks_dir, nid) catch null) orelse {
-                continue;
-            };
+            nlock_opt = (store.NodeLock.tryAcquire(env.io, ctx.locks_dir, nid) catch null) orelse continue;
         }
         defer if (nlock_opt) |*l| l.release();
 
-        // Transition dead-PID pending op -> needs_doctor first.
-        if (op.status == .pending) {
-            if (op.node_id) |nid| {
-                const reclaimed = (store.reclaimDeadPendingOp(a, &ctx.db, nid, commands.nowMs(env.io)) catch null);
-                if (reclaimed) |rec_val| {
-                    var rec = rec_val;
-                    rec.deinit(a);
+        // Reload op strictly under NodeLock to avoid acting on a stale snapshot.
+        var fresh_op = reloadRecoverableOpById(a, &ctx.db, ctx.repo.repo_id, op.op_id) orelse {
+            ops_found -= 1;
+            continue;
+        };
+        defer fresh_op.deinit(a);
+        if (fresh_op.status == .pending and store.isOpHolderAlive(fresh_op.pid, fresh_op.pid_start_time_ms)) {
+            live_pending_ops += 1;
+            continue;
+        }
+
+        if (fresh_op.status == .pending) {
+            if (fresh_op.node_id) |nid| {
+                const reclaimed = store.reclaimDeadPendingOp(a, &ctx.db, nid, commands.nowMs(env.io)) catch null;
+                if (reclaimed) |rv| {
+                    var r = rv;
+                    r.deinit(a);
                 } else continue;
             } else {
-                store.markOpStatus(&ctx.db, op.op_id, .needs_doctor, "holder pid died before completion", commands.nowMs(env.io)) catch continue;
+                store.markOpStatus(&ctx.db, fresh_op.op_id, .needs_doctor, "holder pid died before completion", commands.nowMs(env.io)) catch continue;
             }
         }
 
         var parsed_opt: ?std.json.Parsed(DoctorOpPayload) = std.json.parseFromSlice(
             DoctorOpPayload,
             a,
-            op.payload_json,
+            fresh_op.payload_json,
             .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
         ) catch null;
         defer if (parsed_opt) |*p| p.deinit();
 
         var final_status: store.OpStatus = .aborted;
-        var final_msg: ?[]const u8 = "reconciled by doctor --repair";
+        var final_msg: ?[]const u8 = "reconciled by sys doctor --repair";
 
-        if (parsed_opt) |parsed| {
-            const pl = parsed.value;
-            if (op.op_type == .gc) {
-                const action_kind: store.GcRefActionKind = if (pl.action) |act_str|
-                    (store.GcRefActionKind.fromDbName(act_str) catch {
-                        final_status = .needs_doctor;
-                        final_msg = "gc payload has unknown action";
-                        store.markOpStatus(&ctx.db, op.op_id, final_status, final_msg, commands.nowMs(env.io)) catch continue;
-                        continue;
-                    })
-                else
-                    .delete_ref;
-
-                var single_cid_buf: [1][]const u8 = undefined;
-                const cids: []const []const u8 = if (pl.checkpoint_ids) |arr|
-                    arr
-                else if (pl.checkpoint_id) |cid| blk: {
-                    single_cid_buf[0] = cid;
-                    break :blk single_cid_buf[0..1];
-                } else &.{};
-
-                switch (action_kind) {
-                    .delete_orphan_ckpt => {
-                        const db_ok = blk: {
-                            ctx.db.beginImmediate() catch break :blk false;
-                            var ok_tx = false;
-                            defer if (!ok_tx) ctx.db.rollback();
-                            if (!deleteCheckpointIdsIdempotent(a, &ctx.db, cids)) break :blk false;
-                            ctx.db.commit() catch break :blk false;
-                            ok_tx = true;
-                            break :blk true;
-                        };
-                        if (db_ok) {
-                            final_status = .committed;
-                            final_msg = null;
-                        } else {
-                            final_status = .needs_doctor;
-                            final_msg = "gc orphan checkpoint delete failed; retry doctor --repair";
+        const pl: DoctorOpPayload = if (parsed_opt) |p| p.value else .{};
+        switch (fresh_op.op_type) {
+            .create => {
+                if (fresh_op.node_id) |nid| {
+                    var ws_opt = store.getWorkspaceById(a, &ctx.db, nid) catch null;
+                    defer if (ws_opt) |*w| w.deinit(a);
+                    if (ws_opt) |ws| {
+                        if (ws.state != .ready) {
+                            if (pl.git_ref) |br| {
+                                if (!isValidMetafsRef(br)) {
+                                    final_status = .needs_doctor;
+                                    final_msg = "invalid non-refs/metafs/ git_ref in create op payload";
+                                    appendFmt(a, &issues, "refused non-refs/metafs/ ref '{s}' in op {s}", .{ br, fresh_op.op_id });
+                                } else if (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, br, env.environ_map) catch null) |sha| {
+                                    if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, br, sha, env.environ_map)) |_| {
+                                        effects.addRefDeleted(a, .{
+                                            .ref = commands.ownStr(a, &owned_strs, br) catch "",
+                                            .old_sha = commands.ownStr(a, &owned_strs, &sha) catch "",
+                                        }) catch {};
+                                        effects.addFacet(a, .git_refs) catch {};
+                                    } else |_| {
+                                        final_status = .needs_doctor;
+                                        final_msg = "orphan base ref deletion failed";
+                                    }
+                                }
+                            }
+                            if (final_status != .needs_doctor and ws.state == .creating) {
+                                store.transitionWorkspaceState(&ctx.db, nid, .creating, .corrupted, commands.nowMs(env.io)) catch {};
+                                stuck_nodes_marked_corrupted += 1;
+                            }
                         }
-                    },
-                    .rewind_ref => {
-                        const git_ref = pl.git_ref;
-                        const old_sha_str = pl.old_sha;
-                        const new_sha_str = pl.new_sha;
-                        const new_tip = pl.new_tip_checkpoint_id;
-                        if (git_ref == null or old_sha_str == null or new_sha_str == null or new_tip == null) {
-                            final_status = .needs_doctor;
-                            final_msg = "gc rewind payload missing required fields";
-                        } else if (git.parseShaHex(old_sha_str.?) == null or git.parseShaHex(new_sha_str.?) == null) {
-                            final_status = .needs_doctor;
-                            final_msg = "gc rewind payload has invalid SHA";
-                        } else {
-                            const old_sha = git.parseShaHex(old_sha_str.?).?;
-                            const new_sha = git.parseShaHex(new_sha_str.?).?;
-                            const ref_rewound = blk: {
-                                git.updateRefCas(a, env.io, ctx.repo.git_dir_path, git_ref.?, new_sha, old_sha, env.environ_map) catch |err| switch (err) {
-                                    error.CasMismatch => {
-                                        const cur = resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, git_ref.?, env.environ_map) orelse break :blk false;
-                                        break :blk std.mem.eql(u8, &cur, &new_sha);
-                                    },
-                                    else => break :blk false,
-                                };
-                                break :blk true;
-                            };
-                            if (ref_rewound) {
+                    }
+                }
+            },
+            .snap => {
+                if (fresh_op.node_id) |nid| {
+                    const head_ref_opt = pl.git_ref;
+                    const bad_pin_ref = if (pl.pin_ref) |pr| (pr.len > 0 and !isValidMetafsRef(pr)) else false;
+                    if (head_ref_opt != null and !isValidMetafsRef(head_ref_opt.?)) {
+                        final_status = .needs_doctor;
+                        final_msg = "invalid non-refs/metafs/ git_ref in snap op payload";
+                        appendFmt(a, &issues, "refused non-refs/metafs/ ref '{s}' in op {s}", .{ head_ref_opt.?, fresh_op.op_id });
+                    } else if (bad_pin_ref) {
+                        final_status = .needs_doctor;
+                        final_msg = "invalid non-refs/metafs/ pin_ref in snap op payload";
+                        appendFmt(a, &issues, "refused non-refs/metafs/ ref '{s}' in op {s}", .{ pl.pin_ref.?, fresh_op.op_id });
+                    } else if (head_ref_opt) |head_ref| {
+                        const expected_old: [40]u8 = if (pl.expected_old_sha) |s| (git.parseShaHex(s) orelse git.zero_sha) else git.zero_sha;
+                        const cur_head = git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, head_ref, env.environ_map) catch null;
+                        const unchanged = (git.isZeroSha(expected_old) and cur_head == null) or
+                            (!git.isZeroSha(expected_old) and cur_head != null and std.mem.eql(u8, &cur_head.?, &expected_old));
+
+                        if (unchanged) {
+                            if (pl.pin_ref) |pr| {
+                                if (pl.pin_sha) |ps| {
+                                    if (git.parseShaHex(ps)) |p_arr| {
+                                        if (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, pr, env.environ_map) catch null) |cur_p| {
+                                            if (std.mem.eql(u8, &cur_p, &p_arr)) {
+                                                if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, pr, p_arr, env.environ_map)) |_| {
+                                                    effects.addRefDeleted(a, .{
+                                                        .ref = commands.ownStr(a, &owned_strs, pr) catch "",
+                                                        .old_sha = commands.ownStr(a, &owned_strs, &p_arr) catch "",
+                                                    }) catch {};
+                                                    effects.addFacet(a, .git_refs) catch {};
+                                                } else |_| {
+                                                    final_status = .needs_doctor;
+                                                    final_msg = "orphan branch ref cleanup failed";
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (cur_head) |hsha| {
+                            var ws_opt = store.getWorkspaceById(a, &ctx.db, nid) catch null;
+                            defer if (ws_opt) |*w| w.deinit(a);
+                            const proposed_ok = if (pl.proposed_sha) |ps| blk: {
+                                const p = git.parseShaHex(ps) orelse break :blk false;
+                                break :blk std.mem.eql(u8, &p, &hsha);
+                            } else true;
+
+                            if (ws_opt != null and ws_opt.?.state == .ready and proposed_ok and pl.seq != null) {
                                 const now = commands.nowMs(env.io);
-                                const db_ok = blk: {
+                                const seq_i64: i64 = @intCast(pl.seq.?);
+                                const adopt_ok = blk: {
                                     ctx.db.beginImmediate() catch break :blk false;
-                                    var ok_tx = false;
-                                    defer if (!ok_tx) ctx.db.rollback();
-                                    // Update `node_git_refs` first (idempotent if already pointing to `new_tip`).
-                                    var upd = ctx.db.prepare(
-                                        \\UPDATE node_git_refs
-                                        \\SET tip_checkpoint_id = ?, tip_commit_sha = ?, updated_at_ms = ?
-                                        \\WHERE ref_name = ?;
-                                    ) catch break :blk false;
-                                    defer upd.deinit();
-                                    upd.bindText(1, new_tip.?) catch break :blk false;
-                                    upd.bindText(2, &new_sha) catch break :blk false;
-                                    upd.bindInt64(3, now) catch break :blk false;
-                                    upd.bindText(4, git_ref.?) catch break :blk false;
-                                    upd.execDone() catch break :blk false;
-                                    if (!deleteCheckpointIdsIdempotent(a, &ctx.db, cids)) break :blk false;
+                                    var tx_ok = false;
+                                    defer if (!tx_ok) ctx.db.rollback();
+                                    const existing = store.getSnapshotCacheBySeq(a, &ctx.db, nid, seq_i64) catch null;
+                                    if (existing) |ev| {
+                                        var e = ev;
+                                        e.deinit(a);
+                                    } else {
+                                        store.insertSnapshotCache(&ctx.db, .{
+                                            .node_id = nid,
+                                            .seq = seq_i64,
+                                            .git_commit_sha = &hsha,
+                                            .kind = .snap,
+                                            .parent_commit_sha = pl.parent_sha,
+                                            .message = pl.message orelse "recovered by sys doctor",
+                                            .files_changed = 0,
+                                            .born_dirty = false,
+                                            .created_at_ms = now,
+                                        }) catch break :blk false;
+                                    }
+                                    store.updateWorkspaceCursor(&ctx.db, nid, &hsha, false, now) catch break :blk false;
+                                    if (ws_opt.?.next_seq <= seq_i64) {
+                                        _ = store.incrementWorkspaceNextSeq(&ctx.db, nid, now) catch {};
+                                    }
                                     ctx.db.commit() catch break :blk false;
-                                    ok_tx = true;
+                                    tx_ok = true;
                                     break :blk true;
                                 };
-                                if (db_ok) {
+                                if (adopt_ok) {
+                                    // Clear redundant cursor ref if covered by head.
+                                    if (git.formatCursorRef(a, nid)) |cref| {
+                                        defer a.free(cref);
+                                        if (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, cref, env.environ_map) catch null) |csha| {
+                                            git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, cref, csha, env.environ_map) catch {};
+                                        }
+                                    } else |_| {}
                                     final_status = .committed;
                                     final_msg = null;
                                 } else {
                                     final_status = .needs_doctor;
-                                    final_msg = "gc rewind DB finalize failed; retry doctor --repair";
+                                    final_msg = "snap adoption failed";
                                 }
                             } else {
-                                final_status = .needs_doctor;
-                                final_msg = "gc ref rewind failed; retry doctor --repair";
-                            }
-                        }
-                    },
-                    .delete_ref => {
-                        if (pl.git_ref) |git_ref| {
-                            if (pl.old_sha) |old_sha_str| {
-                                if (git.parseShaHex(old_sha_str)) |old_sha| {
-                                    const ref_gone = blk: {
-                                        git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, old_sha, env.environ_map) catch |err| switch (err) {
-                                            error.CasMismatch => break :blk resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, git_ref, env.environ_map) == null,
-                                            else => break :blk false,
-                                        };
-                                        orphan_refs_deleted += 1;
+                                // Revert non-ready or mismatched head ref.
+                                const rev_ok = if (git.isZeroSha(expected_old))
+                                    blk: {
+                                        git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, head_ref, hsha, env.environ_map) catch break :blk false;
+                                        effects.addRefDeleted(a, .{
+                                            .ref = commands.ownStr(a, &owned_strs, head_ref) catch "",
+                                            .old_sha = commands.ownStr(a, &owned_strs, &hsha) catch "",
+                                        }) catch {};
+                                        break :blk true;
+                                    }
+                                else
+                                    blk: {
+                                        git.updateRefCas(a, env.io, ctx.repo.git_dir_path, head_ref, expected_old, hsha, env.environ_map) catch break :blk false;
+                                        effects.addRefWritten(a, .{
+                                            .ref = commands.ownStr(a, &owned_strs, head_ref) catch "",
+                                            .old_sha = commands.ownStr(a, &owned_strs, &hsha) catch null,
+                                            .new_sha = commands.ownStr(a, &owned_strs, &expected_old) catch "",
+                                        }) catch {};
                                         break :blk true;
                                     };
-                                    if (ref_gone) {
-                                        const db_ok = blk: {
-                                            ctx.db.beginImmediate() catch break :blk false;
-                                            var ok_tx = false;
-                                            defer if (!ok_tx) ctx.db.rollback();
-                                            if (store.deleteNodeGitRef(&ctx.db, git_ref)) |_| {} else |err| switch (err) {
-                                                error.NotFound => {},
-                                                else => break :blk false,
+                                if (rev_ok) {
+                                    if (pl.pin_ref) |pr| {
+                                        if (pl.pin_sha) |ps| {
+                                            if (git.parseShaHex(ps)) |p_arr| {
+                                                if (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, pr, env.environ_map) catch null) |cur_p| {
+                                                    if (std.mem.eql(u8, &cur_p, &p_arr)) {
+                                                        git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, pr, p_arr, env.environ_map) catch {};
+                                                    }
+                                                }
                                             }
-                                            if (!deleteCheckpointIdsIdempotent(a, &ctx.db, cids)) break :blk false;
-                                            ctx.db.commit() catch break :blk false;
-                                            ok_tx = true;
-                                            break :blk true;
-                                        };
-                                        if (db_ok) {
-                                            final_status = .committed;
-                                            final_msg = null;
-                                        } else {
-                                            final_status = .needs_doctor;
-                                            final_msg = "gc checkpoint row delete failed; retry doctor --repair";
                                         }
-                                    } else {
-                                        final_status = .needs_doctor;
-                                        final_msg = "gc ref deletion failed; retry doctor --repair";
                                     }
                                 } else {
                                     final_status = .needs_doctor;
-                                    final_msg = "gc payload has invalid old_sha";
+                                    final_msg = "snap head ref revert failed";
                                 }
-                            } else {
-                                final_status = .needs_doctor;
-                                final_msg = "gc payload missing old_sha";
                             }
-                        } else {
-                            final_status = .needs_doctor;
-                            final_msg = "gc payload missing git_ref";
                         }
-                    },
+                    }
                 }
-            } else if (pl.git_ref) |git_ref| {
-                if (op.op_type == .checkpoint) {
-                    const expected_old: [40]u8 = if (pl.expected_old_sha) |s|
-                        (git.parseShaHex(s) orelse git.zero_sha)
-                    else
-                        git.zero_sha;
-                    const expected_is_zero = git.isZeroSha(expected_old);
-                    const ref_sha_opt = resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, git_ref, env.environ_map);
-                    const unchanged_ref = (expected_is_zero and ref_sha_opt == null) or
-                        (!expected_is_zero and ref_sha_opt != null and std.mem.eql(u8, &ref_sha_opt.?, &expected_old));
-
-                    if (unchanged_ref) {
-                        var pin_ok = true;
-                        if (op.node_id) |nid| {
-                            pin_ok = cleanupOrphanPinRef(a, env.io, &ctx.db, ctx.repo.git_dir_path, env.environ_map, nid, pl.pin_ref, pl.pin_sha, &orphan_refs_deleted);
-                        }
-                        if (pin_ok) {
-                            final_status = .aborted;
-                        } else {
-                            final_status = .needs_doctor;
-                            final_msg = "orphan pin ref cleanup failed; retry doctor --repair";
-                        }
-                    } else if (ref_sha_opt == null) {
+            },
+            .restore => {
+                if (pl.external orelse false) {
+                    const cref = pl.cursor_ref orelse "";
+                    const cnref = pl.cursor_next_ref orelse "";
+                    if (cref.len > 0 and !isValidMetafsRef(cref)) {
                         final_status = .needs_doctor;
-                        final_msg = "checkpoint head ref missing unexpectedly; manual inspection required";
-                    } else if (op.node_id) |nid| {
-                        const ref_sha = ref_sha_opt.?;
-                        var existing_opt: ?store.CheckpointRecord = if (pl.seq) |s|
-                            store.getCheckpointBySeq(a, &ctx.db, nid, s) catch null
-                        else
-                            null;
-                        defer if (existing_opt) |*e| e.deinit(a);
-                        const seq_sha_mismatch = if (existing_opt) |existing|
-                            !std.mem.eql(u8, existing.git_commit_sha, &ref_sha)
-                        else
-                            false;
-                        const already_in_db = !seq_sha_mismatch and (existing_opt != null or
-                            (expected_is_zero and pl.seq == null and hasCheckpointWithRef(a, &ctx.db, nid, git_ref)));
+                        final_msg = "invalid non-refs/metafs/ cursor_ref in restore op payload";
+                        appendFmt(a, &issues, "refused non-refs/metafs/ ref '{s}' in op {s}", .{ cref, fresh_op.op_id });
+                    } else if (cnref.len > 0 and !isValidMetafsRef(cnref)) {
+                        final_status = .needs_doctor;
+                        final_msg = "invalid non-refs/metafs/ cursor_next_ref in restore op payload";
+                        appendFmt(a, &issues, "refused non-refs/metafs/ ref '{s}' in op {s}", .{ cnref, fresh_op.op_id });
+                    } else {
+                        const old_sha_arr = if (pl.old_sha) |s| (git.parseShaHex(s) orelse git.zero_sha) else git.zero_sha;
+                        const new_sha_opt = if (pl.new_sha) |s| git.parseShaHex(s) else null;
 
-                        if (seq_sha_mismatch) {
-                            final_status = .needs_doctor;
-                            final_msg = "checkpoint seq exists in DB with different commit SHA; manual inspection required";
-                        } else if (already_in_db) {
-                            const now = commands.nowMs(env.io);
-                            const ref_kind = inferNodeGitRefKind(git_ref);
-                            const pin_sha_ok = if (pl.pin_ref) |pr| blk: {
-                                const ps = pl.pin_sha orelse break :blk false;
-                                const p_arr = git.parseShaHex(ps) orelse break :blk false;
-                                const cur_p = resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, pr, env.environ_map) orelse break :blk false;
-                                break :blk std.mem.eql(u8, &cur_p, &p_arr);
-                            } else true;
-                            const synced = blk: {
-                                if (!pin_sha_ok) break :blk false;
-                                ctx.db.beginImmediate() catch break :blk false;
-                                var ok_tx = false;
-                                defer if (!ok_tx) ctx.db.rollback();
-                                if (pl.pin_ref) |pr| {
-                                    store.upsertNodeGitRef(&ctx.db, .{
-                                        .ref_name = pr,
-                                        .node_id = nid,
-                                        .ref_kind = .pin,
-                                        .tip_checkpoint_id = pl.pin_checkpoint_id,
-                                        .tip_commit_sha = pl.pin_sha.?,
-                                        .created_at_ms = now,
-                                        .updated_at_ms = now,
-                                    }) catch break :blk false;
+                        if (std.mem.eql(u8, fresh_op.step, "cursor_committed")) {
+                            // Post-Step-3: promote cursor A -> B and CAS-delete cursor-next: B!
+                            if (new_sha_opt) |b_sha| {
+                                if (cref.len > 0 and !git.isZeroSha(old_sha_arr) and !std.mem.eql(u8, &old_sha_arr, &b_sha)) {
+                                    if (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, cref, env.environ_map) catch null) |cur_c| {
+                                        if (std.mem.eql(u8, &cur_c, &old_sha_arr)) {
+                                            if (git.updateRefCas(a, env.io, ctx.repo.git_dir_path, cref, b_sha, old_sha_arr, env.environ_map)) |_| {
+                                                cursor_next_promoted += 1;
+                                                effects.addRefWritten(a, .{
+                                                    .ref = commands.ownStr(a, &owned_strs, cref) catch "",
+                                                    .old_sha = commands.ownStr(a, &owned_strs, &old_sha_arr) catch null,
+                                                    .new_sha = commands.ownStr(a, &owned_strs, &b_sha) catch "",
+                                                }) catch {};
+                                                effects.addFacet(a, .git_refs) catch {};
+                                            } else |_| {
+                                                final_status = .needs_doctor;
+                                                final_msg = "failed to promote cursor A -> B";
+                                            }
+                                        }
+                                    }
                                 }
-                                if (existing_opt) |existing| {
-                                    store.upsertNodeGitRef(&ctx.db, .{
-                                        .ref_name = git_ref,
-                                        .node_id = nid,
-                                        .ref_kind = ref_kind,
-                                        .tip_checkpoint_id = existing.checkpoint_id,
-                                        .tip_commit_sha = &ref_sha,
-                                        .created_at_ms = now,
-                                        .updated_at_ms = now,
-                                    }) catch break :blk false;
+                                if (final_status != .needs_doctor and cnref.len > 0) {
+                                    if (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, cnref, env.environ_map) catch null) |cur_cn| {
+                                        if (std.mem.eql(u8, &cur_cn, &b_sha)) {
+                                            if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, cnref, b_sha, env.environ_map)) |_| {
+                                                effects.addRefDeleted(a, .{
+                                                    .ref = commands.ownStr(a, &owned_strs, cnref) catch "",
+                                                    .old_sha = commands.ownStr(a, &owned_strs, &b_sha) catch "",
+                                                }) catch {};
+                                                effects.addFacet(a, .git_refs) catch {};
+                                            } else |_| {
+                                                final_status = .needs_doctor;
+                                                final_msg = "failed to delete cursor-next";
+                                            }
+                                        }
+                                    }
                                 }
-                                ctx.db.commit() catch break :blk false;
-                                ok_tx = true;
-                                break :blk true;
-                            };
-                            if (synced) {
+                            }
+                            if (final_status != .needs_doctor) {
                                 final_status = .committed;
                                 final_msg = null;
-                            } else {
-                                final_status = .needs_doctor;
-                                final_msg = "node_git_refs sync failed; retry doctor --repair";
                             }
                         } else {
-                            var node_opt = store.getNodeById(a, &ctx.db, nid) catch null;
-                            defer if (node_opt) |*n| n.deinit(a);
-                            const proposed_matches = if (pl.proposed_sha) |ps| blk: {
-                                const p_arr = git.parseShaHex(ps) orelse break :blk false;
-                                break :blk std.mem.eql(u8, &p_arr, &ref_sha);
-                            } else true;
-                            const pin_valid = if (pl.pin_ref) |pr| blk: {
-                                const ps = pl.pin_sha orelse break :blk false;
-                                const p_arr = git.parseShaHex(ps) orelse break :blk false;
-                                const cur_p = resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, pr, env.environ_map) orelse break :blk false;
-                                break :blk std.mem.eql(u8, &cur_p, &p_arr);
-                            } else true;
-                            const can_adopt = node_opt != null and node_opt.?.state == .ready and pl.seq != null;
-                            if (can_adopt) {
-                                if (!proposed_matches or !pin_valid) {
-                                    final_status = .needs_doctor;
-                                    final_msg = "checkpoint ref/pin SHA mismatch; manual inspection required";
-                                } else {
-                                    var adopted = false;
-                                    const ckpt_id = store.generateId(a, "ckpt", env.io) catch null;
-                                    if (ckpt_id) |cid| {
-                                        defer a.free(cid);
-                                        const now = commands.nowMs(env.io);
-                                        const ref_kind = inferNodeGitRefKind(git_ref);
-                                        adopted = adopt: {
-                                            ctx.db.beginImmediate() catch break :adopt false;
-                                            var ok_tx = false;
-                                            defer if (!ok_tx) ctx.db.rollback();
-                                            if (pl.pin_ref) |pr| {
-                                                store.upsertNodeGitRef(&ctx.db, .{
-                                                    .ref_name = pr,
-                                                    .node_id = nid,
-                                                    .ref_kind = .pin,
-                                                    .tip_checkpoint_id = pl.pin_checkpoint_id,
-                                                    .tip_commit_sha = pl.pin_sha.?,
-                                                    .created_at_ms = now,
-                                                    .updated_at_ms = now,
-                                                }) catch break :adopt false;
-                                            }
-                                            store.insertCheckpoint(&ctx.db, .{
-                                                .checkpoint_id = cid,
-                                                .node_id = nid,
-                                                .seq = pl.seq.?,
-                                                .kind = .checkpoint,
-                                                .git_commit_sha = &ref_sha,
-                                                .git_ref = git_ref,
-                                                .parent_checkpoint_id = pl.parent_checkpoint_id,
-                                                .message = pl.message orelse "recovered by doctor",
-                                                .files_changed = 0,
-                                                .created_at_ms = now,
-                                            }) catch break :adopt false;
-                                            store.upsertNodeGitRef(&ctx.db, .{
-                                                .ref_name = git_ref,
-                                                .node_id = nid,
-                                                .ref_kind = ref_kind,
-                                                .tip_checkpoint_id = cid,
-                                                .tip_commit_sha = &ref_sha,
-                                                .created_at_ms = now,
-                                                .updated_at_ms = now,
-                                            }) catch break :adopt false;
-                                            store.updateNodeActiveCheckpoint(&ctx.db, nid, cid, false, now) catch break :adopt false;
-                                            ctx.db.commit() catch break :adopt false;
-                                            ok_tx = true;
-                                            break :adopt true;
-                                        };
-                                    }
-                                    if (adopted) {
-                                        checkpoints_adopted += 1;
-                                        final_status = .committed;
-                                        final_msg = null;
-                                    } else {
+                            // Pre-Step-3: abort cleanly, CAS-delete orphan cursor-next (and direct cursor if DB unchanged).
+                            if (cnref.len > 0) {
+                                if (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, cnref, env.environ_map) catch null) |cur_cn| {
+                                    if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, cnref, cur_cn, env.environ_map)) |_| {
+                                        cursor_next_reclaimed += 1;
+                                        effects.addRefDeleted(a, .{
+                                            .ref = commands.ownStr(a, &owned_strs, cnref) catch "",
+                                            .old_sha = commands.ownStr(a, &owned_strs, &cur_cn) catch "",
+                                        }) catch {};
+                                        effects.addFacet(a, .git_refs) catch {};
+                                    } else |_| {
                                         final_status = .needs_doctor;
-                                        final_msg = "checkpoint adoption failed; retry doctor --repair";
+                                        final_msg = "failed to reclaim orphan cursor-next";
                                     }
-                                }
-                            } else {
-                                const revert_ok = if (expected_is_zero) blk: {
-                                    git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, ref_sha, env.environ_map) catch break :blk false;
-                                    orphan_refs_deleted += 1;
-                                    break :blk true;
-                                } else blk: {
-                                    git.updateRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, expected_old, ref_sha, env.environ_map) catch break :blk false;
-                                    orphan_refs_deleted += 1;
-                                    break :blk true;
-                                };
-                                const pin_ok = if (revert_ok)
-                                    cleanupOrphanPinRef(a, env.io, &ctx.db, ctx.repo.git_dir_path, env.environ_map, nid, pl.pin_ref, pl.pin_sha, &orphan_refs_deleted)
-                                else
-                                    false;
-                                if (!revert_ok or !pin_ok) {
-                                    final_status = .needs_doctor;
-                                    final_msg = "checkpoint orphan ref revert failed; retry doctor --repair";
                                 }
                             }
-                        }
-                    }
-                } else if (op.op_type == .create or op.op_type == .fork) {
-                    if (resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, git_ref, env.environ_map)) |ref_sha| {
-                        const in_db = if (op.node_id) |nid| hasCheckpointWithRef(a, &ctx.db, nid, git_ref) else false;
-                        if (!in_db) {
-                            if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, git_ref, ref_sha, env.environ_map)) |_| {
-                                orphan_refs_deleted += 1;
-                            } else |_| {
-                                final_status = .needs_doctor;
-                                final_msg = "orphan base ref deletion failed; retry doctor --repair";
+                            if (final_status != .needs_doctor and git.isZeroSha(old_sha_arr) and cref.len > 0 and new_sha_opt != null) {
+                                if (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, cref, env.environ_map) catch null) |cur_c| {
+                                    if (std.mem.eql(u8, &cur_c, &new_sha_opt.?)) {
+                                        var db_matches = false;
+                                        if (fresh_op.node_id) |nid| {
+                                            if (store.getWorkspaceById(a, &ctx.db, nid) catch null) |wv| {
+                                                var w = wv;
+                                                defer w.deinit(a);
+                                                db_matches = std.mem.eql(u8, w.cursor_commit_sha, &new_sha_opt.?);
+                                            }
+                                        }
+                                        if (!db_matches) {
+                                            if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, cref, cur_c, env.environ_map)) |_| {
+                                                cursor_next_reclaimed += 1;
+                                                effects.addRefDeleted(a, .{
+                                                    .ref = commands.ownStr(a, &owned_strs, cref) catch "",
+                                                    .old_sha = commands.ownStr(a, &owned_strs, &cur_c) catch "",
+                                                }) catch {};
+                                            } else |_| {
+                                                final_status = .needs_doctor;
+                                                final_msg = "failed to delete uncommitted cursor ref";
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
+            },
+            .rm => {
+                if (fresh_op.node_id) |nid| {
+                    var ws_opt = store.getWorkspaceById(a, &ctx.db, nid) catch null;
+                    defer if (ws_opt) |*w| w.deinit(a);
+                    if (ws_opt) |*ws| {
+                        if (ws.state == .deleting) {
+                            if (finishDeletingWithEnv(a, env.io, &ctx, env.environ_map, ws, fresh_op.op_id, pl.discard_unexported orelse false, &effects, &owned_strs)) {
+                                deleting_nodes_finished += 1;
+                                ops_reconciled += 1;
+                                continue;
+                            }
+                            final_status = .needs_doctor;
+                            final_msg = "failed finishing crashed rm deletion";
+                        } else if (ws.state == .corrupted) {
+                            // Clear needs_doctor so retry of `rm` succeeds cleanly.
+                            final_status = .aborted;
+                            final_msg = "cleared failed rm op so rm can be retried";
+                        }
+                    } else {
+                        final_status = .committed;
+                        final_msg = null;
+                    }
+                }
+            },
+            else => {},
         }
 
-        store.markOpStatus(&ctx.db, op.op_id, final_status, final_msg, commands.nowMs(env.io)) catch continue;
+        store.markOpStatus(&ctx.db, fresh_op.op_id, final_status, final_msg, commands.nowMs(env.io)) catch {
+            unrepaired_issues += 1;
+            continue;
+        };
         if (final_status != .needs_doctor) {
             ops_reconciled += 1;
+        } else {
+            unrepaired_issues += 1;
         }
     }
 
-    // 2. Scan stuck (`creating` / `pruning`) nodes and mark them `corrupted` when no live PID holds them.
-    const stuck = store.listStuckNodes(a, &ctx.db, ctx.repo.repo_id) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list stuck nodes", false, "");
+    // 2. Scan stuck (`creating` / `deleting`) workspaces.
+    const stuck = store.listStuckWorkspaces(a, &ctx.db, ctx.repo.repo_id) catch {
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to list stuck workspaces", false, "");
     };
-    defer store.freeRecords(store.CloneNodeRecord, a, stuck);
+    defer store.freeRecords(store.WorkspaceRecord, a, stuck);
 
-    for (stuck) |sn| {
-        const pending_opt = store.getPendingOpForNode(a, &ctx.db, sn.node_id) catch null;
-        if (pending_opt) |p_val| {
-            var p = p_val;
+    var stuck_step2_resolved: usize = 0;
+    var live_stuck_nodes: usize = 0;
+    for (stuck) |*sn| {
+        if (store.getPendingOpForNode(a, &ctx.db, sn.node_id) catch null) |pv| {
+            var p = pv;
             defer p.deinit(a);
-            if (store.isOpHolderAlive(p.pid, p.pid_start_time_ms)) continue;
+            if (store.isOpHolderAlive(p.pid, p.pid_start_time_ms)) {
+                live_stuck_nodes += 1;
+                continue;
+            }
         }
-        dead_stuck_found += 1;
-        appendIssueFmt(a, &issues, "stuck node {s} ({s}, state={s})", .{
-            sn.name, sn.node_id, sn.state.asString(),
-        });
-
+        appendFmt(a, &issues, "stuck workspace {s} ({s}, state={s})", .{ sn.name, sn.node_id, sn.state.asString() });
         if (!do_repair) continue;
 
         var nlock_opt = (store.NodeLock.tryAcquire(env.io, ctx.locks_dir, sn.node_id) catch null) orelse continue;
         defer nlock_opt.release();
 
-        // Check if node also has an orphaned base ref not registered in checkpoints.
-        const base_ref = git.formatHiddenBaseRef(a, sn.node_id) catch null;
-        if (base_ref) |br| {
-            defer a.free(br);
-            if (sn.state == .creating and !hasCheckpointWithRef(a, &ctx.db, sn.node_id, br)) {
-                if (resolveRefIfExists(a, env.io, ctx.repo.git_dir_path, br, env.environ_map)) |sha| {
+        if (store.getPendingOpForNode(a, &ctx.db, sn.node_id) catch null) |pv| {
+            var p = pv;
+            defer p.deinit(a);
+            if (store.isOpHolderAlive(p.pid, p.pid_start_time_ms)) {
+                live_stuck_nodes += 1;
+                continue;
+            }
+        }
+        var fresh_sn = (store.getWorkspaceById(a, &ctx.db, sn.node_id) catch null) orelse {
+            stuck_step2_resolved += 1;
+            continue;
+        };
+        defer fresh_sn.deinit(a);
+
+        if (fresh_sn.state == .creating) {
+            if (git.formatBaseRef(a, fresh_sn.node_id)) |br| {
+                defer a.free(br);
+                if (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, br, env.environ_map) catch null) |sha| {
                     if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, br, sha, env.environ_map)) |_| {
-                        orphan_refs_deleted += 1;
+                        effects.addRefDeleted(a, .{
+                            .ref = commands.ownStr(a, &owned_strs, br) catch "",
+                            .old_sha = commands.ownStr(a, &owned_strs, &sha) catch "",
+                        }) catch {};
+                        effects.addFacet(a, .git_refs) catch {};
                     } else |_| {}
+                }
+            } else |_| {}
+            store.transitionWorkspaceState(&ctx.db, fresh_sn.node_id, .creating, .corrupted, commands.nowMs(env.io)) catch continue;
+            stuck_nodes_marked_corrupted += 1;
+            stuck_step2_resolved += 1;
+        } else if (fresh_sn.state == .deleting) {
+            if (finishDeletingWithEnv(a, env.io, &ctx, env.environ_map, &fresh_sn, null, false, &effects, &owned_strs)) {
+                deleting_nodes_finished += 1;
+                stuck_step2_resolved += 1;
+            }
+        } else {
+            stuck_step2_resolved += 1;
+        }
+    }
+
+    // 2b. Scan & clean orphan `cursor-next` refs on quiescent workspaces.
+    if (store.listWorkspaces(a, &ctx.db, ctx.repo.repo_id)) |wss| {
+        defer store.freeRecords(store.WorkspaceRecord, a, wss);
+        for (wss) |w| {
+            if (w.state != .ready) continue;
+            const cnref = git.formatCursorNextRef(a, w.node_id) catch continue;
+            defer a.free(cnref);
+            const cn_sha = (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, cnref, env.environ_map) catch null) orelse continue;
+            _ = cn_sha;
+            if (store.hasRecoverableOpForNode(&ctx.db, w.node_id) catch true) continue;
+
+            appendFmt(a, &issues, "orphan cursor-next ref on workspace {s} ({s})", .{ w.name, w.node_id });
+            if (!do_repair) {
+                unrepaired_issues += 1;
+                continue;
+            }
+
+            var nlock_opt = (store.NodeLock.tryAcquire(env.io, ctx.locks_dir, w.node_id) catch null) orelse {
+                appendFmt(a, &warnings, "skipped orphan cursor-next cleanup for locked workspace {s} ({s})", .{ w.name, w.node_id });
+                unrepaired_issues += 1;
+                continue;
+            };
+            defer nlock_opt.release();
+
+            if (store.hasRecoverableOpForNode(&ctx.db, w.node_id) catch true) {
+                unrepaired_issues += 1;
+                continue;
+            }
+            var fresh_ws = (store.getWorkspaceById(a, &ctx.db, w.node_id) catch null) orelse continue;
+            defer fresh_ws.deinit(a);
+            if (fresh_ws.state != .ready) continue;
+
+            const cur_cn = (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, cnref, env.environ_map) catch null) orelse continue;
+            const matches_db = if (git.parseShaHex(fresh_ws.cursor_commit_sha)) |db_sha|
+                std.mem.eql(u8, &cur_cn, &db_sha)
+            else
+                false;
+
+            var promoted_ok = true;
+            if (matches_db) {
+                const cref = git.formatCursorRef(a, fresh_ws.node_id) catch {
+                    unrepaired_issues += 1;
+                    continue;
+                };
+                defer a.free(cref);
+                const cur_c_opt = git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, cref, env.environ_map) catch null;
+                const needs_write = if (cur_c_opt) |cur_c| !std.mem.eql(u8, &cur_c, &cur_cn) else true;
+                if (needs_write) {
+                    const expected_old = cur_c_opt orelse git.zero_sha;
+                    if (git.updateRefCas(a, env.io, ctx.repo.git_dir_path, cref, cur_cn, expected_old, env.environ_map)) |_| {
+                        cursor_next_promoted += 1;
+                        effects.addRefWritten(a, .{
+                            .ref = commands.ownStr(a, &owned_strs, cref) catch "",
+                            .old_sha = if (cur_c_opt) |oc| (commands.ownStr(a, &owned_strs, &oc) catch null) else null,
+                            .new_sha = commands.ownStr(a, &owned_strs, &cur_cn) catch "",
+                        }) catch {};
+                        effects.addFacet(a, .git_refs) catch {};
+                    } else |_| {
+                        promoted_ok = false;
+                        unrepaired_issues += 1;
+                        appendFmt(a, &issues, "failed to promote cursor for orphan cursor-next on {s} ({s})", .{ fresh_ws.name, fresh_ws.node_id });
+                    }
+                }
+            }
+
+            if (promoted_ok) {
+                if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, cnref, cur_cn, env.environ_map)) |_| {
+                    cursor_next_reclaimed += 1;
+                    effects.addRefDeleted(a, .{
+                        .ref = commands.ownStr(a, &owned_strs, cnref) catch "",
+                        .old_sha = commands.ownStr(a, &owned_strs, &cur_cn) catch "",
+                    }) catch {};
+                    effects.addFacet(a, .git_refs) catch {};
+                } else |_| {
+                    unrepaired_issues += 1;
+                    appendFmt(a, &issues, "failed to delete orphan cursor-next on {s} ({s})", .{ fresh_ws.name, fresh_ws.node_id });
                 }
             }
         }
+    } else |_| {}
 
-        store.transitionNodeState(&ctx.db, sn.node_id, sn.state, .corrupted, null, commands.nowMs(env.io)) catch continue;
-        stuck_nodes_marked += 1;
-    }
-
-    // 3. Scan & clean orphan `.work.tmp.*` directories inside canonical `ws_root`.
+    // 3. Scan & clean orphan `.work.tmp.*` dirs inside canonical `ws_root`.
     var temp_found: usize = 0;
     var temp_removed: usize = 0;
     if (commands.realPathOwned(a, env.io, ctx.repo.ws_root_path)) |canon_ws| {
         defer a.free(canon_ws);
-        const tr = scanAndRepairTempDirs(a, env.io, canon_ws, do_repair, &issues);
+        const tr = scanAndRepairTempDirs(a, env.io, canon_ws, ctx.locks_dir, commands.nowMs(env.io), do_repair, &issues, &warnings);
         temp_found = tr.found;
         temp_removed = tr.removed;
     } else |_| {}
 
-    // 4. Detect & reclaim zombie `build_slot_leases` (dead PID or mismatched PID start time).
+    // 4. Detect & reclaim zombie `build_slot_leases`.
     var zombie_slots_found: usize = 0;
     var zombie_slots_reclaimed: usize = 0;
     if (store.listActiveBuildSlots(a, &ctx.db)) |slots_list| {
@@ -749,9 +819,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         for (slots_list) |s| {
             if (!store.isLeaseRecordAlive(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms)) {
                 zombie_slots_found += 1;
-                appendIssueFmt(a, &issues, "zombie build slot {d} (pid={d}, pgid={d}, adapter={s})", .{
-                    s.slot_id, s.holder_pid, s.holder_pgid, s.adapter,
-                });
+                appendFmt(a, &issues, "zombie build slot {d} (pid={d}, pgid={d}, adapter={s})", .{ s.slot_id, s.holder_pid, s.holder_pgid, s.adapter });
             }
         }
         if (do_repair and zombie_slots_found > 0) {
@@ -761,42 +829,38 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         }
     } else |_| {}
 
-    // 5. Check & repair macOS Spotlight `.metadata_never_index` in `<ws_root>/` and each ready `<node_id>/`.
+    // 5. Check & repair macOS Spotlight `.metadata_never_index`.
     var spotlight_missing: usize = 0;
     var spotlight_repaired: usize = 0;
     if (builtin.os.tag == .macos) {
         const ws_marker = Dir.path.join(a, &.{ ctx.repo.ws_root_path, ".metadata_never_index" }) catch null;
         defer if (ws_marker) |p| a.free(p);
         if (ws_marker) |mp| {
-            const exists = (Dir.cwd().statFile(env.io, mp, .{ .follow_symlinks = false }) catch null) != null;
-            if (!exists) {
+            if ((Dir.cwd().statFile(env.io, mp, .{ .follow_symlinks = false }) catch null) == null) {
                 spotlight_missing += 1;
-                if (std.fmt.allocPrint(a, "missing Spotlight marker: {s}", .{mp})) |msg| {
-                    issues.append(a, msg) catch a.free(msg);
-                } else |_| {}
+                appendFmt(a, &issues, "missing Spotlight marker: {s}", .{mp});
                 if (do_repair) {
-                    if (Dir.cwd().createFile(env.io, mp, .{ .truncate = false })) |f_val| {
-                        var f = f_val;
+                    if (Dir.cwd().createFile(env.io, mp, .{ .truncate = false })) |fv| {
+                        var f = fv;
                         f.close(env.io);
                         spotlight_repaired += 1;
                     } else |_| {}
                 }
             }
         }
-        if (store.listNodes(a, &ctx.db, ctx.repo.repo_id, false)) |nodes_list| {
-            defer store.freeRecords(store.CloneNodeRecord, a, nodes_list);
-            for (nodes_list) |n| {
-                if (n.node_kind != .workspace or n.state != .ready) continue;
-                const node_dir = Dir.path.dirname(n.work_path) orelse continue;
-                const mp = Dir.path.join(a, &.{ node_dir, ".metadata_never_index" }) catch continue;
+        if (store.listWorkspaces(a, &ctx.db, ctx.repo.repo_id)) |wss| {
+            defer store.freeRecords(store.WorkspaceRecord, a, wss);
+            for (wss) |w| {
+                if (w.state != .ready) continue;
+                const nd = Dir.path.dirname(w.work_path) orelse continue;
+                const mp = Dir.path.join(a, &.{ nd, ".metadata_never_index" }) catch continue;
                 defer a.free(mp);
-                const exists = (Dir.cwd().statFile(env.io, mp, .{ .follow_symlinks = false }) catch null) != null;
-                if (!exists) {
+                if ((Dir.cwd().statFile(env.io, mp, .{ .follow_symlinks = false }) catch null) == null) {
                     spotlight_missing += 1;
-                    appendIssueFmt(a, &issues, "missing Spotlight marker: {s}", .{mp});
+                    appendFmt(a, &issues, "missing Spotlight marker: {s}", .{mp});
                     if (do_repair) {
-                        if (Dir.cwd().createFile(env.io, mp, .{ .truncate = false })) |f_val| {
-                            var f = f_val;
+                        if (Dir.cwd().createFile(env.io, mp, .{ .truncate = false })) |fv| {
+                            var f = fv;
                             f.close(env.io);
                             spotlight_repaired += 1;
                         } else |_| {}
@@ -806,7 +870,169 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         } else |_| {}
     }
 
-    // 6. Report health of active language adapters.
+    // 6. Git-SoT `--rebuild-cache` (one NodeLock at a time; RFC §2.6).
+    if (args.rebuild_cache) {
+        if (store.listWorkspaces(a, &ctx.db, ctx.repo.repo_id)) |wss| {
+            defer store.freeRecords(store.WorkspaceRecord, a, wss);
+            for (wss) |w| {
+                var nlock_opt = (store.NodeLock.tryAcquire(env.io, ctx.locks_dir, w.node_id) catch null) orelse {
+                    appendFmt(a, &warnings, "skipped --rebuild-cache for locked workspace {s} ({s})", .{ w.name, w.node_id });
+                    continue;
+                };
+                defer nlock_opt.release();
+
+                const existing_cache = store.listSnapshotCache(a, &ctx.db, w.node_id) catch |err| {
+                    appendFmt(a, &issues, "failed to load existing snapshot_cache for {s}: {s}", .{ w.node_id, @errorName(err) });
+                    unrepaired_issues += 1;
+                    continue;
+                };
+                defer store.freeRecords(store.SnapshotCacheRecord, a, existing_cache);
+
+                var legacy_shas: std.ArrayList([40]u8) = .empty;
+                defer legacy_shas.deinit(a);
+                for (existing_cache) |row| {
+                    if (git.parseShaHex(row.git_commit_sha)) |sha| {
+                        legacy_shas.append(a, sha) catch {};
+                    }
+                }
+
+                var rebuilt = git.refs.walkOwnedCommitsForRebuildWithLegacy(a, env.io, ctx.repo.git_dir_path, w.node_id, legacy_shas.items, env.environ_map) catch |err| {
+                    appendFmt(a, &issues, "cache rebuild failed for {s}: {s}", .{ w.node_id, @errorName(err) });
+                    unrepaired_issues += 1;
+                    continue;
+                };
+                defer rebuilt.deinit(a);
+
+                if (rebuilt.missing_base) {
+                    appendFmt(a, &issues, "MISSING_BASE for workspace {s} ({s})", .{ w.name, w.node_id });
+                    unrepaired_issues += 1;
+                    if (!env.dry_run and w.state == .ready) {
+                        if (store.transitionWorkspaceState(&ctx.db, w.node_id, .ready, .corrupted, commands.nowMs(env.io))) |_| {
+                            stuck_nodes_marked_corrupted += 1;
+                        } else |_| {}
+                    }
+                }
+                if (rebuilt.has_stale_cursor_next) {
+                    appendFmt(a, &issues, "stale cursor-next ref on workspace {s} ({s})", .{ w.name, w.node_id });
+                    unrepaired_issues += 1;
+                }
+                for (rebuilt.warnings) |rw| {
+                    if (std.mem.indexOf(u8, rw, "CACHE_TRAILER_MISMATCH") != null) {
+                        appendFmt(a, &cache_trailer_mismatches, "{s}: {s}", .{ w.node_id, rw });
+                    }
+                    if (std.mem.indexOf(u8, rw, "DUPLICATE_SEQ_CONFLICT") != null) {
+                        appendFmt(a, &duplicate_seq_conflicts, "{s}: {s}", .{ w.node_id, rw });
+                    }
+                    appendFmt(a, &warnings, "{s}: {s}", .{ w.node_id, rw });
+                }
+                if (rebuilt.duplicate_seq_conflict) {
+                    appendFmt(a, &issues, "DUPLICATE_SEQ_CONFLICT for workspace {s} ({s}); skipping cache overwrite", .{ w.name, w.node_id });
+                    unrepaired_issues += 1;
+                    continue;
+                }
+
+                var inserts: std.ArrayList(store.SnapshotCacheInsert) = .empty;
+                defer inserts.deinit(a);
+                var seen_shas: std.AutoHashMapUnmanaged([40]u8, void) = .empty;
+                defer seen_shas.deinit(a);
+                var seen_seqs: std.AutoHashMapUnmanaged(i64, void) = .empty;
+                defer seen_seqs.deinit(a);
+                var build_failed = false;
+
+                for (rebuilt.snapshots) |*s| {
+                    const seq_i64: i64 = @intCast(s.seq);
+                    inserts.append(a, .{
+                        .node_id = w.node_id,
+                        .seq = seq_i64,
+                        .git_commit_sha = &s.sha,
+                        .kind = if (s.kind == .base) .base else .snap,
+                        .parent_commit_sha = if (s.parent_sha) |*ps| ps[0..] else null,
+                        .message = s.message,
+                        .files_changed = 0,
+                        .born_dirty = s.born_dirty,
+                        .created_at_ms = s.created_at_ms,
+                    }) catch {
+                        build_failed = true;
+                        break;
+                    };
+                    seen_shas.put(a, s.sha, {}) catch {
+                        build_failed = true;
+                        break;
+                    };
+                    seen_seqs.put(a, seq_i64, {}) catch {
+                        build_failed = true;
+                        break;
+                    };
+                }
+
+                var legacy_seq_conflict = false;
+                if (!build_failed) {
+                    for (rebuilt.legacy_preserved_shas) |lsha| {
+                        if (seen_shas.contains(lsha)) continue;
+                        var matched_row: ?*const store.SnapshotCacheRecord = null;
+                        for (existing_cache) |*row| {
+                            if (git.parseShaHex(row.git_commit_sha)) |rsha| {
+                                if (std.mem.eql(u8, &rsha, &lsha)) {
+                                    matched_row = row;
+                                    break;
+                                }
+                            }
+                        }
+                        const row = matched_row orelse continue;
+                        if (seen_seqs.contains(row.seq)) {
+                            legacy_seq_conflict = true;
+                            appendFmt(a, &duplicate_seq_conflicts, "{s}: DUPLICATE_SEQ_CONFLICT legacy seq {d} sha {s}", .{ w.node_id, row.seq, row.git_commit_sha });
+                            appendFmt(a, &issues, "DUPLICATE_SEQ_CONFLICT for workspace {s} ({s}); skipping cache overwrite", .{ w.name, w.node_id });
+                            break;
+                        }
+                        inserts.append(a, .{
+                            .node_id = w.node_id,
+                            .seq = row.seq,
+                            .git_commit_sha = row.git_commit_sha,
+                            .kind = row.kind,
+                            .parent_commit_sha = row.parent_commit_sha,
+                            .message = row.message,
+                            .files_changed = row.files_changed,
+                            .born_dirty = row.born_dirty,
+                            .created_at_ms = row.created_at_ms,
+                        }) catch {
+                            build_failed = true;
+                            break;
+                        };
+                        seen_shas.put(a, lsha, {}) catch {
+                            build_failed = true;
+                            break;
+                        };
+                        seen_seqs.put(a, row.seq, {}) catch {
+                            build_failed = true;
+                            break;
+                        };
+                    }
+                }
+                if (legacy_seq_conflict) {
+                    unrepaired_issues += 1;
+                    continue;
+                }
+                if (build_failed) {
+                    appendFmt(a, &issues, "out of memory rebuilding snapshot_cache for {s}", .{w.node_id});
+                    unrepaired_issues += 1;
+                    continue;
+                }
+
+                if (!env.dry_run) {
+                    store.replaceSnapshotCacheForNode(&ctx.db, w.node_id, inserts.items) catch |err| {
+                        appendFmt(a, &issues, "replaceSnapshotCacheForNode failed for {s}: {s}", .{ w.node_id, @errorName(err) });
+                        unrepaired_issues += 1;
+                        continue;
+                    };
+                }
+                cache_nodes_rebuilt += 1;
+                cache_rows_rebuilt += inserts.items.len;
+            }
+        } else |_| {}
+    }
+
+    // 7. Adapter health checks.
     const AdapterHealthJson = struct {
         adapter_id: []const u8,
         ok: bool,
@@ -836,49 +1062,159 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         }
     }
 
-    const healthy = issues.items.len == 0 or (do_repair and
-        ops_reconciled == dead_ops_found and
-        stuck_nodes_marked == dead_stuck_found and
-        temp_removed == temp_found and
-        zombie_slots_reclaimed == zombie_slots_found and
-        spotlight_repaired == spotlight_missing);
+    const healthy = unrepaired_issues == 0 and
+        duplicate_seq_conflicts.items.len == 0 and
+        cache_trailer_mismatches.items.len == 0 and
+        ((!do_repair and issues.items.len == 0) or (do_repair and
+            ops_reconciled + live_pending_ops == ops_found and
+            stuck_step2_resolved + live_stuck_nodes == stuck.len and
+            temp_removed == temp_found and
+            zombie_slots_reclaimed == zombie_slots_found and
+            spotlight_repaired == spotlight_missing));
 
     if (env.json) {
-        json_mod.writeOk(env.stdout, t_cmd, .{
+        return json_mod.emitSuccess(env.stdout, true, t_cmd, doctor_op_id, env.dry_run, .{
             .healthy = healthy,
             .repair = args.repair,
-            .dry_run = env.dry_run,
+            .rebuild_cache = args.rebuild_cache,
             .live_pending_ops = live_pending_ops,
-            .ops_found = ops.len,
+            .ops_found = ops_found,
             .ops_reconciled = ops_reconciled,
-            .orphan_refs_deleted = orphan_refs_deleted,
-            .checkpoints_adopted = checkpoints_adopted,
+            .cursor_next_reclaimed = cursor_next_reclaimed,
+            .cursor_next_promoted = cursor_next_promoted,
             .stuck_nodes_found = stuck.len,
-            .stuck_nodes_marked_corrupted = stuck_nodes_marked,
+            .stuck_nodes_marked_corrupted = stuck_nodes_marked_corrupted,
+            .deleting_nodes_finished = deleting_nodes_finished,
             .orphan_temp_dirs_found = temp_found,
             .orphan_temp_dirs_removed = temp_removed,
             .zombie_slots_found = zombie_slots_found,
             .zombie_slots_reclaimed = zombie_slots_reclaimed,
             .spotlight_markers_missing = spotlight_missing,
             .spotlight_markers_repaired = spotlight_repaired,
+            .cache_nodes_rebuilt = cache_nodes_rebuilt,
+            .cache_rows_rebuilt = cache_rows_rebuilt,
+            .cache_trailer_mismatches = cache_trailer_mismatches.items,
+            .duplicate_seq_conflicts = duplicate_seq_conflicts.items,
             .adapters = adapter_json_list.items,
             .issues = issues.items,
-            .revoked_slot_id = revoked_slot_id,
-            .lease_revoked = lease_revoked,
-        }, warnings.items) catch return .general_error;
-    } else {
-        for (warnings.items) |w| {
-            env.stderr.print("warning: {s}\n", .{w}) catch {};
-        }
-        env.stdout.print("doctor (repair={}, dry_run={}): healthy={} ops={d}/{d} refs_deleted={d} adopted={d} stuck={d}/{d} tmp={d}/{d} zombie_slots={d}/{d} spotlight={d}/{d}\n", .{
-            args.repair, env.dry_run, healthy, ops_reconciled, ops.len, orphan_refs_deleted, checkpoints_adopted, stuck_nodes_marked, stuck.len, temp_removed, temp_found, zombie_slots_reclaimed, zombie_slots_found, spotlight_repaired, spotlight_missing,
-        }) catch return .general_error;
-        for (adapter_json_list.items) |ah| {
-            env.stdout.print("  adapter {s}: ok={} ({s})\n", .{ ah.adapter_id, ah.ok, ah.summary }) catch return .general_error;
-        }
-        for (issues.items) |msg| {
-            env.stdout.print("  - {s}\n", .{msg}) catch return .general_error;
-        }
+        }, effects.build(), warnings.items);
     }
+
+    for (warnings.items) |w| {
+        env.stderr.print("warning: {s}\n", .{w}) catch {};
+    }
+    env.stdout.print("sys doctor (repair={}, rebuild_cache={}, dry_run={}): healthy={} ops={d}/{d} stuck={d} deleting_done={d} cache_rebuilt={d}({d})\n", .{
+        args.repair, args.rebuild_cache, env.dry_run, healthy, ops_reconciled, ops.len, stuck.len, deleting_nodes_finished, cache_nodes_rebuilt, cache_rows_rebuilt,
+    }) catch return .general_error;
+    for (issues.items) |msg| {
+        env.stdout.print("  - {s}\n", .{msg}) catch return .general_error;
+    }
+    return .ok;
+}
+
+pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "sys lease revoke";
+
+    if (!args.ack_unsafe) {
+        return json_mod.emitErrorWithOp(
+            env.stdout,
+            env.stderr,
+            env.json,
+            .usage_or_config,
+            t_cmd,
+            null,
+            env.dry_run,
+            "ACK_UNSAFE_REQUIRED",
+            "refusing `sys lease revoke` without --ack-unsafe",
+            false,
+            "inspect `metafs leases` first, then pass --ack-unsafe",
+            &.{},
+        );
+    }
+
+    var ctx = switch (commands.openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
+    defer ctx.deinit(a);
+
+    var warnings: std.ArrayList([]u8) = .empty;
+    defer {
+        for (warnings.items) |w| a.free(w);
+        warnings.deinit(a);
+    }
+    var effects: core.EffectsBuilder = .empty;
+    defer effects.deinit(a);
+
+    if (env.dry_run) {
+        const slots_list = store.listActiveBuildSlots(a, &ctx.db) catch {
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
+        };
+        defer store.freeRecords(store.BuildSlotLeaseRecord, a, slots_list);
+        var matched: ?store.BuildSlotLeaseRecord = null;
+        for (slots_list) |s| {
+            if (s.slot_id == args.slot_id) {
+                matched = s;
+                break;
+            }
+        }
+        const rec = matched orelse {
+            return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, null, true, "LEASE_NOT_FOUND", "build slot lease not found", false, "run `metafs leases`", &.{});
+        };
+        const alive_status = store.classifyLeaseLiveness(rec.holder_pid, rec.pid_start_time_ms, rec.holder_pgid, rec.pgid_start_time_ms);
+        appendFmt(a, &warnings, "AUDIT (dry-run): would force-revoke build slot lease {d} (node={s}, pid={d}, pgid={d}, alive_status={s}, ack_unsafe=true)", .{
+            rec.slot_id, rec.node_id orelse "-", rec.holder_pid, rec.holder_pgid, alive_status.asString(),
+        });
+        effects.addFacet(a, .runtime) catch {};
+        if (env.json) {
+            return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
+                .slot_id = rec.slot_id,
+                .node_id = rec.node_id,
+                .holder_pid = rec.holder_pid,
+                .holder_pgid = rec.holder_pgid,
+                .alive_status = alive_status.asString(),
+                .lease_revoked = false,
+            }, effects.build(), warnings.items);
+        }
+        env.stdout.print("dry-run sys lease revoke {d} (alive_status={s})\n", .{ rec.slot_id, alive_status.asString() }) catch return .general_error;
+        return .ok;
+    }
+
+    const op_id = store.generateId(a, "op", env.io) catch return .general_error;
+    defer a.free(op_id);
+    store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, null, .doctor, "revoke_lease", "{}", commands.currentPid(), commands.nowMs(env.io)) catch {};
+    var op_done = false;
+    defer if (!op_done) store.finishOp(&ctx.db, op_id, .aborted, "lease revoke failed", commands.nowMs(env.io)) catch {};
+
+    const revoked_opt = store.revokeBuildSlotLocked(a, env.io, &ctx.db, ctx.locks_dir, args.slot_id) catch {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, op_id, false, "DB_QUERY_FAILED", "failed to revoke build slot lease", true, "retry", &.{});
+    };
+    var rec = revoked_opt orelse {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, op_id, false, "LEASE_NOT_FOUND", "build slot lease not found", false, "run `metafs leases`", &.{});
+    };
+    defer rec.deinit(a);
+
+    store.finishOp(&ctx.db, op_id, .committed, null, commands.nowMs(env.io)) catch {};
+    op_done = true;
+
+    const alive_status = store.classifyLeaseLiveness(rec.holder_pid, rec.pid_start_time_ms, rec.holder_pgid, rec.pgid_start_time_ms);
+    appendFmt(a, &warnings, "AUDIT: force-revoked build slot lease {d} (node={s}, pid={d}, pgid={d}, alive_status={s}, ack_unsafe=true); revoking a live lease may race with running builds", .{
+        rec.slot_id, rec.node_id orelse "-", rec.holder_pid, rec.holder_pgid, alive_status.asString(),
+    });
+    effects.addFacet(a, .runtime) catch {};
+
+    if (env.json) {
+        return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id, false, .{
+            .slot_id = rec.slot_id,
+            .node_id = rec.node_id,
+            .holder_pid = rec.holder_pid,
+            .holder_pgid = rec.holder_pgid,
+            .alive_status = alive_status.asString(),
+            .lease_revoked = true,
+        }, effects.build(), warnings.items);
+    }
+    for (warnings.items) |w| env.stderr.print("warning: {s}\n", .{w}) catch {};
+    env.stdout.print("revoked lease {d} (alive_status={s})\n", .{ rec.slot_id, alive_status.asString() }) catch return .general_error;
     return .ok;
 }
