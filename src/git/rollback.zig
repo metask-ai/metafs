@@ -12,6 +12,9 @@ const Dir = Io.Dir;
 pub const RollbackOptions = struct {
     target_commit_sha: []const u8,
     clean_build: bool = false,
+    /// When true, deletes `post_clone_ignored` entries while still preserving
+    /// `inherited_seed` entries (and `ephemeral` unless `clean_build == true`).
+    clean_ignored: bool = false,
     dry_run: bool = false,
     /// Optional highest artifact mtime observed before rollback (anti-stale mtime bump).
     artifact_max_mtime_ns: ?i128 = null,
@@ -36,6 +39,7 @@ pub const RollbackReport = struct {
     tracked_deleted: u64 = 0,
     seeds_preserved: u64 = 0,
     post_clone_ignored_preserved: u64 = 0,
+    post_clone_ignored_deleted: u64 = 0,
     ephemeral_preserved: u64 = 0,
     ephemeral_deleted: u64 = 0,
     untracked_deleted: u64 = 0,
@@ -647,6 +651,8 @@ pub fn rollbackWorkspace(
     defer to_delete_untracked.deinit(allocator);
     var to_delete_ephemeral: std.ArrayList([]const u8) = .empty;
     defer to_delete_ephemeral.deinit(allocator);
+    var to_delete_ignored: std.ArrayList([]const u8) = .empty;
+    defer to_delete_ignored.deinit(allocator);
     var remove_from_index: std.ArrayList([]const u8) = .empty;
     defer remove_from_index.deinit(allocator);
     var remove_from_index_set: std.StringHashMapUnmanaged(void) = .empty;
@@ -743,6 +749,7 @@ pub fn rollbackWorkspace(
         var u_it = untracked_set.keyIterator();
         while (u_it.next()) |key| {
             const rel = key.*;
+            if (target_map.contains(rel)) continue;
             if (seeds.matchesAnyPattern(rel, ephemeral_rel_paths)) {
                 if (opts.clean_build) {
                     report.ephemeral_deleted += 1;
@@ -808,14 +815,24 @@ pub fn rollbackWorkspace(
                 continue;
             }
 
-            report.post_clone_ignored_preserved += 1;
             const dup = try allocator.dupe(u8, rel);
             errdefer allocator.free(dup);
-            try entries.append(allocator, .{
-                .rel_path = dup,
-                .class = .post_clone_ignored,
-                .action = .preserve,
-            });
+            if (opts.clean_ignored) {
+                report.post_clone_ignored_deleted += 1;
+                try to_delete_ignored.append(allocator, dup);
+                try entries.append(allocator, .{
+                    .rel_path = dup,
+                    .class = .post_clone_ignored,
+                    .action = .delete,
+                });
+            } else {
+                report.post_clone_ignored_preserved += 1;
+                try entries.append(allocator, .{
+                    .rel_path = dup,
+                    .class = .post_clone_ignored,
+                    .action = .preserve,
+                });
+            }
         }
     }
 
@@ -831,6 +848,12 @@ pub fn rollbackWorkspace(
         // Delete ephemeral entries (may be directories like `build/` or `target/`).
         if (opts.clean_build) {
             for (to_delete_ephemeral.items) |rel| {
+                try deleteEntryAtRoot(allocator, io, root_dir, rel, true);
+            }
+        }
+        // Delete post-clone local-ignored entries (may be directories; seeds/ephemeral already filtered out).
+        if (opts.clean_ignored) {
+            for (to_delete_ignored.items) |rel| {
                 try deleteEntryAtRoot(allocator, io, root_dir, rel, true);
             }
         }

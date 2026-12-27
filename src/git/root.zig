@@ -5,6 +5,7 @@ const std = @import("std");
 const core = @import("core");
 
 pub const runner = @import("runner.zig");
+pub const refs = @import("refs.zig");
 pub const base = @import("base.zig");
 pub const seeds = @import("seeds.zig");
 pub const index_fast = @import("index_fast.zig");
@@ -23,10 +24,12 @@ pub const runExtGitWithStdin = runner.runExtGitWithStdin;
 pub const runGitAddAll = runner.runGitAddAll;
 pub const runHostGit = runner.runHostGit;
 pub const runBareGit = runner.runBareGit;
+pub const runBareGitWithStdin = runner.runBareGitWithStdin;
 pub const runGitInCwd = runner.runGitInCwd;
 pub const formatHiddenCheckpointRef = runner.formatHiddenCheckpointRef;
 pub const formatHiddenBaseRef = runner.formatHiddenBaseRef;
 pub const formatHiddenHeadRef = runner.formatHiddenHeadRef;
+pub const formatBranchRef = runner.formatBranchRef;
 pub const formatHiddenPinRef = runner.formatHiddenPinRef;
 pub const updateRefCas = runner.updateRefCas;
 pub const deleteRefCas = runner.deleteRefCas;
@@ -34,6 +37,31 @@ pub const resolveTreeSha = runner.resolveTreeSha;
 pub const parseShaHex = runner.parseShaHex;
 pub const isZeroSha = runner.isZeroSha;
 pub const copyFilePreserveMtime = runner.copyFilePreserveMtime;
+
+// MetaFS v2 refs, trailers, revision resolution, and cache rebuild
+pub const RefEntry = refs.RefEntry;
+pub const CommitMeta = refs.CommitMeta;
+pub const RebuiltSnapshot = refs.RebuiltSnapshot;
+pub const RebuildResult = refs.RebuildResult;
+pub const formatBaseRef = refs.formatBaseRef;
+pub const formatHeadRef = refs.formatHeadRef;
+pub const formatCursorRef = refs.formatCursorRef;
+pub const formatCursorNextRef = refs.formatCursorNextRef;
+pub const formatUserPinRef = refs.formatUserPinRef;
+pub const formatMigratedPinRef = refs.formatMigratedPinRef;
+pub const freeRefEntries = refs.freeRefEntries;
+pub const listMetafsRefs = refs.listMetafsRefs;
+pub const readRefIfExists = refs.readRefIfExists;
+pub const pinRefCas = refs.pinRefCas;
+pub const unpinRefCas = refs.unpinRefCas;
+pub const deleteNodeRefsAtomic = refs.deleteNodeRefsAtomic;
+pub const renameRefCreateThenDelete = refs.renameRefCreateThenDelete;
+pub const verifyCommitReachableAndClosed = refs.verifyCommitReachableAndClosed;
+pub const resolveGitRev = refs.resolveGitRev;
+pub const formatCommitWithTrailers = refs.formatCommitWithTrailers;
+pub const parseRawCommitObject = refs.parseRawCommitObject;
+pub const readCommitTrailers = refs.readCommitTrailers;
+pub const walkOwnedCommitsForRebuild = refs.walkOwnedCommitsForRebuild;
 
 // Repo discovery, guarded Method B, and freezeBase
 pub const RepoInfo = base.RepoInfo;
@@ -43,6 +71,7 @@ pub const FreezeBaseResult = base.FreezeBaseResult;
 pub const CopyIndexFn = base.CopyIndexFn;
 pub const discoverRepo = base.discoverRepo;
 pub const discoverRepoRoot = base.discoverRepoRoot;
+pub const resolveCommonGitDir = base.resolveCommonGitDir;
 pub const readHeadSha = base.readHeadSha;
 pub const detectHostMergeRebaseState = base.detectHostMergeRebaseState;
 pub const detectHostDirtyState = base.detectHostDirtyState;
@@ -71,6 +100,8 @@ pub const scanIgnoredSeeds = seeds.scanIgnoredSeeds;
 pub const DiffSummary = checkpoint.DiffSummary;
 pub const DiffTier = checkpoint.DiffTier;
 pub const DiffResult = checkpoint.DiffResult;
+pub const DiffTreeSpec = checkpoint.DiffTreeSpec;
+pub const DiffEndpoint = checkpoint.DiffEndpoint;
 pub const CheckpointTier = checkpoint.CheckpointTier;
 pub const CheckpointRefTarget = checkpoint.CheckpointRefTarget;
 pub const CheckpointResult = checkpoint.CheckpointResult;
@@ -79,6 +110,7 @@ pub const discoverRepoWithEnv = base.discoverRepoWithEnv;
 pub const currentWorkTreeSha = checkpoint.currentWorkTreeSha;
 pub const isWorkTreeCleanAgainst = checkpoint.isWorkTreeCleanAgainst;
 pub const diffWorkspace = checkpoint.diffWorkspace;
+pub const diffRange = checkpoint.diffRange;
 pub const createCheckpoint = checkpoint.createCheckpoint;
 pub const createCheckpointAtRef = checkpoint.createCheckpointAtRef;
 
@@ -125,7 +157,12 @@ test "formatHiddenCheckpointRef and Gate 0 git contract structs" {
 
     const rb: RollbackOptions = .{ .target_commit_sha = "0" ** 40 };
     try std.testing.expect(!rb.clean_build);
+    try std.testing.expect(!rb.clean_ignored);
     try std.testing.expect(rb.artifact_max_mtime_ns == null);
+
+    const b_ref = try formatBranchRef(gpa, "n_01j", 3);
+    defer gpa.free(b_ref);
+    try std.testing.expectEqualStrings("refs/metafs/nodes/n_01j/branch/3", b_ref);
 }
 
 test {

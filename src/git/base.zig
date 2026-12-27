@@ -3,6 +3,7 @@
 const std = @import("std");
 const core = @import("core");
 const runner = @import("runner.zig");
+const refs = @import("refs.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
 
@@ -22,6 +23,13 @@ pub const MethodBEligibility = struct {
 
 pub const FreezeBaseOptions = struct {
     allow_method_b: bool = true,
+    /// Optional override for `MetaFS-Node` trailer (defaults to the `node_id` argument).
+    node_id: ?[]const u8 = null,
+    /// Optional `MetaFS-Origin` commit SHA on synthesized dirty `base` commits.
+    /// Defaults to `head_sha` when host has HEAD and this field is null.
+    origin_sha: ?[40]u8 = null,
+    /// Emits `MetaFS-Born-Dirty: true` on synthesized dirty `base` commits when true.
+    born_dirty: bool = false,
 };
 
 pub const FreezeBaseResult = struct {
@@ -149,6 +157,63 @@ pub fn discoverRepoRootWithEnv(
     defer top_res.deinit(allocator);
     if (top_res.exit_code != 0) return error.NotAGitRepo;
     return allocator.dupe(u8, runner.trimAsciiRight(top_res.stdout));
+}
+
+fn canonicalizePathOwned(allocator: std.mem.Allocator, io: Io, path: []const u8) ![]u8 {
+    const canon_z = try Dir.cwd().realPathFileAlloc(io, path, allocator);
+    defer allocator.free(canon_z);
+    return allocator.dupe(u8, canon_z);
+}
+
+/// Dynamically resolves the canonical absolute Git common directory for `git_dir`
+/// (RFC Decision #5: no `repos.common_git_dir_path` column).
+/// Fast path (0 subprocesses): reads `<git_dir>/commondir`, joins relative paths
+/// against `git_dir`, and canonicalizes via `realPathFileAlloc`.
+/// Fallback on unexpected failure: `git rev-parse --path-format=absolute --git-common-dir`.
+/// Always returns a canonical absolute path with no trailing newline.
+pub fn resolveCommonGitDir(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    base_environ: ?*const std.process.Environ.Map,
+) ![]u8 {
+    const fast_result: ?[]u8 = blk: {
+        const commondir_file = Dir.path.join(allocator, &.{ git_dir, "commondir" }) catch break :blk null;
+        defer allocator.free(commondir_file);
+
+        const raw = Dir.cwd().readFileAlloc(io, commondir_file, allocator, .limited(4096)) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => {
+                break :blk canonicalizePathOwned(allocator, io, git_dir) catch null;
+            },
+            else => break :blk null,
+        };
+        defer allocator.free(raw);
+
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) break :blk null;
+
+        if (Dir.path.isAbsolute(trimmed)) {
+            break :blk canonicalizePathOwned(allocator, io, trimmed) catch null;
+        }
+        const joined = Dir.path.join(allocator, &.{ git_dir, trimmed }) catch break :blk null;
+        defer allocator.free(joined);
+        break :blk canonicalizePathOwned(allocator, io, joined) catch null;
+    };
+    if (fast_result) |p| return p;
+
+    var res = try runner.runBareGit(
+        allocator,
+        io,
+        git_dir,
+        &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" },
+        true,
+        base_environ,
+    );
+    defer res.deinit(allocator);
+    if (res.exit_code != 0) return error.GitFailed;
+    const trimmed = runner.trimAsciiRight(res.stdout);
+    if (trimmed.len == 0) return error.GitFailed;
+    return canonicalizePathOwned(allocator, io, trimmed) catch allocator.dupe(u8, trimmed);
 }
 
 /// Reads the current host HEAD commit SHA via a single `git rev-parse --verify -q HEAD`.
@@ -650,6 +715,9 @@ pub fn freezeBaseWithOptions(
     var host_head_sha: [40]u8 = runner.zero_sha;
     var public_base_sha: [40]u8 = runner.zero_sha;
 
+    const trailer_node_id = opts.node_id orelse node_id;
+    try runner.validateNodeId(trailer_node_id);
+
     if (head_sha_opt) |head_sha| {
         host_head_sha = head_sha;
         public_base_sha = head_sha;
@@ -660,7 +728,17 @@ pub fn freezeBaseWithOptions(
                 host_dirty_state = .clean;
             }
         } else {
-            const msg = try std.fmt.allocPrint(allocator, "metafs:base:{s}", .{node_id});
+            const subject = try std.fmt.allocPrint(allocator, "metafs:base:{s}", .{trailer_node_id});
+            defer allocator.free(subject);
+            const msg = try refs.formatCommitWithTrailers(
+                allocator,
+                subject,
+                trailer_node_id,
+                0,
+                .base,
+                opts.origin_sha orelse head_sha,
+                opts.born_dirty,
+            );
             defer allocator.free(msg);
             var ct_res = try runner.runBareGit(
                 allocator,
@@ -678,7 +756,17 @@ pub fn freezeBaseWithOptions(
             }
         }
     } else {
-        const msg = try std.fmt.allocPrint(allocator, "metafs:base:{s}", .{node_id});
+        const subject = try std.fmt.allocPrint(allocator, "metafs:base:{s}", .{trailer_node_id});
+        defer allocator.free(subject);
+        const msg = try refs.formatCommitWithTrailers(
+            allocator,
+            subject,
+            trailer_node_id,
+            0,
+            .base,
+            opts.origin_sha,
+            opts.born_dirty,
+        );
         defer allocator.free(msg);
         var ct_res = try runner.runBareGit(
             allocator,

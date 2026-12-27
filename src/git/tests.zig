@@ -698,7 +698,7 @@ test "exportBranch safety, non-FF guard, fork flattening, and host untouched" {
         .onto = .head,
         .branch = "metafs/fork-task",
         .message = "forced export",
-        .force = true,
+        .overwrite_ref = true,
     }, 2, b0.public_base_sha, b0.base_commit_sha);
     defer exp2.deinit(gpa);
     try std.testing.expectEqualSlices(u8, &exp1.commit_sha, &exp2.previous_sha.?);
@@ -1075,7 +1075,7 @@ test "exportBranch rejects symbolic ref, linked worktree branch, non-metafs name
         }, 1, b0.public_base_sha, b0.base_commit_sha),
     );
 
-    // 3. Non-`metafs/*` branch rejected by default, allowed with `allow_non_metafs_branch = true`.
+    // 3. Non-`metafs/*` branch rejected by default, allowed with `allow_branch_namespace = true`.
     try std.testing.expectError(
         error.InvalidExportNamespace,
         git.exportBranch(gpa, io, repo.env, .{
@@ -1088,7 +1088,7 @@ test "exportBranch rejects symbolic ref, linked worktree branch, non-metafs name
         .onto = .head,
         .branch = "feature/custom",
         .message = "allowed ns",
-        .allow_non_metafs_branch = true,
+        .allow_branch_namespace = true,
     }, 1, b0.public_base_sha, b0.base_commit_sha);
     defer exp_ns.deinit(gpa);
     try std.testing.expectEqualStrings("refs/heads/feature/custom", exp_ns.branch_ref);
@@ -2059,7 +2059,7 @@ test "exportBranch blocks rebasing/bisecting branches in host and linked worktre
     try Dir.cwd().writeFile(io, .{ .sub_path = rm_head, .data = "refs/heads/metafs/reb1\n" });
     try std.testing.expectError(
         error.CannotOverwriteHostHead,
-        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/reb1", .message = "x", .force = true }, 1, head_sha, head_sha),
+        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/reb1", .message = "x", .overwrite_ref = true }, 1, head_sha, head_sha),
     );
     Dir.cwd().deleteFile(io, rm_head) catch {};
     Dir.cwd().deleteDir(io, rm_dir) catch {};
@@ -2073,7 +2073,7 @@ test "exportBranch blocks rebasing/bisecting branches in host and linked worktre
     try Dir.cwd().writeFile(io, .{ .sub_path = ra_head, .data = "refs/heads/metafs/reb2\n" });
     try std.testing.expectError(
         error.CannotOverwriteHostHead,
-        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/reb2", .message = "x", .force = true }, 1, head_sha, head_sha),
+        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/reb2", .message = "x", .overwrite_ref = true }, 1, head_sha, head_sha),
     );
     Dir.cwd().deleteFile(io, ra_head) catch {};
     Dir.cwd().deleteDir(io, ra_dir) catch {};
@@ -2084,7 +2084,7 @@ test "exportBranch blocks rebasing/bisecting branches in host and linked worktre
     try Dir.cwd().writeFile(io, .{ .sub_path = bs_file, .data = "metafs/bis1\n" });
     try std.testing.expectError(
         error.CannotOverwriteHostHead,
-        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/bis1", .message = "x", .force = true }, 1, head_sha, head_sha),
+        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/bis1", .message = "x", .overwrite_ref = true }, 1, head_sha, head_sha),
     );
     Dir.cwd().deleteFile(io, bs_file) catch {};
 
@@ -2115,7 +2115,7 @@ test "exportBranch blocks rebasing/bisecting branches in host and linked worktre
     try Dir.cwd().writeFile(io, .{ .sub_path = wt_rm_head, .data = "refs/heads/metafs/wt-rel\n" });
     try std.testing.expectError(
         error.CannotOverwriteCheckedOutBranch,
-        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/wt-rel", .message = "x", .force = true }, 1, head_sha, head_sha),
+        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/wt-rel", .message = "x", .overwrite_ref = true }, 1, head_sha, head_sha),
     );
     Dir.cwd().deleteFile(io, wt_rm_head) catch {};
     Dir.cwd().deleteDir(io, wt_rm) catch {};
@@ -2129,7 +2129,7 @@ test "exportBranch blocks rebasing/bisecting branches in host and linked worktre
     try Dir.cwd().writeFile(io, .{ .sub_path = wt_ra_head, .data = "refs/heads/metafs/wt-rel\n" });
     try std.testing.expectError(
         error.CannotOverwriteCheckedOutBranch,
-        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/wt-rel", .message = "x", .force = true }, 1, head_sha, head_sha),
+        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/wt-rel", .message = "x", .overwrite_ref = true }, 1, head_sha, head_sha),
     );
     Dir.cwd().deleteFile(io, wt_ra_head) catch {};
     Dir.cwd().deleteDir(io, wt_ra) catch {};
@@ -2140,12 +2140,12 @@ test "exportBranch blocks rebasing/bisecting branches in host and linked worktre
     try Dir.cwd().writeFile(io, .{ .sub_path = wt_bs, .data = "metafs/wt-rel\n" });
     try std.testing.expectError(
         error.CannotOverwriteCheckedOutBranch,
-        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/wt-rel", .message = "x", .force = true }, 1, head_sha, head_sha),
+        git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/wt-rel", .message = "x", .overwrite_ref = true }, 1, head_sha, head_sha),
     );
     Dir.cwd().deleteFile(io, wt_bs) catch {};
 
     // Once markers clear, export succeeds.
-    var exported = try git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/wt-rel", .message = "ok", .force = true }, 1, head_sha, head_sha);
+    var exported = try git.exportBranch(gpa, io, repo.env, .{ .onto = .head, .branch = "metafs/wt-rel", .message = "ok", .overwrite_ref = true }, 1, head_sha, head_sha);
     defer exported.deinit(gpa);
     try std.testing.expectEqualStrings("refs/heads/metafs/wt-rel", exported.branch_ref);
 }
@@ -2729,8 +2729,9 @@ test "createCheckpointAtRef linear CAS advance, stale expected_old_sha, and dive
 
     const head_ref = try git.formatHiddenHeadRef(gpa, node_id);
     defer gpa.free(head_ref);
-    const pin2_ref = try git.formatHiddenPinRef(gpa, node_id, 2);
-    defer gpa.free(pin2_ref);
+    const branch2_ref = try git.refs.formatBranchRef(gpa, node_id, 2);
+    defer gpa.free(branch2_ref);
+    try std.testing.expectEqualStrings("refs/metafs/nodes/n_refconv/branch/2", branch2_ref);
 
     // 1. Initial create at `head` from zero_sha.
     try repo.writeWsFile(gpa, io, "a.txt", "v1\n");
@@ -2758,17 +2759,17 @@ test "createCheckpointAtRef linear CAS advance, stale expected_old_sha, and dive
         .expected_old_sha = c1.commit_sha,
     }, &c2.commit_sha, "stale"));
 
-    // 4. Divergent checkpoint creates pin-2 at c2 BEFORE advancing head to c3.
+    // 4. Divergent checkpoint creates branch/2 at c2 BEFORE advancing head to c3.
     try repo.writeWsFile(gpa, io, "a.txt", "v3_branch\n");
     var c3 = try git.createCheckpointAtRef(gpa, io, repo.env, node_id, .{
         .git_ref = head_ref,
         .expected_old_sha = c2.commit_sha,
-        .pin_ref = pin2_ref,
+        .pin_ref = branch2_ref,
         .pin_sha = c2.commit_sha,
     }, &b0.base_commit_sha, "ckpt-3");
     defer c3.deinit(gpa);
     {
-        var rev_pin = try git.runBareGit(gpa, io, repo.git_dir, &.{ "rev-parse", "--verify", "-q", pin2_ref }, true, null);
+        var rev_pin = try git.runBareGit(gpa, io, repo.git_dir, &.{ "rev-parse", "--verify", "-q", branch2_ref }, true, null);
         defer rev_pin.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), rev_pin.exit_code);
         try std.testing.expectEqual(c2.commit_sha, git.parseShaHex(rev_pin.stdout).?);
@@ -2779,23 +2780,23 @@ test "createCheckpointAtRef linear CAS advance, stale expected_old_sha, and dive
         try std.testing.expectEqual(c3.commit_sha, git.parseShaHex(rev_head.stdout).?);
     }
 
-    // 5. Idempotent retry when pin-2 already exists at exact pin_sha succeeds.
+    // 5. Idempotent retry when branch/2 already exists at exact pin_sha succeeds.
     try repo.writeWsFile(gpa, io, "a.txt", "v4_retry\n");
     var c4 = try git.createCheckpointAtRef(gpa, io, repo.env, node_id, .{
         .git_ref = head_ref,
         .expected_old_sha = c3.commit_sha,
-        .pin_ref = pin2_ref,
+        .pin_ref = branch2_ref,
         .pin_sha = c2.commit_sha,
     }, &c3.commit_sha, "ckpt-4");
     defer c4.deinit(gpa);
     try std.testing.expect(!c4.unchanged);
 
-    // 6. Conflicting existing pin-2 with wrong pin_sha fails with CasMismatch without moving head.
+    // 6. Conflicting existing branch/2 with wrong pin_sha fails with CasMismatch without moving head.
     try repo.writeWsFile(gpa, io, "a.txt", "v5_badpin\n");
     try std.testing.expectError(error.CasMismatch, git.createCheckpointAtRef(gpa, io, repo.env, node_id, .{
         .git_ref = head_ref,
         .expected_old_sha = c4.commit_sha,
-        .pin_ref = pin2_ref,
+        .pin_ref = branch2_ref,
         .pin_sha = c1.commit_sha,
     }, &c4.commit_sha, "ckpt-5"));
     {
@@ -3435,5 +3436,858 @@ test "Group 3.3: isWorkTreeCleanAgainst ignores untracked empty dir and flags no
 
     try repo.writeWsFile(gpa, io, "empty_dir/a.txt", "dirty\n");
     try std.testing.expect(!(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &b0.base_commit_sha)));
+}
+
+// ---------------------------------------------------------------------------
+// MetaFS v1.0.0 Stage 2 Wave 2 tests
+// ---------------------------------------------------------------------------
+
+fn makeTestCommit(
+    gpa: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    tree_sha: [40]u8,
+    parent_sha: ?[40]u8,
+    msg: []const u8,
+) ![40]u8 {
+    const args: []const []const u8 = if (parent_sha) |p|
+        &.{ "commit-tree", &tree_sha, "-p", &p, "-m", msg }
+    else
+        &.{ "commit-tree", &tree_sha, "-m", msg };
+    var res = try git.runBareGit(gpa, io, git_dir, args, false, null);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    return git.parseShaHex(res.stdout) orelse return error.InvalidSha;
+}
+
+test "v2: resolveCommonGitDir handles normal repo, linked worktree, --relative-paths, and fallback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    _ = try setupBaseRepo(&repo, gpa, io);
+
+    const expected_common_z = try Dir.cwd().realPathFileAlloc(io, repo.git_dir, gpa);
+    defer gpa.free(expected_common_z);
+
+    // 1. Normal repo (no commondir file).
+    const normal = try git.resolveCommonGitDir(gpa, io, repo.git_dir, null);
+    defer gpa.free(normal);
+    try std.testing.expectEqualStrings(expected_common_z, normal);
+
+    // 2. Linked worktree (absolute commondir or relative commondir).
+    const wt_abs = try Dir.path.join(gpa, &.{ repo.root_path, "wt_abs" });
+    defer gpa.free(wt_abs);
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "worktree", "add", "--detach", wt_abs, "HEAD" });
+    defer runChecked(gpa, io, repo.host_path, &.{ "git", "worktree", "remove", "--force", wt_abs }) catch {};
+
+    const wt_abs_info = try git.discoverRepo(gpa, io, wt_abs);
+    var wt_info_mut = wt_abs_info;
+    defer wt_info_mut.deinit(gpa);
+    const resolved_wt = try git.resolveCommonGitDir(gpa, io, wt_info_mut.git_dir, null);
+    defer gpa.free(resolved_wt);
+    try std.testing.expectEqualStrings(expected_common_z, resolved_wt);
+
+    // 3. Linked worktree created with --relative-paths (relative commondir like ../..).
+    const wt_rel = try Dir.path.join(gpa, &.{ repo.root_path, "wt_rel" });
+    defer gpa.free(wt_rel);
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "worktree", "add", "--relative-paths", "--detach", wt_rel, "HEAD" });
+    defer runChecked(gpa, io, repo.host_path, &.{ "git", "worktree", "remove", "--force", wt_rel }) catch {};
+
+    var wt_rel_info = try git.discoverRepo(gpa, io, wt_rel);
+    defer wt_rel_info.deinit(gpa);
+    const resolved_rel = try git.resolveCommonGitDir(gpa, io, wt_rel_info.git_dir, null);
+    defer gpa.free(resolved_rel);
+    try std.testing.expectEqualStrings(expected_common_z, resolved_rel);
+
+    // 4. Fallback path: overwrite commondir with whitespace so fast path defers to `git rev-parse`.
+    const commondir_path = try Dir.path.join(gpa, &.{ wt_rel_info.git_dir, "commondir" });
+    defer gpa.free(commondir_path);
+    const orig_cd = try Dir.cwd().readFileAlloc(io, commondir_path, gpa, .limited(4096));
+    defer gpa.free(orig_cd);
+    try Dir.cwd().writeFile(io, .{ .sub_path = commondir_path, .data = "   \n" });
+    defer Dir.cwd().writeFile(io, .{ .sub_path = commondir_path, .data = orig_cd }) catch {};
+
+    // Restore original commondir so rev-parse succeeds; instead verify fallback on non-existent commondir parent?
+    // Actually restore and verify trailing slash input canonicalizes cleanly; for empty commondir test
+    // git rev-parse fails cleanly instead of silently returning bad path.
+    try std.testing.expectError(error.GitFailed, git.resolveCommonGitDir(gpa, io, wt_rel_info.git_dir, null));
+    try Dir.cwd().writeFile(io, .{ .sub_path = commondir_path, .data = orig_cd });
+    const with_slash = try std.fmt.allocPrint(gpa, "{s}/", .{wt_rel_info.git_dir});
+    defer gpa.free(with_slash);
+    const resolved_slash = try git.resolveCommonGitDir(gpa, io, with_slash, null);
+    defer gpa.free(resolved_slash);
+    try std.testing.expectEqualStrings(expected_common_z, resolved_slash);
+}
+
+test "v2: refs formatters, pinRefCas, unpinRefCas, deleteNodeRefsAtomic, renameRefCreateThenDelete, and reachability" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const head_sha = try setupBaseRepo(&repo, gpa, io);
+    const tree_sha = try git.resolveTreeSha(gpa, io, repo.git_dir, head_sha, null);
+
+    // Formatters
+    {
+        const r_base = try git.refs.formatBaseRef(gpa, "ws_01");
+        defer gpa.free(r_base);
+        const r_head = try git.refs.formatHeadRef(gpa, "ws_01");
+        defer gpa.free(r_head);
+        const r_br = try git.refs.formatBranchRef(gpa, "ws_01", 7);
+        defer gpa.free(r_br);
+        const r_cur = try git.refs.formatCursorRef(gpa, "ws_01");
+        defer gpa.free(r_cur);
+        const r_cnext = try git.refs.formatCursorNextRef(gpa, "ws_01");
+        defer gpa.free(r_cnext);
+        const r_pin = try git.refs.formatUserPinRef(gpa, "rel/v1");
+        defer gpa.free(r_pin);
+        const r_mig = try git.refs.formatMigratedPinRef(gpa, "ws_old", 4);
+        defer gpa.free(r_mig);
+
+        try std.testing.expectEqualStrings("refs/metafs/nodes/ws_01/base", r_base);
+        try std.testing.expectEqualStrings("refs/metafs/nodes/ws_01/head", r_head);
+        try std.testing.expectEqualStrings("refs/metafs/nodes/ws_01/branch/7", r_br);
+        try std.testing.expectEqualStrings("refs/metafs/nodes/ws_01/cursor", r_cur);
+        try std.testing.expectEqualStrings("refs/metafs/nodes/ws_01/cursor-next", r_cnext);
+        try std.testing.expectEqualStrings("refs/metafs/pins/rel/v1", r_pin);
+        try std.testing.expectEqualStrings("refs/metafs/pins/migrated-ws_old-ckpt-4", r_mig);
+    }
+
+    // listMetafsRefs rejects prefixes outside refs/metafs/
+    try std.testing.expectError(error.InvalidRef, git.refs.listMetafsRefs(gpa, io, repo.git_dir, "refs/heads/", null));
+
+    // Orphan commit (not referenced by any ref yet)
+    const orphan_sha = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, head_sha, "orphan commit");
+    try std.testing.expect(!(try git.refs.verifyCommitReachableAndClosed(gpa, io, repo.git_dir, orphan_sha, null)));
+    try std.testing.expect(!(try git.refs.verifyCommitReachableAndClosed(gpa, io, repo.git_dir, git.zero_sha, null)));
+
+    // pinRefCas validates pin name and commit existence
+    try std.testing.expectError(error.InvalidRef, git.refs.pinRefCas(gpa, io, repo.git_dir, "bad@pin", orphan_sha, git.zero_sha, null));
+    try std.testing.expectError(error.SnapshotNotFound, git.refs.pinRefCas(gpa, io, repo.git_dir, "tree-not-commit", tree_sha, git.zero_sha, null));
+
+    // pinRefCas creates pin; commit becomes reachable!
+    try git.refs.pinRefCas(gpa, io, repo.git_dir, "saved/v1", orphan_sha, git.zero_sha, null);
+    try std.testing.expect(try git.refs.verifyCommitReachableAndClosed(gpa, io, repo.git_dir, orphan_sha, null));
+
+    const pin_ref = try git.refs.formatUserPinRef(gpa, "saved/v1");
+    defer gpa.free(pin_ref);
+    try std.testing.expectEqual(orphan_sha, (try git.refs.readRefIfExists(gpa, io, repo.git_dir, pin_ref, null)).?);
+
+    // Wrong expected_old_sha fails CAS
+    try std.testing.expectError(error.CasMismatch, git.refs.pinRefCas(gpa, io, repo.git_dir, "saved/v1", head_sha, git.zero_sha, null));
+    try std.testing.expectError(error.CasMismatch, git.refs.unpinRefCas(gpa, io, repo.git_dir, "saved/v1", head_sha, null));
+
+    // deleteNodeRefsAtomic on empty node returns empty slice cleanly
+    const empty_deleted = try git.refs.deleteNodeRefsAtomic(gpa, io, repo.git_dir, "ws_none", null);
+    defer git.refs.freeRefEntries(gpa, empty_deleted);
+    try std.testing.expectEqual(@as(usize, 0), empty_deleted.len);
+
+    // Populate node refs + old pin-2 ref for renameRefCreateThenDelete
+    const old_pin_ref = "refs/metafs/nodes/ws_a/pin-2";
+    const new_br_ref = try git.refs.formatBranchRef(gpa, "ws_a", 2);
+    defer gpa.free(new_br_ref);
+    const base_a = try git.refs.formatBaseRef(gpa, "ws_a");
+    defer gpa.free(base_a);
+    const head_a = try git.refs.formatHeadRef(gpa, "ws_a");
+    defer gpa.free(head_a);
+    const cur_a = try git.refs.formatCursorRef(gpa, "ws_a");
+    defer gpa.free(cur_a);
+    const cnext_a = try git.refs.formatCursorNextRef(gpa, "ws_a");
+    defer gpa.free(cnext_a);
+    const base_b = try git.refs.formatBaseRef(gpa, "ws_b");
+    defer gpa.free(base_b);
+
+    try git.updateRefCas(gpa, io, repo.git_dir, old_pin_ref, orphan_sha, git.zero_sha, null);
+    try git.updateRefCas(gpa, io, repo.git_dir, base_a, head_sha, git.zero_sha, null);
+    try git.updateRefCas(gpa, io, repo.git_dir, head_a, orphan_sha, git.zero_sha, null);
+    try git.updateRefCas(gpa, io, repo.git_dir, cur_a, head_sha, git.zero_sha, null);
+    try git.updateRefCas(gpa, io, repo.git_dir, cnext_a, orphan_sha, git.zero_sha, null);
+    try git.updateRefCas(gpa, io, repo.git_dir, base_b, head_sha, git.zero_sha, null);
+
+    // renameRefCreateThenDelete creates new ref then deletes old ref (and is idempotent on retry)
+    try git.refs.renameRefCreateThenDelete(gpa, io, repo.git_dir, old_pin_ref, new_br_ref, orphan_sha, null);
+    try std.testing.expect((try git.refs.readRefIfExists(gpa, io, repo.git_dir, old_pin_ref, null)) == null);
+    try std.testing.expectEqual(orphan_sha, (try git.refs.readRefIfExists(gpa, io, repo.git_dir, new_br_ref, null)).?);
+    try git.refs.renameRefCreateThenDelete(gpa, io, repo.git_dir, old_pin_ref, new_br_ref, orphan_sha, null);
+    // Conflicting destination fails with CasMismatch
+    try std.testing.expectError(error.CasMismatch, git.refs.renameRefCreateThenDelete(gpa, io, repo.git_dir, old_pin_ref, new_br_ref, head_sha, null));
+
+    // deleteNodeRefsAtomic deletes all 5 refs of ws_a without touching ws_b or user pin
+    const deleted = try git.refs.deleteNodeRefsAtomic(gpa, io, repo.git_dir, "ws_a", null);
+    defer git.refs.freeRefEntries(gpa, deleted);
+    try std.testing.expectEqual(@as(usize, 5), deleted.len);
+    const remaining_a = try git.refs.listMetafsRefs(gpa, io, repo.git_dir, "refs/metafs/nodes/ws_a/", null);
+    defer git.refs.freeRefEntries(gpa, remaining_a);
+    try std.testing.expectEqual(@as(usize, 0), remaining_a.len);
+    try std.testing.expectEqual(head_sha, (try git.refs.readRefIfExists(gpa, io, repo.git_dir, base_b, null)).?);
+    try std.testing.expectEqual(orphan_sha, (try git.refs.readRefIfExists(gpa, io, repo.git_dir, pin_ref, null)).?);
+
+    // Unpin makes orphan unreachable again
+    try git.refs.unpinRefCas(gpa, io, repo.git_dir, "saved/v1", orphan_sha, null);
+    try std.testing.expect(!(try git.refs.verifyCommitReachableAndClosed(gpa, io, repo.git_dir, orphan_sha, null)));
+
+    // Detached HEAD reachability check
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "checkout", "--detach", &orphan_sha });
+    try std.testing.expect(try git.refs.verifyCommitReachableAndClosed(gpa, io, repo.git_dir, orphan_sha, null));
+}
+
+test "v2: resolveGitRev handles full SHA, rev expr, annotated tag, ambiguous short SHA, missing, non-commit, and leading dash" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const head_sha = try setupBaseRepo(&repo, gpa, io);
+    const tree_sha = try git.resolveTreeSha(gpa, io, repo.git_dir, head_sha, null);
+
+    // Add an annotated tag and a second commit for HEAD~1.
+    try repo.writeHostFile(gpa, io, "README.md", "second\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "README.md" });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "second" });
+    const head2 = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "tag", "-a", "v1.0", "-m", "release", &head_sha });
+
+    try std.testing.expectEqual(head_sha, try git.refs.resolveGitRev(gpa, io, repo.git_dir, &head_sha, null));
+    try std.testing.expectEqual(head_sha, try git.refs.resolveGitRev(gpa, io, repo.git_dir, head_sha[0..10], null));
+    try std.testing.expectEqual(head_sha, try git.refs.resolveGitRev(gpa, io, repo.git_dir, "HEAD~1", null));
+    try std.testing.expectEqual(head_sha, try git.refs.resolveGitRev(gpa, io, repo.git_dir, "v1.0", null));
+    try std.testing.expectEqual(head2, try git.refs.resolveGitRev(gpa, io, repo.git_dir, "main", null));
+
+    try std.testing.expectError(error.InvalidRef, git.refs.resolveGitRev(gpa, io, repo.git_dir, "-HEAD", null));
+    try std.testing.expectError(error.InvalidRef, git.refs.resolveGitRev(gpa, io, repo.git_dir, "", null));
+    try std.testing.expectError(error.SnapshotNotFound, git.refs.resolveGitRev(gpa, io, repo.git_dir, "deadbeef0123", null));
+    try std.testing.expectError(error.SnapshotNotFound, git.refs.resolveGitRev(gpa, io, repo.git_dir, &tree_sha, null));
+
+    // Find two commit messages sharing the same 4-hex prefix in-memory via SHA-1 (zero extra spawns!).
+    var cat_res = try git.runBareGit(gpa, io, repo.git_dir, &.{ "cat-file", "commit", &head_sha }, true, null);
+    defer cat_res.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), cat_res.exit_code);
+    const sep = std.mem.indexOf(u8, cat_res.stdout, "\n\n").?;
+    const hdrs = cat_res.stdout[0 .. sep + 2];
+
+    var seen_prefix = std.AutoHashMapUnmanaged(u16, u32).empty;
+    defer seen_prefix.deinit(gpa);
+    var msg_a: ?u32 = null;
+    var msg_b: ?u32 = null;
+    var target_prefix: [4]u8 = undefined;
+
+    var nonce: u32 = 0;
+    while (nonce < 20000) : (nonce += 1) {
+        const body = try std.fmt.allocPrint(gpa, "{s}ambig-{d}\n", .{ hdrs, nonce });
+        defer gpa.free(body);
+        var hash_hdr_buf: [64]u8 = undefined;
+        const hash_hdr = try std.fmt.bufPrint(&hash_hdr_buf, "commit {d}\x00", .{body.len});
+        var h = std.crypto.hash.Sha1.init(.{});
+        h.update(hash_hdr);
+        h.update(body);
+        var digest: [20]u8 = undefined;
+        h.final(&digest);
+        const prefix_u16 = std.mem.readInt(u16, digest[0..2], .big);
+        if (seen_prefix.get(prefix_u16)) |prev| {
+            msg_a = prev;
+            msg_b = nonce;
+            const hex4 = std.fmt.bytesToHex(digest[0..2].*, .lower);
+            target_prefix = hex4;
+            break;
+        }
+        try seen_prefix.put(gpa, prefix_u16, nonce);
+    }
+    try std.testing.expect(msg_a != null and msg_b != null);
+
+    // Materialize both commits using exact header bytes via `git hash-object -t commit -w --stdin`.
+    const raw_a = try std.fmt.allocPrint(gpa, "{s}ambig-{d}\n", .{ hdrs, msg_a.? });
+    defer gpa.free(raw_a);
+    const raw_b = try std.fmt.allocPrint(gpa, "{s}ambig-{d}\n", .{ hdrs, msg_b.? });
+    defer gpa.free(raw_b);
+    var ha = try git.runBareGitWithStdin(gpa, io, repo.git_dir, &.{ "hash-object", "-t", "commit", "-w", "--stdin" }, raw_a, false, null);
+    defer ha.deinit(gpa);
+    var hb = try git.runBareGitWithStdin(gpa, io, repo.git_dir, &.{ "hash-object", "-t", "commit", "-w", "--stdin" }, raw_b, false, null);
+    defer hb.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), ha.exit_code);
+    try std.testing.expectEqual(@as(u8, 0), hb.exit_code);
+    try std.testing.expectError(error.AmbiguousSha, git.refs.resolveGitRev(gpa, io, repo.git_dir, &target_prefix, null));
+}
+
+test "v2: commit trailers on dirty base, clean base reuse, unborn base, and snap" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Unborn repo -> synthesized base has trailers and NO MetaFS-Origin.
+    {
+        var repo = try TestRepo.init(gpa, io);
+        defer repo.deinit(gpa);
+        try repo.writeWsFile(gpa, io, "init.txt", "first\n");
+        const b0 = try git.freezeBaseWithOptions(gpa, io, repo.env, "ws_unborn", repo.host_path, null, null, .{
+            .born_dirty = true,
+        });
+        var meta = try git.refs.readCommitTrailers(gpa, io, repo.git_dir, b0.base_commit_sha, null);
+        defer meta.deinit(gpa);
+        try std.testing.expectEqualStrings("metafs:base:ws_unborn", meta.message);
+        try std.testing.expectEqualStrings("ws_unborn", meta.node_id.?);
+        try std.testing.expectEqual(@as(?u64, 0), meta.seq);
+        try std.testing.expectEqualStrings("base", meta.kind.?);
+        try std.testing.expect(meta.origin_sha == null);
+        try std.testing.expect(meta.born_dirty);
+        try std.testing.expect(!meta.trailer_malformed);
+    }
+
+    // 2. Clean base reuses HEAD verbatim; dirty base emits trailers + origin; snap emits trailers.
+    {
+        var repo = try TestRepo.init(gpa, io);
+        defer repo.deinit(gpa);
+        const head_sha = try setupBaseRepo(&repo, gpa, io);
+        try repo.copyHostToWs(gpa, io);
+
+        const clean_b0 = try git.freezeBaseWithOptions(gpa, io, repo.env, "ws_clean", repo.host_path, head_sha, null, .{});
+        try std.testing.expectEqual(head_sha, clean_b0.base_commit_sha);
+
+        try repo.writeWsFile(gpa, io, "README.md", "dirty base\n");
+        const dirty_b0 = try git.freezeBaseWithOptions(gpa, io, repo.env, "ws_dirty", repo.host_path, head_sha, null, .{
+            .origin_sha = head_sha,
+            .born_dirty = true,
+        });
+        try std.testing.expect(!std.mem.eql(u8, &head_sha, &dirty_b0.base_commit_sha));
+        var bmeta = try git.refs.readCommitTrailers(gpa, io, repo.git_dir, dirty_b0.base_commit_sha, null);
+        defer bmeta.deinit(gpa);
+        try std.testing.expectEqualStrings("ws_dirty", bmeta.node_id.?);
+        try std.testing.expectEqual(@as(?u64, 0), bmeta.seq);
+        try std.testing.expectEqualStrings("base", bmeta.kind.?);
+        try std.testing.expectEqual(head_sha, bmeta.origin_sha.?);
+        try std.testing.expect(bmeta.born_dirty);
+
+        try repo.writeWsFile(gpa, io, "step.txt", "v1\n");
+        var ckpt = try git.createCheckpoint(gpa, io, repo.env, "ws_dirty", 1, &dirty_b0.base_commit_sha, "save step 1");
+        defer ckpt.deinit(gpa);
+        var smeta = try git.refs.readCommitTrailers(gpa, io, repo.git_dir, ckpt.commit_sha, null);
+        defer smeta.deinit(gpa);
+        try std.testing.expectEqualStrings("save step 1", smeta.message);
+        try std.testing.expectEqualStrings("ws_dirty", smeta.node_id.?);
+        try std.testing.expectEqual(@as(?u64, 1), smeta.seq);
+        try std.testing.expectEqualStrings("snap", smeta.kind.?);
+        try std.testing.expect(!smeta.born_dirty);
+        try std.testing.expect(!smeta.trailer_malformed);
+    }
+}
+
+test "v2: walkOwnedCommitsForRebuild enforces Stop Rule 1, Stop Rule 2, Skip Rule, malformed, duplicate seq, and cursor rules" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const host_c1 = try setupBaseRepo(&repo, gpa, io);
+    try repo.writeHostFile(gpa, io, "README.md", "host c2\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "README.md" });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "host c2" });
+    const host_c2 = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    const tree_sha = try git.resolveTreeSha(gpa, io, repo.git_dir, host_c2, null);
+
+    // 1. Base-only node (no head/branch/*) still records base as seq=0.
+    {
+        const b_ref = try git.refs.formatBaseRef(gpa, "ws_baseonly");
+        defer gpa.free(b_ref);
+        try git.updateRefCas(gpa, io, repo.git_dir, b_ref, host_c2, git.zero_sha, null);
+        var rb = try git.refs.walkOwnedCommitsForRebuild(gpa, io, repo.git_dir, "ws_baseonly", null);
+        defer rb.deinit(gpa);
+        try std.testing.expect(!rb.missing_base);
+        try std.testing.expectEqual(@as(usize, 1), rb.snapshots.len);
+        try std.testing.expectEqual(@as(u64, 0), rb.snapshots[0].seq);
+        try std.testing.expectEqual(core.SnapshotKind.base, rb.snapshots[0].kind);
+        try std.testing.expectEqual(host_c2, rb.snapshots[0].sha);
+        try std.testing.expectEqual(@as(usize, 0), rb.warnings.len);
+    }
+
+    // 2. Complex graph:
+    //    host_c1 -> host_c2 (no MetaFS-Node)
+    //    ws_n1 base = owned dirty base (parent host_c2) -> Stop Rule 1 stops inclusively here
+    //    ws_n1 snap seq=1 (parent base)
+    //    ws_n2 foreign snap seq=5 (parent ws_n1 snap 1) -> Skip Rule skips silently, keeps walking!
+    //    ws_n1 snap seq=2 (parent foreign)
+    //    branch/2 points to a commit with NO MetaFS-Node (parent host_c1) -> Stop Rule 2 stops silently
+    //    cursor points to an external owned commit of ws_n1 seq=99 -> MUST be ignored!
+    //    cursor-next exists -> has_stale_cursor_next = true
+    const m_base = try git.refs.formatCommitWithTrailers(gpa, "metafs:base:ws_n1", "ws_n1", 0, .base, host_c2, false);
+    defer gpa.free(m_base);
+    const n1_base = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, host_c2, m_base);
+
+    const m_s1 = try git.refs.formatCommitWithTrailers(gpa, "n1 step 1", "ws_n1", 1, .snap, null, false);
+    defer gpa.free(m_s1);
+    const n1_s1 = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, n1_base, m_s1);
+
+    const m_foreign = try git.refs.formatCommitWithTrailers(gpa, "n2 foreign", "ws_n2", 5, .snap, null, false);
+    defer gpa.free(m_foreign);
+    const n2_s5 = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, n1_s1, m_foreign);
+
+    const m_s2 = try git.refs.formatCommitWithTrailers(gpa, "n1 step 2", "ws_n1", 2, .snap, null, true);
+    defer gpa.free(m_s2);
+    const n1_s2 = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, n2_s5, m_s2);
+
+    const m_cursor_only = try git.refs.formatCommitWithTrailers(gpa, "cursor only", "ws_n1", 99, .snap, null, false);
+    defer gpa.free(m_cursor_only);
+    const n1_cur_only = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, n1_base, m_cursor_only);
+
+    // Branch pointing to plain host commit (no MetaFS-Node) -> Stop Rule 2.
+    const br_host = try git.refs.formatBranchRef(gpa, "ws_n1", 1);
+    defer gpa.free(br_host);
+    const b_n1 = try git.refs.formatBaseRef(gpa, "ws_n1");
+    defer gpa.free(b_n1);
+    const h_n1 = try git.refs.formatHeadRef(gpa, "ws_n1");
+    defer gpa.free(h_n1);
+    const c_n1 = try git.refs.formatCursorRef(gpa, "ws_n1");
+    defer gpa.free(c_n1);
+    const cn_n1 = try git.refs.formatCursorNextRef(gpa, "ws_n1");
+    defer gpa.free(cn_n1);
+
+    try git.updateRefCas(gpa, io, repo.git_dir, b_n1, n1_base, git.zero_sha, null);
+    try git.updateRefCas(gpa, io, repo.git_dir, h_n1, n1_s2, git.zero_sha, null);
+    try git.updateRefCas(gpa, io, repo.git_dir, br_host, host_c1, git.zero_sha, null);
+    try git.updateRefCas(gpa, io, repo.git_dir, c_n1, n1_cur_only, git.zero_sha, null);
+    try git.updateRefCas(gpa, io, repo.git_dir, cn_n1, n1_cur_only, git.zero_sha, null);
+
+    {
+        var rb = try git.refs.walkOwnedCommitsForRebuild(gpa, io, repo.git_dir, "ws_n1", null);
+        defer rb.deinit(gpa);
+        try std.testing.expect(!rb.missing_base);
+        try std.testing.expect(rb.has_stale_cursor_next);
+        try std.testing.expect(!rb.duplicate_seq_conflict);
+        try std.testing.expectEqual(@as(usize, 3), rb.snapshots.len);
+        try std.testing.expectEqual(@as(u64, 0), rb.snapshots[0].seq);
+        try std.testing.expectEqual(n1_base, rb.snapshots[0].sha);
+        try std.testing.expectEqual(@as(u64, 1), rb.snapshots[1].seq);
+        try std.testing.expectEqual(n1_s1, rb.snapshots[1].sha);
+        try std.testing.expectEqual(@as(u64, 2), rb.snapshots[2].seq);
+        try std.testing.expectEqual(n1_s2, rb.snapshots[2].sha);
+        try std.testing.expect(rb.snapshots[2].born_dirty);
+        // Only the STALE_CURSOR_NEXT warning (no CACHE_TRAILER_MISMATCH for host_c1 or n2_s5!).
+        try std.testing.expectEqual(@as(usize, 1), rb.warnings.len);
+        try std.testing.expect(std.mem.indexOf(u8, rb.warnings[0], "STALE_CURSOR_NEXT") != null);
+    }
+
+    // 3. Malformed owned trailer emits CACHE_TRAILER_MISMATCH; duplicate seq sets duplicate_seq_conflict.
+    const bad_owned = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, n1_s2, "broken\n\nMetaFS-Node: ws_n1\nMetaFS-Seq: nope\nMetaFS-Kind: snap\n");
+    const dup_s1_msg = try git.refs.formatCommitWithTrailers(gpa, "dup seq 1", "ws_n1", 1, .snap, null, false);
+    defer gpa.free(dup_s1_msg);
+    const dup_s1 = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, bad_owned, dup_s1_msg);
+    try git.updateRefCas(gpa, io, repo.git_dir, h_n1, dup_s1, n1_s2, null);
+
+    {
+        var rb = try git.refs.walkOwnedCommitsForRebuild(gpa, io, repo.git_dir, "ws_n1", null);
+        defer rb.deinit(gpa);
+        try std.testing.expect(rb.duplicate_seq_conflict);
+        var saw_mismatch = false;
+        var saw_dup = false;
+        for (rb.warnings) |w| {
+            if (std.mem.indexOf(u8, w, "CACHE_TRAILER_MISMATCH") != null) saw_mismatch = true;
+            if (std.mem.indexOf(u8, w, "DUPLICATE_SEQ_CONFLICT") != null) saw_dup = true;
+        }
+        try std.testing.expect(saw_mismatch);
+        try std.testing.expect(saw_dup);
+    }
+}
+
+test "v2: 4-quadrant diffRange leaves both real indices untouched" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const head_sha = try setupBaseRepo(&repo, gpa, io);
+    try repo.copyHostToWs(gpa, io);
+
+    const b0 = try git.freezeBase(gpa, io, repo.env, "ws_d1", repo.host_path, head_sha, null);
+    try repo.writeWsFile(gpa, io, "README.md", "ws1 edit\n");
+    var c1 = try git.createCheckpoint(gpa, io, repo.env, "ws_d1", 1, &b0.base_commit_sha, "c1");
+    defer c1.deinit(gpa);
+
+    // Second live workspace `ws2` with its own index and ephemeral dir.
+    const ws2_path = try Dir.path.join(gpa, &.{ repo.root_path, "ws2_work" });
+    defer gpa.free(ws2_path);
+    const ws2_idx = try Dir.path.join(gpa, &.{ repo.root_path, "meta", "ws2_index" });
+    defer gpa.free(ws2_idx);
+    try Dir.cwd().createDirPath(io, ws2_path);
+    const ws2_env: git.GitEnv = .{
+        .git_dir = repo.git_dir,
+        .work_tree = ws2_path,
+        .index_file = ws2_idx,
+        .ephemeral_excludes = &.{"ephem_tmp"},
+    };
+    try git.checkoutCommitToWorkTree(gpa, io, ws2_env, &head_sha);
+
+    // Dirty both workspaces with untracked files (and ephemeral dir in ws2).
+    try repo.writeWsFile(gpa, io, "only_ws1.txt", "from ws1\n");
+    const ws2_file = try Dir.path.join(gpa, &.{ ws2_path, "only_ws2.txt" });
+    defer gpa.free(ws2_file);
+    try Dir.cwd().writeFile(io, .{ .sub_path = ws2_file, .data = "from ws2\n" });
+    const ws2_eph = try Dir.path.join(gpa, &.{ ws2_path, "ephem_tmp", "junk.o" });
+    defer gpa.free(ws2_eph);
+    try Dir.cwd().createDirPath(io, Dir.path.dirname(ws2_eph).?);
+    try Dir.cwd().writeFile(io, .{ .sub_path = ws2_eph, .data = "ignored\n" });
+
+    const idx1_before = (try Dir.cwd().statFile(io, repo.index_path, .{ .follow_symlinks = false })).mtime.toNanoseconds();
+    const idx2_before = (try Dir.cwd().statFile(io, ws2_idx, .{ .follow_symlinks = false })).mtime.toNanoseconds();
+
+    const tree1: git.DiffEndpoint = .{ .tree = .{ .work_tree = repo.ws_path, .index_file = repo.index_path } };
+    const tree2: git.DiffEndpoint = .{ .tree = .{ .work_tree = ws2_path, .index_file = ws2_idx, .ephemeral_excludes = &.{"ephem_tmp"} } };
+
+    // Q1: snap..snap (full + stat + identical short-circuit)
+    var q1 = try git.diffRange(gpa, io, repo.git_dir, .{ .snapshot = b0.base_commit_sha }, .{ .snapshot = c1.commit_sha }, false, null);
+    defer q1.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 1), q1.summary.files_changed);
+    try std.testing.expect(std.mem.indexOf(u8, q1.patch, "ws1 edit") != null);
+
+    var q1_eq = try git.diffRange(gpa, io, repo.git_dir, .{ .snapshot = c1.commit_sha }, .{ .snapshot = c1.commit_sha }, true, null);
+    defer q1_eq.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 0), q1_eq.summary.files_changed);
+
+    // Q2: snap..tree
+    var q2 = try git.diffRange(gpa, io, repo.git_dir, .{ .snapshot = c1.commit_sha }, tree1, false, null);
+    defer q2.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 1), q2.summary.files_changed);
+    try std.testing.expect(std.mem.indexOf(u8, q2.patch, "only_ws1.txt") != null);
+
+    // Q3: tree..snap (reversed direction)
+    var q3 = try git.diffRange(gpa, io, repo.git_dir, tree1, .{ .snapshot = c1.commit_sha }, false, null);
+    defer q3.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 1), q3.summary.files_changed);
+    try std.testing.expect(std.mem.indexOf(u8, q3.patch, "-from ws1") != null);
+
+    // Q4: tree..tree (ephem_tmp excluded from ws2!)
+    var q4 = try git.diffRange(gpa, io, repo.git_dir, tree1, tree2, false, null);
+    defer q4.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 3), q4.summary.files_changed);
+    try std.testing.expect(std.mem.indexOf(u8, q4.patch, "only_ws1.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q4.patch, "only_ws2.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q4.patch, "ephem_tmp") == null);
+
+    // Zero mutation of either real index!
+    const idx1_after = (try Dir.cwd().statFile(io, repo.index_path, .{ .follow_symlinks = false })).mtime.toNanoseconds();
+    const idx2_after = (try Dir.cwd().statFile(io, ws2_idx, .{ .follow_symlinks = false })).mtime.toNanoseconds();
+    try std.testing.expectEqual(idx1_before, idx1_after);
+    try std.testing.expectEqual(idx2_before, idx2_after);
+}
+
+test "v2: rollbackWorkspace clean_ignored deletes post_clone_ignored while preserving seeds and ephemeral" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const head_sha = try setupBaseRepo(&repo, gpa, io);
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "ws_rb_ci", repo.host_path, head_sha, null);
+
+    try repo.writeWsFile(gpa, io, ".env.local", "KEEP=1\n");
+    try repo.writeWsFile(gpa, io, "vendor_cache/dep.dat", "DELETE_IGNORED\n");
+    try repo.writeWsFile(gpa, io, "build/app.o", "KEEP_EPHEM\n");
+
+    var dry = try git.rollbackWorkspace(
+        gpa,
+        io,
+        repo.env,
+        .{ .target_commit_sha = &b0.base_commit_sha, .clean_ignored = true, .dry_run = true },
+        &.{".env.local"},
+        git.default_ephemeral_patterns,
+    );
+    defer dry.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 1), dry.post_clone_ignored_deleted);
+    try std.testing.expectEqual(@as(u64, 0), dry.post_clone_ignored_preserved);
+    try std.testing.expectEqual(@as(u64, 1), dry.seeds_preserved);
+    try std.testing.expectEqual(@as(u64, 1), dry.ephemeral_preserved);
+
+    const ignored_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "vendor_cache", "dep.dat" });
+    defer gpa.free(ignored_abs);
+    const seed_abs = try Dir.path.join(gpa, &.{ repo.ws_path, ".env.local" });
+    defer gpa.free(seed_abs);
+    const build_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "build", "app.o" });
+    defer gpa.free(build_abs);
+
+    try std.testing.expect(git.runner.pathExistsNoFollow(io, ignored_abs));
+
+    var real = try git.rollbackWorkspace(
+        gpa,
+        io,
+        repo.env,
+        .{ .target_commit_sha = &b0.base_commit_sha, .clean_ignored = true, .dry_run = false },
+        &.{".env.local"},
+        git.default_ephemeral_patterns,
+    );
+    defer real.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 1), real.post_clone_ignored_deleted);
+    try std.testing.expect(!git.runner.pathExistsNoFollow(io, ignored_abs));
+    try std.testing.expect(git.runner.pathExistsNoFollow(io, seed_abs));
+    try std.testing.expect(git.runner.pathExistsNoFollow(io, build_abs));
+}
+
+test "v2: exportBranch from immutable snapshot commit and tree without touching workspace index" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const head_sha = try setupBaseRepo(&repo, gpa, io);
+    try repo.copyHostToWs(gpa, io);
+
+    const b0 = try git.freezeBase(gpa, io, repo.env, "ws_expsnap", repo.host_path, head_sha, null);
+    try repo.writeWsFile(gpa, io, "snap.txt", "immutable\n");
+    var c1 = try git.createCheckpoint(gpa, io, repo.env, "ws_expsnap", 1, &b0.base_commit_sha, "snap c1");
+    defer c1.deinit(gpa);
+
+    // Export with empty work_tree/index_file proves zero workspace access.
+    const bare_env: git.GitEnv = .{
+        .git_dir = repo.git_dir,
+        .work_tree = "",
+        .index_file = "",
+    };
+
+    var exp_commit = try git.exportBranch(gpa, io, bare_env, .{
+        .onto = .head,
+        .branch = "metafs/from-commit",
+        .message = "export immutable commit",
+        .source_commit_sha = c1.commit_sha,
+    }, 1, head_sha, b0.base_commit_sha);
+    defer exp_commit.deinit(gpa);
+    try std.testing.expectEqual(c1.tree_sha, exp_commit.tree_sha);
+    try std.testing.expectEqual(head_sha, exp_commit.parent_sha);
+
+    var exp_tree = try git.exportBranch(gpa, io, bare_env, .{
+        .onto = .head,
+        .branch = "custom/from-tree",
+        .message = "export immutable tree",
+        .allow_branch_namespace = true,
+        .source_tree_sha = c1.tree_sha,
+    }, 1, head_sha, b0.base_commit_sha);
+    defer exp_tree.deinit(gpa);
+    try std.testing.expectEqual(c1.tree_sha, exp_tree.tree_sha);
+
+    // Missing tree SHA fails cleanly with SnapshotNotFound.
+    try std.testing.expectError(
+        error.SnapshotNotFound,
+        git.exportBranch(gpa, io, bare_env, .{
+            .onto = .head,
+            .branch = "metafs/bad-tree",
+            .message = "bad",
+            .source_tree_sha = [_]u8{'a'} ** 40,
+        }, 1, head_sha, b0.base_commit_sha),
+    );
+}
+
+test "v1.0: rollbackWorkspace preserves target-tracked file that is currently untracked with identical content" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const head_sha = try setupBaseRepo(&repo, gpa, io);
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "ws_rb_untracked_match", repo.host_path, head_sha, null);
+
+    // Drop README.md from the workspace index only (keeping identical content on disk),
+    // so README.md appears in `untracked_set` while also existing in `target_map`.
+    var rm_idx = try git.runExtGit(gpa, io, repo.env, &.{ "rm", "--cached", "README.md" }, false);
+    defer rm_idx.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), rm_idx.exit_code);
+
+    const readme_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "README.md" });
+    defer gpa.free(readme_abs);
+    const expected_bytes = try Dir.cwd().readFileAlloc(io, readme_abs, gpa, .limited(4096));
+    defer gpa.free(expected_bytes);
+
+    // Also drop a second target-tracked file after modifying it, or add a normal untracked file to delete.
+    try repo.writeWsFile(gpa, io, "truly_untracked.txt", "bye\n");
+    const untracked_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "truly_untracked.txt" });
+    defer gpa.free(untracked_abs);
+
+    var dry = try git.rollbackWorkspace(
+        gpa,
+        io,
+        repo.env,
+        .{ .target_commit_sha = &b0.base_commit_sha, .dry_run = true },
+        &.{},
+        git.default_ephemeral_patterns,
+    );
+    defer dry.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 1), dry.untracked_deleted);
+    try std.testing.expectEqual(@as(u64, 0), dry.tracked_deleted);
+
+    var real = try git.rollbackWorkspace(
+        gpa,
+        io,
+        repo.env,
+        .{ .target_commit_sha = &b0.base_commit_sha, .dry_run = false },
+        &.{},
+        git.default_ephemeral_patterns,
+    );
+    defer real.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 1), real.untracked_deleted);
+    try std.testing.expectEqual(@as(u64, 0), real.tracked_deleted);
+
+    try std.testing.expect(git.runner.pathExistsNoFollow(io, readme_abs));
+    const after_bytes = try Dir.cwd().readFileAlloc(io, readme_abs, gpa, .limited(4096));
+    defer gpa.free(after_bytes);
+    try std.testing.expectEqualStrings(expected_bytes, after_bytes);
+    try std.testing.expect(!git.runner.pathExistsNoFollow(io, untracked_abs));
+
+    // Confirm README.md is tracked again in the workspace index (matching target commit).
+    var ls_res = try git.runExtGit(gpa, io, repo.env, &.{ "ls-files", "--error-unmatch", "README.md" }, true);
+    defer ls_res.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), ls_res.exit_code);
+}
+
+test "v1.0: verifyCommitReachableAndClosed accepts commits reachable only via refs/remotes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const head_sha = try setupBaseRepo(&repo, gpa, io);
+    const tree_sha = try git.resolveTreeSha(gpa, io, repo.git_dir, head_sha, null);
+
+    const remote_only = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, head_sha, "remote-only commit");
+    try std.testing.expect(!(try git.refs.verifyCommitReachableAndClosed(gpa, io, repo.git_dir, remote_only, null)));
+
+    try git.updateRefCas(gpa, io, repo.git_dir, "refs/remotes/origin/main", remote_only, git.zero_sha, null);
+    try std.testing.expect(try git.refs.verifyCommitReachableAndClosed(gpa, io, repo.git_dir, remote_only, null));
+
+    try git.deleteRefCas(gpa, io, repo.git_dir, "refs/remotes/origin/main", remote_only, null);
+    try std.testing.expect(!(try git.refs.verifyCommitReachableAndClosed(gpa, io, repo.git_dir, remote_only, null)));
+}
+
+test "v1.0: walkOwnedCommitsForRebuildWithLegacy preserves chained untagged v0.3.0 commits and stops at non-legacy host commits" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const host_c1 = try setupBaseRepo(&repo, gpa, io);
+    const tree_sha = try git.resolveTreeSha(gpa, io, repo.git_dir, host_c1, null);
+
+    // Build v0.3.0 chain: host_c1 -> base -> ckpt1 (untagged) -> ckpt2 (untagged),
+    // plus branch/1 pointing to an untagged host commit (NOT in legacy_preserve_shas).
+    const m_base = try git.refs.formatCommitWithTrailers(gpa, "metafs:base:ws_leg", "ws_leg", 0, .base, host_c1, false);
+    defer gpa.free(m_base);
+    const base_sha = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, host_c1, m_base);
+    const ckpt1 = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, base_sha, "v0.3.0 ckpt 1");
+    const ckpt2 = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, ckpt1, "v0.3.0 ckpt 2");
+    const non_legacy_host = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, host_c1, "plain host commit");
+
+    const b_ref = try git.refs.formatBaseRef(gpa, "ws_leg");
+    defer gpa.free(b_ref);
+    const h_ref = try git.refs.formatHeadRef(gpa, "ws_leg");
+    defer gpa.free(h_ref);
+    const br_ref = try git.refs.formatBranchRef(gpa, "ws_leg", 1);
+    defer gpa.free(br_ref);
+
+    try git.updateRefCas(gpa, io, repo.git_dir, b_ref, base_sha, git.zero_sha, null);
+    try git.updateRefCas(gpa, io, repo.git_dir, h_ref, ckpt2, git.zero_sha, null);
+    try git.updateRefCas(gpa, io, repo.git_dir, br_ref, non_legacy_host, git.zero_sha, null);
+
+    // Legacy-unaware walk stops at ckpt2 (Stop Rule 2 intact).
+    {
+        var rb = try git.refs.walkOwnedCommitsForRebuild(gpa, io, repo.git_dir, "ws_leg", null);
+        defer rb.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), rb.legacy_preserved_shas.len);
+        try std.testing.expectEqual(@as(usize, 1), rb.snapshots.len);
+        try std.testing.expectEqual(base_sha, rb.snapshots[0].sha);
+        try std.testing.expectEqual(@as(usize, 0), rb.warnings.len);
+    }
+
+    // Legacy-aware walk preserves both ckpt2 and ckpt1, still stops at base_sha (Stop Rule 1)
+    // and non_legacy_host (Stop Rule 2), with zero warnings.
+    {
+        const legacy = [_][40]u8{ ckpt1, ckpt2, base_sha };
+        var rb = try git.refs.walkOwnedCommitsForRebuildWithLegacy(gpa, io, repo.git_dir, "ws_leg", &legacy, null);
+        defer rb.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), rb.warnings.len);
+        try std.testing.expectEqual(@as(usize, 1), rb.snapshots.len);
+        try std.testing.expectEqual(base_sha, rb.snapshots[0].sha);
+        try std.testing.expectEqual(@as(usize, 2), rb.legacy_preserved_shas.len);
+
+        var saw_c1 = false;
+        var saw_c2 = false;
+        for (rb.legacy_preserved_shas) |s| {
+            if (std.mem.eql(u8, &s, &ckpt1)) saw_c1 = true;
+            if (std.mem.eql(u8, &s, &ckpt2)) saw_c2 = true;
+        }
+        try std.testing.expect(saw_c1);
+        try std.testing.expect(saw_c2);
+    }
+}
+
+test "v1.0: commit-tree respects repo and env identity and falls back to MetaFS only when missing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. buildEnvironMap must NOT unconditionally inject MetaFS author/committer fallbacks.
+    {
+        var stripped = try git.runner.buildEnvironMap(gpa, null, null, null, null, false);
+        defer stripped.deinit();
+        try std.testing.expect(stripped.get("GIT_AUTHOR_NAME") == null);
+        try std.testing.expect(stripped.get("GIT_AUTHOR_EMAIL") == null);
+        try std.testing.expect(stripped.get("GIT_COMMITTER_NAME") == null);
+        try std.testing.expect(stripped.get("GIT_COMMITTER_EMAIL") == null);
+    }
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const head_sha = try setupBaseRepo(&repo, gpa, io);
+    const tree_sha = try git.resolveTreeSha(gpa, io, repo.git_dir, head_sha, null);
+
+    // 2. Repo user.name/user.email configured -> respected when env vars are unset.
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "config", "user.name", "Repo User" });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "config", "user.email", "repo@example.com" });
+    const repo_commit = try makeTestCommit(gpa, io, repo.git_dir, tree_sha, head_sha, "from repo config");
+    {
+        var show_res = try git.runBareGit(gpa, io, repo.git_dir, &.{ "show", "-s", "--format=%an <%ae>|%cn <%ce>", &repo_commit }, true, null);
+        defer show_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), show_res.exit_code);
+        try std.testing.expectEqualStrings("Repo User <repo@example.com>|Repo User <repo@example.com>", std.mem.trimEnd(u8, show_res.stdout, "\r\n"));
+    }
+
+    // 3. Env GIT_AUTHOR_* overrides author while committer still uses repo user.name/user.email.
+    {
+        var env_override = std.process.Environ.Map.init(gpa);
+        defer env_override.deinit();
+        try env_override.put("GIT_AUTHOR_NAME", "Env Author");
+        try env_override.put("GIT_AUTHOR_EMAIL", "env@example.com");
+        var ct_res = try git.runBareGit(gpa, io, repo.git_dir, &.{ "commit-tree", &tree_sha, "-p", &head_sha, "-m", "env author" }, false, &env_override);
+        defer ct_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ct_res.exit_code);
+        const env_commit = git.parseShaHex(ct_res.stdout).?;
+        var show_res = try git.runBareGit(gpa, io, repo.git_dir, &.{ "show", "-s", "--format=%an <%ae>|%cn <%ce>", &env_commit }, true, null);
+        defer show_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), show_res.exit_code);
+        try std.testing.expectEqualStrings("Env Author <env@example.com>|Repo User <repo@example.com>", std.mem.trimEnd(u8, show_res.stdout, "\r\n"));
+    }
+
+    // 4. Unconfigured repo + empty HOME + GIT_CONFIG_NOSYSTEM=1 -> falls back to MetaFS <metafs@localhost>.
+    {
+        var bare_repo = try TestRepo.init(gpa, io);
+        defer bare_repo.deinit(gpa);
+        const bh = try setupBaseRepo(&bare_repo, gpa, io);
+        const bt = try git.resolveTreeSha(gpa, io, bare_repo.git_dir, bh, null);
+        _ = try runChecked(gpa, io, bare_repo.host_path, &.{ "git", "config", "--unset-all", "user.name" });
+        _ = try runChecked(gpa, io, bare_repo.host_path, &.{ "git", "config", "--unset-all", "user.email" });
+
+        const empty_home = try Dir.path.join(gpa, &.{ bare_repo.root_path, "empty_home" });
+        defer gpa.free(empty_home);
+        try Dir.cwd().createDirPath(io, empty_home);
+
+        var clean_env = std.process.Environ.Map.init(gpa);
+        defer clean_env.deinit();
+        try clean_env.put("HOME", empty_home);
+        try clean_env.put("GIT_CONFIG_NOSYSTEM", "1");
+
+        var ct_res = try git.runBareGit(gpa, io, bare_repo.git_dir, &.{ "commit-tree", &bt, "-p", &bh, "-m", "fallback commit" }, false, &clean_env);
+        defer ct_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ct_res.exit_code);
+        const fb_commit = git.parseShaHex(ct_res.stdout).?;
+        var show_res = try git.runBareGit(gpa, io, bare_repo.git_dir, &.{ "show", "-s", "--format=%an <%ae>|%cn <%ce>", &fb_commit }, true, &clean_env);
+        defer show_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), show_res.exit_code);
+        try std.testing.expectEqualStrings("MetaFS <metafs@localhost>|MetaFS <metafs@localhost>", std.mem.trimEnd(u8, show_res.stdout, "\r\n"));
+    }
 }
 

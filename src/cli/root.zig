@@ -1,4 +1,4 @@
-//! Stateless CLI entrypoint and JSON response envelope (DESIGN.md §7).
+//! Stateless CLI v2 entrypoint and JSON Schema v2 response envelope (`docs/JSON_SCHEMA_V2.md`).
 //! Dependency rule (DESIGN.md §2.2): depends on all 5 internal modules.
 
 const std = @import("std");
@@ -30,31 +30,45 @@ pub const VersionEnvelope = json_mod.SuccessEnvelope;
 pub const ErrorEnvelope = json_mod.ErrorEnvelope;
 
 const usage_text =
-    \\metafs - CoW multi-workspace orchestrator for compiled-language AI agents
+    \\metafs - CoW multi-workspace orchestrator for compiled-language AI agents (CLI v2)
     \\
     \\Usage:
     \\  metafs --version [--json]
     \\  metafs --help
-    \\  metafs init [--ws-root <path>] [--adapters cpp,rust,zig] [--exclude <pattern>] [--allow-cross-fs-copy] [--json]
-    \\  metafs create <name> [--from <path>] [--exclude <pattern>] [--config <path>] [--allow-cross-fs-copy] [--json]
-    \\  metafs fork <parent> <child> [--at <base|ckpt-N>] [--copy-build-cache] [--json]
-    \\  metafs tree [--all] [--detail] [--json]
-    \\  metafs list [--all] [--json]
-    \\  metafs status <ws> [--json]
-    \\  metafs diff <ws> [--against base|head|ckpt-N] [--stat] [--json]
-    \\  metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] [--git-shim=readonly|off]
-    \\  metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] -- <cmd...>
-    \\  metafs warm <ws> [--profile <dev|release>] [--target <triple>] [--features <csv>] [--offline] [--jobs N] [--no-slot] [--dry-run] [--json]
-    \\  metafs checkpoint <ws> -m <message> [--json]
-    \\  metafs rollback <ws> --to <base|ckpt-N> [--clean-build] [--dry-run] [--json]
-    \\  metafs commit <ws> --branch <name> -m <msg> [--onto head|base] [--force] [--allow-non-metafs-branch] [--dry-run] [--json]
-    \\  metafs rm <ws> [--force] [--dry-run] [--json]
-    \\  metafs gc [--purge-tombstones] [--purge-warm-cache] [--dry-run] [--json]
-    \\  metafs leases [--json]
-    \\  metafs doctor [--repair] [--revoke-lease <slot_id> --ack-unsafe] [--dry-run] [--json]
-    \\  metafs pool init [--size <40G|512M|...>] [--fs <btrfs|xfs>] [--path <dir>] [--dry-run] [--json]
     \\
-    \\Warning: `metafs doctor --revoke-lease <slot_id> --ack-unsafe` force-removes a lease and may race with live build processes.
+    \\Mutating:
+    \\  metafs create <name> [--from <tree|snapshot>] [--seeds <tree|none>] [--no-snap-source] [--require-clean] [--copy-build-cache] [--config <path>] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]
+    \\  metafs snap <ws> -m <message> [--dry-run] [--json]
+    \\  metafs restore <ws> <snapshot> [--discard-changes | --snap-first] [--clean-ignored] [--clean-build] [--dry-run] [--json]
+    \\  metafs export <ws|snapshot> --branch <name> -m <msg> [--onto head|base] [--overwrite-ref] [--allow-branch-namespace] [--dry-run] [--json]
+    \\  metafs rm <ws> [--discard-unexported] [--dry-run] [--json]
+    \\  metafs pin <snapshot> <name> [--overwrite-ref] [--dry-run] [--json]
+    \\  metafs unpin <name> [--dry-run] [--json]
+    \\  metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>
+    \\
+    \\Read-only:
+    \\  metafs ls [--deleted] [--json]
+    \\  metafs show <ws|snapshot> [--json]
+    \\  metafs diff <range|ws> [--stat] [--json]
+    \\  metafs refs [--node <ws>] [--pins] [--json]
+    \\  metafs leases [--json]
+    \\  metafs ops [--all] [--node <ws>] [--json]
+    \\  metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] [--git-shim=readonly|off] [--json]
+    \\
+    \\Sugar:
+    \\  metafs fork <src> <new_name> [--seeds <tree|none>] [--no-snap-source] [--require-clean] [--copy-build-cache] [--config <path>] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]
+    \\  metafs try <ws> [-m <msg>] [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>
+    \\  metafs status <ws> [--json]
+    \\
+    \\Operations (sys):
+    \\  metafs sys init [--ws-root <path>] [--adapters cpp,rust,zig] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]
+    \\  metafs sys doctor [--repair] [--rebuild-cache] [--dry-run] [--json]
+    \\  metafs sys gc [--purge-warm-cache] [--dry-run] [--json]
+    \\  metafs sys pool init [--size <40G|512M|...>] [--fs <btrfs|xfs>] [--path <dir>] [--dry-run] [--json]
+    \\  metafs sys warm <ws> [--profile <dev|release>] [--target <triple>] [--features <csv>] [--offline] [--jobs N] [--no-slot] [--dry-run] [--json]
+    \\  metafs sys lease revoke <slot_id> --ack-unsafe [--dry-run] [--json]
+    \\
+    \\Warning: `metafs sys lease revoke <slot_id> --ack-unsafe` force-removes a lease and may race with live build processes.
     \\
 ;
 
@@ -63,6 +77,14 @@ pub fn zigVersionString() []const u8 {
         "{d}.{d}.{d}",
         .{ builtin.zig_version.major, builtin.zig_version.minor, builtin.zig_version.patch },
     );
+}
+
+fn hasJsonFlagBeforeDoubleDash(argv: []const [:0]const u8) bool {
+    for (argv[1..]) |a| {
+        if (std.mem.eql(u8, a, "--")) break;
+        if (std.mem.eql(u8, a, "--json")) return true;
+    }
+    return false;
 }
 
 /// Pure runner for `--version`, `--help`, and argument validation tests (no FS/process access).
@@ -77,13 +99,8 @@ pub fn run(
 
     switch (args_mod.parse(argv)) {
         .err => |pe| {
-            const json_flag = blk: {
-                for (argv[1..]) |a| {
-                    if (std.mem.eql(u8, a, "--json")) break :blk true;
-                }
-                break :blk false;
-            };
-            return json_mod.emitError(stdout, stderr, json_flag, .usage_or_config, pe.command, "INVALID_ARGUMENT", pe.message, false, pe.hint);
+            const json_flag = hasJsonFlagBeforeDoubleDash(argv);
+            return json_mod.emitError(stdout, stderr, json_flag, .usage_or_config, pe.command, pe.error_code, pe.message, false, pe.hint);
         },
         .ok => |parsed| switch (parsed.command) {
             .version => return writeVersion(stdout, parsed.json),
@@ -91,7 +108,7 @@ pub fn run(
                 stdout.writeAll(usage_text) catch return .general_error;
                 return .ok;
             },
-            else => return json_mod.emitError(stdout, stderr, parsed.json, .general_error, "cli", "ENV_REQUIRED", "command requires Io and environment context", false, "call runWithEnv"),
+            else => return json_mod.emitError(stdout, stderr, parsed.json, .general_error, args_mod.commandName(parsed.command), "ENV_REQUIRED", "command requires Io and environment context", false, "call runWithEnv"),
         },
     }
 }
@@ -137,13 +154,6 @@ const CountingWriter = struct {
     }
 };
 
-fn commandName(cmd: args_mod.Command) []const u8 {
-    return switch (cmd) {
-        .pool_init => "pool",
-        else => @tagName(cmd),
-    };
-}
-
 fn maybeEmitSilentJsonError(
     parsed: args_mod.ParsedCli,
     code: u8,
@@ -157,7 +167,7 @@ fn maybeEmitSilentJsonError(
             stderr,
             true,
             .general_error,
-            commandName(parsed.command),
+            args_mod.commandName(parsed.command),
             "INTERNAL_ERROR",
             "command failed without emitting structured error",
             false,
@@ -166,7 +176,7 @@ fn maybeEmitSilentJsonError(
     }
 }
 
-/// Lossless CLI dispatcher returning exact `u8` exit code (preserves child exit codes from `exec`).
+/// Lossless CLI dispatcher returning exact `u8` exit code (preserves child exit codes from `exec` and `try`).
 pub fn runWithEnvCode(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -178,14 +188,8 @@ pub fn runWithEnvCode(
 ) u8 {
     switch (args_mod.parse(argv)) {
         .err => |pe| {
-            const json_flag = blk: {
-                for (argv[1..]) |a| {
-                    if (std.mem.eql(u8, a, "--")) break;
-                    if (std.mem.eql(u8, a, "--json")) break :blk true;
-                }
-                break :blk false;
-            };
-            return @intFromEnum(json_mod.emitError(stdout, stderr, json_flag, .usage_or_config, pe.command, "INVALID_ARGUMENT", pe.message, false, pe.hint));
+            const json_flag = hasJsonFlagBeforeDoubleDash(argv);
+            return @intFromEnum(json_mod.emitError(stdout, stderr, json_flag, .usage_or_config, pe.command, pe.error_code, pe.message, false, pe.hint));
         },
         .ok => |parsed| {
             var cw_buf: [64]u8 = undefined;
@@ -206,24 +210,34 @@ pub fn runWithEnvCode(
                     cw.writer.writeAll(usage_text) catch break :blk @intFromEnum(core.ExitCode.general_error);
                     break :blk 0;
                 },
-                .init => |a| @intFromEnum(commands.cmdInit(env, a)),
+                // Mutating (8)
                 .create => |a| @intFromEnum(commands.cmdCreate(env, a)),
-                .fork => |a| @intFromEnum(commands.cmdFork(env, a)),
-                .tree => |a| @intFromEnum(commands.cmdTree(env, a)),
-                .list => |a| @intFromEnum(commands.cmdList(env, a)),
-                .status => |a| @intFromEnum(commands.cmdStatus(env, a)),
-                .diff => |a| @intFromEnum(commands.cmdDiff(env, a)),
-                .checkpoint => |a| @intFromEnum(commands.cmdCheckpoint(env, a)),
-                .rollback => |a| @intFromEnum(commands.cmdRollback(env, a)),
-                .commit => |a| @intFromEnum(commands.cmdCommit(env, a)),
+                .snap => |a| @intFromEnum(commands.cmdSnap(env, a)),
+                .restore => |a| @intFromEnum(commands.cmdRestore(env, a)),
+                .@"export" => |a| @intFromEnum(commands.cmdExport(env, a)),
                 .rm => |a| @intFromEnum(commands.cmdRm(env, a)),
-                .gc => |a| @intFromEnum(commands.cmdGc(env, a)),
-                .doctor => |a| @intFromEnum(doctor.cmdDoctor(env, a)),
-                .leases => |a| @intFromEnum(exec_env.cmdLeases(env, a)),
-                .env => |a| @intFromEnum(exec_env.cmdEnv(env, a)),
+                .pin => |a| @intFromEnum(commands.cmdPin(env, a)),
+                .unpin => |a| @intFromEnum(commands.cmdUnpin(env, a)),
                 .exec => |a| exec_env.cmdExec(env, a),
-                .warm => |a| @intFromEnum(exec_env.cmdWarm(env, a)),
-                .pool_init => |a| @intFromEnum(pool.cmdPoolInit(env, a)),
+                // Read-only (7)
+                .ls => |a| @intFromEnum(commands.cmdLs(env, a)),
+                .show => |a| @intFromEnum(commands.cmdShow(env, a)),
+                .diff => |a| @intFromEnum(commands.cmdDiff(env, a)),
+                .refs => |a| @intFromEnum(commands.cmdRefs(env, a)),
+                .leases => |a| @intFromEnum(exec_env.cmdLeases(env, a)),
+                .ops => |a| @intFromEnum(commands.cmdOps(env, a)),
+                .env => |a| @intFromEnum(exec_env.cmdEnv(env, a)),
+                // Sugar (3)
+                .fork => |a| @intFromEnum(commands.cmdFork(env, a)),
+                .@"try" => |a| exec_env.cmdTry(env, a),
+                .status => |a| @intFromEnum(commands.cmdStatus(env, a)),
+                // Ops sys (6)
+                .sys_init => |a| @intFromEnum(commands.cmdInit(env, a)),
+                .sys_doctor => |a| @intFromEnum(doctor.cmdDoctor(env, a)),
+                .sys_gc => |a| @intFromEnum(commands.cmdGc(env, a)),
+                .sys_pool_init => |a| @intFromEnum(pool.cmdPoolInit(env, a)),
+                .sys_warm => |a| @intFromEnum(exec_env.cmdWarm(env, a)),
+                .sys_lease_revoke => |a| @intFromEnum(doctor.cmdLeaseRevoke(env, a)),
             };
             cw.writer.flush() catch {};
             maybeEmitSilentJsonError(parsed, code, cw.bytes_written, stdout, stderr);
@@ -259,24 +273,23 @@ fn writeVersion(stdout: *std.Io.Writer, json_mode: bool) core.ExitCode {
     const sqlite_ver = store.sqliteVersion();
     const zig_ver = zigVersionString();
     if (json_mode) {
-        json_mod.writeOk(stdout, "version", VersionData{
+        return json_mod.emitReadOnly(stdout, true, "version", VersionData{
             .version = core.app_version,
             .git_commit = core.git_commit,
             .zig_version = zig_ver,
             .sqlite_version = sqlite_ver,
-        }, &.{}) catch return .general_error;
-    } else {
-        stdout.print("metafs {s} ({s}, zig {s}, sqlite {s})\n", .{
-            core.app_version,
-            core.git_commit,
-            zig_ver,
-            sqlite_ver,
-        }) catch return .general_error;
+        }, &.{});
     }
+    stdout.print("metafs {s} ({s}, zig {s}, sqlite {s})\n", .{
+        core.app_version,
+        core.git_commit,
+        zig_ver,
+        sqlite_ver,
+    }) catch return .general_error;
     return .ok;
 }
 
-test "version --json produces valid DESIGN.md §7.2 envelope" {
+test "version --json produces valid JSON_SCHEMA_V2 envelope" {
     const gpa = std.testing.allocator;
     var out_buf: [512]u8 = undefined;
     var err_buf: [512]u8 = undefined;
@@ -293,8 +306,11 @@ test "version --json produces valid DESIGN.md §7.2 envelope" {
     defer parsed.deinit();
 
     try std.testing.expect(parsed.value.ok);
-    try std.testing.expectEqual(@as(u32, 1), parsed.value.schema_version);
+    try std.testing.expectEqual(@as(u32, 2), parsed.value.schema_version);
     try std.testing.expectEqualStrings("version", parsed.value.command);
+    try std.testing.expect(parsed.value.op_id == null);
+    try std.testing.expect(!parsed.value.dry_run);
+    try std.testing.expect(parsed.value.effects == null);
     try std.testing.expectEqualStrings(core.app_version, parsed.value.data.version);
     try std.testing.expectEqualStrings(core.git_commit, parsed.value.data.git_commit);
     try std.testing.expectEqualStrings("0.16.0", parsed.value.data.zig_version);
@@ -309,12 +325,13 @@ test "maybeEmitSilentJsonError fires on silent error and skips exec non-dry-run"
         var err_buf: [128]u8 = undefined;
         var out_w: std.Io.Writer = .fixed(&out_buf);
         var err_w: std.Io.Writer = .fixed(&err_buf);
-        maybeEmitSilentJsonError(.{ .command = .{ .list = .{} }, .json = true, .dry_run = false }, 1, 0, &out_w, &err_w);
+        maybeEmitSilentJsonError(.{ .command = .{ .ls = .{} }, .json = true, .dry_run = false }, 1, 0, &out_w, &err_w);
         const trimmed = std.mem.trimEnd(u8, out_w.buffered(), "\n");
         var parsed = try std.json.parseFromSlice(ErrorEnvelope, gpa, trimmed, .{});
         defer parsed.deinit();
         try std.testing.expect(!parsed.value.ok);
-        try std.testing.expectEqualStrings("list", parsed.value.command);
+        try std.testing.expectEqual(@as(u32, 2), parsed.value.schema_version);
+        try std.testing.expectEqualStrings("ls", parsed.value.command);
         try std.testing.expectEqualStrings("INTERNAL_ERROR", parsed.value.@"error".code);
     }
     {
@@ -331,19 +348,19 @@ test "maybeEmitSilentJsonError fires on silent error and skips exec non-dry-run"
         var err_buf: [128]u8 = undefined;
         var out_w: std.Io.Writer = .fixed(&out_buf);
         var err_w: std.Io.Writer = .fixed(&err_buf);
-        maybeEmitSilentJsonError(.{ .command = .{ .list = .{} }, .json = true, .dry_run = false }, 1, 10, &out_w, &err_w);
+        maybeEmitSilentJsonError(.{ .command = .{ .ls = .{} }, .json = true, .dry_run = false }, 1, 10, &out_w, &err_w);
         try std.testing.expectEqual(@as(usize, 0), out_w.buffered().len);
     }
 }
 
-test "unknown flag returns usage_or_config with JSON error envelope" {
+test "v1 command emits CLI_V1_REMOVED with JSON v2 error envelope" {
     const gpa = std.testing.allocator;
     var out_buf: [512]u8 = undefined;
     var err_buf: [512]u8 = undefined;
     var out_w: std.Io.Writer = .fixed(&out_buf);
     var err_w: std.Io.Writer = .fixed(&err_buf);
 
-    const argv = [_][:0]const u8{ "metafs", "--bogus", "--json" };
+    const argv = [_][:0]const u8{ "metafs", "rollback", "--json" };
     const code = run(&argv, &out_w, &err_w);
     try std.testing.expectEqual(core.ExitCode.usage_or_config, code);
 
@@ -352,7 +369,8 @@ test "unknown flag returns usage_or_config with JSON error envelope" {
     defer parsed.deinit();
 
     try std.testing.expect(!parsed.value.ok);
-    try std.testing.expectEqualStrings("INVALID_ARGUMENT", parsed.value.@"error".code);
+    try std.testing.expectEqual(@as(u32, 2), parsed.value.schema_version);
+    try std.testing.expectEqualStrings("CLI_V1_REMOVED", parsed.value.@"error".code);
 }
 
 test {

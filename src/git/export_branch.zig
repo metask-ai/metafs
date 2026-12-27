@@ -12,9 +12,14 @@ pub const ExportOptions = struct {
     onto: core.ExportOnto,
     branch: []const u8,
     message: []const u8,
-    force: bool = false,
-    allow_non_metafs_branch: bool = false,
+    overwrite_ref: bool = false,
+    allow_branch_namespace: bool = false,
     expected_last_export_sha: ?[]const u8 = null,
+    /// When set, exports this immutable tree SHA directly without touching any workspace index.
+    source_tree_sha: ?[40]u8 = null,
+    /// When set (and `source_tree_sha` is null), resolves `<commit>^{tree}` via `resolveTreeSha`
+    /// without touching any workspace index.
+    source_commit_sha: ?[40]u8 = null,
 };
 
 pub const ExportResult = struct {
@@ -279,12 +284,32 @@ pub fn exportBranch(
     }
 
     // Enforce default `refs/heads/metafs/*` namespace unless explicitly overridden.
-    if (!opts.allow_non_metafs_branch and !std.mem.startsWith(u8, branch_ref, "refs/heads/metafs/")) {
+    if (!opts.allow_branch_namespace and !std.mem.startsWith(u8, branch_ref, "refs/heads/metafs/")) {
         return error.InvalidExportNamespace;
     }
 
-    // Compute workspace tree via a temp index so failed exports leave `env.index_file` intact.
-    const tree_sha = try checkpoint.currentWorkTreeSha(allocator, io, env);
+    // Resolve exported tree from either an immutable snapshot (zero workspace index access)
+    // or the live workspace (via `currentWorkTreeSha`, zero index mutation).
+    const tree_sha: [40]u8 = if (opts.source_tree_sha) |src_tree| blk: {
+        var spec_buf: [48]u8 = undefined;
+        const spec = std.fmt.bufPrint(&spec_buf, "{s}^{{tree}}", .{src_tree}) catch unreachable;
+        var chk_tree = try runner.runBareGit(
+            allocator,
+            io,
+            env.git_dir,
+            &.{ "cat-file", "-e", spec },
+            true,
+            env.base_environ,
+        );
+        defer chk_tree.deinit(allocator);
+        if (chk_tree.exit_code != 0) {
+            return if (runner.isObjectPrunedStderr(chk_tree.stderr)) error.ObjectPruned else error.SnapshotNotFound;
+        }
+        break :blk src_tree;
+    } else if (opts.source_commit_sha) |src_commit|
+        try runner.resolveTreeSha(allocator, io, env.git_dir, src_commit, env.base_environ)
+    else
+        try checkpoint.currentWorkTreeSha(allocator, io, env);
 
     // Parent selection (fork flattening & dirty-host policy):
     // - depth >= 2 (forked child): ALWAYS flatten onto `public_base_sha` (`onto == .base` already rejected).
@@ -318,7 +343,7 @@ pub fn exportBranch(
                 false;
             const matches_parent = !runner.isZeroSha(parent_sha) and std.mem.eql(u8, &old_sha, &parent_sha);
 
-            if (!matches_last_export and !matches_parent and !opts.force) {
+            if (!matches_last_export and !matches_parent and !opts.overwrite_ref) {
                 return error.RefNotFastForward;
             }
         } else if (rev_res.exit_code != 1) {

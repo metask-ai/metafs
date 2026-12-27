@@ -18,7 +18,7 @@ pub const GitEnv = struct {
     index_file: []const u8,
     check_stat_minimal: bool = true,
     /// Optional parent environment to clone before injecting `GIT_*` overrides.
-    /// When null, a clean minimal environment map is built with author/committer fallbacks.
+    /// When null, a clean minimal environment map is built.
     base_environ: ?*const std.process.Environ.Map = null,
     /// Optional repo-relative ephemeral patterns excluded from `runGitAddAll` via negative pathspecs.
     /// Never applied by `rollback.zig` so rollback still sees and classifies ephemeral entries.
@@ -43,6 +43,11 @@ pub const GitError = error{
     CasMismatch,
     ObjectPruned,
     IndexParseError,
+    AmbiguousSha,
+    SnapshotNotFound,
+    CacheTrailerMismatch,
+    DuplicateSeqConflict,
+    MissingBase,
 };
 
 pub const RunResult = struct {
@@ -170,7 +175,7 @@ fn findGitInPath(
 /// (and any `METAFS_GIT_SHIM_DIR/git`) even when `METAFS_GIT_SHIM_*` env vars are
 /// unset or `base_environ` is null. Required because Zig 0.16.0's POSIX
 /// `processSpawnPosix` searches the calling process's `PATH`, not `environ_map["PATH"]`.
-fn resolveUnshimmedGitExe(
+pub fn resolveUnshimmedGitExe(
     allocator: std.mem.Allocator,
     io: Io,
     base_environ: ?*const std.process.Environ.Map,
@@ -218,7 +223,7 @@ fn resolveUnshimmedGitExe(
     return null;
 }
 
-fn buildEnvironMap(
+pub fn buildEnvironMap(
     allocator: std.mem.Allocator,
     base_environ: ?*const std.process.Environ.Map,
     git_dir: ?[]const u8,
@@ -260,18 +265,97 @@ fn buildEnvironMap(
     // Ensure deterministic English diagnostics for stderr classification (e.g. CAS mismatches).
     try map.put("LC_ALL", "C");
 
-    // Fallbacks ONLY when unset/empty so commit-tree works in CI/test environments without git user config.
-    if (isEnvUnsetOrEmpty(map, "GIT_AUTHOR_NAME")) try map.put("GIT_AUTHOR_NAME", "MetaFS");
-    if (isEnvUnsetOrEmpty(map, "GIT_AUTHOR_EMAIL")) try map.put("GIT_AUTHOR_EMAIL", "metafs@localhost");
-    if (isEnvUnsetOrEmpty(map, "GIT_COMMITTER_NAME")) try map.put("GIT_COMMITTER_NAME", "MetaFS");
-    if (isEnvUnsetOrEmpty(map, "GIT_COMMITTER_EMAIL")) try map.put("GIT_COMMITTER_EMAIL", "metafs@localhost");
-
     return map;
 }
 
 fn isEnvUnsetOrEmpty(map: std.process.Environ.Map, key: []const u8) bool {
     const val = map.get(key) orelse return true;
     return val.len == 0;
+}
+
+fn isCommitTreeCommand(args: []const []const u8) bool {
+    return args.len > 0 and std.mem.eql(u8, args[0], "commit-tree");
+}
+
+/// Ensures `commit-tree` has a valid author and committer identity without overriding
+/// user-configured env vars or Git config (`user.*`, `author.*`, `committer.*`).
+/// Called only for `commit-tree` commands so read-only Git operations incur zero extra spawns.
+fn ensureCommitIdentityEnv(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_exe: []const u8,
+    env_map: *std.process.Environ.Map,
+) !void {
+    const need_author_name = isEnvUnsetOrEmpty(env_map.*, "GIT_AUTHOR_NAME");
+    const need_author_email = isEnvUnsetOrEmpty(env_map.*, "GIT_AUTHOR_EMAIL");
+    const need_committer_name = isEnvUnsetOrEmpty(env_map.*, "GIT_COMMITTER_NAME");
+    const need_committer_email = isEnvUnsetOrEmpty(env_map.*, "GIT_COMMITTER_EMAIL");
+    if (!need_author_name and !need_author_email and !need_committer_name and !need_committer_email) {
+        return;
+    }
+
+    var has_user_name = false;
+    var has_user_email = false;
+    var has_author_name = false;
+    var has_author_email = false;
+    var has_committer_name = false;
+    var has_committer_email = false;
+
+    const cfg_argv = [_][]const u8{
+        git_exe,
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.splitIndex=false",
+        "config",
+        "-z",
+        "--get-regexp",
+        "^(user|author|committer)\\.(name|email)$",
+    };
+    var cfg_res = execGit(allocator, io, &cfg_argv, .inherit, env_map) catch return;
+    defer cfg_res.deinit(allocator);
+    if (cfg_res.exit_code == 0) {
+        var it = std.mem.splitScalar(u8, cfg_res.stdout, 0);
+        while (it.next()) |rec| {
+            if (rec.len == 0) continue;
+            const nl = std.mem.indexOfScalar(u8, rec, '\n') orelse continue;
+            const key = rec[0..nl];
+            const val = std.mem.trim(u8, rec[nl + 1 ..], " \t\r\n");
+            const present = val.len > 0;
+            if (std.ascii.eqlIgnoreCase(key, "user.name")) {
+                has_user_name = present;
+            } else if (std.ascii.eqlIgnoreCase(key, "user.email")) {
+                has_user_email = present;
+            } else if (std.ascii.eqlIgnoreCase(key, "author.name")) {
+                has_author_name = present;
+            } else if (std.ascii.eqlIgnoreCase(key, "author.email")) {
+                has_author_email = present;
+            } else if (std.ascii.eqlIgnoreCase(key, "committer.name")) {
+                has_committer_name = present;
+            } else if (std.ascii.eqlIgnoreCase(key, "committer.email")) {
+                has_committer_email = present;
+            }
+        }
+    } else if (cfg_res.exit_code != 1) {
+        // Exit code 1 means no matching keys; higher codes indicate config error — let commit-tree report it.
+        return;
+    }
+
+    const has_email_env = !isEnvUnsetOrEmpty(env_map.*, "EMAIL");
+    if (need_author_name and !has_author_name and !has_user_name) {
+        try env_map.put("GIT_AUTHOR_NAME", "MetaFS");
+    }
+    if (need_author_email and !has_author_email and !has_user_email and !has_email_env) {
+        try env_map.put("GIT_AUTHOR_EMAIL", "metafs@localhost");
+    }
+    if (need_committer_name and !has_committer_name and !has_user_name) {
+        try env_map.put("GIT_COMMITTER_NAME", "MetaFS");
+    }
+    if (need_committer_email and !has_committer_email and !has_user_email and !has_email_env) {
+        try env_map.put("GIT_COMMITTER_EMAIL", "metafs@localhost");
+    }
 }
 
 fn execGit(
@@ -1003,6 +1087,9 @@ pub fn runBareGit(
     const git_exe_opt = resolveUnshimmedGitExe(allocator, io, base_environ, &env_map) catch null;
     defer if (git_exe_opt) |p| allocator.free(p);
     const git_exe: []const u8 = git_exe_opt orelse "git";
+    if (isCommitTreeCommand(args)) {
+        try ensureCommitIdentityEnv(allocator, io, git_exe, &env_map);
+    }
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
@@ -1019,6 +1106,50 @@ pub fn runBareGit(
     try argv.appendSlice(allocator, args);
 
     return execGit(allocator, io, argv.items, .inherit, &env_map);
+}
+
+/// Runs `git` against `git_dir` without binding a working tree, feeding `stdin_data` to stdin.
+pub fn runBareGitWithStdin(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    args: []const []const u8,
+    stdin_data: []const u8,
+    optional_locks_zero: bool,
+    base_environ: ?*const std.process.Environ.Map,
+) !RunResult {
+    var env_map = try buildEnvironMap(
+        allocator,
+        base_environ,
+        git_dir,
+        null,
+        null,
+        optional_locks_zero,
+    );
+    defer env_map.deinit();
+
+    const git_exe_opt = resolveUnshimmedGitExe(allocator, io, base_environ, &env_map) catch null;
+    defer if (git_exe_opt) |p| allocator.free(p);
+    const git_exe: []const u8 = git_exe_opt orelse "git";
+    if (isCommitTreeCommand(args)) {
+        try ensureCommitIdentityEnv(allocator, io, git_exe, &env_map);
+    }
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+
+    try argv.appendSlice(allocator, &.{
+        git_exe,
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.splitIndex=false",
+    });
+    try argv.appendSlice(allocator, args);
+
+    return execGitWithStdin(allocator, io, argv.items, .inherit, &env_map, stdin_data);
 }
 
 /// Runs `git` in `cwd` with repo-override `GIT_*` vars cleared (used by `discoverRepo`).
@@ -1094,13 +1225,16 @@ pub fn formatHiddenHeadRef(
     return std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/head", .{node_id});
 }
 
-pub fn formatHiddenPinRef(
+pub fn formatBranchRef(
     allocator: std.mem.Allocator,
     node_id: []const u8,
     seq: u64,
 ) std.mem.Allocator.Error![]u8 {
-    return std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/pin-{d}", .{ node_id, seq });
+    return std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/branch/{d}", .{ node_id, seq });
 }
+
+/// Alias retained for internal callers; v2 renamed `pin-<seq>` to `branch/<seq>`.
+pub const formatHiddenPinRef = formatBranchRef;
 
 pub const RefUpdateFailure = enum {
     cas_mismatch,

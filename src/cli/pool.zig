@@ -20,44 +20,70 @@ pub const PoolInitData = struct {
     size_bytes: u64,
     parent_fs_type: []const u8,
     parent_cow_capability: []const u8,
-    dry_run: bool,
     mounted: bool,
     commands: []const []const u8,
     next_steps: []const []const u8,
 };
 
 pub fn cmdPoolInit(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.ExitCode {
-    const t_cmd = "pool";
+    const t_cmd = "sys pool init";
     if (builtin.os.tag != .linux) {
-        return json_mod.emitError(
+        return json_mod.emitErrorWithOp(
             env.stdout,
             env.stderr,
             env.json,
             .usage_or_config,
             t_cmd,
+            null,
+            env.dry_run,
             "POOL_LINUX_ONLY",
-            "metafs pool init is only supported on Linux (btrfs/xfs loopback image)",
+            "metafs sys pool init is only supported on Linux (btrfs/xfs loopback image)",
             false,
             "on macOS, MetaFS uses native APFS clonefile directly without a loopback pool",
+            &.{},
         );
     }
 
     return cmdPoolInitLinux(env, args);
 }
 
+fn emitPoolErr(
+    env: commands.ExecEnv,
+    exit_code: core.ExitCode,
+    code: []const u8,
+    message: []const u8,
+    retryable: bool,
+    hint: []const u8,
+) core.ExitCode {
+    return json_mod.emitErrorWithOp(
+        env.stdout,
+        env.stderr,
+        env.json,
+        exit_code,
+        "sys pool init",
+        null,
+        env.dry_run,
+        code,
+        message,
+        retryable,
+        hint,
+        &.{},
+    );
+}
+
 fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.ExitCode {
     const a = env.allocator;
-    const t_cmd = "pool";
+    const t_cmd = "sys pool init";
 
     const pool_dir = resolvePoolDir(a, env.environ_map, env.cwd, args.path) catch |err| switch (err) {
-        error.InvalidPath => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "invalid pool directory path", false, "pass an absolute or relative non-root path without '.' or '..' components via --path <dir>"),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "PATH_FAILED", "failed to resolve pool directory path", false, ""),
+        error.InvalidPath => return emitPoolErr(env, .usage_or_config, "INVALID_PATH", "invalid pool directory path", false, "pass an absolute or relative non-root path without '.' or '..' components via --path <dir>"),
+        else => return emitPoolErr(env, .general_error, "PATH_FAILED", "failed to resolve pool directory path", false, ""),
     };
     defer a.free(pool_dir);
 
     verifyNoSymlinkPrefix(pool_dir) catch |err| switch (err) {
-        error.SymlinkInPath, error.InvalidPath => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "pool directory path contains a symlink or invalid component", false, "pass a real non-symlink path via --path <dir>"),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "PATH_FAILED", "failed to verify pool directory path", false, ""),
+        error.SymlinkInPath, error.InvalidPath => return emitPoolErr(env, .usage_or_config, "INVALID_PATH", "pool directory path contains a symlink or invalid component", false, "pass a real non-symlink path via --path <dir>"),
+        else => return emitPoolErr(env, .general_error, "PATH_FAILED", "failed to verify pool directory path", false, ""),
     };
 
     const img_path = std.fmt.allocPrint(a, "{s}.img", .{pool_dir}) catch return .general_error;
@@ -76,7 +102,7 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
     defer a.free(cmd_mount);
     const sudo_mount = std.fmt.allocPrint(a, "sudo mount -o loop {s} {s}", .{ img_path, pool_dir }) catch return .general_error;
     defer a.free(sudo_mount);
-    const next_init = std.fmt.allocPrint(a, "metafs init --ws-root {s}", .{pool_dir}) catch return .general_error;
+    const next_init = std.fmt.allocPrint(a, "metafs sys init --ws-root {s}", .{pool_dir}) catch return .general_error;
     defer a.free(next_init);
 
     const cmds = [_][]const u8{ cmd_truncate, cmd_mkfs, cmd_mount };
@@ -91,15 +117,14 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
             .size_bytes = args.size_bytes,
             .parent_fs_type = parent_info.fs_type,
             .parent_cow_capability = parent_info.cow_capability.dbName(),
-            .dry_run = true,
             .mounted = false,
             .commands = &cmds,
             .next_steps = &next_steps,
         };
         if (env.json) {
-            json_mod.writeOk(env.stdout, t_cmd, data, &.{}) catch return .general_error;
+            return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, data, .{}, &.{});
         } else {
-            env.stdout.print("dry-run pool init: fs={s} size={s} img={s} mount={s} (parent_fs={s}, cow={s})\n", .{
+            env.stdout.print("dry-run sys pool init: fs={s} size={s} img={s} mount={s} (parent_fs={s}, cow={s})\n", .{
                 fs_name, args.size_str, img_path, pool_dir, parent_info.fs_type, parent_info.cow_capability.dbName(),
             }) catch return .general_error;
             for (cmds) |c| {
@@ -116,16 +141,16 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
         };
         const msg = std.fmt.allocPrint(a, "required tool '{s}' not found in PATH or /usr/sbin:/sbin", .{mkfs_bin}) catch return .general_error;
         defer a.free(msg);
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "MKFS_TOOL_MISSING", msg, false, pkg_hint);
+        return emitPoolErr(env, .env_missing, "MKFS_TOOL_MISSING", msg, false, pkg_hint);
     };
     defer a.free(mkfs_exe);
 
     const parent_dir = Dir.path.dirname(pool_dir) orelse {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "invalid pool directory path", false, "pass a non-root directory path via --path <dir>");
+        return emitPoolErr(env, .usage_or_config, "INVALID_PATH", "invalid pool directory path", false, "pass a non-root directory path via --path <dir>");
     };
     const base_name = Dir.path.basename(pool_dir);
     if (base_name.len == 0) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "invalid pool directory path", false, "pass a non-root directory path via --path <dir>");
+        return emitPoolErr(env, .usage_or_config, "INVALID_PATH", "invalid pool directory path", false, "pass a non-root directory path via --path <dir>");
     }
     const base_z = a.dupeZ(u8, base_name) catch return .general_error;
     defer a.free(base_z);
@@ -137,30 +162,30 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
     defer a.free(rel_dir_arg);
 
     const parent_fd = openOrCreateParentDirNoFollow(parent_dir) catch |err| switch (err) {
-        error.UntrustedParentDir => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNTRUSTED_PARENT_DIR", "pool parent directory is not owned by root/current user or is group/world-writable without sticky bit", false, "choose a private directory owned by you (mode 0700/0755) via --path <dir>"),
-        error.SymlinkInPath, error.InvalidPath => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "pool parent path contains a symlink or invalid component", false, "pass a real non-symlink path via --path <dir>"),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create parent directory for pool image", false, "check permissions or --path"),
+        error.UntrustedParentDir => return emitPoolErr(env, .usage_or_config, "UNTRUSTED_PARENT_DIR", "pool parent directory is not owned by root/current user or is group/world-writable without sticky bit", false, "choose a private directory owned by you (mode 0700/0755) via --path <dir>"),
+        error.SymlinkInPath, error.InvalidPath => return emitPoolErr(env, .usage_or_config, "INVALID_PATH", "pool parent path contains a symlink or invalid component", false, "pass a real non-symlink path via --path <dir>"),
+        else => return emitPoolErr(env, .general_error, "MKDIR_FAILED", "failed to create parent directory for pool image", false, "check permissions or --path"),
     };
     defer closeFd(parent_fd);
 
     // Fail fast before staging if destination image already exists.
     if (statAtNoFollowIdentity(parent_fd, img_base_z)) |_| {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_EXISTS", "pool image file already exists", false, "remove the existing image or pass a different --path");
+        return emitPoolErr(env, .state_conflict, "POOL_IMAGE_EXISTS", "pool image file already exists", false, "remove the existing image or pass a different --path");
     } else |err| switch (err) {
         error.NotFound => {},
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "IMAGE_CREATE_FAILED", "failed to inspect destination pool image path", false, "check parent directory permissions"),
+        else => return emitPoolErr(env, .general_error, "IMAGE_CREATE_FAILED", "failed to inspect destination pool image path", false, "check parent directory permissions"),
     }
 
     const mount = openOrCreateEmptyMountDirAt(parent_fd, base_z) catch |err| switch (err) {
-        error.DirNotEmpty => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_DIR_NOT_EMPTY", "pool mount directory already exists and is not empty", false, "choose an empty or non-existent directory via --path <dir>"),
-        error.UntrustedParentDir => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNTRUSTED_PARENT_DIR", "pool mount directory is not owned by root or current user", false, "choose a directory owned by you via --path <dir>"),
-        error.SymlinkInPath, error.InvalidPath => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "pool mount path is a symlink or not a directory", false, "pass a real non-symlink directory via --path <dir>"),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create pool mount directory", false, "check permissions or --path"),
+        error.DirNotEmpty => return emitPoolErr(env, .state_conflict, "POOL_DIR_NOT_EMPTY", "pool mount directory already exists and is not empty", false, "choose an empty or non-existent directory via --path <dir>"),
+        error.UntrustedParentDir => return emitPoolErr(env, .usage_or_config, "UNTRUSTED_PARENT_DIR", "pool mount directory is not owned by root or current user", false, "choose a directory owned by you via --path <dir>"),
+        error.SymlinkInPath, error.InvalidPath => return emitPoolErr(env, .usage_or_config, "INVALID_PATH", "pool mount path is a symlink or not a directory", false, "pass a real non-symlink directory via --path <dir>"),
+        else => return emitPoolErr(env, .general_error, "MKDIR_FAILED", "failed to create pool mount directory", false, "check permissions or --path"),
     };
     defer closeFd(mount.fd);
 
     const stage = createPrivateStagingDirAt(a, env.io, parent_fd) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create private 0700 staging directory for pool image", false, "check parent directory permissions");
+        return emitPoolErr(env, .general_error, "MKDIR_FAILED", "failed to create private 0700 staging directory for pool image", false, "check parent directory permissions");
     };
     defer a.free(stage.name_z);
     var stage_active = true;
@@ -171,17 +196,17 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
     };
 
     const img = createPoolImageAt(stage.fd, "image.img", args.size_bytes) catch |err| switch (err) {
-        error.PathAlreadyExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_EXISTS", "pool staging image already exists", false, "retry with a clean pool directory"),
-        error.SymlinkInPath => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "pool staging image path is a symlink", false, "pass a different --path"),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "IMAGE_CREATE_FAILED", "failed to create sparse pool image", false, "check disk permissions and free space"),
+        error.PathAlreadyExists => return emitPoolErr(env, .state_conflict, "POOL_IMAGE_EXISTS", "pool staging image already exists", false, "retry with a clean pool directory"),
+        error.SymlinkInPath => return emitPoolErr(env, .usage_or_config, "INVALID_PATH", "pool staging image path is a symlink", false, "pass a different --path"),
+        else => return emitPoolErr(env, .general_error, "IMAGE_CREATE_FAILED", "failed to create sparse pool image", false, "check disk permissions and free space"),
     };
     defer closeFd(img.fd);
     if (img.truncate_failed) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "TRUNCATE_FAILED", "failed to size sparse pool image", false, "check filesystem limits and free space");
+        return emitPoolErr(env, .general_error, "TRUNCATE_FAILED", "failed to size sparse pool image", false, "check filesystem limits and free space");
     }
 
     if (!verifyImageIdentity(stage.fd, "image.img", img.dev, img.ino)) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_TAMPERED", "staged pool image identity changed before mkfs", false, "inspect the pool directory and retry with a clean path");
+        return emitPoolErr(env, .state_conflict, "POOL_IMAGE_TAMPERED", "staged pool image identity changed before mkfs", false, "inspect the pool directory and retry with a clean path");
     }
 
     var mkfs_argv_buf: MkfsArgvBuf = undefined;
@@ -193,26 +218,26 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
         .stdout_limit = .limited(256 * 1024),
         .stderr_limit = .limited(256 * 1024),
     }) catch |err| switch (err) {
-        error.FileNotFound => return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "MKFS_TOOL_MISSING", "mkfs tool not found when spawning", false, "install btrfs-progs or xfsprogs"),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKFS_FAILED", "failed to execute mkfs", false, ""),
+        error.FileNotFound => return emitPoolErr(env, .env_missing, "MKFS_TOOL_MISSING", "mkfs tool not found when spawning", false, "install btrfs-progs or xfsprogs"),
+        else => return emitPoolErr(env, .general_error, "MKFS_FAILED", "failed to execute mkfs", false, ""),
     };
     defer a.free(mkfs_res.stdout);
     defer a.free(mkfs_res.stderr);
     switch (mkfs_res.term) {
         .exited => |code| if (code != 0) {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKFS_FAILED", "mkfs exited with non-zero status", false, "inspect pool path permissions and size");
+            return emitPoolErr(env, .general_error, "MKFS_FAILED", "mkfs exited with non-zero status", false, "inspect pool path permissions and size");
         },
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKFS_FAILED", "mkfs terminated abnormally", false, ""),
+        else => return emitPoolErr(env, .general_error, "MKFS_FAILED", "mkfs terminated abnormally", false, ""),
     }
 
     if (!verifyImageIdentity(stage.fd, "image.img", img.dev, img.ino)) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_TAMPERED", "staged pool image identity changed before publish", false, "inspect the pool directory and retry with a clean path");
+        return emitPoolErr(env, .state_conflict, "POOL_IMAGE_TAMPERED", "staged pool image identity changed before publish", false, "inspect the pool directory and retry with a clean path");
     }
 
     // Publish atomically without clobbering any existing destination file.
     linkImageAt(stage.fd, "image.img", parent_fd, img_base_z) catch |err| switch (err) {
-        error.PathAlreadyExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_EXISTS", "pool image file appeared concurrently before publish", false, "remove the existing image or pass a different --path"),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "IMAGE_PUBLISH_FAILED", "failed to publish formatted pool image", false, "check parent directory permissions"),
+        error.PathAlreadyExists => return emitPoolErr(env, .state_conflict, "POOL_IMAGE_EXISTS", "pool image file appeared concurrently before publish", false, "remove the existing image or pass a different --path"),
+        else => return emitPoolErr(env, .general_error, "IMAGE_PUBLISH_FAILED", "failed to publish formatted pool image", false, "check parent directory permissions"),
     };
     unlinkFileAt(stage.fd, "image.img");
     closeFd(stage.fd);
@@ -220,12 +245,12 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
     stage_active = false;
 
     if (!verifyImageIdentity(parent_fd, img_base_z, img.dev, img.ino)) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_IMAGE_TAMPERED", "pool image file was replaced or altered before mount", false, "inspect the pool directory and retry with a clean path");
+        return emitPoolErr(env, .state_conflict, "POOL_IMAGE_TAMPERED", "pool image file was replaced or altered before mount", false, "inspect the pool directory and retry with a clean path");
     }
     verifyMountDirIdentityAndEmpty(parent_fd, base_z, mount.dev, mount.ino) catch |err| switch (err) {
-        error.DirNotEmpty => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "POOL_DIR_NOT_EMPTY", "pool mount directory is no longer empty before mount", false, "inspect the pool mount directory before mounting"),
-        error.SymlinkInPath, error.InvalidPath, error.UntrustedParentDir => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "pool mount directory identity changed before mount", false, "pass a real non-symlink directory via --path <dir>"),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to re-verify pool mount directory before mount", false, "check permissions or --path"),
+        error.DirNotEmpty => return emitPoolErr(env, .state_conflict, "POOL_DIR_NOT_EMPTY", "pool mount directory is no longer empty before mount", false, "inspect the pool mount directory before mounting"),
+        error.SymlinkInPath, error.InvalidPath, error.UntrustedParentDir => return emitPoolErr(env, .usage_or_config, "INVALID_PATH", "pool mount directory identity changed before mount", false, "pass a real non-symlink directory via --path <dir>"),
+        else => return emitPoolErr(env, .general_error, "MKDIR_FAILED", "failed to re-verify pool mount directory before mount", false, "check permissions or --path"),
     };
 
     const mount_res = std.process.run(a, env.io, .{
@@ -235,17 +260,7 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
     }) catch {
-        return json_mod.emitError(
-            env.stdout,
-            env.stderr,
-            env.json,
-            .env_missing,
-            t_cmd,
-            "MOUNT_PERMISSION_REQUIRED",
-            "formatted pool image created, but mounting requires elevated privileges or loop device support",
-            false,
-            sudo_mount,
-        );
+        return emitPoolErr(env, .env_missing, "MOUNT_PERMISSION_REQUIRED", "formatted pool image created, but mounting requires elevated privileges or loop device support", false, sudo_mount);
     };
     defer a.free(mount_res.stdout);
     defer a.free(mount_res.stderr);
@@ -255,17 +270,7 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
         else => false,
     };
     if (!mounted) {
-        return json_mod.emitError(
-            env.stdout,
-            env.stderr,
-            env.json,
-            .env_missing,
-            t_cmd,
-            "MOUNT_PERMISSION_REQUIRED",
-            "formatted pool image created, but mount -o loop failed (likely requires CAP_SYS_ADMIN / root)",
-            false,
-            sudo_mount,
-        );
+        return emitPoolErr(env, .env_missing, "MOUNT_PERMISSION_REQUIRED", "formatted pool image created, but mount -o loop failed (likely requires CAP_SYS_ADMIN / root)", false, sudo_mount);
     }
 
     const done_steps = [_][]const u8{next_init};
@@ -277,13 +282,17 @@ fn cmdPoolInitLinux(env: commands.ExecEnv, args: args_mod.PoolInitArgs) core.Exi
         .size_bytes = args.size_bytes,
         .parent_fs_type = parent_info.fs_type,
         .parent_cow_capability = parent_info.cow_capability.dbName(),
-        .dry_run = false,
         .mounted = true,
         .commands = &cmds,
         .next_steps = &done_steps,
     };
     if (env.json) {
-        json_mod.writeOk(env.stdout, t_cmd, data, &.{}) catch return .general_error;
+        var effects_builder: core.EffectsBuilder = .empty;
+        defer effects_builder.deinit(a);
+        effects_builder.addFacet(a, .runtime) catch return .general_error;
+        effects_builder.addRuntimePath(a, pool_dir) catch return .general_error;
+        effects_builder.addRuntimePath(a, img_path) catch return .general_error;
+        return json_mod.emitSuccess(env.stdout, true, t_cmd, null, false, data, effects_builder.build(), &.{});
     } else {
         env.stdout.print("pool initialized and mounted: fs={s} size={s} img={s} mount={s}\n", .{
             fs_name, args.size_str, img_path, pool_dir,
@@ -942,13 +951,17 @@ test "parsePoolSizeBytes validates M/G/T suffixes and minimums" {
     try std.testing.expectEqual(@as(?u64, null), args_mod.parsePoolSizeBytes("9999999999T"));
 
     // Order-independent minimum checks.
-    const bad_btrfs = args_mod.parse(&.{ "metafs", "pool", "init", "--size", "255M", "--fs", "btrfs" });
+    const old_v1 = args_mod.parse(&.{ "metafs", "pool", "init", "--size", "512M", "--fs", "btrfs" });
+    try std.testing.expect(old_v1 == .err);
+    try std.testing.expectEqualStrings("CLI_V1_REMOVED", old_v1.err.error_code);
+
+    const bad_btrfs = args_mod.parse(&.{ "metafs", "sys", "pool", "init", "--size", "255M", "--fs", "btrfs" });
     try std.testing.expect(bad_btrfs == .err);
-    const bad_xfs_1 = args_mod.parse(&.{ "metafs", "pool", "init", "--size", "299M", "--fs", "xfs" });
+    const bad_xfs_1 = args_mod.parse(&.{ "metafs", "sys", "pool", "init", "--size", "299M", "--fs", "xfs" });
     try std.testing.expect(bad_xfs_1 == .err);
-    const bad_xfs_2 = args_mod.parse(&.{ "metafs", "pool", "init", "--fs", "xfs", "--size", "256M" });
+    const bad_xfs_2 = args_mod.parse(&.{ "metafs", "sys", "pool", "init", "--fs", "xfs", "--size", "256M" });
     try std.testing.expect(bad_xfs_2 == .err);
-    const ok_xfs = args_mod.parse(&.{ "metafs", "pool", "init", "--fs", "xfs", "--size", "300M", "--dry-run", "--json" });
+    const ok_xfs = args_mod.parse(&.{ "metafs", "sys", "pool", "init", "--fs", "xfs", "--size", "300M", "--dry-run", "--json" });
     try std.testing.expect(ok_xfs == .ok);
     try std.testing.expect(ok_xfs.ok.dry_run);
     try std.testing.expect(ok_xfs.ok.json);

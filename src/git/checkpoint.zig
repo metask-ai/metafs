@@ -3,6 +3,7 @@
 const std = @import("std");
 const base = @import("base.zig");
 const index_fast = @import("index_fast.zig");
+const refs = @import("refs.zig");
 const runner = @import("runner.zig");
 const Io = std.Io;
 
@@ -41,12 +42,30 @@ pub const CheckpointTier = enum {
     tier3_slow_fallback,
 };
 
+pub const DiffTreeSpec = struct {
+    work_tree: []const u8,
+    index_file: []const u8,
+    ephemeral_excludes: []const []const u8 = &.{},
+};
+
+pub const DiffEndpoint = union(enum) {
+    snapshot: [40]u8,
+    tree: DiffTreeSpec,
+};
+
 pub const CheckpointRefTarget = struct {
     git_ref: []const u8,
     expected_old_sha: [40]u8 = runner.zero_sha,
     pin_ref: ?[]const u8 = null,
     pin_sha: ?[40]u8 = null,
     out_ref_published: ?*bool = null,
+    /// Optional v2 trailer metadata. When `seq` is non-null, `createCheckpointAtRef`
+    /// appends `MetaFS-Node`, `MetaFS-Seq`, `MetaFS-Kind: snap` (plus optional
+    /// `MetaFS-Origin` / `MetaFS-Born-Dirty`) trailers to the commit message.
+    seq: ?u64 = null,
+    node_id: ?[]const u8 = null,
+    origin_sha: ?[40]u8 = null,
+    born_dirty: bool = false,
 };
 
 pub const CheckpointResult = struct {
@@ -861,10 +880,158 @@ fn parseHashObjectShas(allocator: std.mem.Allocator, stdout: []const u8, expecte
     return out;
 }
 
+fn diffSnapshots(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    left_sha: [40]u8,
+    right_sha: [40]u8,
+    stat_only: bool,
+    base_environ: ?*const std.process.Environ.Map,
+) !DiffResult {
+    if (std.mem.eql(u8, &left_sha, &right_sha)) {
+        return .{ .summary = .{}, .patch = try allocator.dupe(u8, ""), .tier = .index_fast_clean };
+    }
+
+    if (stat_only) {
+        var res = try runner.runBareGit(
+            allocator,
+            io,
+            git_dir,
+            &.{ "diff", "--no-color", "--no-ext-diff", "--stat", &left_sha, &right_sha },
+            true,
+            base_environ,
+        );
+        defer res.deinit(allocator);
+        if (res.exit_code != 0) {
+            return if (runner.isObjectPrunedStderr(res.stderr)) error.ObjectPruned else error.GitFailed;
+        }
+        var summary = parseDiffStatSummary(res.stdout) orelse blk: {
+            var ns = try runner.runBareGit(
+                allocator,
+                io,
+                git_dir,
+                &.{ "diff", "--no-color", "--no-ext-diff", "--numstat", "-z", &left_sha, &right_sha },
+                true,
+                base_environ,
+            );
+            defer ns.deinit(allocator);
+            if (ns.exit_code != 0) {
+                return if (runner.isObjectPrunedStderr(ns.stderr)) error.ObjectPruned else error.GitFailed;
+            }
+            var s: DiffSummary = .{};
+            parseNumstatZ(ns.stdout, &s);
+            break :blk s;
+        };
+        summary.has_unmerged = false;
+        return .{
+            .summary = summary,
+            .patch = try allocator.dupe(u8, res.stdout),
+            .tier = .git_ls_fast,
+        };
+    }
+
+    var num_res = try runner.runBareGit(
+        allocator,
+        io,
+        git_dir,
+        &.{ "diff", "--no-color", "--no-ext-diff", "--numstat", "-z", &left_sha, &right_sha },
+        true,
+        base_environ,
+    );
+    defer num_res.deinit(allocator);
+    if (num_res.exit_code != 0) {
+        return if (runner.isObjectPrunedStderr(num_res.stderr)) error.ObjectPruned else error.GitFailed;
+    }
+
+    var summary: DiffSummary = .{ .has_unmerged = false };
+    parseNumstatZ(num_res.stdout, &summary);
+    if (summary.files_changed == 0) {
+        return .{ .summary = summary, .patch = try allocator.dupe(u8, ""), .tier = .git_ls_fast };
+    }
+
+    var p_res = try runner.runBareGit(
+        allocator,
+        io,
+        git_dir,
+        &.{ "diff", "--no-color", "--no-ext-diff", &left_sha, &right_sha },
+        true,
+        base_environ,
+    );
+    errdefer p_res.deinit(allocator);
+    if (p_res.exit_code != 0) {
+        return if (runner.isObjectPrunedStderr(p_res.stderr)) error.ObjectPruned else error.GitFailed;
+    }
+    allocator.free(p_res.stderr);
+    return .{
+        .summary = summary,
+        .patch = p_res.stdout,
+        .tier = .git_ls_fast,
+    };
+}
+
+/// Four-quadrant zero-index-mutation diff (`snap..snap`, `snap..tree`, `tree..snap`, `tree..tree`).
+/// Never mutates either endpoint's real `index_file`.
+pub fn diffRange(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    left: DiffEndpoint,
+    right: DiffEndpoint,
+    stat_only: bool,
+    base_environ: ?*const std.process.Environ.Map,
+) !DiffResult {
+    switch (left) {
+        .snapshot => |left_sha| switch (right) {
+            .snapshot => |right_sha| {
+                return diffSnapshots(allocator, io, git_dir, left_sha, right_sha, stat_only, base_environ);
+            },
+            .tree => |right_tree| {
+                const right_env: runner.GitEnv = .{
+                    .git_dir = git_dir,
+                    .work_tree = right_tree.work_tree,
+                    .index_file = right_tree.index_file,
+                    .base_environ = base_environ,
+                    .ephemeral_excludes = right_tree.ephemeral_excludes,
+                };
+                return diffWorkspace(allocator, io, right_env, &left_sha, stat_only);
+            },
+        },
+        .tree => |left_tree| {
+            const left_env: runner.GitEnv = .{
+                .git_dir = git_dir,
+                .work_tree = left_tree.work_tree,
+                .index_file = left_tree.index_file,
+                .base_environ = base_environ,
+                .ephemeral_excludes = left_tree.ephemeral_excludes,
+            };
+            const left_tree_sha = try currentWorkTreeSha(allocator, io, left_env);
+            switch (right) {
+                .snapshot => |right_sha| {
+                    const right_tree_sha = try runner.resolveTreeSha(allocator, io, git_dir, right_sha, base_environ);
+                    return diffSnapshots(allocator, io, git_dir, left_tree_sha, right_tree_sha, stat_only, base_environ);
+                },
+                .tree => |right_tree| {
+                    const right_env: runner.GitEnv = .{
+                        .git_dir = git_dir,
+                        .work_tree = right_tree.work_tree,
+                        .index_file = right_tree.index_file,
+                        .base_environ = base_environ,
+                        .ephemeral_excludes = right_tree.ephemeral_excludes,
+                    };
+                    const right_tree_sha = try currentWorkTreeSha(allocator, io, right_env);
+                    return diffSnapshots(allocator, io, git_dir, left_tree_sha, right_tree_sha, stat_only, base_environ);
+                },
+            }
+        },
+    }
+}
+
 fn finalizeCheckpointCommit(
     allocator: std.mem.Allocator,
     io: Io,
     env: runner.GitEnv,
+    node_id: []const u8,
     git_ref: []u8,
     target: CheckpointRefTarget,
     parent_sha: [40]u8,
@@ -899,12 +1066,27 @@ fn finalizeCheckpointCommit(
         null;
     defer if (dt_thread) |t| t.join();
 
+    const full_msg_owned: ?[]u8 = if (target.seq) |seq| blk: {
+        const trailer_node = target.node_id orelse node_id;
+        break :blk try refs.formatCommitWithTrailers(
+            allocator,
+            message,
+            trailer_node,
+            seq,
+            .snap,
+            target.origin_sha,
+            target.born_dirty,
+        );
+    } else null;
+    defer if (full_msg_owned) |m| allocator.free(m);
+    const commit_msg = full_msg_owned orelse message;
+
     const commit_sha: [40]u8 = blk: {
         var ct_res = try runner.runBareGit(
             allocator,
             io,
             env.git_dir,
-            &.{ "commit-tree", &tree_sha, "-p", &parent_sha, "-m", message },
+            &.{ "commit-tree", &tree_sha, "-p", &parent_sha, "-m", commit_msg },
             false,
             env.base_environ,
         );
@@ -991,6 +1173,8 @@ pub fn createCheckpoint(
     return createCheckpointAtRef(allocator, io, env, node_id, .{
         .git_ref = git_ref,
         .expected_old_sha = runner.zero_sha,
+        .seq = seq,
+        .node_id = node_id,
     }, parent_commit_sha, message);
 }
 
@@ -1015,8 +1199,8 @@ pub fn createCheckpointAtRef(
     }
     const parent_sha = runner.parseShaHex(parent_commit_sha) orelse return error.InvalidSha;
 
-    return createCheckpointAtRefOnce(allocator, io, env, target, parent_sha, message) catch |err| switch (err) {
-        error.ObjectPruned => return retryCheckpointAfterObjectPruned(allocator, io, env, target, parent_sha, message, false),
+    return createCheckpointAtRefOnce(allocator, io, env, node_id, target, parent_sha, message) catch |err| switch (err) {
+        error.ObjectPruned => return retryCheckpointAfterObjectPruned(allocator, io, env, node_id, target, parent_sha, message, false),
         else => return err,
     };
 }
@@ -1027,6 +1211,7 @@ fn retryCheckpointAfterObjectPruned(
     allocator: std.mem.Allocator,
     io: Io,
     env: runner.GitEnv,
+    node_id: []const u8,
     target: CheckpointRefTarget,
     parent_sha: [40]u8,
     message: []const u8,
@@ -1069,7 +1254,7 @@ fn retryCheckpointAfterObjectPruned(
         }
 
         const git_ref_dup = try allocator.dupe(u8, target.git_ref);
-        var res = createCheckpointSlowWithRef(allocator, io, tmp_env, git_ref_dup, target, parent_sha, message) catch |err| {
+        var res = createCheckpointSlowWithRef(allocator, io, tmp_env, node_id, git_ref_dup, target, parent_sha, message) catch |err| {
             allocator.free(git_ref_dup);
             switch (err) {
                 error.ObjectPruned => continue,
@@ -1088,6 +1273,7 @@ fn createCheckpointAtRefOnce(
     allocator: std.mem.Allocator,
     io: Io,
     env: runner.GitEnv,
+    node_id: []const u8,
     target: CheckpointRefTarget,
     parent_sha: [40]u8,
     message: []const u8,
@@ -1154,7 +1340,7 @@ fn createCheckpointAtRefOnce(
             // pruned cache-tree / staged blob SHAs in Tier 1/2/3.
             if (!pre_root_matches_parent) {
                 allocator.free(git_ref);
-                return retryCheckpointAfterObjectPruned(allocator, io, env, target, parent_sha, message, true);
+                return retryCheckpointAfterObjectPruned(allocator, io, env, node_id, target, parent_sha, message, true);
             }
 
             const cands = try buildIgnoreCandidates(allocator, scan.untracked);
@@ -1253,6 +1439,7 @@ fn createCheckpointAtRefOnce(
                                             allocator,
                                             io,
                                             env,
+                                            node_id,
                                             git_ref,
                                             target,
                                             parent_sha,
@@ -1346,6 +1533,7 @@ fn createCheckpointAtRefOnce(
                             allocator,
                             io,
                             env,
+                            node_id,
                             git_ref,
                             target,
                             parent_sha,
@@ -1362,7 +1550,7 @@ fn createCheckpointAtRefOnce(
     }
 
     // Tier 3: full `git add -A` + `write-tree`.
-    return createCheckpointSlowWithRef(allocator, io, env, git_ref, target, parent_sha, message);
+    return createCheckpointSlowWithRef(allocator, io, env, node_id, git_ref, target, parent_sha, message);
 }
 
 /// Slow reference implementation (`git add -A` + `write-tree`), exposed for equivalence tests.
@@ -1379,14 +1567,20 @@ pub fn createCheckpointSlow(
     const parent_sha = runner.parseShaHex(parent_commit_sha) orelse return error.InvalidSha;
     const git_ref = try runner.formatHiddenCheckpointRef(allocator, node_id, seq);
     errdefer allocator.free(git_ref);
-    const target: CheckpointRefTarget = .{ .git_ref = git_ref, .expected_old_sha = runner.zero_sha };
-    return createCheckpointSlowWithRef(allocator, io, env, git_ref, target, parent_sha, message);
+    const target: CheckpointRefTarget = .{
+        .git_ref = git_ref,
+        .expected_old_sha = runner.zero_sha,
+        .seq = seq,
+        .node_id = node_id,
+    };
+    return createCheckpointSlowWithRef(allocator, io, env, node_id, git_ref, target, parent_sha, message);
 }
 
 fn createCheckpointSlowWithRef(
     allocator: std.mem.Allocator,
     io: Io,
     env: runner.GitEnv,
+    node_id: []const u8,
     git_ref: []u8,
     target: CheckpointRefTarget,
     parent_sha: [40]u8,
@@ -1430,6 +1624,7 @@ fn createCheckpointSlowWithRef(
         allocator,
         io,
         env,
+        node_id,
         git_ref,
         target,
         parent_sha,
