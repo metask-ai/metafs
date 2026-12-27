@@ -184,9 +184,9 @@ fn decodeWaitStatus(status: c_int) u8 {
 
 /// Spawns a child process in its own process group (`setpgid`) behind a POSIX pipe launch barrier.
 /// Zero heap allocations occur between `fork()` and `execve()`. The child blocks reading `'G'` from
-/// `go_pipe[0]` until `bind_cb` succeeds; if `bind_cb` fails or parent dies, zero user code executes.
-pub extern "c" fn getpgid(pid: std.c.pid_t) std.c.pid_t;
-
+/// `go_pipe[0]` until the parent calls `setpgid(pid, pid)` and `bind_cb` succeeds; because only the
+/// parent calls `setpgid` while the child is paused at the barrier (pre-`execve`), this eliminates
+/// the Darwin/XNU concurrent parent+child `setpgid` `EPERM` race by construction.
 fn spawnWithLaunchBarrier(
     allocator: std.mem.Allocator,
     io: Io,
@@ -253,15 +253,10 @@ fn spawnWithLaunchBarrier(
 
     if (pid == 0) {
         // Child: strictly zero heap allocations and only async-signal-safe C/POSIX calls.
+        // Do NOT call `setpgid(0, 0)` here: the parent calls `setpgid(pid, pid)` synchronously
+        // while we are blocked on `go_pipe[0]` (guaranteed pre-execve and race-free on Darwin/Linux).
         _ = std.c.close(go_pipe[1]);
         _ = std.c.close(exec_err_pipe[0]);
-        const sp_rc = std.c.setpgid(0, 0);
-        if (sp_rc != 0) {
-            writeExecErrno(exec_err_pipe[1], @intFromEnum(std.c.errno(sp_rc)));
-            _ = std.c.close(go_pipe[0]);
-            _ = std.c.close(exec_err_pipe[1]);
-            std.c._exit(127);
-        }
 
         var go_byte: [1]u8 = undefined;
         while (true) {
@@ -293,24 +288,18 @@ fn spawnWithLaunchBarrier(
         std.c._exit(127);
     }
 
-    // Parent: close child ends and race-eliminating setpgid(pid, pid).
+    // Parent: close child ends and place the paused child into its own process group before bind_cb.
     closeFd(&go_pipe[0]);
     closeFd(&exec_err_pipe[1]);
     const p_sp_rc = std.c.setpgid(pid, pid);
     if (p_sp_rc != 0) {
-        const p_sp_err = std.c.errno(p_sp_rc);
-        // On Darwin/macOS, `setpgid(pid, pid)` can return EPERM when the child won the fork
-        // race and already called `setpgid(0, 0)`. Accept EPERM only when verified via `getpgid`.
-        const already_in_own_pg = (p_sp_err == .PERM and getpgid(pid) == pid);
-        if (p_sp_err != .ACCES and p_sp_err != .SRCH and !already_in_own_pg) {
-            closeFd(&go_pipe[1]);
-            closeFd(&exec_err_pipe[0]);
-            if (std.c.kill(-pid, std.posix.SIG.KILL) != 0) {
-                _ = std.c.kill(pid, std.posix.SIG.KILL);
-            }
-            _ = waitpidRetry(pid);
-            return error.SetpgidFailed;
+        closeFd(&go_pipe[1]);
+        closeFd(&exec_err_pipe[0]);
+        if (std.c.kill(-pid, std.posix.SIG.KILL) != 0) {
+            _ = std.c.kill(pid, std.posix.SIG.KILL);
         }
+        _ = waitpidRetry(pid);
+        return error.SetpgidFailed;
     }
 
     const pgid: i64 = @intCast(pid);
@@ -1628,4 +1617,32 @@ test "spawnWithLaunchBarrier succeeding bind_cb runs in cwd with env, exits 42, 
     const expected = try std.fmt.allocPrint(gpa, "{s}|ok_value_42", .{tmp_abs});
     defer gpa.free(expected);
     try std.testing.expectEqualStrings(expected, got);
+}
+
+test "spawnWithLaunchBarrier rapid stress puts every child in its own pgrp with zero setpgid race" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("PATH", "/usr/bin:/bin");
+
+    for (0..64) |_| {
+        var diag: c_int = 0;
+        const res = try spawnWithLaunchBarrier(gpa, io, .{
+            .argv = &.{ "sh", "-c", "test \"$(ps -o pgid= -p $$ | tr -d ' ')\" = \"$$\"" },
+            .cwd = tmp_abs,
+            .env_map = &env_map,
+            .install_signals = false,
+            .diag_errno = &diag,
+        });
+        try std.testing.expectEqual(@as(c_int, 0), diag);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expect(res.child_pgid > 0);
+    }
 }
