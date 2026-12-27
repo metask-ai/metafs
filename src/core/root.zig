@@ -220,6 +220,7 @@ pub const BuildConfig = struct {
 pub const MetafsConfig = struct {
     version: u32 = 1,
     git_shim: []const u8 = "off",
+    min_free_disk_mb: u64 = 512,
     adapters: AdapterConfig = .{},
     paths: PathsConfig = .{},
     build: BuildConfig = .{},
@@ -408,4 +409,20 @@ test "GitShimMode enum and MetafsConfig git_shim default and explicit readonly" 
 
 test {
     _ = bindings;
+}
+
+test "MetafsConfig min_free_disk_mb defaults to 512 and parses custom values" {
+    const gpa = std.testing.allocator;
+
+    var defaults = try parseConfig(gpa, "{}");
+    defer defaults.deinit();
+    try std.testing.expectEqual(@as(u64, 512), defaults.value.min_free_disk_mb);
+
+    var custom = try parseConfig(gpa, "{\"min_free_disk_mb\":1024}");
+    defer custom.deinit();
+    try std.testing.expectEqual(@as(u64, 1024), custom.value.min_free_disk_mb);
+
+    var disabled = try parseConfig(gpa, "{\"min_free_disk_mb\":0}");
+    defer disabled.deinit();
+    try std.testing.expectEqual(@as(u64, 0), disabled.value.min_free_disk_mb);
 }

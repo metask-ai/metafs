@@ -95,6 +95,13 @@ pub fn queryStatFs(path: []const u8) CowError!StatFs {
     return sfs;
 }
 
+/// Returns unprivileged available bytes on the volume containing `path`.
+pub fn availableDiskBytes(path: []const u8) CowError!u64 {
+    const sfs = try queryStatFs(path);
+    const total: u128 = @as(u128, sfs.f_bavail) * @as(u128, sfs.f_bsize);
+    return @intCast(@min(total, std.math.maxInt(u64)));
+}
+
 fn cStrSlice(buf: []const u8) []const u8 {
     const len = std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
     return buf[0..len];

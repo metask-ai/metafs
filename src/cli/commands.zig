@@ -1541,6 +1541,39 @@ const CreateData = struct {
     duration_ms: i64,
 };
 
+fn checkMinFreeDiskSpace(
+    env: ExecEnv,
+    t_cmd: []const u8,
+    canon_ws_root: []const u8,
+    min_free_disk_mb: u64,
+) ?core.ExitCode {
+    if (min_free_disk_mb == 0) return null;
+    const mib: u64 = 1024 * 1024;
+    const required_bytes: u64 = min_free_disk_mb *| mib;
+    const avail_bytes = cow.availableDiskBytes(canon_ws_root) catch return null;
+    if (avail_bytes < required_bytes) {
+        var msg_buf: [160]u8 = undefined;
+        const avail_mb = avail_bytes / mib;
+        const msg = std.fmt.bufPrint(
+            &msg_buf,
+            "insufficient free disk space on ws_root volume: {d} MiB available, {d} MiB required",
+            .{ avail_mb, min_free_disk_mb },
+        ) catch "insufficient free disk space on ws_root volume";
+        return json_mod.emitError(
+            env.stdout,
+            env.stderr,
+            env.json,
+            .env_missing,
+            t_cmd,
+            "DISK_SPACE_LOW",
+            msg,
+            false,
+            "free disk space on ws_root volume or lower min_free_disk_mb in .metafs.json",
+        );
+    }
+    return null;
+}
+
 pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "create";
@@ -1603,6 +1636,7 @@ pub fn cmdCreate(env: ExecEnv, args: args_mod.CreateArgs) core.ExitCode {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid bindings configuration in .metafs.json", false, "check bindings port_pool, ports, dirs, shared, and env templates");
         };
     }
+    if (checkMinFreeDiskSpace(env, t_cmd, canon_ws_root_check, cfg_val.min_free_disk_mb)) |code| return code;
 
     const host_head_sha = git.readHeadSha(a, env.io, ctx.repo.host_root_path, ctx.repo.git_dir_path, env.environ_map) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_DISCOVER_FAILED", "failed to inspect host git HEAD", false, "");
@@ -2297,6 +2331,18 @@ pub fn cmdFork(env: ExecEnv, args: args_mod.ForkArgs) core.ExitCode {
             if (r.seed_mode == .cow_from_parent) needs_cow_from_parent_rule = true;
         }
     }
+
+    const canon_ws_root = realPathOwned(a, env.io, ctx.repo.ws_root_path) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve ws_root path", false, "");
+    };
+    defer a.free(canon_ws_root);
+    const min_free_disk_mb: u64 = blk: {
+        if (legacy_policy_opt) |lp| break :blk lp.cfgValue().min_free_disk_mb;
+        var host_cfg_opt = exec_env.loadMetafsConfig(a, env.io, ctx.repo.host_root_path, null) catch null;
+        defer if (host_cfg_opt) |*p| p.deinit();
+        break :blk if (host_cfg_opt) |p| p.value.min_free_disk_mb else (core.MetafsConfig{}).min_free_disk_mb;
+    };
+    if (checkMinFreeDiskSpace(env, t_cmd, canon_ws_root, min_free_disk_mb)) |code| return code;
 
     const child_id = store.generateId(a, "n", env.io) catch return .general_error;
     defer a.free(child_id);

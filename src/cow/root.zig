@@ -127,6 +127,15 @@ pub fn excludeFromTimeMachine(dst: []const u8) void {
     }
 }
 
+/// Returns unprivileged available bytes on the volume containing `path`.
+pub fn availableDiskBytes(path: []const u8) CowError!u64 {
+    return switch (builtin.os.tag) {
+        .macos => macos.availableDiskBytes(path),
+        .linux => linux.availableDiskBytes(path),
+        else => CowError.UnsupportedCapability,
+    };
+}
+
 /// Explicit FD-anchored byte-copy tree clone (e.g. cross-FS seeding into a Linux loopback pool).
 pub fn cloneTreeCopyFallback(
     allocator: std.mem.Allocator,
@@ -826,4 +835,10 @@ test "cloneTree and removeSubtree handle read-only 0o555 directories and 0o444 f
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "dst_native", .{ .follow_symlinks = false }));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "dst_native_walk", .{ .follow_symlinks = false }));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "dst_fallback", .{ .follow_symlinks = false }));
+}
+
+test "availableDiskBytes returns positive bytes for current directory" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const avail = try availableDiskBytes(".");
+    try std.testing.expect(avail > 0);
 }

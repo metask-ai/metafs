@@ -28,14 +28,37 @@ pub const XFS_SUPER_MAGIC: u64 = 0x58465342;
 pub const BCACHEFS_SUPER_MAGIC: u64 = 0xca451a4e;
 pub const EXT4_SUPER_MAGIC: u64 = 0xef53;
 
-/// Kernel `struct statfs` places `f_type` (`__kernel_long_t`) at offset 0 on 64-bit Linux.
+/// Verified 64-bit Linux kernel `struct statfs` layout (`asm-generic/statfs.h`).
 /// Reserve extra trailing space so the kernel write fits across Linux architectures.
-const StatFsBuf = extern struct {
+pub const StatFsBuf = extern struct {
     f_type: isize,
-    _pad: [256 - @sizeOf(isize)]u8,
+    f_bsize: isize,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_fsid: [2]i32,
+    f_namelen: isize,
+    f_frsize: isize,
+    f_flags: isize,
+    f_spare: [4]isize,
+    _pad: [128]u8,
 };
 
-pub fn queryFsMagic(fd: posix.Fd) CowError!u64 {
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@offsetOf(StatFsBuf, "f_type") != 0 or
+            @offsetOf(StatFsBuf, "f_bsize") != 8 or
+            @offsetOf(StatFsBuf, "f_bavail") != 32 or
+            @offsetOf(StatFsBuf, "f_frsize") != 72)
+        {
+            @compileError("Linux 64-bit StatFsBuf offset mismatch");
+        }
+    }
+}
+
+pub fn queryStatFs(fd: posix.Fd) CowError!StatFsBuf {
     var buf: StatFsBuf = std.mem.zeroes(StatFsBuf);
     const rc = std.os.linux.syscall2(
         .fstatfs,
@@ -44,7 +67,27 @@ pub fn queryFsMagic(fd: posix.Fd) CowError!u64 {
     );
     const err = std.os.linux.errno(rc);
     if (err != .SUCCESS) return posix.linuxErrnoToCowError(err);
+    return buf;
+}
+
+pub fn queryFsMagic(fd: posix.Fd) CowError!u64 {
+    const buf = try queryStatFs(fd);
     return @as(u64, @bitCast(@as(i64, buf.f_type)));
+}
+
+/// Returns unprivileged available bytes on the volume containing `path`.
+pub fn availableDiskBytes(path: []const u8) CowError!u64 {
+    const fd = try posix.openDirPathNoFollow(path);
+    defer posix.closeFd(fd);
+    const sfs = try queryStatFs(fd);
+    const unit: u64 = if (sfs.f_frsize > 0)
+        @as(u64, @intCast(sfs.f_frsize))
+    else if (sfs.f_bsize > 0)
+        @as(u64, @intCast(sfs.f_bsize))
+    else
+        return CowError.IoFailed;
+    const total: u128 = @as(u128, sfs.f_bavail) * @as(u128, unit);
+    return @intCast(@min(total, std.math.maxInt(u64)));
 }
 
 pub fn fsInfoFromMagic(magic: u64) struct { fs_type: []const u8, cow_capability: CowCapability } {
