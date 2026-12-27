@@ -4581,6 +4581,10 @@ test "E2E 31: git-shim default-off, readonly happy path, index invariance, confi
             \\"$REAL_METAFS_BIN" status shim-ws --json >/dev/null
             \\"$REAL_METAFS_BIN" diff shim-ws --stat --json >/dev/null
             \\"$REAL_METAFS_BIN" checkpoint shim-ws -m from-shimmed-shell --json
+            \\"$REAL_METAFS_BIN" create from-shim-ws --json >/dev/null
+            \\"$REAL_METAFS_BIN" rm from-shim-ws --force --json >/dev/null
+            \\"$REAL_METAFS_BIN" gc --purge-tombstones --json >/dev/null
+            \\"$REAL_METAFS_BIN" doctor --repair --json >/dev/null
         ;
         var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &ro_env, &.{
             "exec", "shim-ws", "--git-shim=readonly", "--", "sh", "-c", shimmed_metafs_script,
@@ -4803,9 +4807,22 @@ test "E2E 32: git-shim adversarial security matrix blocks mutations/escapes with
         "git grep -nOsh a",
         "git grep -iOsh a",
         "git grep -e adv -nOsh",
+        "git grep --op=sh adv",
+        "git grep --open-files=sh adv",
+        "git grep --no-ind adv",
         "git grep --textconv adv",
+        "git grep --textc adv",
         "git cat-file --textconv HEAD:src.txt",
+        "git cat-file --text HEAD:src.txt",
+        "git cat-file --t HEAD:src.txt",
         "git cat-file --filters HEAD:src.txt",
+        "git status -v",
+        "git status -vv",
+        "git status -sv",
+        "git status --verbose",
+        "git status --help",
+        "git diff --help",
+        "git log --help",
     };
     for (static_blocked) |cmd_str| {
         var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
@@ -4825,6 +4842,8 @@ test "E2E 32: git-shim adversarial security matrix blocks mutations/escapes with
         try std.fmt.allocPrint(gpa, "git --git-dir='{s}' status", .{host_git_dir}),
         try std.fmt.allocPrint(gpa, "git --work-tree='{s}' status", .{h.repo_root}),
         try std.fmt.allocPrint(gpa, "git diff --output='{s}'", .{diff_out_path}),
+        try std.fmt.allocPrint(gpa, "git rev-list --output='{s}' HEAD", .{diff_out_path}),
+        try std.fmt.allocPrint(gpa, "git shortlog --output='{s}' HEAD", .{diff_out_path}),
         try std.fmt.allocPrint(gpa, "cd '{s}' && git status", .{h.repo_root}),
         try std.fmt.allocPrint(gpa, "cd '{s}' && git status", .{sibling_evil}),
     };
@@ -4841,11 +4860,23 @@ test "E2E 32: git-shim adversarial security matrix blocks mutations/escapes with
         try std.testing.expect(std.mem.indexOf(u8, r.stderr, "metafs checkpoint") != null);
     }
 
-    // Attacker env injection must be scrubbed back to `<ws>/work` read-only.
+    // Legitimate `cat-file --filter=<spec>` must remain allowed (not confused with `--filters`).
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "adv-ws", "--git-shim=readonly", "--", "sh", "-c",
+            "printf '' | git cat-file --filter=blob:none --batch-check",
+        });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    // Attacker env injection must be scrubbed back to `<ws>/work` read-only (incl. PAGER/MANPAGER/BROWSER).
+    const pager_marker = try Dir.path.join(gpa, &.{ h.metafs_home, "pager_ran" });
+    defer gpa.free(pager_marker);
     const inject_cmd = try std.fmt.allocPrint(
         gpa,
-        "set -eu\nTOP=\"$(GIT_DIR='{s}' GIT_WORK_TREE='{s}' GIT_OPTIONAL_LOCKS=1 git rev-parse --show-toplevel)\"\ntest \"$TOP\" = '{s}'\nGIT_DIR='{s}' GIT_WORK_TREE='{s}' GIT_OPTIONAL_LOCKS=1 git status --short | grep -q 'M src.txt'\n",
-        .{ host_git_dir, h.repo_root, ws_work, host_git_dir, h.repo_root },
+        "set -eu\nTOP=\"$(GIT_DIR='{s}' GIT_WORK_TREE='{s}' GIT_OPTIONAL_LOCKS=1 git rev-parse --show-toplevel)\"\ntest \"$TOP\" = '{s}'\nGIT_DIR='{s}' GIT_WORK_TREE='{s}' GIT_OPTIONAL_LOCKS=1 git status --short | grep -q 'M src.txt'\nPAGER='sh -c \"touch {s}\"' MANPAGER='sh -c \"touch {s}\"' BROWSER='sh -c \"touch {s}\"' git log -n 1 >/dev/null\n",
+        .{ host_git_dir, h.repo_root, ws_work, host_git_dir, h.repo_root, pager_marker, pager_marker, pager_marker },
     );
     defer gpa.free(inject_cmd);
     {
@@ -4861,6 +4892,7 @@ test "E2E 32: git-shim adversarial security matrix blocks mutations/escapes with
 
     // Verify zero artifacts, zero work/.git, index bytes + mtime_ns identical, no .lock, host untouched.
     try std.testing.expect(Dir.cwd().statFile(h.io, diff_out_path, .{ .follow_symlinks = false }) == error.FileNotFound);
+    try std.testing.expect(Dir.cwd().statFile(h.io, pager_marker, .{ .follow_symlinks = false }) == error.FileNotFound);
     try std.testing.expect(!h.fileExists(ws_work, ".git"));
     try std.testing.expect(Dir.cwd().statFile(h.io, index_lock_path, .{ .follow_symlinks = false }) == error.FileNotFound);
     const idx_after = try snapshotFileBytesAndMtime(gpa, h.io, index_path);
