@@ -358,7 +358,8 @@ pub fn mergeBindingsEnv(
 
 fn ensureDirMode0755(io: Io, path: []const u8) !void {
     try Dir.cwd().createDirPath(io, path);
-    var d = try Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    // `.iterate = true` avoids Zig 0.16 opening with O_PATH on Linux, which makes fchmod() fail with EBADF.
+    var d = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer d.close(io);
     d.setPermissions(io, .fromMode(0o755)) catch {};
 }

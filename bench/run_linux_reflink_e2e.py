@@ -718,7 +718,7 @@ def test_2_pool_init_e2e(
                 "pool",
                 "init",
                 "--size",
-                "512M",
+                "1G",
                 "--fs",
                 fs_name,
                 "--path",
@@ -1588,8 +1588,12 @@ def test_6_bench_10k(
     home = os.path.join(host_run_dir, f"t6_home_{fs_name}")
     os.makedirs(home)
     try:
+        statvfs_entry = fs_used_bytes(mnt)
+        print(f"[{fs_name}] statvfs before 10k repo: {statvfs_entry}", flush=True)
         print(f"[{fs_name}] generating 10k synthetic repo (100x100) ...", flush=True)
         repo_info = create_synthetic_10k_repo(repo, aug_path, seed=42)
+        statvfs_after_repo = fs_used_bytes(mnt)
+        print(f"[{fs_name}] statvfs after 10k repo: {statvfs_after_repo}", flush=True)
         _, _, init_j = run_metafs_timed(
             bin_path, home, repo, ["sys", "init", "--ws-root", ws_root, "--adapters", "cpp", "--json"], aug_path, expect_rc=0
         )
@@ -1726,6 +1730,8 @@ def test_6_bench_10k(
 
         return {
             "pass": True,
+            "statvfs_entry": statvfs_entry,
+            "statvfs_after_repo": statvfs_after_repo,
             "repo_info": repo_info,
             "baseline_sequential": baseline_res,
             "candidate_sequential": new_res,
@@ -1757,8 +1763,8 @@ def run_fs_suite(
     fs_result: Dict[str, Any] = {"fs": fs_name, "tests": {}, "pass": False}
     mnt_entry: Optional[Dict[str, Any]] = None
     try:
-        print(f"\n=== [{fs_name}] mounting 1G loopback image ===", flush=True)
-        img_path, mnt_path = mount_loop_fs(fs_name, fs_dir, "1G", aug_path, registry)
+        print(f"\n=== [{fs_name}] mounting 2G loopback image ===", flush=True)
+        img_path, mnt_path = mount_loop_fs(fs_name, fs_dir, "2G", aug_path, registry)
         mnt_entry = registry.entries[-1]
         fs_result["image_path"] = img_path
         fs_result["mount_point"] = mnt_path

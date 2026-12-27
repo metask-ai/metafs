@@ -235,7 +235,8 @@ pub fn ensureRoGitDir(
     };
     errdefer allocator.free(canon_ro_dir);
 
-    var d = Dir.cwd().openDir(io, canon_ro_dir, .{ .follow_symlinks = false }) catch {
+    // `.iterate = true` avoids Zig 0.16 opening with O_PATH on Linux, which makes fchmod() fail with EBADF.
+    var d = Dir.cwd().openDir(io, canon_ro_dir, .{ .iterate = true, .follow_symlinks = false }) catch {
         allocator.free(canon_ro_dir);
         return roGitDirFailStatus(allocator, io, ro_dir_path, "failed to open ro-gitdir directory");
     };
