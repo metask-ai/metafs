@@ -281,6 +281,7 @@ pub fn parseIndexBytes(bytes: []const u8) IndexScan {
             if (version < 3 or cursor + 2 > body_end) return scan;
             const ext_flags = readU16Be(bytes, cursor);
             if ((ext_flags & 0x4000) != 0) scan.has_skip_worktree = true;
+            if ((ext_flags & 0x2000) != 0) scan.has_unknown_mandatory_ext = true; // intent-to-add
             cursor += 2;
         }
 
@@ -373,8 +374,9 @@ fn configIsTrue(
     host_root: []const u8,
     git_dir: []const u8,
     key: []const u8,
+    base_environ: ?*const std.process.Environ.Map,
 ) !bool {
-    var res = try runner.runHostGit(allocator, io, host_root, git_dir, &.{ "config", "--get", key }, true);
+    var res = try runner.runHostGitWithEnv(allocator, io, host_root, git_dir, &.{ "config", "--get", key }, true, base_environ);
     defer res.deinit(allocator);
     if (res.exit_code == 1) return false;
     if (res.exit_code != 0) return false;
@@ -429,11 +431,11 @@ pub fn checkMethodBEligibility(
     }
 
     // Inspect config flags for split-index / sparse-index.
-    if (try configIsTrue(allocator, io, host_root, git_dir, "core.splitIndex")) {
+    if (try configIsTrue(allocator, io, host_root, git_dir, "core.splitIndex", null)) {
         result.has_split_index = true;
     }
-    if (try configIsTrue(allocator, io, host_root, git_dir, "index.sparse") or
-        try configIsTrue(allocator, io, host_root, git_dir, "extensions.sparse"))
+    if (try configIsTrue(allocator, io, host_root, git_dir, "index.sparse", null) or
+        try configIsTrue(allocator, io, host_root, git_dir, "extensions.sparse", null))
     {
         result.has_sparse_index = true;
     }
@@ -557,9 +559,9 @@ pub fn freezeBaseWithOptions(
     if (opts.allow_method_b and head_sha_opt != null and
         host_dirty_state != .merging and host_dirty_state != .rebasing)
     {
-        const has_split_cfg = try configIsTrue(allocator, io, host_root, env.git_dir, "core.splitIndex");
-        const has_sparse_cfg = (try configIsTrue(allocator, io, host_root, env.git_dir, "index.sparse")) or
-            (try configIsTrue(allocator, io, host_root, env.git_dir, "extensions.sparse"));
+        const has_split_cfg = try configIsTrue(allocator, io, host_root, env.git_dir, "core.splitIndex", env.base_environ);
+        const has_sparse_cfg = (try configIsTrue(allocator, io, host_root, env.git_dir, "index.sparse", env.base_environ)) or
+            (try configIsTrue(allocator, io, host_root, env.git_dir, "extensions.sparse", env.base_environ));
 
         if (!has_split_cfg and !has_sparse_cfg) {
             const src_index = try Dir.path.join(allocator, &.{ env.git_dir, "index" });

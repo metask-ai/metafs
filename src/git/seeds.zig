@@ -84,18 +84,35 @@ pub fn matchesAnyPattern(rel_path: []const u8, patterns: []const []const u8) boo
     return false;
 }
 
-fn computeFileSha256Hex(allocator: std.mem.Allocator, io: Io, abs_path: []const u8) !?[64]u8 {
-    // Allow +1 byte so exact `max_seed_hash_bytes` files do not hit `error.StreamTooLong`,
-    // and return null if the file grew past the limit between `lstat` and read.
-    const data = Dir.cwd().readFileAlloc(io, abs_path, allocator, .limited(@intCast(max_seed_hash_bytes + 1))) catch |err| switch (err) {
-        error.StreamTooLong => return null,
+fn computeFileSha256HexAt(io: Io, parent_dir: Dir, leaf: []const u8) !?[64]u8 {
+    const file = parent_dir.openFile(io, leaf, .{
+        .mode = .read_only,
+        .follow_symlinks = false,
+        .allow_directory = false,
+    }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop, error.IsDir, error.AccessDenied => return null,
         else => return err,
     };
-    defer allocator.free(data);
-    if (data.len > max_seed_hash_bytes) return null;
+    defer file.close(io);
+
+    const fst = file.stat(io) catch return null;
+    if (fst.kind != .file or fst.size > max_seed_hash_bytes) return null;
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var read_buf: [8192]u8 = undefined;
+    var fr = file.reader(io, &read_buf);
+    var total_read: u64 = 0;
+    var chunk: [8192]u8 = undefined;
+    while (true) {
+        const n = fr.interface.readSliceShort(&chunk) catch return null;
+        if (n == 0) break;
+        total_read += n;
+        if (total_read > max_seed_hash_bytes) return null;
+        hasher.update(chunk[0..n]);
+    }
 
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    hasher.final(&digest);
 
     const hex_chars = "0123456789abcdef";
     var out: [64]u8 = undefined;
@@ -106,8 +123,21 @@ fn computeFileSha256Hex(allocator: std.mem.Allocator, io: Io, abs_path: []const 
     return out;
 }
 
+fn isSafeWorkTreeRelPath(raw_rel: []const u8, norm: []const u8) bool {
+    if (raw_rel.len == 0 or norm.len == 0) return false;
+    if (raw_rel[0] == '/' or norm[0] == '/') return false;
+    if (std.mem.indexOfScalar(u8, raw_rel, 0) != null) return false;
+    var it = std.mem.splitScalar(u8, norm, '/');
+    while (it.next()) |comp| {
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// Discovers ignored local seed entries inside `env.work_tree` plus explicit `seed_include` paths,
-/// excluding anything matched by `ephemeral_patterns`. Never follows symlinks (`lstat`).
+/// excluding anything matched by `ephemeral_patterns`. Never follows symlinks (`O_NOFOLLOW` per component).
 pub fn scanIgnoredSeeds(
     allocator: std.mem.Allocator,
     io: Io,
@@ -124,6 +154,9 @@ pub fn scanIgnoredSeeds(
     );
     defer res.deinit(allocator);
     if (res.exit_code != 0) return error.GitFailed;
+
+    var work_root = try Dir.cwd().openDir(io, env.work_tree, .{});
+    defer work_root.close(io);
 
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer {
@@ -142,13 +175,13 @@ pub fn scanIgnoredSeeds(
     var it = std.mem.splitScalar(u8, res.stdout, 0);
     while (it.next()) |raw| {
         if (raw.len == 0) continue;
-        try appendSeedCandidate(allocator, io, env.work_tree, raw, ephemeral_patterns, &seen, &entries);
+        try appendSeedCandidate(allocator, io, work_root, raw, ephemeral_patterns, &seen, &entries);
     }
 
-    // 2. Merge explicit seed_include entries (skip missing, still filter ephemeral).
+    // 2. Merge explicit seed_include entries (skip missing/unsafe, still filter ephemeral).
     for (seed_include) |raw| {
         if (raw.len == 0) continue;
-        try appendSeedCandidate(allocator, io, env.work_tree, raw, ephemeral_patterns, &seen, &entries);
+        try appendSeedCandidate(allocator, io, work_root, raw, ephemeral_patterns, &seen, &entries);
     }
 
     return entries.toOwnedSlice(allocator);
@@ -157,22 +190,38 @@ pub fn scanIgnoredSeeds(
 fn appendSeedCandidate(
     allocator: std.mem.Allocator,
     io: Io,
-    work_tree: []const u8,
+    work_root: Dir,
     raw_rel: []const u8,
     ephemeral_patterns: []const []const u8,
     seen: *std.StringHashMapUnmanaged(void),
     entries: *std.ArrayList(SeedEntry),
 ) !void {
     const norm = runner.normalizeRelPath(raw_rel);
-    if (norm.len == 0) return;
+    if (!isSafeWorkTreeRelPath(raw_rel, norm)) return;
     if (matchesAnyPattern(norm, ephemeral_patterns)) return;
     if (seen.contains(norm)) return;
 
-    const abs_path = try Dir.path.join(allocator, &.{ work_tree, norm });
-    defer allocator.free(abs_path);
+    var cur_dir = work_root;
+    var owns_cur = false;
+    defer if (owns_cur) cur_dir.close(io);
 
-    const st = Dir.cwd().statFile(io, abs_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return,
+    var leaf: []const u8 = norm;
+    if (std.mem.lastIndexOfScalar(u8, norm, '/')) |last_slash| {
+        leaf = norm[last_slash + 1 ..];
+        var comp_it = std.mem.splitScalar(u8, norm[0..last_slash], '/');
+        while (comp_it.next()) |comp| {
+            const next_dir = cur_dir.openDir(io, comp, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir, error.SymLinkLoop, error.AccessDenied => return,
+                else => return err,
+            };
+            if (owns_cur) cur_dir.close(io);
+            cur_dir = next_dir;
+            owns_cur = true;
+        }
+    }
+
+    const st = cur_dir.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop, error.AccessDenied => return,
         else => return err,
     };
 
@@ -189,7 +238,7 @@ fn appendSeedCandidate(
     };
 
     const sha256: ?[64]u8 = if (entry_kind == .file and st.size <= max_seed_hash_bytes)
-        try computeFileSha256Hex(allocator, io, abs_path)
+        try computeFileSha256HexAt(io, cur_dir, leaf)
     else
         null;
 

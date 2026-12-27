@@ -62,13 +62,39 @@ pub const CheckpointResult = struct {
     }
 };
 
-/// Computes the current workspace tree SHA using a temporary copy of `env.index_file`
-/// so the real external index is never mutated.
+/// Computes the current workspace tree SHA without mutating `env.index_file`.
+/// When the index `TREE` cache is valid and the worktree has zero dirty or unignored
+/// untracked files, returns the cached root tree SHA directly (zero temp index copy,
+/// zero `.git/objects/` writes). Otherwise falls back to a temporary index copy.
 pub fn currentWorkTreeSha(
     allocator: std.mem.Allocator,
     io: Io,
     env: runner.GitEnv,
 ) ![40]u8 {
+    if (index_fast.parseIndex(allocator, io, env)) |parsed_val| {
+        var parsed = parsed_val;
+        defer parsed.deinit(allocator);
+
+        if (parsed.root_tree_sha) |rts| {
+            if (index_fast.verifyTrailer(&parsed)) {
+                var scan = try index_fast.scanWorkTree(allocator, io, env, &parsed);
+                defer scan.deinit(allocator);
+                if (!scan.needs_fallback and scan.dirty.len == 0) {
+                    if (scan.untracked.len == 0) {
+                        return std.fmt.bytesToHex(rts, .lower);
+                    }
+                    const cands = try buildIgnoreCandidates(allocator, scan.untracked);
+                    defer if (cands.len > 0) allocator.free(cands);
+                    var ci = try runner.checkIgnoreBatch(allocator, io, env, cands);
+                    defer ci.deinit(allocator);
+                    if (ci.all_ignored) {
+                        return std.fmt.bytesToHex(rts, .lower);
+                    }
+                }
+            }
+        }
+    }
+
     var tmp = try runner.createTempIndexCopy(allocator, io, env);
     defer tmp.deinit(allocator, io);
 
@@ -268,8 +294,8 @@ pub fn isWorkTreeCleanAgainst(
                         defer allocator.free(dirty_paths);
                         var args: std.ArrayList([]const u8) = .empty;
                         defer args.deinit(allocator);
-                        try args.ensureTotalCapacity(allocator, 4 + dirty_paths.len);
-                        args.appendSliceAssumeCapacity(&.{ "diff", "--quiet", &sha, "--" });
+                        try args.ensureTotalCapacity(allocator, 5 + dirty_paths.len);
+                        args.appendSliceAssumeCapacity(&.{ "diff", "--no-ext-diff", "--quiet", &sha, "--" });
                         args.appendSliceAssumeCapacity(dirty_paths);
 
                         var diff_res = try runner.runExtGitLiteral(allocator, io, env, args.items, true);
@@ -291,7 +317,7 @@ pub fn isWorkTreeCleanAgainst(
     }
 
     {
-        var diff_res = try runner.runExtGit(allocator, io, env, &.{ "diff", "--quiet", &sha, "--" }, true);
+        var diff_res = try runner.runExtGit(allocator, io, env, &.{ "diff", "--no-ext-diff", "--quiet", &sha, "--" }, true);
         defer diff_res.deinit(allocator);
         switch (diff_res.exit_code) {
             0 => {},
@@ -401,9 +427,9 @@ pub fn diffWorkspace(
     }
 
     const fast_diff_args: []const []const u8 = if (stat_only)
-        &.{ "diff", "--stat", &sha, "--" }
+        &.{ "diff", "--no-color", "--no-ext-diff", "--stat", &sha, "--" }
     else
-        &.{ "diff", "--numstat", "-z", &sha, "--" };
+        &.{ "diff", "--no-color", "--no-ext-diff", "--numstat", "-z", &sha, "--" };
 
     var ls_ctx: GitCmdCtx = .{
         .allocator = allocator,
@@ -462,7 +488,7 @@ pub fn diffWorkspace(
         const patch: []u8 = if (summary.files_changed == 0)
             try allocator.dupe(u8, "")
         else pblk: {
-            var p_res = try runner.runExtGit(allocator, io, env, &.{ "diff", &sha, "--" }, true);
+            var p_res = try runner.runExtGit(allocator, io, env, &.{ "diff", "--no-color", "--no-ext-diff", &sha, "--" }, true);
             errdefer p_res.deinit(allocator);
             if (p_res.exit_code != 0) return error.GitFailed;
             allocator.free(p_res.stderr);
@@ -578,8 +604,8 @@ fn diffWorkspaceIndexFast(
     if (stat_only) {
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(allocator);
-        try args.ensureTotalCapacity(allocator, 4 + dirty_paths.len);
-        args.appendSliceAssumeCapacity(&.{ "diff", "--stat", &sha, "--" });
+        try args.ensureTotalCapacity(allocator, 6 + dirty_paths.len);
+        args.appendSliceAssumeCapacity(&.{ "diff", "--no-color", "--no-ext-diff", "--stat", &sha, "--" });
         args.appendSliceAssumeCapacity(dirty_paths);
 
         var diff_res = try runner.runExtGitLiteral(allocator, io, env, args.items, true);
@@ -608,14 +634,14 @@ fn diffWorkspaceIndexFast(
 
     var num_args: std.ArrayList([]const u8) = .empty;
     defer num_args.deinit(allocator);
-    try num_args.ensureTotalCapacity(allocator, 5 + dirty_paths.len);
-    num_args.appendSliceAssumeCapacity(&.{ "diff", "--numstat", "-z", &sha, "--" });
+    try num_args.ensureTotalCapacity(allocator, 7 + dirty_paths.len);
+    num_args.appendSliceAssumeCapacity(&.{ "diff", "--no-color", "--no-ext-diff", "--numstat", "-z", &sha, "--" });
     num_args.appendSliceAssumeCapacity(dirty_paths);
 
     var patch_args: std.ArrayList([]const u8) = .empty;
     defer patch_args.deinit(allocator);
-    try patch_args.ensureTotalCapacity(allocator, 3 + dirty_paths.len);
-    patch_args.appendSliceAssumeCapacity(&.{ "diff", &sha, "--" });
+    try patch_args.ensureTotalCapacity(allocator, 5 + dirty_paths.len);
+    patch_args.appendSliceAssumeCapacity(&.{ "diff", "--no-color", "--no-ext-diff", &sha, "--" });
     patch_args.appendSliceAssumeCapacity(dirty_paths);
 
     var num_ctx: GitCmdCtx = .{
@@ -703,7 +729,7 @@ pub fn diffWorkspaceSlow(
             allocator,
             io,
             tmp.env,
-            &.{ "diff", "--cached", "--numstat", "-z", &sha, "--" },
+            &.{ "diff", "--no-color", "--no-ext-diff", "--cached", "--numstat", "-z", &sha, "--" },
             true,
         );
         defer num_res.deinit(allocator);
@@ -713,9 +739,9 @@ pub fn diffWorkspaceSlow(
 
     const patch: []u8 = blk: {
         const diff_args: []const []const u8 = if (stat_only)
-            &.{ "diff", "--cached", "--stat", &sha, "--" }
+            &.{ "diff", "--no-color", "--no-ext-diff", "--cached", "--stat", &sha, "--" }
         else
-            &.{ "diff", "--cached", &sha, "--" };
+            &.{ "diff", "--no-color", "--no-ext-diff", "--cached", &sha, "--" };
         var p_res = try runner.runExtGit(allocator, io, tmp.env, diff_args, true);
         errdefer p_res.deinit(allocator);
         if (p_res.exit_code != 0) return error.GitFailed;
@@ -957,10 +983,14 @@ fn retryCheckpointAfterObjectPruned(
         io.sleep(Io.Duration.fromMilliseconds(@intCast(gc_retry_delays_ms[attempt])), .awake) catch {};
 
         const now_ns = Io.Clock.real.now(io).toNanoseconds();
-        const tmp_idx = try std.fmt.allocPrint(allocator, "{s}.gcr.{x}.{d}", .{
+        var rnd: [4]u8 = undefined;
+        io.random(&rnd);
+        const rnd_hex = std.fmt.bytesToHex(rnd, .lower);
+        const tmp_idx = try std.fmt.allocPrint(allocator, "{s}.gcr.{x}.{d}.{s}", .{
             env.index_file,
             @as(u128, @bitCast(@as(i128, now_ns))),
             attempt,
+            &rnd_hex,
         });
         defer allocator.free(tmp_idx);
         var renamed = false;

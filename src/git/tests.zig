@@ -2977,3 +2977,192 @@ test "index_fast eq 16: core.autocrlf=true matches slow reference" {
     try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq16b", null, null);
 }
 
+test "index_fast eq 17: v3 intent-to-add rejected, bracket ephemeral_excludes fallback, and color.ui=always/diff.external immunity" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Part A: `git add -N` creates a DIRC v3 index with CE_INTENT_TO_ADD (0x2000).
+    {
+        var repo = try TestRepo.init(gpa, io);
+        defer repo.deinit(gpa);
+
+        try repo.writeHostFile(gpa, io, "a.txt", "v0\n");
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+        const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+        try repo.copyHostToWs(gpa, io);
+        const b0 = try git.freezeBase(gpa, io, repo.env, "n_eq17a", repo.host_path, head_sha, null);
+        try ensureValidTreeCache(gpa, io, repo.env);
+
+        try repo.writeWsFile(gpa, io, "ita.txt", "intent-content\n");
+        var ita = try git.runExtGit(gpa, io, repo.env, &.{ "add", "-N", "ita.txt" }, false);
+        defer ita.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ita.exit_code);
+
+        // Both index_fast and Method B index scanner must reject CE_INTENT_TO_ADD.
+        try std.testing.expect(git.index_fast.parseIndex(gpa, io, repo.env) == null);
+        const base_scan = git.base.inspectIndexFile(gpa, io, repo.index_path);
+        try std.testing.expect(base_scan.has_unknown_mandatory_ext);
+
+        try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq17a", null, .tier3_slow_fallback);
+    }
+
+    // Part B: bracket glob in `ephemeral_excludes` triggers fallback so matching files stay excluded.
+    {
+        var repo = try TestRepo.init(gpa, io);
+        defer repo.deinit(gpa);
+
+        try repo.writeHostFile(gpa, io, "src.txt", "v0\n");
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+        const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+        try repo.copyHostToWs(gpa, io);
+        const b0 = try git.freezeBase(gpa, io, repo.env, "n_eq17b", repo.host_path, head_sha, null);
+        try ensureValidTreeCache(gpa, io, repo.env);
+
+        repo.env.ephemeral_excludes = &.{"tmp[0-9]"};
+        try repo.writeWsFile(gpa, io, "tmp3", "ephemeral-artifact\n");
+        try repo.writeWsFile(gpa, io, "keep.txt", "tracked-new\n");
+
+        var parsed = git.index_fast.parseIndex(gpa, io, repo.env).?;
+        defer parsed.deinit(gpa);
+        var scan = try git.index_fast.scanWorkTree(gpa, io, repo.env, &parsed);
+        defer scan.deinit(gpa);
+        try std.testing.expect(scan.needs_fallback);
+
+        try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq17b", .slow_fallback, .tier3_slow_fallback);
+    }
+
+    // Part C: `color.ui=always` and `diff.external` in host `.git/config` do not break `diffWorkspace`.
+    {
+        var repo = try TestRepo.init(gpa, io);
+        defer repo.deinit(gpa);
+
+        try repo.writeHostFile(gpa, io, "src.txt", "line1\n");
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+        const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+        try repo.copyHostToWs(gpa, io);
+        const b0 = try git.freezeBase(gpa, io, repo.env, "n_eq17c", repo.host_path, head_sha, null);
+        try ensureValidTreeCache(gpa, io, repo.env);
+
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "config", "color.ui", "always" });
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "config", "diff.external", "/nonexistent/must-not-execute" });
+
+        try repo.writeWsFile(gpa, io, "src.txt", "line1\nline2\n");
+        var stat_res = try git.diffWorkspace(gpa, io, repo.env, &b0.base_commit_sha, true);
+        defer stat_res.deinit(gpa);
+        try std.testing.expectEqual(git.DiffTier.index_fast_dirty, stat_res.tier);
+        try std.testing.expectEqual(@as(u64, 1), stat_res.summary.files_changed);
+        try std.testing.expectEqual(@as(u64, 1), stat_res.summary.additions);
+        try std.testing.expect(std.mem.indexOfScalar(u8, stat_res.patch, 0x1b) == null);
+
+        var full_res = try git.diffWorkspace(gpa, io, repo.env, &b0.base_commit_sha, false);
+        defer full_res.deinit(gpa);
+        try std.testing.expectEqual(git.DiffTier.index_fast_dirty, full_res.tier);
+        try std.testing.expect(std.mem.indexOf(u8, full_res.patch, "+line2") != null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, full_res.patch, 0x1b) == null);
+
+        // `isWorkTreeCleanAgainst` must also ignore `diff.external`.
+        try std.testing.expect(!(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &b0.base_commit_sha)));
+    }
+}
+
+test "scanIgnoredSeeds rejects path traversal, absolute paths, and symlink intermediates" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    // Create an external secret outside work_tree.
+    const outside_dir = try Dir.path.join(gpa, &.{ repo.root_path, "outside_secret_dir" });
+    defer gpa.free(outside_dir);
+    try Dir.cwd().createDirPath(io, outside_dir);
+    const outside_file = try Dir.path.join(gpa, &.{ outside_dir, "secret.txt" });
+    defer gpa.free(outside_file);
+    try Dir.cwd().writeFile(io, .{ .sub_path = outside_file, .data = "TOP_SECRET_OUTSIDE\n" });
+
+    try repo.writeHostFile(gpa, io, ".gitignore", ".env.local\n");
+    try repo.writeHostFile(gpa, io, "README.md", "hi\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "init" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    _ = try git.freezeBase(gpa, io, repo.env, "n_seed_sec", repo.host_path, head_sha, null);
+
+    // Legitimate in-tree seed + leaf symlink + symlinked directory pointing outside work_tree.
+    try repo.writeWsFile(gpa, io, ".env.local", "SAFE_SEED=1\n");
+    var ws_dir = try Dir.cwd().openDir(io, repo.ws_path, .{});
+    defer ws_dir.close(io);
+    try ws_dir.symLink(io, outside_dir, "escape_dir", .{});
+    try ws_dir.symLink(io, outside_file, "leaf_link", .{});
+
+    const includes = [_][]const u8{
+        "../outside_secret_dir/secret.txt",
+        outside_file,
+        "a/../../outside_secret_dir/secret.txt",
+        "escape_dir/secret.txt",
+        "leaf_link",
+        "./.env.local",
+    };
+    const seeds = try git.scanIgnoredSeeds(gpa, io, repo.env, &includes, git.default_ephemeral_patterns);
+    defer git.freeSeedEntries(gpa, seeds);
+
+    var found_env = false;
+    var found_leaf_link = false;
+    for (seeds) |s| {
+        try std.testing.expect(std.mem.indexOf(u8, s.rel_path, "secret.txt") == null);
+        try std.testing.expect(std.mem.indexOf(u8, s.rel_path, "..") == null);
+        if (std.mem.eql(u8, s.rel_path, ".env.local")) {
+            found_env = true;
+            try std.testing.expectEqual(core.SeedEntryKind.file, s.entry_kind);
+            try std.testing.expect(s.sha256 != null);
+        }
+        if (std.mem.eql(u8, s.rel_path, "leaf_link")) {
+            found_leaf_link = true;
+            try std.testing.expectEqual(core.SeedEntryKind.symlink, s.entry_kind);
+            try std.testing.expect(s.sha256 == null);
+        }
+    }
+    try std.testing.expect(found_env);
+    try std.testing.expect(found_leaf_link);
+}
+
+test "currentWorkTreeSha uses clean index_fast path and matches write-tree when dirty or untracked" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, ".gitignore", "ignored.tmp\n");
+    try repo.writeHostFile(gpa, io, "a.txt", "hello\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "n_cur_tree", repo.host_path, head_sha, null);
+    try ensureValidTreeCache(gpa, io, repo.env);
+
+    const expected_base_tree = try git.resolveTreeSha(gpa, io, repo.git_dir, b0.base_commit_sha, null);
+
+    // Clean worktree (+ ignored untracked file) must match exact base tree SHA.
+    try repo.writeWsFile(gpa, io, "ignored.tmp", "skip-me\n");
+    const clean_sha = try git.currentWorkTreeSha(gpa, io, repo.env);
+    try std.testing.expectEqualStrings(&expected_base_tree, &clean_sha);
+
+    // Adding a non-ignored untracked file must change the returned tree SHA.
+    try repo.writeWsFile(gpa, io, "new.txt", "added\n");
+    const dirty_untracked_sha = try git.currentWorkTreeSha(gpa, io, repo.env);
+    try std.testing.expect(!std.mem.eql(u8, &expected_base_tree, &dirty_untracked_sha));
+
+    // Removing the untracked file and modifying tracked file must also diverge.
+    const new_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "new.txt" });
+    defer gpa.free(new_abs);
+    try Dir.cwd().deleteFile(io, new_abs);
+    try repo.writeWsFile(gpa, io, "a.txt", "modified\n");
+    const dirty_mod_sha = try git.currentWorkTreeSha(gpa, io, repo.env);
+    try std.testing.expect(!std.mem.eql(u8, &expected_base_tree, &dirty_mod_sha));
+}
+

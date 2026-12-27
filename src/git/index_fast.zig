@@ -417,7 +417,8 @@ fn parseIndexFallible(allocator: std.mem.Allocator, io: Io, env: runner.GitEnv, 
         if ((flags & 0x4000) != 0) {
             if (version < 3 or cursor + 2 > body_end) return error.UnsupportedIndex;
             const ext_flags = readU16Be(bytes, cursor);
-            if ((ext_flags & 0x4000) != 0) return error.UnsupportedIndex; // skip-worktree
+            // Reject skip-worktree (0x4000), intent-to-add (0x2000), and any unknown v3 extended flag.
+            if (ext_flags != 0) return error.UnsupportedIndex;
             cursor += 2;
         }
 
@@ -677,6 +678,31 @@ fn isProperPrefixOfAnyExclude(rel: []const u8, patterns: []const []const u8) boo
 fn joinRel(allocator: std.mem.Allocator, parent: []const u8, name: []const u8) ![]u8 {
     if (parent.len == 0) return allocator.dupe(u8, name);
     return std.fmt.allocPrint(allocator, "{s}/{s}", .{ parent, name });
+}
+
+fn hasUnsupportedExcludeSyntax(patterns: []const []const u8) bool {
+    for (patterns) |raw_pat| {
+        const pat = runner.normalizeExcludePattern(raw_pat);
+        if (pat.len == 0) continue;
+        if (std.mem.indexOfAny(u8, pat, "[\\") != null) return true;
+        var it = std.mem.splitScalar(u8, pat, '/');
+        while (it.next()) |seg| {
+            if (std.mem.indexOf(u8, seg, "**") != null and !std.mem.eql(u8, seg, "**")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn statRelPathNoFollow(io: Io, root_dir: Dir, rel_path: []const u8) !File.Stat {
+    const parent = dirName(rel_path);
+    if (parent.len == 0) {
+        return root_dir.statFile(io, rel_path, .{ .follow_symlinks = false });
+    }
+    var parent_dir = try openDirNoFollowByRel(io, root_dir, parent);
+    defer parent_dir.close(io);
+    return parent_dir.statFile(io, leafName(rel_path), .{ .follow_symlinks = false });
 }
 
 fn openDirNoFollowByRel(io: Io, root_dir: Dir, rel_path: []const u8) !Dir {
@@ -963,17 +989,31 @@ fn scanDirDarwinBulk(
             .forkattr = 0,
         };
 
+        var batches_read: usize = 0;
         while (true) {
             const count = darwin.getattrlistbulk(dir.handle, &attr_list, attr_buf.ptr, attr_buf.len, 0);
-            if (count < 0) return false;
+            if (count < 0) {
+                if (batches_read > 0) {
+                    out.needs_fallback = true;
+                    return true;
+                }
+                return false;
+            }
             if (count == 0) return true;
+            batches_read += 1;
 
             var pos: usize = 0;
             var n: c_int = 0;
             while (n < count) : (n += 1) {
-                if (pos + 4 > attr_buf.len) return false;
+                if (pos + 4 > attr_buf.len) {
+                    out.needs_fallback = true;
+                    return true;
+                }
                 const rec_len: usize = std.mem.readInt(u32, attr_buf[pos..][0..4], native_endian);
-                if (rec_len < 24 or pos + rec_len > attr_buf.len) return false;
+                if (rec_len < 24 or pos + rec_len > attr_buf.len) {
+                    out.needs_fallback = true;
+                    return true;
+                }
                 const rec_end = pos + rec_len;
                 var cur = pos + 4;
 
@@ -982,25 +1022,39 @@ fn scanDirDarwinBulk(
                 const ret_file = std.mem.readInt(u32, attr_buf[cur + 12 ..][0..4], native_endian);
                 cur += 20;
 
-                if ((ret_common & darwin.ATTR_CMN_NAME) == 0) return false;
-                if (cur + 8 > rec_end) return false;
+                if ((ret_common & darwin.ATTR_CMN_NAME) == 0 or cur + 8 > rec_end) {
+                    out.needs_fallback = true;
+                    return true;
+                }
                 const name_ref_base = cur;
                 const name_offset = std.mem.readInt(i32, attr_buf[cur..][0..4], native_endian);
                 const name_len = std.mem.readInt(u32, attr_buf[cur + 4 ..][0..4], native_endian);
                 cur += 8;
 
                 const name_start_i: i64 = @as(i64, @intCast(name_ref_base)) + @as(i64, name_offset);
-                if (name_start_i < @as(i64, @intCast(pos)) or name_start_i >= @as(i64, @intCast(rec_end))) return false;
+                if (name_start_i < @as(i64, @intCast(pos)) or name_start_i >= @as(i64, @intCast(rec_end))) {
+                    out.needs_fallback = true;
+                    return true;
+                }
                 const name_start: usize = @intCast(name_start_i);
-                if (name_len == 0 or name_len > rec_end - name_start) return false;
+                if (name_len == 0 or name_len > rec_end - name_start) {
+                    out.needs_fallback = true;
+                    return true;
+                }
                 var name = attr_buf[name_start .. name_start + name_len];
                 if (name.len > 0 and name[name.len - 1] == 0) name = name[0 .. name.len - 1];
-                if (name.len == 0) return false;
+                if (name.len == 0) {
+                    out.needs_fallback = true;
+                    return true;
+                }
 
                 var has_objtype = false;
                 var obj_type: u32 = 0;
                 if ((ret_common & darwin.ATTR_CMN_OBJTYPE) != 0) {
-                    if (cur + 4 > rec_end) return false;
+                    if (cur + 4 > rec_end) {
+                        out.needs_fallback = true;
+                        return true;
+                    }
                     obj_type = std.mem.readInt(u32, attr_buf[cur..][0..4], native_endian);
                     cur += 4;
                     has_objtype = true;
@@ -1010,7 +1064,10 @@ fn scanDirDarwinBulk(
                 var mtime_sec: i64 = 0;
                 var mtime_nsec: i64 = 0;
                 if ((ret_common & darwin.ATTR_CMN_MODTIME) != 0) {
-                    if (cur + 16 > rec_end) return false;
+                    if (cur + 16 > rec_end) {
+                        out.needs_fallback = true;
+                        return true;
+                    }
                     mtime_sec = std.mem.readInt(i64, attr_buf[cur..][0..8], native_endian);
                     mtime_nsec = std.mem.readInt(i64, attr_buf[cur + 8 ..][0..8], native_endian);
                     cur += 16;
@@ -1020,7 +1077,10 @@ fn scanDirDarwinBulk(
                 var has_access = false;
                 var perm_bits: u32 = 0;
                 if ((ret_common & darwin.ATTR_CMN_ACCESSMASK) != 0) {
-                    if (cur + 4 > rec_end) return false;
+                    if (cur + 4 > rec_end) {
+                        out.needs_fallback = true;
+                        return true;
+                    }
                     perm_bits = std.mem.readInt(u32, attr_buf[cur..][0..4], native_endian) & 0o7777;
                     cur += 4;
                     has_access = true;
@@ -1029,7 +1089,10 @@ fn scanDirDarwinBulk(
                 var has_size = false;
                 var file_size: u64 = 0;
                 if ((ret_file & darwin.ATTR_FILE_DATALENGTH) != 0) {
-                    if (cur + 8 > rec_end) return false;
+                    if (cur + 8 > rec_end) {
+                        out.needs_fallback = true;
+                        return true;
+                    }
                     const raw_size = std.mem.readInt(i64, attr_buf[cur..][0..8], native_endian);
                     if (raw_size >= 0) {
                         file_size = @intCast(raw_size);
@@ -1214,6 +1277,10 @@ pub fn scanWorkTree(
     env: runner.GitEnv,
     parsed: *const ParsedIndex,
 ) !ScanResult {
+    if (hasUnsupportedExcludeSyntax(env.ephemeral_excludes)) {
+        return .{ .dirty = &.{}, .untracked = &.{}, .needs_fallback = true };
+    }
+
     var root_dir = Dir.cwd().openDir(io, env.work_tree, .{
         .iterate = true,
         .follow_symlinks = false,
@@ -1415,7 +1482,10 @@ fn writeLooseObject(
 
     const seq = tmp_obj_counter.fetchAdd(1, .monotonic);
     const now_ns: u128 = @bitCast(@as(i128, Io.Clock.real.now(io).toNanoseconds()));
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}/.tmp_metafs_{x}_{x}", .{ subdir, now_ns, seq });
+    var rnd: [4]u8 = undefined;
+    io.random(&rnd);
+    const rnd_hex = std.fmt.bytesToHex(rnd, .lower);
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}/.tmp_metafs_{x}_{x}_{s}", .{ subdir, now_ns, seq, &rnd_hex });
     defer allocator.free(tmp_path);
 
     const perms: File.Permissions = if (comptime builtin.os.tag == .windows)
@@ -1562,7 +1632,7 @@ fn applyInPlaceRegularPatchFallible(
     var actual_changed: u64 = 0;
     for (dirty, 0..) |d, i| {
         const entry = parsed.entries[d.entry_idx];
-        const st = try root_dir.statFile(io, entry.path, .{ .follow_symlinks = false });
+        const st = try statRelPathNoFollow(io, root_dir, entry.path);
         if (st.kind != .file) return error.NotEligible;
         if (st.size >= 0x1_0000_0000) return error.NotEligible;
 
