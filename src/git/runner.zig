@@ -1082,6 +1082,8 @@ pub fn isObjectPrunedStderr(stderr: []const u8) bool {
         std.mem.indexOf(u8, stderr, "bad object") != null or
         std.mem.indexOf(u8, stderr, "does not exist") != null or
         std.mem.indexOf(u8, stderr, "unable to read") != null or
+        std.mem.indexOf(u8, stderr, "invalid object ") != null or
+        std.mem.indexOf(u8, stderr, "error building trees") != null or
         std.mem.indexOf(u8, stderr, "missing blob") != null or
         std.mem.indexOf(u8, stderr, "missing tree") != null;
 }

@@ -962,7 +962,7 @@ pub fn createCheckpointAtRef(
     const parent_sha = runner.parseShaHex(parent_commit_sha) orelse return error.InvalidSha;
 
     return createCheckpointAtRefOnce(allocator, io, env, target, parent_sha, message) catch |err| switch (err) {
-        error.ObjectPruned => return retryCheckpointAfterObjectPruned(allocator, io, env, target, parent_sha, message),
+        error.ObjectPruned => return retryCheckpointAfterObjectPruned(allocator, io, env, target, parent_sha, message, false),
         else => return err,
     };
 }
@@ -976,11 +976,14 @@ fn retryCheckpointAfterObjectPruned(
     target: CheckpointRefTarget,
     parent_sha: [40]u8,
     message: []const u8,
+    skip_initial_delay: bool,
 ) !CheckpointResult {
     const Dir = Io.Dir;
     var attempt: usize = 0;
     while (attempt < gc_retry_delays_ms.len) : (attempt += 1) {
-        io.sleep(Io.Duration.fromMilliseconds(@intCast(gc_retry_delays_ms[attempt])), .awake) catch {};
+        if (!(attempt == 0 and skip_initial_delay)) {
+            io.sleep(Io.Duration.fromMilliseconds(@intCast(gc_retry_delays_ms[attempt])), .awake) catch {};
+        }
 
         const now_ns = Io.Clock.real.now(io).toNanoseconds();
         var rnd: [4]u8 = undefined;
@@ -1020,10 +1023,8 @@ fn retryCheckpointAfterObjectPruned(
             }
         };
         errdefer res.deinit(allocator);
-        if (!res.unchanged) {
-            try Dir.rename(Dir.cwd(), tmp_idx, Dir.cwd(), env.index_file, io);
-            renamed = true;
-        }
+        try Dir.rename(Dir.cwd(), tmp_idx, Dir.cwd(), env.index_file, io);
+        renamed = true;
         return res;
     }
     return error.ObjectPruned;
@@ -1094,11 +1095,19 @@ fn createCheckpointAtRefOnce(
                 break :blk std.mem.eql(u8, &root_hex, &parent_tree_sha);
             } else false;
 
+            // If index root tree is missing or diverges from the ref-protected parent tree,
+            // rebuild cleanly from `parent_sha` via `read-tree` instead of trusting possibly
+            // pruned cache-tree / staged blob SHAs in Tier 1/2/3.
+            if (!pre_root_matches_parent) {
+                allocator.free(git_ref);
+                return retryCheckpointAfterObjectPruned(allocator, io, env, target, parent_sha, message, true);
+            }
+
             const cands = try buildIgnoreCandidates(allocator, scan.untracked);
             defer if (cands.len > 0) allocator.free(cands);
 
             // Tier 0: clean tree with root_tree == parent_tree and all untracked ignored (0..1 spawn).
-            if (pre_root_matches_parent and scan.dirty.len == 0) {
+            if (scan.dirty.len == 0) {
                 var all_ignored = true;
                 var ci_ok = true;
                 if (cands.len > 0) {
@@ -1129,72 +1138,79 @@ fn createCheckpointAtRefOnce(
 
             // Tier 1: in-place DIRC v2 + TREE patch for modified regular / mode-only files.
             if (index_fast.isTier1Eligible(env, &parsed, scan.dirty)) {
-                var ho_stdin: std.ArrayList(u8) = .empty;
-                defer ho_stdin.deinit(allocator);
-                for (scan.dirty) |d| {
-                    try ho_stdin.appendSlice(allocator, parsed.entries[d.entry_idx].path);
-                    try ho_stdin.append(allocator, '\n');
-                }
+                if (index_fast.capturePreHashStats(allocator, io, env, &parsed, scan.dirty)) |pre_stats| {
+                    defer allocator.free(pre_stats);
 
-                var ho_ctx: GitStdinCtx = .{
-                    .allocator = allocator,
-                    .io = io,
-                    .env = env,
-                    .args = &.{ "hash-object", "-w", "--stdin-paths" },
-                    .stdin_data = ho_stdin.items,
-                    .optional_locks_zero = false,
-                };
-                var ci_ctx: CheckIgnoreCtx = .{
-                    .allocator = allocator,
-                    .io = io,
-                    .env = env,
-                    .candidates = cands,
-                };
-
-                const ci_thread: ?std.Thread = if (cands.len > 0)
-                    std.Thread.spawn(.{}, checkIgnoreThread, .{&ci_ctx}) catch null
-                else
-                    null;
-                const ho_thread: ?std.Thread = std.Thread.spawn(.{}, runExtGitStdinThread, .{&ho_ctx}) catch null;
-
-                if (cands.len > 0 and ci_thread == null) checkIgnoreThread(&ci_ctx);
-                if (ho_thread == null) runExtGitStdinThread(&ho_ctx);
-                if (ci_thread) |t| t.join();
-                if (ho_thread) |t| t.join();
-
-                defer if (ho_ctx.result) |*r| r.deinit(allocator);
-                if (cands.len > 0) {
-                    if (ci_ctx.err != null) {
-                        ci_failed = true;
-                    } else {
-                        ci_result = ci_ctx.result;
-                        ci_ctx.result = null;
+                    var ho_stdin: std.ArrayList(u8) = .empty;
+                    defer ho_stdin.deinit(allocator);
+                    for (scan.dirty) |d| {
+                        try ho_stdin.appendSlice(allocator, parsed.entries[d.entry_idx].path);
+                        try ho_stdin.append(allocator, '\n');
                     }
-                }
 
-                const all_untracked_ignored = (cands.len == 0) or
-                    (!ci_failed and ci_result != null and ci_result.?.all_ignored);
+                    var ho_ctx: GitStdinCtx = .{
+                        .allocator = allocator,
+                        .io = io,
+                        .env = env,
+                        .args = &.{ "hash-object", "-w", "--stdin-paths" },
+                        .stdin_data = ho_stdin.items,
+                        .optional_locks_zero = false,
+                    };
+                    var ci_ctx: CheckIgnoreCtx = .{
+                        .allocator = allocator,
+                        .io = io,
+                        .env = env,
+                        .candidates = cands,
+                    };
 
-                if (all_untracked_ignored and ho_ctx.err == null) {
-                    if (ho_ctx.result) |ho_res| {
-                        if (ho_res.exit_code == 0) {
-                            if (try parseHashObjectShas(allocator, ho_res.stdout, scan.dirty.len)) |blob_shas| {
-                                defer allocator.free(blob_shas);
-                                if (index_fast.applyInPlaceRegularPatch(allocator, io, env, &parsed, scan.dirty, blob_shas)) |patch| {
-                                    const known_changed: ?u64 = if (pre_root_matches_parent) patch.actual_changed else null;
-                                    return finalizeCheckpointCommit(
-                                        allocator,
-                                        io,
-                                        env,
-                                        git_ref,
-                                        target,
-                                        parent_sha,
-                                        parent_tree_sha,
-                                        patch.tree_sha,
-                                        known_changed,
-                                        .tier1_inplace,
-                                        message,
-                                    );
+                    const ci_thread: ?std.Thread = if (cands.len > 0)
+                        std.Thread.spawn(.{}, checkIgnoreThread, .{&ci_ctx}) catch null
+                    else
+                        null;
+                    const ho_thread: ?std.Thread = std.Thread.spawn(.{}, runExtGitStdinThread, .{&ho_ctx}) catch null;
+
+                    if (cands.len > 0 and ci_thread == null) checkIgnoreThread(&ci_ctx);
+                    if (ho_thread == null) runExtGitStdinThread(&ho_ctx);
+                    if (ci_thread) |t| t.join();
+                    if (ho_thread) |t| t.join();
+
+                    defer if (ho_ctx.result) |*r| r.deinit(allocator);
+                    if (cands.len > 0) {
+                        if (ci_ctx.err != null) {
+                            ci_failed = true;
+                        } else {
+                            ci_result = ci_ctx.result;
+                            ci_ctx.result = null;
+                        }
+                    }
+
+                    const all_untracked_ignored = (cands.len == 0) or
+                        (!ci_failed and ci_result != null and ci_result.?.all_ignored);
+
+                    if (all_untracked_ignored and ho_ctx.err == null) {
+                        if (ho_ctx.result) |ho_res| {
+                            if (ho_res.exit_code == 0) {
+                                if (try parseHashObjectShas(allocator, ho_res.stdout, scan.dirty.len)) |blob_shas| {
+                                    defer allocator.free(blob_shas);
+                                    if (index_fast.applyInPlaceRegularPatch(allocator, io, env, &parsed, scan.dirty, pre_stats, blob_shas)) |patch_val| {
+                                        var patch = patch_val;
+                                        defer patch.discard(allocator, io);
+                                        const res = try finalizeCheckpointCommit(
+                                            allocator,
+                                            io,
+                                            env,
+                                            git_ref,
+                                            target,
+                                            parent_sha,
+                                            parent_tree_sha,
+                                            patch.tree_sha,
+                                            patch.actual_changed,
+                                            .tier1_inplace,
+                                            message,
+                                        );
+                                        patch.commit(allocator, io, env.index_file) catch {};
+                                        return res;
+                                    }
                                 }
                             }
                         }

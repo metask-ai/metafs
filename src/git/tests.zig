@@ -2917,7 +2917,7 @@ test "index_fast eq 14: partial TREE invalidation (root_tree_sha == null, siblin
     }
 
     try repo.writeWsFile(gpa, io, "b/two.txt", "b1\n");
-    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq14", .git_ls_fast, .tier2_incremental);
+    try assertDiffAndCheckpointEquivalence(gpa, io, &repo, b0.base_commit_sha, "eq14", .git_ls_fast, .tier3_slow_fallback);
 }
 
 test "index_fast eq 15: interleaved files and subdir entries (src/a.txt, src/b/x.txt, src/c.txt)" {
@@ -3164,5 +3164,221 @@ test "currentWorkTreeSha uses clean index_fast path and matches write-tree when 
     try repo.writeWsFile(gpa, io, "a.txt", "modified\n");
     const dirty_mod_sha = try git.currentWorkTreeSha(gpa, io, repo.env);
     try std.testing.expect(!std.mem.eql(u8, &expected_base_tree, &dirty_mod_sha));
+}
+
+test "Item A regression: Tier 1 rejects file mutated between hash-object and patch" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, "race.txt", "base\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    _ = try git.freezeBase(gpa, io, repo.env, "n_item_a", repo.host_path, head_sha, null);
+    try ensureValidTreeCache(gpa, io, repo.env);
+
+    // Content A written, pre-hash stats captured, then hashed.
+    try repo.writeWsFile(gpa, io, "race.txt", "content-A\n");
+    var parsed = git.index_fast.parseIndex(gpa, io, repo.env).?;
+    defer parsed.deinit(gpa);
+    var scan = try git.index_fast.scanWorkTree(gpa, io, repo.env, &parsed);
+    defer scan.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), scan.dirty.len);
+    const pre_stats = git.index_fast.capturePreHashStats(gpa, io, repo.env, &parsed, scan.dirty).?;
+    defer gpa.free(pre_stats);
+
+    var ho = try git.runExtGit(gpa, io, repo.env, &.{ "hash-object", "-w", "race.txt" }, false);
+    defer ho.deinit(gpa);
+    const sha_a_hex = git.parseShaHex(ho.stdout).?;
+    var sha_a: [20]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&sha_a, &sha_a_hex);
+
+    // Overwrite with content B + bumped mtime (+5s) before patch runs.
+    try repo.writeWsFile(gpa, io, "race.txt", "content-BBBBBBBB\n");
+    const race_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "race.txt" });
+    defer gpa.free(race_abs);
+    const st0 = try Dir.cwd().statFile(io, race_abs, .{ .follow_symlinks = false });
+    try Dir.cwd().setTimestamps(io, race_abs, .{
+        .follow_symlinks = false,
+        .access_timestamp = .unchanged,
+        .modify_timestamp = .{ .new = Io.Timestamp.fromNanoseconds(st0.mtime.toNanoseconds() + 5_000_000_000) },
+    });
+
+    // Must abort Tier 1 (return null) rather than recording (sha=A, stat=B)!
+    const patch_opt = git.index_fast.applyInPlaceRegularPatch(gpa, io, repo.env, &parsed, scan.dirty, pre_stats, &.{sha_a});
+    try std.testing.expect(patch_opt == null);
+
+    // Next scan MUST still see race.txt as dirty and full checkpoint must capture content B.
+    var parsed2 = git.index_fast.parseIndex(gpa, io, repo.env).?;
+    defer parsed2.deinit(gpa);
+    var scan2 = try git.index_fast.scanWorkTree(gpa, io, repo.env, &parsed2);
+    defer scan2.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), scan2.dirty.len);
+    const head_ref_a = try git.formatHiddenHeadRef(gpa, "n_item_a");
+    defer gpa.free(head_ref_a);
+    var ckpt_b = try git.createCheckpointAtRef(gpa, io, repo.env, "n_item_a", .{
+        .git_ref = head_ref_a,
+        .expected_old_sha = git.zero_sha,
+    }, &head_sha, "capture-b");
+    defer ckpt_b.deinit(gpa);
+    const rev_spec = try std.fmt.allocPrint(gpa, "{s}:race.txt", .{ckpt_b.commit_sha});
+    defer gpa.free(rev_spec);
+    var show_b = try git.runBareGit(gpa, io, repo.git_dir, &.{ "show", rev_spec }, true, null);
+    defer show_b.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), show_b.exit_code);
+    try std.testing.expectEqualStrings("content-BBBBBBBB\n", show_b.stdout);
+}
+
+test "Item B1 regression: Tier 1 CasMismatch leaves index unchanged and zero .lock" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, "f.txt", "v0\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "n_item_b1", repo.host_path, head_sha, null);
+    try ensureValidTreeCache(gpa, io, repo.env);
+
+    const head_ref = try git.formatHiddenHeadRef(gpa, "n_item_b1");
+    defer gpa.free(head_ref);
+    try repo.writeWsFile(gpa, io, "f.txt", "v1\n");
+    var c1 = try git.createCheckpointAtRef(gpa, io, repo.env, "n_item_b1", .{
+        .git_ref = head_ref,
+        .expected_old_sha = git.zero_sha,
+    }, &b0.base_commit_sha, "c1");
+    defer c1.deinit(gpa);
+    try std.testing.expectEqual(git.CheckpointTier.tier1_inplace, c1.tier);
+
+    const idx_before = try Dir.cwd().readFileAlloc(io, repo.index_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(idx_before);
+    const st_before = try Dir.cwd().statFile(io, repo.index_path, .{ .follow_symlinks = false });
+
+    try repo.writeWsFile(gpa, io, "f.txt", "v2-cas-fail\n");
+    try std.testing.expectError(error.CasMismatch, git.createCheckpointAtRef(gpa, io, repo.env, "n_item_b1", .{
+        .git_ref = head_ref,
+        .expected_old_sha = b0.base_commit_sha, // wrong SHA triggers CasMismatch
+    }, &c1.commit_sha, "c2-stale"));
+
+    const idx_after = try Dir.cwd().readFileAlloc(io, repo.index_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(idx_after);
+    const st_after = try Dir.cwd().statFile(io, repo.index_path, .{ .follow_symlinks = false });
+    try std.testing.expectEqualSlices(u8, idx_before, idx_after);
+    try std.testing.expectEqual(st_before.mtime.toNanoseconds(), st_after.mtime.toNanoseconds());
+
+    const lock_path = try std.fmt.allocPrint(gpa, "{s}.lock", .{repo.index_path});
+    defer gpa.free(lock_path);
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, lock_path, .{ .follow_symlinks = false }));
+}
+
+test "Item B2 regression: stale index referencing pruned loose blob rebuilds from parent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, "keep.txt", "base\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "n_item_b2", repo.host_path, head_sha, null);
+    try ensureValidTreeCache(gpa, io, repo.env);
+
+    // Stage an unreferenced blob into the workspace index (simulating post-index-write, pre-ref-CAS crash),
+    // then unlink that loose blob (simulating host `git gc --prune=now`).
+    try repo.writeWsFile(gpa, io, "ghost.txt", "will-be-pruned\n");
+    var add_g = try git.runExtGit(gpa, io, repo.env, &.{ "add", "ghost.txt" }, false);
+    defer add_g.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), add_g.exit_code);
+    var wt_g = try git.runExtGit(gpa, io, repo.env, &.{"write-tree"}, false);
+    defer wt_g.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), wt_g.exit_code);
+
+    var rev_b = try git.runExtGit(gpa, io, repo.env, &.{ "rev-parse", ":ghost.txt" }, true);
+    defer rev_b.deinit(gpa);
+    const ghost_sha = git.parseShaHex(rev_b.stdout).?;
+    const obj_path = try std.fmt.allocPrint(gpa, "{s}/objects/{s}/{s}", .{ repo.git_dir, ghost_sha[0..2], ghost_sha[2..] });
+    defer gpa.free(obj_path);
+    try Dir.cwd().deleteFile(io, obj_path);
+
+    // Also modify keep.txt so Tier 1 would otherwise run against the poisoned index.
+    try repo.writeWsFile(gpa, io, "keep.txt", "updated\n");
+
+    const head_ref = try git.formatHiddenHeadRef(gpa, "n_item_b2");
+    defer gpa.free(head_ref);
+    var ckpt = try git.createCheckpointAtRef(gpa, io, repo.env, "n_item_b2", .{
+        .git_ref = head_ref,
+        .expected_old_sha = git.zero_sha,
+    }, &b0.base_commit_sha, "after-gc");
+    defer ckpt.deinit(gpa);
+    try std.testing.expect(!ckpt.unchanged);
+    try assertFsckClean(gpa, io, repo.git_dir);
+}
+
+test "Item B3 regression: isObjectPrunedStderr matches Git 2.54 write-tree output" {
+    const sample = "error: invalid object 100644 cafd29f6abf0fc6a7412e77a33dece5e24c1bcf4 for 'c.txt'\nfatal: git-write-tree: error building trees\n";
+    try std.testing.expect(git.runner.isObjectPrunedStderr(sample));
+    try std.testing.expect(git.runner.isObjectPrunedStderr("error: invalid object 100644 0123 for 'x'"));
+    try std.testing.expect(git.runner.isObjectPrunedStderr("fatal: git-write-tree: error building trees"));
+}
+
+test "Item B4 regression: parseTreeExtNode enforces recursion depth limit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.writeHostFile(gpa, io, "a.txt", "v0\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    _ = try git.freezeBase(gpa, io, repo.env, "n_item_b4", repo.host_path, head_sha, null);
+
+    // Strip existing trailer + append a synthetic 265-level deep TREE extension.
+    const raw = try Dir.cwd().readFileAlloc(io, repo.index_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(raw);
+    const body = raw[0 .. raw.len - 20];
+
+    var tree_ext: std.ArrayList(u8) = .empty;
+    defer tree_ext.deinit(gpa);
+    // Root node: "" \0 "-1 1\n"
+    try tree_ext.appendSlice(gpa, "\x00-1 1\n");
+    var d: usize = 0;
+    while (d < 265) : (d += 1) {
+        const sub: u8 = if (d + 1 < 265) '1' else '0';
+        try tree_ext.appendSlice(gpa, "d\x00-1 ");
+        try tree_ext.append(gpa, sub);
+        try tree_ext.append(gpa, '\n');
+    }
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, body);
+    try buf.appendSlice(gpa, "TREE");
+    var len_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_be, @intCast(tree_ext.items.len), .big);
+    try buf.appendSlice(gpa, &len_be);
+    try buf.appendSlice(gpa, tree_ext.items);
+    var trailer: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(buf.items, &trailer, .{});
+    try buf.appendSlice(gpa, &trailer);
+    try Dir.cwd().writeFile(io, .{ .sub_path = repo.index_path, .data = buf.items });
+
+    var parsed = git.index_fast.parseIndex(gpa, io, repo.env).?;
+    defer parsed.deinit(gpa);
+    // Deep TREE extension must be rejected cleanly (empty tree_cache, null root_tree_sha).
+    try std.testing.expectEqual(@as(usize, 0), parsed.tree_cache.count());
+    try std.testing.expect(parsed.root_tree_sha == null);
 }
 

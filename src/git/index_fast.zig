@@ -101,9 +101,33 @@ pub const ScanResult = struct {
     }
 };
 
+pub const PreHashStat = struct {
+    ctime_sec: u32,
+    ctime_nsec: u32,
+    mtime_sec: u32,
+    mtime_nsec: u32,
+    mode: u32,
+    size: u32,
+};
+
 pub const PatchResult = struct {
     tree_sha: [40]u8,
     actual_changed: u64,
+    staged_lock_path: ?[]u8 = null,
+
+    pub fn commit(self: *PatchResult, allocator: std.mem.Allocator, io: Io, index_file: []const u8) !void {
+        const lock_path = self.staged_lock_path orelse return;
+        try Dir.rename(Dir.cwd(), lock_path, Dir.cwd(), index_file, io);
+        allocator.free(lock_path);
+        self.staged_lock_path = null;
+    }
+
+    pub fn discard(self: *PatchResult, allocator: std.mem.Allocator, io: Io) void {
+        const lock_path = self.staged_lock_path orelse return;
+        Dir.cwd().deleteFile(io, lock_path) catch {};
+        allocator.free(lock_path);
+        self.staged_lock_path = null;
+    }
 };
 
 var tmp_obj_counter: std.atomic.Value(u64) = .init(0);
@@ -228,15 +252,19 @@ fn clearTreeCache(
     owned_keys.clearRetainingCapacity();
 }
 
+const max_tree_ext_depth: usize = 256;
+
 fn parseTreeExtNode(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     pos: *usize,
     end: usize,
     parent_prefix: ?[]const u8,
+    depth: usize,
     tree_cache: *std.StringHashMapUnmanaged(TreeCacheEntry),
     owned_keys: *std.ArrayList([]u8),
 ) bool {
+    if (depth > max_tree_ext_depth) return false;
     const nul = std.mem.indexOfScalarPos(u8, bytes[0..end], pos.*, 0) orelse return false;
     const comp = bytes[pos.*..nul];
     pos.* = nul + 1;
@@ -284,7 +312,7 @@ fn parseTreeExtNode(
 
     var i: u32 = 0;
     while (i < subtree_count) : (i += 1) {
-        if (!parseTreeExtNode(allocator, bytes, pos, end, full_path, tree_cache, owned_keys)) {
+        if (!parseTreeExtNode(allocator, bytes, pos, end, full_path, depth + 1, tree_cache, owned_keys)) {
             return false;
         }
     }
@@ -483,7 +511,7 @@ fn parseIndexFallible(allocator: std.mem.Allocator, io: Io, env: runner.GitEnv, 
             const ext_end = offset + ext_size;
             clearTreeCache(allocator, &tree_cache, &owned_tree_keys);
             if (ext_size > 0) {
-                if (!parseTreeExtNode(allocator, bytes, &pos, ext_end, null, &tree_cache, &owned_tree_keys) or pos != ext_end) {
+                if (!parseTreeExtNode(allocator, bytes, &pos, ext_end, null, 0, &tree_cache, &owned_tree_keys) or pos != ext_end) {
                     clearTreeCache(allocator, &tree_cache, &owned_tree_keys);
                 }
             }
@@ -1545,21 +1573,70 @@ pub fn isTier1Eligible(
     return true;
 }
 
+/// Captures FD-anchored pre-hash `stat` snapshots for all dirty entries BEFORE `hash-object` runs.
+/// Returns `null` if any entry is non-regular, >= 4 GiB, or fails stat/timestamp conversion.
+pub fn capturePreHashStats(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    parsed: *const ParsedIndex,
+    dirty: []const DirtyEntry,
+) ?[]PreHashStat {
+    return capturePreHashStatsFallible(allocator, io, env, parsed, dirty) catch null;
+}
+
+fn capturePreHashStatsFallible(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    parsed: *const ParsedIndex,
+    dirty: []const DirtyEntry,
+) ![]PreHashStat {
+    var root_dir = try Dir.cwd().openDir(io, env.work_tree, .{ .follow_symlinks = false });
+    defer root_dir.close(io);
+
+    const out = try allocator.alloc(PreHashStat, dirty.len);
+    errdefer allocator.free(out);
+
+    for (dirty, 0..) |d, i| {
+        const entry = parsed.entries[d.entry_idx];
+        const st = try statRelPathNoFollow(io, root_dir, entry.path);
+        if (st.kind != .file) return error.NotEligible;
+        if (st.size >= 0x1_0000_0000) return error.NotEligible;
+        const ctime = nsToU32Pair(st.ctime.toNanoseconds()) orelse return error.NotEligible;
+        const mtime = nsToU32Pair(st.mtime.toNanoseconds()) orelse return error.NotEligible;
+        const perm_bits: u32 = if (builtin.os.tag == .windows) 0 else @intCast(st.permissions.toMode() & 0o7777);
+        const mode: u32 = if ((perm_bits & 0o100) != 0) 0o100755 else 0o100644;
+        out[i] = .{
+            .ctime_sec = ctime.sec,
+            .ctime_nsec = ctime.nsec,
+            .mtime_sec = mtime.sec,
+            .mtime_nsec = mtime.nsec,
+            .mode = mode,
+            .size = @intCast(st.size),
+        };
+    }
+    return out;
+}
+
 /// Patches modified regular / mode-only entries directly in `parsed.bytes`, writes updated loose
 /// Git tree objects bottom-up (preserving exact `base_name_compare` sort order), patches `TREE`
-/// cache-tree SHAs in-place, recomputes the index trailer SHA-1, and atomically replaces
-/// `env.index_file` via `<env.index_file>.lock`.
+/// cache-tree SHAs in-place, recomputes the index trailer SHA-1, and stages the patched index at
+/// `<env.index_file>.lock`. Callers MUST call `PatchResult.commit` ONLY after ref CAS succeeds
+/// (or `PatchResult.discard` on any failure) so a failed checkpoint never publishes a stale index.
 ///
-/// Returns `null` on any guard failure or I/O error so callers fall back cleanly to Tier 2.
+/// Re-stats every dirty entry after `hash-object` and aborts if size, mtime (sec+nsec), or mode
+/// changed relative to `pre_stats`. Always writes `pre_stats` into the index (never `stat_after`).
 pub fn applyInPlaceRegularPatch(
     allocator: std.mem.Allocator,
     io: Io,
     env: runner.GitEnv,
     parsed: *ParsedIndex,
     dirty: []const DirtyEntry,
+    pre_stats: []const PreHashStat,
     new_blob_shas: []const [20]u8,
 ) ?PatchResult {
-    return applyInPlaceRegularPatchFallible(allocator, io, env, parsed, dirty, new_blob_shas) catch null;
+    return applyInPlaceRegularPatchFallible(allocator, io, env, parsed, dirty, pre_stats, new_blob_shas) catch null;
 }
 
 fn applyInPlaceRegularPatchFallible(
@@ -1568,10 +1645,11 @@ fn applyInPlaceRegularPatchFallible(
     env: runner.GitEnv,
     parsed: *ParsedIndex,
     dirty: []const DirtyEntry,
+    pre_stats: []const PreHashStat,
     new_blob_shas: []const [20]u8,
 ) !PatchResult {
     if (!isTier1Eligible(env, parsed, dirty)) return error.NotEligible;
-    if (new_blob_shas.len != dirty.len) return error.NotEligible;
+    if (pre_stats.len != dirty.len or new_blob_shas.len != dirty.len) return error.NotEligible;
 
     // Map dir rel_path -> index in `parsed.tracked_dirs`.
     var dir_idx_map: std.StringHashMapUnmanaged(usize) = .empty;
@@ -1632,26 +1710,35 @@ fn applyInPlaceRegularPatchFallible(
     var actual_changed: u64 = 0;
     for (dirty, 0..) |d, i| {
         const entry = parsed.entries[d.entry_idx];
-        const st = try statRelPathNoFollow(io, root_dir, entry.path);
-        if (st.kind != .file) return error.NotEligible;
-        if (st.size >= 0x1_0000_0000) return error.NotEligible;
+        const pre = pre_stats[i];
+        const st_after = try statRelPathNoFollow(io, root_dir, entry.path);
+        if (st_after.kind != .file) return error.NotEligible;
+        if (st_after.size >= 0x1_0000_0000) return error.NotEligible;
+        const mtime_after = nsToU32Pair(st_after.mtime.toNanoseconds()) orelse return error.NotEligible;
+        const perm_bits_after: u32 = if (builtin.os.tag == .windows) 0 else @intCast(st_after.permissions.toMode() & 0o7777);
+        const mode_after: u32 = if ((perm_bits_after & 0o100) != 0) 0o100755 else 0o100644;
 
-        const ctime = nsToU32Pair(st.ctime.toNanoseconds()) orelse return error.NotEligible;
-        const mtime = nsToU32Pair(st.mtime.toNanoseconds()) orelse return error.NotEligible;
-        const perm_bits: u32 = if (builtin.os.tag == .windows) 0 else @intCast(st.permissions.toMode() & 0o7777);
-        const new_mode: u32 = if ((perm_bits & 0o100) != 0) 0o100755 else 0o100644;
+        // Abort Tier 1 if the file changed while `hash-object` was reading it.
+        if (@as(u32, @intCast(st_after.size)) != pre.size or
+            mtime_after.sec != pre.mtime_sec or
+            mtime_after.nsec != pre.mtime_nsec or
+            mode_after != pre.mode)
+        {
+            return error.NotEligible;
+        }
+
         const new_sha = new_blob_shas[i];
-        const changed = (new_mode != entry.mode) or !std.mem.eql(u8, &new_sha, &entry.sha1);
+        const changed = (pre.mode != entry.mode) or !std.mem.eql(u8, &new_sha, &entry.sha1);
         if (changed) actual_changed += 1;
 
         pending[i] = .{
             .entry_idx = d.entry_idx,
-            .ctime_sec = ctime.sec,
-            .ctime_nsec = ctime.nsec,
-            .mtime_sec = mtime.sec,
-            .mtime_nsec = mtime.nsec,
-            .new_mode = new_mode,
-            .new_size = @intCast(st.size),
+            .ctime_sec = pre.ctime_sec,
+            .ctime_nsec = pre.ctime_nsec,
+            .mtime_sec = pre.mtime_sec,
+            .mtime_nsec = pre.mtime_nsec,
+            .new_mode = pre.mode,
+            .new_size = pre.size,
             .new_sha = new_sha,
             .changed = changed,
         };
@@ -1783,9 +1870,9 @@ fn applyInPlaceRegularPatchFallible(
     Sha1.hash(parsed.bytes[0..body_end], &trailer, .{});
     @memcpy(parsed.bytes[body_end..parsed.bytes.len], &trailer);
 
-    // Atomic replacement via `<index_file>.lock`.
+    // Stage patched index at `<index_file>.lock`; caller commits via rename AFTER ref CAS succeeds.
     const lock_path = try std.fmt.allocPrint(allocator, "{s}.lock", .{env.index_file});
-    defer allocator.free(lock_path);
+    errdefer allocator.free(lock_path);
 
     {
         const lock_file = try Dir.cwd().createFile(io, lock_path, .{
@@ -1799,13 +1886,10 @@ fn applyInPlaceRegularPatchFallible(
         try lock_file.writeStreamingAll(io, parsed.bytes);
         lock_file.close(io);
     }
-    errdefer Dir.cwd().deleteFile(io, lock_path) catch {};
-
-    try Dir.rename(Dir.cwd(), lock_path, Dir.cwd(), env.index_file, io);
-    parsed.root_tree_sha = new_root_sha;
 
     return .{
         .tree_sha = hexFromDigest(new_root_sha),
         .actual_changed = actual_changed,
+        .staged_lock_path = lock_path,
     };
 }

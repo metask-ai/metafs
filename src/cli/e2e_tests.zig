@@ -2331,14 +2331,24 @@ test "E2E 19: no-.gitignore staging isolation, fork reconcile, non-inherited --c
 
     try h.writeFile(a_path, "build/new_src.cpp", "int ok() { return 1; }\n");
     {
-        var add_res = try git.runExtGit(gpa, h.io, .{
-            .git_dir = repo_rec.git_dir_path,
-            .work_tree = a_path,
-            .index_file = a_node.index_path.?,
-            .base_environ = &h.env_map,
-        }, &.{ "add", "-f", "build/new_src.cpp" }, false);
-        defer add_res.deinit(gpa);
-        try std.testing.expectEqual(@as(u8, 0), add_res.exit_code);
+        // Temporarily delete A's ephemeral policy rows so `metafs checkpoint` legitimately commits
+        // `build/new_src.cpp` into A's active checkpoint, then restore the stale `.ephemeral` policy
+        // to exercise live-fork reconciliation against a ref-protected tree.
+        {
+            var del = try db.prepare("DELETE FROM node_policy_map WHERE node_id = ?;");
+            defer del.deinit();
+            try del.bindText(1, a_id);
+            try del.execDone();
+        }
+        {
+            const r = try h.runCli(&.{ "metafs", "checkpoint", "A", "-m", "track-build-src", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        }
+        try store.putPolicyEntries(&db, a_id, &.{
+            .{ .rel_path = "build", .entry_kind = .dir, .policy = .ephemeral, .placement = .in_work_tree, .seed_mode = .empty, .source_rule = "adapter:cpp" },
+        });
     }
     var d_path: []u8 = undefined;
     {
@@ -2349,6 +2359,7 @@ test "E2E 19: no-.gitignore staging isolation, fork reconcile, non-inherited --c
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
         d_path = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+        errdefer gpa.free(d_path);
         try std.testing.expect(j.value.object.get("warnings").?.array.items.len >= 1);
     }
     defer gpa.free(d_path);
