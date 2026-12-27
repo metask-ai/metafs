@@ -26,6 +26,7 @@ pub const SQLITE_TEXT: c_int = 3;
 pub const SQLITE_BLOB: c_int = 4;
 pub const SQLITE_NULL: c_int = 5;
 
+pub const SQLITE_OPEN_READONLY: c_int = 0x00000001;
 pub const SQLITE_OPEN_READWRITE: c_int = 0x00000002;
 pub const SQLITE_OPEN_CREATE: c_int = 0x00000004;
 pub const SQLITE_OPEN_MEMORY: c_int = 0x00000080;
@@ -461,6 +462,31 @@ pub const Db = struct {
         return db;
     }
 
+    /// Opens an existing file-backed SQLite connection read-only without creating files,
+    /// modifying journal mode, or running schema migrations.
+    pub fn openFileReadOnly(path: [:0]const u8) Error!Db {
+        var handle: ?*sqlite3 = null;
+        const rc = sqlite3_open_v2(
+            path.ptr,
+            &handle,
+            SQLITE_OPEN_READONLY,
+            null,
+        );
+        if (rc != SQLITE_OK or handle == null) {
+            if (handle) |h| _ = sqlite3_close_v2(h);
+            return error.OpenFailed;
+        }
+        var db: Db = .{ .handle = handle.? };
+        errdefer db.close();
+        db.exec("PRAGMA busy_timeout = 5000;") catch return error.PragmaInitFailed;
+        const timeout = db.queryInt("PRAGMA busy_timeout;") catch return error.PragmaInitFailed;
+        if (timeout != 5000) return error.PragmaInitFailed;
+        db.exec("PRAGMA query_only = ON;") catch return error.PragmaInitFailed;
+        const qo = db.queryInt("PRAGMA query_only;") catch return error.PragmaInitFailed;
+        if (qo != 1) return error.PragmaInitFailed;
+        return db;
+    }
+
     fn initConnectionPragmas(self: *Db, file_backed: bool) Error!void {
         // busy_timeout MUST be installed first so WAL negotiation waits rather than failing fast.
         self.exec("PRAGMA busy_timeout = 5000;") catch return error.PragmaInitFailed;
@@ -584,7 +610,7 @@ pub const Db = struct {
         return try stmt.columnOptTextDupe(allocator, 0);
     }
 
-    fn hasColumn(self: *Db, pragma_sql: [:0]const u8, col_name: []const u8) Error!bool {
+    pub fn hasColumn(self: *Db, pragma_sql: [:0]const u8, col_name: []const u8) Error!bool {
         var stmt = try self.prepare(pragma_sql);
         defer stmt.deinit();
         while (try stmt.step()) {
@@ -594,7 +620,7 @@ pub const Db = struct {
         return false;
     }
 
-    fn hasTable(self: *Db, table_name: []const u8) Error!bool {
+    pub fn hasTable(self: *Db, table_name: []const u8) Error!bool {
         var stmt = try self.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1;");
         defer stmt.deinit();
         try stmt.bindText(1, table_name);

@@ -20,7 +20,7 @@ pub const BindingsError = bindings.BindingsError;
 pub const validateBindingsConfig = bindings.validateBindingsConfig;
 pub const evaluateBindings = bindings.evaluateBindings;
 
-pub const app_version: []const u8 = "0.2.0";
+pub const app_version: []const u8 = "0.3.0";
 pub const git_commit: []const u8 = build_options.git_commit;
 pub const schema_version: u32 = 1;
 

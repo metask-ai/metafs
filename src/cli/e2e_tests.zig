@@ -5613,3 +5613,626 @@ test "E2E 38: leases inspection, --revoke-lease --ack-unsafe, nested pooled exec
         try std.testing.expectEqual(@as(i64, 1), data.get("ops_reconciled").?.integer);
     }
 }
+
+test "E2E 39: bindings lifecycle, fork recalculation, rm slot reuse, port probing, INVALID_CONFIG, env protection, and concurrent create" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Part A: Lifecycle, slot allocation/reuse, fork recalculation, 0o444 materialization,
+    // env conflict protection, zero .git in work/, and INVALID_CONFIG rejections.
+    {
+        var h = try Harness.init(gpa);
+        defer h.deinit();
+
+        try h.writeFile(h.repo_root, "shared_fix/data.txt", "fixture\n");
+        const cfg_json =
+            \\{
+            \\  "version": 1,
+            \\  "adapters": { "enabled": ["zig"] },
+            \\  "bindings": {
+            \\    "port_pool": { "base": 24000, "stride": 8 },
+            \\    "ports": ["http", "admin"],
+            \\    "dirs": ["pg_data", "tmp"],
+            \\    "shared": { "fixtures": { "path": "shared_fix", "mode": "ro" } },
+            \\    "env": {
+            \\      "APP_URL": "http://127.0.0.1:${ports.http}/${namespace}",
+            \\      "PG_DATA": "${dirs.pg_data}",
+            \\      "FIX_DIR": "${shared.fixtures}",
+            \\      "SLOT_VAL": "${slot}",
+            \\      "WS_ID": "${ws_name}",
+            \\      "NODE_ID": "${node_id}",
+            \\      "WORK_DIR": "${work_dir}",
+            \\      "METAFS_EVIL": "override",
+            \\      "METAFS_LEASE_MODE": "unpooled",
+            \\      "METAFS_LEASE_ID": "99999",
+            \\      "GIT_DIR": "/evil-git",
+            \\      "PATH": "/evil-path",
+            \\      "ZIG_GLOBAL_CACHE_DIR": "/evil-zig-cache"
+            \\    }
+            \\  }
+            \\}
+        ;
+        try h.writeFile(h.repo_root, ".metafs.json", cfg_json);
+        {
+            var r = try git.runGitInCwd(gpa, io, h.repo_root, &.{ "add", ".metafs.json", "shared_fix/data.txt" }, false);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        }
+        {
+            var r = try git.runGitInCwd(gpa, io, h.repo_root, &.{
+                "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "add bindings config",
+            }, false);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        }
+
+        {
+            const r = try h.runCli(&.{ "metafs", "init", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        }
+
+        var b0_rt: []u8 = undefined;
+        var b0_work: []u8 = undefined;
+        var b0_id: []u8 = undefined;
+        var b0_pg: []u8 = undefined;
+        var b0_bf: []u8 = undefined;
+        var b0_ef: []u8 = undefined;
+        var b1_rt: []u8 = undefined;
+        var b2_rt: []u8 = undefined;
+
+        {
+            const r = try h.runCli(&.{ "metafs", "create", "b-0", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            const d = j.value.object.get("data").?.object;
+            const b = d.get("bindings").?.object;
+            try std.testing.expectEqual(@as(i64, 0), b.get("slot").?.integer);
+            try std.testing.expectEqualStrings("ws_0", b.get("namespace").?.string);
+            try std.testing.expectEqual(@as(i64, 24000), b.get("port_base").?.integer);
+            try std.testing.expectEqual(@as(i64, 24000), b.get("ports").?.object.get("http").?.object.get("value").?.integer);
+            try std.testing.expectEqual(@as(i64, 24001), b.get("ports").?.object.get("admin").?.object.get("value").?.integer);
+            b0_id = try gpa.dupe(u8, d.get("node_id").?.string);
+            b0_work = try gpa.dupe(u8, d.get("work_path").?.string);
+            b0_rt = try gpa.dupe(u8, b.get("runtime_dir").?.string);
+            b0_pg = try gpa.dupe(u8, b.get("dirs").?.object.get("pg_data").?.string);
+            b0_bf = try gpa.dupe(u8, b.get("bindings_file").?.string);
+            b0_ef = try gpa.dupe(u8, b.get("env_file").?.string);
+        }
+        defer gpa.free(b0_id);
+        defer gpa.free(b0_work);
+        defer gpa.free(b0_rt);
+        defer gpa.free(b0_pg);
+        defer gpa.free(b0_bf);
+        defer gpa.free(b0_ef);
+
+        // bindings.json and bindings.env live outside work/, are 0o444, and work/ has zero .git or binding files.
+        try std.testing.expect(!std.mem.startsWith(u8, b0_rt, b0_work));
+        try std.testing.expect(!h.fileExists(b0_work, ".git"));
+        try std.testing.expect(!h.fileExists(b0_work, "bindings.json"));
+        try std.testing.expect(!h.fileExists(b0_work, "bindings.env"));
+        const bj_stat = try Dir.cwd().statFile(io, b0_bf, .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), bj_stat.permissions.toMode() & 0o777);
+        const be_stat = try Dir.cwd().statFile(io, b0_ef, .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), be_stat.permissions.toMode() & 0o777);
+        {
+            const diff_r = try h.runCli(&.{ "metafs", "diff", "b-0", "--stat", "--json" });
+            defer gpa.free(diff_r.stdout);
+            defer gpa.free(diff_r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, diff_r.code);
+            var j = try parseJsonTree(gpa, diff_r.stdout);
+            defer j.deinit();
+            try std.testing.expectEqual(@as(i64, 0), j.value.object.get("data").?.object.get("files_changed").?.integer);
+        }
+
+        // Slots 1 and 2 are allocated sequentially with distinct ports and runtime dirs.
+        {
+            const r = try h.runCli(&.{ "metafs", "create", "b-1", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            const b = j.value.object.get("data").?.object.get("bindings").?.object;
+            try std.testing.expectEqual(@as(i64, 1), b.get("slot").?.integer);
+            try std.testing.expectEqual(@as(i64, 24008), b.get("port_base").?.integer);
+            try std.testing.expectEqual(@as(i64, 24008), b.get("ports").?.object.get("http").?.object.get("value").?.integer);
+            b1_rt = try gpa.dupe(u8, b.get("runtime_dir").?.string);
+        }
+        defer gpa.free(b1_rt);
+        {
+            const r = try h.runCli(&.{ "metafs", "create", "b-2", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            const b = j.value.object.get("data").?.object.get("bindings").?.object;
+            try std.testing.expectEqual(@as(i64, 2), b.get("slot").?.integer);
+            try std.testing.expectEqual(@as(i64, 24016), b.get("port_base").?.integer);
+            b2_rt = try gpa.dupe(u8, b.get("runtime_dir").?.string);
+        }
+        defer gpa.free(b2_rt);
+        try std.testing.expect(!std.mem.eql(u8, b0_rt, b1_rt));
+        try std.testing.expect(!std.mem.eql(u8, b1_rt, b2_rt));
+
+        // rm b-1 removes runtime/<b1_id>/ and frees slot 1 for reuse.
+        {
+            const r = try h.runCli(&.{ "metafs", "rm", "b-1", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        }
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, b1_rt, .{}));
+
+        {
+            const r = try h.runCli(&.{ "metafs", "create", "b-reuse", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            const b = j.value.object.get("data").?.object.get("bindings").?.object;
+            try std.testing.expectEqual(@as(i64, 1), b.get("slot").?.integer);
+            try std.testing.expectEqual(@as(i64, 24008), b.get("port_base").?.integer);
+        }
+
+        // fork b-0 -> b-fork recalculates a NEW slot (3), new ports, and new runtime dirs.
+        {
+            const r = try h.runCli(&.{ "metafs", "fork", "b-0", "b-fork", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            const b = j.value.object.get("data").?.object.get("bindings").?.object;
+            try std.testing.expectEqual(@as(i64, 3), b.get("slot").?.integer);
+            try std.testing.expectEqual(@as(i64, 24024), b.get("port_base").?.integer);
+            try std.testing.expectEqual(@as(i64, 24024), b.get("ports").?.object.get("http").?.object.get("value").?.integer);
+            try std.testing.expect(!std.mem.eql(u8, b0_rt, b.get("runtime_dir").?.string));
+            try std.testing.expect(!std.mem.eql(u8, b0_pg, b.get("dirs").?.object.get("pg_data").?.string));
+        }
+
+        // bindings.env protection on `metafs env --git-shim=readonly --json`.
+        {
+            const r = try h.runCli(&.{ "metafs", "env", "b-0", "--git-shim=readonly", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            const env_obj = j.value.object.get("data").?.object.get("env").?.object;
+            try std.testing.expectEqualStrings("0", env_obj.get("METAFS_SLOT").?.string);
+            try std.testing.expectEqualStrings("ws_0", env_obj.get("METAFS_NAMESPACE").?.string);
+            try std.testing.expectEqualStrings("24000", env_obj.get("METAFS_PORT_BASE").?.string);
+            try std.testing.expectEqualStrings("8", env_obj.get("METAFS_PORT_STRIDE").?.string);
+            try std.testing.expectEqualStrings(b0_bf, env_obj.get("METAFS_BINDINGS_FILE").?.string);
+            try std.testing.expectEqualStrings(b0_ef, env_obj.get("METAFS_ENV_FILE").?.string);
+            try std.testing.expectEqualStrings("http://127.0.0.1:24000/ws_0", env_obj.get("APP_URL").?.string);
+            try std.testing.expectEqualStrings(b0_pg, env_obj.get("PG_DATA").?.string);
+            try std.testing.expectEqualStrings("0", env_obj.get("SLOT_VAL").?.string);
+            try std.testing.expectEqualStrings("b-0", env_obj.get("WS_ID").?.string);
+            try std.testing.expectEqualStrings(b0_id, env_obj.get("NODE_ID").?.string);
+            try std.testing.expectEqualStrings(b0_work, env_obj.get("WORK_DIR").?.string);
+            try std.testing.expect(env_obj.get("METAFS_EVIL") == null);
+            try std.testing.expect(env_obj.get("METAFS_LEASE_MODE") == null);
+            try std.testing.expect(env_obj.get("METAFS_LEASE_ID") == null);
+            try std.testing.expect(env_obj.get("GIT_DIR") == null);
+            try std.testing.expect(!std.mem.eql(u8, "/evil-path", env_obj.get("PATH").?.string));
+            try std.testing.expect(!std.mem.eql(u8, "/evil-zig-cache", env_obj.get("ZIG_GLOBAL_CACHE_DIR").?.string));
+
+            const warns = j.value.object.get("warnings").?.array.items;
+            var saw_metafs = false;
+            var saw_git = false;
+            var saw_path = false;
+            var saw_adapter = false;
+            for (warns) |wv| {
+                const ws = wv.string;
+                if (std.mem.indexOf(u8, ws, "METAFS_EVIL") != null) saw_metafs = true;
+                if (std.mem.indexOf(u8, ws, "GIT_DIR") != null) saw_git = true;
+                if (std.mem.indexOf(u8, ws, "'PATH'") != null) saw_path = true;
+                if (std.mem.indexOf(u8, ws, "ZIG_GLOBAL_CACHE_DIR") != null) saw_adapter = true;
+            }
+            try std.testing.expect(saw_metafs and saw_git and saw_path and saw_adapter);
+        }
+
+        // METAFS_LEASE_MODE and METAFS_LEASE_ID remain locked in `metafs exec` even if listed in bindings.env.
+        {
+            const base_dir = Dir.path.dirname(h.metafs_home).?;
+            const out_file = try Dir.path.join(gpa, &.{ base_dir, "bindings_exec_env.txt" });
+            defer gpa.free(out_file);
+            const sh_cmd_plain = try std.fmt.allocPrint(gpa, "printf '%s|%s|%s|%s' \"$METAFS_LEASE_MODE\" \"$METAFS_LEASE_ID\" \"$METAFS_SLOT\" \"$APP_URL\" > '{s}'", .{out_file});
+            defer gpa.free(sh_cmd_plain);
+            const sh_cmd = try gpa.dupeZ(u8, sh_cmd_plain);
+            defer gpa.free(sh_cmd);
+            const r = try h.runCli(&.{ "metafs", "exec", "b-0", "--", "sh", "-c", sh_cmd });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            const body = try Dir.cwd().readFileAlloc(io, out_file, gpa, .limited(512));
+            defer gpa.free(body);
+            try std.testing.expect(std.mem.startsWith(u8, body, "pooled|"));
+            try std.testing.expect(std.mem.indexOf(u8, body, "99999") == null);
+            try std.testing.expect(std.mem.endsWith(u8, body, "|0|http://127.0.0.1:24000/ws_0"));
+        }
+
+        // Invalid bindings configs rejected with INVALID_CONFIG (exit 2).
+        const bad_configs = [_][:0]const u8{
+            "{\"version\":1,\"bindings\":{\"env\":{\"X\":\"${unknown}\"}}}",
+            "{\"version\":1,\"bindings\":{\"port_pool\":{\"base\":25000,\"stride\":1},\"ports\":[\"a\",\"b\"]}}",
+            "{\"version\":1,\"bindings\":{\"port_pool\":{\"base\":65534,\"stride\":4},\"ports\":[\"a\",\"b\",\"c\"]}}",
+            "{\"version\":1,\"bindings\":{\"shared\":{\"s\":{\"path\":\"shared_fix\",\"mode\":\"append\"}}}}",
+        };
+        for (bad_configs, 0..) |bad_json, idx| {
+            try h.writeFile(h.repo_root, ".metafs.json", bad_json);
+            var nbuf: [32]u8 = undefined;
+            const bad_name = try std.fmt.bufPrintZ(&nbuf, "bad-{d}", .{idx});
+            const r = try h.runCli(&.{ "metafs", "create", bad_name, "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            try std.testing.expectEqualStrings("INVALID_CONFIG", j.value.object.get("error").?.object.get("code").?.string);
+        }
+    }
+
+    // Part B: Loopback TCP listener triggers probe == "in_use" + warning on create/fork/status/exec
+    // without blocking exec.
+    {
+        var srv0_opt: ?std.Io.net.Server = null;
+        var srv1_opt: ?std.Io.net.Server = null;
+        defer if (srv0_opt) |*s| s.deinit(io);
+        defer if (srv1_opt) |*s| s.deinit(io);
+
+        var chosen_base: u16 = 0;
+        var attempt: usize = 0;
+        while (attempt < 16) : (attempt += 1) {
+            const addr0: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+            var s0 = try addr0.listen(io, .{ .reuse_address = false });
+            const p0 = s0.socket.address.ip4.port;
+            if (p0 >= 1024 and p0 <= 65535 - 16) {
+                const addr1: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(p0 + 8) };
+                if (addr1.listen(io, .{ .reuse_address = false })) |s1| {
+                    srv0_opt = s0;
+                    srv1_opt = s1;
+                    chosen_base = p0;
+                    break;
+                } else |_| {}
+            }
+            s0.deinit(io);
+        }
+        try std.testing.expect(chosen_base >= 1024);
+
+        var h = try Harness.init(gpa);
+        defer h.deinit();
+        const probe_cfg = try std.fmt.allocPrint(
+            gpa,
+            "{{\"version\":1,\"bindings\":{{\"port_pool\":{{\"base\":{d},\"stride\":8}},\"ports\":[\"http\"]}}}}",
+            .{chosen_base},
+        );
+        defer gpa.free(probe_cfg);
+        try h.writeFile(h.repo_root, ".metafs.json", probe_cfg);
+        {
+            const r = try h.runCli(&.{ "metafs", "init", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        }
+
+        // create warns and records probe == "in_use".
+        {
+            const r = try h.runCli(&.{ "metafs", "create", "p-0", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            const probe_s = j.value.object.get("data").?.object.get("bindings").?.object.get("ports").?.object.get("http").?.object.get("probe").?.string;
+            try std.testing.expectEqualStrings("in_use", probe_s);
+            var saw_in_use = false;
+            for (j.value.object.get("warnings").?.array.items) |wv| {
+                if (std.mem.indexOf(u8, wv.string, "already in use") != null) saw_in_use = true;
+            }
+            try std.testing.expect(saw_in_use);
+        }
+        // fork warns and records probe == "in_use" on slot 1's port.
+        {
+            const r = try h.runCli(&.{ "metafs", "fork", "p-0", "p-1", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            const b = j.value.object.get("data").?.object.get("bindings").?.object;
+            try std.testing.expectEqual(@as(i64, 1), b.get("slot").?.integer);
+            try std.testing.expectEqualStrings("in_use", b.get("ports").?.object.get("http").?.object.get("probe").?.string);
+            var saw_in_use = false;
+            for (j.value.object.get("warnings").?.array.items) |wv| {
+                if (std.mem.indexOf(u8, wv.string, "already in use") != null) saw_in_use = true;
+            }
+            try std.testing.expect(saw_in_use);
+        }
+        // status reports live probe == "in_use" + warning.
+        {
+            const r = try h.runCli(&.{ "metafs", "status", "p-0", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            try std.testing.expectEqualStrings("in_use", j.value.object.get("data").?.object.get("bindings").?.object.get("ports").?.object.get("http").?.object.get("probe").?.string);
+            var saw_in_use = false;
+            for (j.value.object.get("warnings").?.array.items) |wv| {
+                if (std.mem.indexOf(u8, wv.string, "already in use") != null) saw_in_use = true;
+            }
+            try std.testing.expect(saw_in_use);
+        }
+        // exec --dry-run warns and real exec warns on stderr yet still succeeds (never blocks).
+        {
+            const r = try h.runCli(&.{ "metafs", "exec", "p-0", "--dry-run", "--json", "--", "true" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            var saw_in_use = false;
+            for (j.value.object.get("warnings").?.array.items) |wv| {
+                if (std.mem.indexOf(u8, wv.string, "already in use") != null) saw_in_use = true;
+            }
+            try std.testing.expect(saw_in_use);
+        }
+        {
+            const r = try h.runCli(&.{ "metafs", "exec", "p-0", "--", "true" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            try std.testing.expect(std.mem.indexOf(u8, r.stderr, "already in use") != null);
+        }
+    }
+
+    // Part C: 8 concurrent `create` threads allocate 8 unique slots, ports, and runtime dirs.
+    {
+        var h = try Harness.init(gpa);
+        defer h.deinit();
+        try h.writeFile(h.repo_root, ".metafs.json", "{\"version\":1,\"bindings\":{\"port_pool\":{\"base\":26000,\"stride\":8},\"ports\":[\"http\"]}}");
+        {
+            const r = try h.runCli(&.{ "metafs", "init", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        }
+
+        const num_workers = 8;
+        const WorkerCtx = struct {
+            h: *Harness,
+            idx: usize,
+            ok: bool = false,
+            slot: i64 = -1,
+            port: i64 = -1,
+            rt_dir: ?[]u8 = null,
+
+            fn run(ctx: *@This()) void {
+                const a = ctx.h.allocator;
+                var nbuf: [32]u8 = undefined;
+                const name_z = std.fmt.bufPrintZ(&nbuf, "conc-{d}", .{ctx.idx}) catch return;
+                const r = ctx.h.runCli(&.{ "metafs", "create", name_z, "--json" }) catch return;
+                defer a.free(r.stdout);
+                defer a.free(r.stderr);
+                if (r.code != .ok) return;
+                var j = parseJsonTree(a, r.stdout) catch return;
+                defer j.deinit();
+                const b = j.value.object.get("data").?.object.get("bindings").?.object;
+                ctx.slot = b.get("slot").?.integer;
+                ctx.port = b.get("ports").?.object.get("http").?.object.get("value").?.integer;
+                ctx.rt_dir = a.dupe(u8, b.get("runtime_dir").?.string) catch return;
+                ctx.ok = true;
+            }
+        };
+
+        var ctxs: [num_workers]WorkerCtx = undefined;
+        var threads: [num_workers]std.Thread = undefined;
+        for (0..num_workers) |i| {
+            ctxs[i] = .{ .h = &h, .idx = i };
+            threads[i] = try std.Thread.spawn(.{}, WorkerCtx.run, .{&ctxs[i]});
+        }
+        for (0..num_workers) |i| threads[i].join();
+        defer for (0..num_workers) |i| {
+            if (ctxs[i].rt_dir) |d| gpa.free(d);
+        };
+
+        var seen_slots = [_]bool{false} ** num_workers;
+        for (0..num_workers) |i| {
+            try std.testing.expect(ctxs[i].ok);
+            try std.testing.expect(ctxs[i].slot >= 0 and ctxs[i].slot < num_workers);
+            const su: usize = @intCast(ctxs[i].slot);
+            try std.testing.expect(!seen_slots[su]);
+            seen_slots[su] = true;
+            try std.testing.expectEqual(@as(i64, 26000) + ctxs[i].slot * 8, ctxs[i].port);
+            for (0..i) |k| {
+                try std.testing.expect(ctxs[i].port != ctxs[k].port);
+                try std.testing.expect(!std.mem.eql(u8, ctxs[i].rt_dir.?, ctxs[k].rt_dir.?));
+            }
+        }
+    }
+}
+
+test "E2E 40: disk space floor guard (DISK_SPACE_LOW), 9-field leases schema, and pre-v2 leases read-only compat" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const store = @import("store");
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    try h.writeFile(h.repo_root, ".metafs.json", "{\"version\":1,\"min_free_disk_mb\":0}");
+    {
+        const r = try h.runCli(&.{ "metafs", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var repo_id: []u8 = undefined;
+    var ws_root: []u8 = undefined;
+    var parent_id: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "disk-parent", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        parent_id = try gpa.dupe(u8, j.value.object.get("data").?.object.get("node_id").?.string);
+    }
+    defer gpa.free(parent_id);
+
+    const db_plain = try store.stateDbPath(gpa, h.metafs_home);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+    {
+        var repo_rec = (try store.getRepoByRoot(gpa, &db, h.repo_root)).?;
+        defer repo_rec.deinit(gpa);
+        repo_id = try gpa.dupe(u8, repo_rec.repo_id);
+        ws_root = try gpa.dupe(u8, repo_rec.ws_root_path);
+    }
+    defer gpa.free(repo_id);
+    defer gpa.free(ws_root);
+    const rt_root = try store.repoRuntimeRoot(gpa, h.metafs_home, repo_id);
+    defer gpa.free(rt_root);
+
+    const countEntries = struct {
+        fn run(io_arg: Io, path: []const u8) !usize {
+            var d = Dir.cwd().openDir(io_arg, path, .{ .iterate = true }) catch |err| switch (err) {
+                error.FileNotFound => return 0,
+                else => return err,
+            };
+            defer d.close(io_arg);
+            var n: usize = 0;
+            var it = d.iterate();
+            while (try it.next(io_arg)) |_| n += 1;
+            return n;
+        }
+    }.run;
+
+    const nodes_before = try db.queryInt("SELECT COUNT(*) FROM clone_nodes;");
+    const ws_entries_before = try countEntries(io, ws_root);
+    const rt_entries_before = try countEntries(io, rt_root);
+
+    // Raise min_free_disk_mb impossibly high; both create and fork fail with DISK_SPACE_LOW (exit 5)
+    // and leave zero partial DB rows or runtime/work directories.
+    try h.writeFile(h.repo_root, ".metafs.json", "{\"version\":1,\"min_free_disk_mb\":999999999}");
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "disk-blocked", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.env_missing, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("DISK_SPACE_LOW", j.value.object.get("error").?.object.get("code").?.string);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "fork", "disk-parent", "disk-fork-blocked", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.env_missing, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("DISK_SPACE_LOW", j.value.object.get("error").?.object.get("code").?.string);
+    }
+    try std.testing.expectEqual(nodes_before, try db.queryInt("SELECT COUNT(*) FROM clone_nodes;"));
+    try std.testing.expectEqual(ws_entries_before, try countEntries(io, ws_root));
+    try std.testing.expectEqual(rt_entries_before, try countEntries(io, rt_root));
+
+    // Verify `metafs leases --json` emits all 9 required fields on a live lease.
+    const locks_dir = try store.locksDir(gpa, h.metafs_home);
+    defer gpa.free(locks_dir);
+    const slot = try store.acquireBuildSlot(gpa, io, &db, locks_dir, .{
+        .node_id = parent_id,
+        .adapter = "zig",
+        .requested_jobs = 1,
+        .command = "zig build",
+        .global_max_jobs_override = 4,
+        .lease_mode = .pooled,
+    });
+    defer store.releaseBuildSlot(io, &db, locks_dir, slot.slot_id) catch {};
+    {
+        const r = try h.runCli(&.{ "metafs", "leases", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const item = j.value.object.get("data").?.object.get("leases").?.array.items[0].object;
+        const required_keys = [_][]const u8{
+            "slot_id", "node_id", "holder_pid", "holder_pgid",
+            "jobs_granted", "lease_mode", "acquired_at_ms", "alive_status", "command",
+        };
+        for (required_keys) |k| {
+            try std.testing.expect(item.get(k) != null);
+        }
+        try std.testing.expectEqual(slot.slot_id, item.get("slot_id").?.integer);
+        try std.testing.expectEqualStrings(parent_id, item.get("node_id").?.string);
+        try std.testing.expectEqualStrings("alive", item.get("alive_status").?.string);
+        try std.testing.expectEqualStrings("zig build", item.get("command").?.string);
+    }
+
+    // Verify `metafs leases --json` reads a pre-v2 DB without mutating its schema.
+    const base_dir = Dir.path.dirname(h.metafs_home).?;
+    const legacy_home = try Dir.path.join(gpa, &.{ base_dir, "legacy-home" });
+    defer gpa.free(legacy_home);
+    try Dir.cwd().createDirPath(io, legacy_home);
+    const legacy_db_plain = try store.stateDbPath(gpa, legacy_home);
+    defer gpa.free(legacy_db_plain);
+    const legacy_db_z = try gpa.dupeZ(u8, legacy_db_plain);
+    defer gpa.free(legacy_db_z);
+    {
+        var ldb = try store.Db.openFile(legacy_db_z);
+        defer ldb.close();
+        try ldb.exec(
+            \\CREATE TABLE build_slot_leases (
+            \\    slot_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            \\    holder_pid        INTEGER NOT NULL,
+            \\    pid_start_time_ms INTEGER NOT NULL,
+            \\    node_id           TEXT,
+            \\    adapter           TEXT NOT NULL,
+            \\    jobs_granted      INTEGER NOT NULL,
+            \\    mem_budget_mb     INTEGER NOT NULL,
+            \\    acquired_at_ms    INTEGER NOT NULL,
+            \\    heartbeat_at_ms   INTEGER NOT NULL,
+            \\    command           TEXT NOT NULL DEFAULT ''
+            \\);
+            \\INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command)
+            \\VALUES (999999999, 1000, NULL, 'rust', 2, 1800, 10, 10, 'pre-v2-cmd');
+        );
+    }
+    {
+        var ro_env = try h.env_map.clone(gpa);
+        defer ro_env.deinit();
+        try ro_env.put("METAFS_HOME", legacy_home);
+        var out_buf: [4096]u8 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        var out_w: Io.Writer = .fixed(&out_buf);
+        var err_w: Io.Writer = .fixed(&err_buf);
+        const code = cli.runWithEnv(gpa, io, &ro_env, h.repo_root, &.{ "metafs", "leases", "--json" }, &out_w, &err_w);
+        try std.testing.expectEqual(core.ExitCode.ok, code);
+        var j = try parseJsonTree(gpa, out_w.buffered());
+        defer j.deinit();
+        const item = j.value.object.get("data").?.object.get("leases").?.array.items[0].object;
+        try std.testing.expectEqual(@as(i64, 0), item.get("holder_pgid").?.integer);
+        try std.testing.expectEqualStrings("pooled", item.get("lease_mode").?.string);
+        try std.testing.expectEqualStrings("dead", item.get("alive_status").?.string);
+        try std.testing.expectEqualStrings("pre-v2-cmd", item.get("command").?.string);
+    }
+    {
+        var ldb = try store.Db.openFileReadOnly(legacy_db_z);
+        defer ldb.close();
+        try std.testing.expect(!(try ldb.hasColumn("PRAGMA table_info(build_slot_leases);", "holder_pgid")));
+    }
+}

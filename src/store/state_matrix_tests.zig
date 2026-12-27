@@ -1511,3 +1511,64 @@ test "v2 -> v3 migration adds op_journal.pid_start_time_ms without resurrecting 
     try std.testing.expectEqual(store.NodeGitRefKind.base, refs[0].ref_kind);
     try std.testing.expect((try store.getNodeHeadRef(gpa, &db, "n_v2_ws")) == null);
 }
+
+test "Db.openFileReadOnly and listActiveBuildSlotsReadOnly handle empty and pre-v2 DBs without mutation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_abs);
+
+    // 1. Empty DB (no build_slot_leases table) returns empty slice.
+    const empty_path = try std.Io.Dir.path.joinZ(gpa, &.{ dir_abs, "empty.db" });
+    defer gpa.free(empty_path);
+    {
+        var wdb = try store.Db.openFile(empty_path);
+        wdb.close();
+    }
+    {
+        var rdb = try store.Db.openFileReadOnly(empty_path);
+        defer rdb.close();
+        const rows = try store.listActiveBuildSlotsReadOnly(gpa, &rdb);
+        defer store.freeRecords(store.BuildSlotLeaseRecord, gpa, rows);
+        try std.testing.expectEqual(@as(usize, 0), rows.len);
+    }
+
+    // 2. Pre-v2 DB missing holder_pgid, pgid_start_time_ms, and lease_mode returns defaults cleanly.
+    const legacy_path = try std.Io.Dir.path.joinZ(gpa, &.{ dir_abs, "legacy.db" });
+    defer gpa.free(legacy_path);
+    {
+        var wdb = try store.Db.openFile(legacy_path);
+        defer wdb.close();
+        try wdb.exec(
+            \\CREATE TABLE build_slot_leases (
+            \\    slot_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            \\    holder_pid        INTEGER NOT NULL,
+            \\    pid_start_time_ms INTEGER NOT NULL,
+            \\    node_id           TEXT,
+            \\    adapter           TEXT NOT NULL,
+            \\    jobs_granted      INTEGER NOT NULL,
+            \\    mem_budget_mb     INTEGER NOT NULL,
+            \\    acquired_at_ms    INTEGER NOT NULL,
+            \\    heartbeat_at_ms   INTEGER NOT NULL,
+            \\    command           TEXT NOT NULL DEFAULT ''
+            \\);
+            \\INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command)
+            \\VALUES (999999999, 1000, NULL, 'zig', 2, 1800, 10, 10, 'legacy-build');
+        );
+    }
+    {
+        var rdb = try store.Db.openFileReadOnly(legacy_path);
+        defer rdb.close();
+        const rows = try store.listActiveBuildSlotsReadOnly(gpa, &rdb);
+        defer store.freeRecords(store.BuildSlotLeaseRecord, gpa, rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqual(@as(i64, 0), rows[0].holder_pgid);
+        try std.testing.expectEqual(@as(i64, 0), rows[0].pgid_start_time_ms);
+        try std.testing.expectEqual(store.LeaseMode.pooled, rows[0].lease_mode);
+        try std.testing.expectEqualStrings("legacy-build", rows[0].command);
+        try std.testing.expect(!(try rdb.hasColumn("PRAGMA table_info(build_slot_leases);", "holder_pgid")));
+    }
+}

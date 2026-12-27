@@ -1219,12 +1219,12 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
     };
     defer a.free(db_path);
 
-    var db = store.Db.openFile(db_path) catch {
+    var db = store.Db.openFileReadOnly(db_path) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open METAFS_HOME/state.db", false, "check METAFS_HOME permissions");
     };
     defer db.close();
 
-    const rows = store.listActiveBuildSlots(a, &db) catch {
+    const rows = store.listActiveBuildSlotsReadOnly(a, &db) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
     };
     defer store.freeRecords(store.BuildSlotLeaseRecord, a, rows);

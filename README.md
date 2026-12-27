@@ -1,8 +1,8 @@
 # MetaFS
 
-**CoW multi-workspace orchestrator for AI coding agents on C++, Rust, and Zig repositories — real directories, zero FUSE, zero host repo pollution.**
+**Sub-second isolated workspaces + zero-pollution snapshot/rollback/export + controlled execution with resource admission and dynamic binding isolation — real directories, zero FUSE, zero host repo pollution.**
 
-[简体中文](README.zh-CN.md) · **Status:** `v0.2.0` · macOS `aarch64` (APFS) & Linux `btrfs`/`xfs` (reflink) Ready · Linux `ext4`/`overlay` Preview · MIT License
+[简体中文](README.zh-CN.md) · **Status:** `v0.3.0` · macOS `aarch64` (APFS) & Linux `btrfs`/`xfs` (reflink) Ready · Linux `ext4`/`overlay` Preview · MIT License
 
 ---
 
@@ -22,7 +22,10 @@ Running parallel AI agents on Python or TypeScript is forgiving. Running 8–10 
 - **External Git indexes and O(1) converged hidden refs.** Every workspace keeps its own Git index inside `$METAFS_HOME` and tracks host-side refs under `refs/metafs/nodes/<node_id>/base` plus a single advancing `head` (creating on-demand `pin-<seq>` refs only on rollback divergence), reclaimed by crash-safe Fast-Delete / Fast-Rewind GC (`50` linear checkpoints use **`2` refs** instead of `51`). Verified by **`3/3` TLA+ specs** (TLC, `0` errors / `100%` action coverage) and a **`20×20` concurrent stress test** (`bench/test_track3_ref_stress.py`, concurrent host `git gc`, quiescent `git pack-refs --all && git gc --prune=now && git fsck --strict --full`, `0` leaked refs). The host repository's working tree, `HEAD`, index, and branches stay untouched until you explicitly run `metafs commit`.
 - **Policy-driven per-language cache isolation.** Tracks what is source, what is ignored seed data (`.env.local`, local configs), and what is ephemeral build output (`build/`, `cmake-build-*`, `target/`, `.zig-cache/`, `zig-out/`), preventing cache cross-contamination while keeping rebuilds fast.
 - **4-class diff-only anti-stale rollback.** Restores only changed tracked files, preserves ignored seeds and build artifacts, bumps restored file mtimes above artifact mtimes, and clamps future-dated ephemeral artifacts (`> now + 1s`) to `now - 2s` so Ninja/Cargo/Zig never skip rebuilds or loop on clock skew.
-- **SQLite WAL global build-slot pool.** Enforces host-wide CPU/memory concurrency limits across all agents with durable process-group (`PGID`) leases and crash recovery (`doctor --repair`), including Linux `getdents64` `/proc` scanning for unreaped `<defunct>` leaders.
+- **SQLite WAL global build-slot pool, unified liveness, & safe operator recovery.** Enforces host-wide CPU/memory resource admission across all agents with durable process-group (`PGID`) leases, `op_journal.pid_start_time_ms` PID-reuse detection, read-only `metafs leases [--json]`, explicit `metafs doctor --revoke-lease <slot_id> --ack-unsafe` with audit warnings, nested pooled `exec` rejection (`NESTED_POOLED_EXEC`, exit `3`), and Linux `getdents64` `/proc` scanning for unreaped `<defunct>` leaders.
+- **Dynamic workspace bindings & disk space floor guard.** Optional `.metafs.json` `"bindings"` allocates the smallest free `slot` per repo (`port_base = base + slot * stride`), materializes read-only (`0444`) `bindings.json` / `bindings.env` and exclusive `dirs` outside `work/` (cleaned on `metafs rm`), probes loopback ports with non-blocking warnings, protects `METAFS_*`/`GIT_*`/`PATH`/adapter keys, and recalculates fresh bindings on `fork`. `min_free_disk_mb` (default `512`) guards `create`/`fork` via `statfs` (`DISK_SPACE_LOW`, exit `5`).
+
+*Honest boundaries:* `bindings` provides **cross-workspace unique allocation and loopback probing**, **not** kernel port reservation, OS sandboxing, named tokens, or 2D CPU/RAM pools. Do not store workspace ports/dirs in tracked files or expect `metafs exec` to block on `in_use` ports (it warns only). `min_free_disk_mb` checks free space pre-flight at `create`/`fork` time rather than enforcing live disk quotas.
 
 ```text
   Host Git Repo (untouched working tree, HEAD, index, branches)
@@ -44,7 +47,8 @@ Running parallel AI agents on Python or TypeScript is forgiving. Running 8–10 
 | Fork at history (`--at ckpt-N`) | **Built-in** (with seed fallback) | Manual branch + copy | Manual | Manual snapshot ops |
 | Anti-stale rollback | **Built-in** (4-class diff + mtime clamp) | Blunt checkout | None | None |
 | Compiler / linker I/O path | **Native filesystem** | Native filesystem | Native filesystem | Userspace VFS overhead |
-| Global build-slot pooling | **Built-in** (SQLite WAL + PGID leases) | None | None | None |
+| Global build-slot pooling | **Built-in** (SQLite WAL + PGID leases + `leases` + nested guard) | None | None | None |
+| Dynamic bindings & disk guard | **Built-in** (`slot` / ports / `runtime/` + `min_free_disk_mb`) | Manual | Manual | Manual |
 
 ## Measured Results (Honest Benchmarks)
 
@@ -101,8 +105,8 @@ Download the archive for your target (`aarch64-macos`, `x86_64-linux-musl`, or `
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf metafs-0.2.0-<target>.tar.gz
-sudo install -m 0755 metafs-0.2.0-<target>/metafs /usr/local/bin/metafs
+tar -xzf metafs-0.3.0-<target>.tar.gz
+sudo install -m 0755 metafs-0.3.0-<target>/metafs /usr/local/bin/metafs
 metafs --version --json
 ```
 
@@ -154,6 +158,7 @@ metafs gc --purge-tombstones --purge-warm-cache
 
 ## Documentation & License
 
+- [skills/metafs/SKILL.md](skills/metafs/SKILL.md) — Runtime AI agent decision contract (dynamic binding override priority, four-surface file discipline, `--no-slot` vs pooled `exec`, error-code recovery)
 - [DESIGN.md](DESIGN.md) — Architecture, CoW backends, SQLite WAL schema, Git plumbing invariants, and §9.2 targets
 - [docs/JSON_SCHEMA_V1.md](docs/JSON_SCHEMA_V1.md) — Frozen v1 `--json` envelopes, exit codes, and command schemas
 - [CHANGELOG.md](CHANGELOG.md) — Release notes

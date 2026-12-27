@@ -12,12 +12,12 @@ Reproduce locally or in CI with `./scripts/check_tla.sh` (pinned `tla2tools.jar 
 
 | Specification | States Generated | Distinct States | Actions Fired | Result | Runtime |
 | --- | ---: | ---: | ---: | --- | ---: |
-| `MetaFSNodeLifecycle.tla` | 660,199 | 148,822 | 63/63 (10 revisit-only) | 0 errors, deadlock-free | ~4s |
-| `MetaFSBuildSlots.tla` | 75,487 | 14,592 | 40/40 (3 revisit-only) | 0 errors, deadlock-free | <1s |
-| `MetaFSGitWorktree.tla` | 5,182,501 | 831,396 | 46/46 (0 revisit-only) | 0 errors, deadlock-free | ~9s |
+| `MetaFSNodeLifecycle.tla` | 660,199 | 148,822 | 63/63 (10 revisit-only) | 0 errors, deadlock-free | ~18s |
+| `MetaFSBuildSlots.tla` | 387,081 | 58,284 | 48/48 (6 revisit-only) | 0 errors, deadlock-free | ~3s |
+| `MetaFSGitWorktree.tla` | 5,182,501 | 831,396 | 46/46 (0 revisit-only) | 0 errors, deadlock-free | ~32s |
 
-Note on `revisit-only`: in TLC `-coverage 1`, `<distinct>:<total>` counts new distinct states vs total firings; actions such as clean aborts (`RollbackAbort`, `CommitAbort`, etc.) and shared-post-state paths (`CheckpointBegin`/`CheckpointBeginDivergent` matching `ForkLiveAutoCkptBegin`, `DoctorRepairCheckpointAdopt` matching `CheckpointCommit*`, `DoctorRepairGcFinishRewind` matching `GcCommitRewindRef`, `DoctorRepairCheckpointAbortAndDropOrphanPin` matching `CheckpointAbortClean`) legitimately return to previously visited states (`distinct = 0, total > 0`). `scripts/check_tla.sh` fails if any top-level action has `total = 0`.
-(Search depths: `MetaFSNodeLifecycle` = 45, `MetaFSBuildSlots` = 27, `MetaFSGitWorktree` = 29; `MetaFSBuildSlots` prints `00s`.)
+Note on `revisit-only`: in TLC `-coverage 1`, `<distinct>:<total>` counts new distinct states vs total firings; actions such as clean aborts (`RollbackAbort`, `CommitAbort`, etc.), resets (`OpComplete`, `DoctorReclaimDeadOp`, `DoctorRevokeIndeterminateLease`, `WarmReleaseSlot`, `GcPurgeWarmExecute`, `ResetPrunedNode`), and shared-post-state paths (`CheckpointBegin`/`CheckpointBeginDivergent` matching `ForkLiveAutoCkptBegin`, `DoctorRepairCheckpointAdopt` matching `CheckpointCommit*`, `DoctorRepairGcFinishRewind` matching `GcCommitRewindRef`, `DoctorRepairCheckpointAbortAndDropOrphanPin` matching `CheckpointAbortClean`) legitimately return to previously visited states (`distinct = 0, total > 0`). `scripts/check_tla.sh` fails if any top-level action has `total = 0`.
+(Search depths: `MetaFSNodeLifecycle` = 45, `MetaFSBuildSlots` = 30, `MetaFSGitWorktree` = 29; runtimes above measured with all three specs run sequentially under `./scripts/check_tla.sh`.)
 
 ---
 
@@ -66,7 +66,9 @@ Note on `revisit-only`: in TLC `-coverage 1`, `<distinct>:<total>` counts new di
 
 ### 3.2 `MetaFSBuildSlots.tla`
 
-**Invariants**: `TypeOK`, `LockHierarchyInvariant`, `PooledBudgetNeverExceeded`, `NoMutDuringLiveBuild`, `GcNeverDeletesLiveWarmStaging`, `DeadLeaseReclaimable`.
+**Invariants (8)**: `TypeOK`, `LockHierarchyInvariant`, `PooledBudgetNeverExceeded`, `NoMutDuringLiveBuild`, `GcNeverDeletesLiveWarmStaging`, `DeadLeaseReclaimable`, `PidReusedOpReclaimable`, `SlotTracksNonPrunedNode`.
+
+**v0.3.0 Safety Boundary Note (`--revoke-lease --ack-unsafe`)**: `DoctorRevokeIndeterminateLease(w)` models `metafs doctor --revoke-lease <slot_id> --ack-unsafe` strictly when the wrapper is dead, `childAlive` is `FALSE`, and `/proc` returned `indeterminate`. Running `--revoke-lease --ack-unsafe` on a *truly live* build (`WrapperAlive` or `childAlive = TRUE`) intentionally breaks `NoMutDuringLiveBuild` by explicit operator choice and lies outside the safety invariant.
 
 | State / Action / Guard | Code Location | Zig Test Coverage |
 | --- | --- | --- |
@@ -74,6 +76,10 @@ Note on `revisit-only`: in TLC `-coverage 1`, `<distinct>:<total>` counts new di
 | `unpooled` (`--no-slot`) bypasses pool budget yet blocks `rm`/`rollback` | `src/store/slots.zig`, `src/cli/exec_env.zig` | `src/store/slots.zig` (`unpooled lease bypasses...`), `E2E 16` |
 | `validate_node_ready` across all 5 `NodeState`s × 4 `OpStatus`es | `src/store/slots.zig` | `src/store/slots.zig`, `src/store/state_matrix_tests.zig` (`hasRecoverableOpForNode and acquireBuildSlot...`) |
 | Launch barrier (`fork -> setpgid -> bind_cb -> go_pipe -> execve`) | `src/cli/exec_env.zig` | `src/cli/exec_env.zig` (`spawnWithLaunchBarrier failing bind_cb...`, `succeeding bind_cb...`) |
+| Unified `ProcAlive(alive, startOk)` across `WrapperAlive`, `ChildAlive`, `OpHolderAlive` (v0.3.0) | `src/store/liveness.zig`, `src/store/slots.zig`, `src/store/lock.zig` | `src/store/state_matrix_tests.zig` (`isLeaseRecordAlive`, v0.3.0 `classifyLeaseLiveness` / `isOpHolderAlive`) |
+| `nodeOp` pending op lifecycle (`OpStart`, `OpComplete`, `OpCrash`, `OpPidReuse`, `DoctorReclaimDeadOp`), `nodeOp.status = "none"` gate on `ExecBeginTxAndAcquire`/`WarmBeginTxAndAcquire`/`MutBeginTxCheckLeases`, `PidReusedOpReclaimable` (v0.3.0) | `src/store/lock.zig` (`op_journal.pid_start_time_ms`, `inspectRecoverableOpForNode`), `src/cli/doctor.zig` | `src/store/state_matrix_tests.zig` (v0.3.0 `inspectRecoverableOpForNode` & v2->v3 `pid_start_time_ms` migration) |
+| `DoctorRevokeIndeterminateLease(w)` — indeterminate-only `doctor --revoke-lease <slot_id> --ack-unsafe` (v0.3.0) | `src/store/slots.zig` (`revokeBuildSlotLocked`), `src/cli/doctor.zig` | `src/store/state_matrix_tests.zig` (v0.3.0 `revokeBuildSlotLocked`) |
+| Orthogonal `nodeSlotAllocated` (`MutFinish("pruned")`, `ResetPrunedNode`, `SlotTracksNonPrunedNode`) independent of `build_slot_leases` (v0.3.0) | `src/store/sqlite.zig` (`clone_nodes.slot`), `src/store/node.zig` (`allocateSmallestFreeSlot`) | `src/store/state_matrix_tests.zig` (v0.3.0 v2->v3 `clone_nodes.slot` migration, uniqueness & reuse) |
 | `isLeaseRecordAlive` full `holder_pid` × `holder_pgid` truth table (alive/dead/mismatched/start0) | `src/store/slots.zig` | `src/store/state_matrix_tests.zig` (`isLeaseRecordAlive full holder_pid x holder_pgid truth table`), `E2E 16`, `E2E 18` |
 | Linux `/proc` tri-state indeterminate fail-closed scan | `src/store/slots.zig` | `src/store/slots.zig` (`parseProcStatStateAndPgrp...`, `aggregateProcScan...`) |
 | `warm` acquires slot before `.tmp-*`, holds wrapper PID through rename/`.old-*`, concurrent `gc --purge-warm-cache` skips live staging | `src/cli/exec_env.zig`, `src/cli/commands.zig` | `E2E 15`, `E2E 20`, `E2E 24` |

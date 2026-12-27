@@ -740,6 +740,52 @@ pub fn listActiveBuildSlots(
     return try out.toOwnedSlice(allocator);
 }
 
+/// Read-only listing compatible with pre-v2 schemas missing `holder_pgid`,
+/// `pgid_start_time_ms`, or `lease_mode`, or empty DBs without `build_slot_leases`.
+pub fn listActiveBuildSlotsReadOnly(
+    allocator: std.mem.Allocator,
+    db: *Db,
+) Error![]BuildSlotLeaseRecord {
+    if (!try db.hasTable("build_slot_leases")) {
+        return try allocator.alloc(BuildSlotLeaseRecord, 0);
+    }
+
+    const has_pgid = try db.hasColumn("PRAGMA table_info(build_slot_leases);", "holder_pgid");
+    const has_pgid_start = try db.hasColumn("PRAGMA table_info(build_slot_leases);", "pgid_start_time_ms");
+    const has_mode = try db.hasColumn("PRAGMA table_info(build_slot_leases);", "lease_mode");
+
+    const pgid_expr: []const u8 = if (has_pgid) "holder_pgid" else "0";
+    const pgid_start_expr: []const u8 = if (has_pgid_start) "pgid_start_time_ms" else "0";
+    const mode_expr: []const u8 = if (has_mode) "lease_mode" else "'pooled'";
+
+    var sql_buf: [512]u8 = undefined;
+    const sql = std.fmt.bufPrintZ(
+        &sql_buf,
+        "SELECT slot_id, holder_pid, pid_start_time_ms, {s}, {s}, " ++
+            "node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, " ++
+            "heartbeat_at_ms, command, {s} " ++
+            "FROM build_slot_leases ORDER BY slot_id ASC;",
+        .{ pgid_expr, pgid_start_expr, mode_expr },
+    ) catch return error.PrepareFailed;
+
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+
+    var out: std.ArrayList(BuildSlotLeaseRecord) = .empty;
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit(allocator);
+    }
+
+    while (try stmt.step()) {
+        var rec = try readBuildSlotRow(allocator, &stmt);
+        errdefer rec.deinit(allocator);
+        try out.append(allocator, rec);
+    }
+
+    return try out.toOwnedSlice(allocator);
+}
+
 // ---------------------------------------------------------------------------
 // Unit & concurrency tests (0 leaks under std.testing.allocator)
 // ---------------------------------------------------------------------------

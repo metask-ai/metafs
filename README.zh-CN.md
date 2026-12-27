@@ -1,8 +1,8 @@
 # MetaFS
 
-**面向 C++、Rust、Zig 仓库的 AI Coding Agent 写时复制（CoW）多工作区编排器——真实目录、无 FUSE 开销、零污染宿主仓库。**
+**秒级隔离工作区 + 零污染快照回滚导出 + 带资源准入与动态绑定隔离的受控执行——真实目录、无 FUSE 开销、零污染宿主仓库。**
 
-[English](README.md) · **状态：** `v0.2.0` · macOS `aarch64` (APFS) 与 Linux `btrfs`/`xfs` (reflink) 可用 · Linux `ext4`/`overlay` 预览版 · MIT License
+[English](README.md) · **状态：** `v0.3.0` · macOS `aarch64` (APFS) 与 Linux `btrfs`/`xfs` (reflink) 可用 · Linux `ext4`/`overlay` 预览版 · MIT License
 
 ---
 
@@ -22,7 +22,10 @@
 - **外部 Git 索引与 O(1) 收敛隐藏引用。** 每个工作区在 `$METAFS_HOME` 中持有独立的 Git index，宿主侧引用收敛为 `refs/metafs/nodes/<node_id>/base` 加单条前进的 `head`（仅在回滚分叉时按需创建 `pin-<seq>`），并通过崩溃安全的 Fast-Delete / Fast-Rewind GC 回收（`50` 次线性快照仅需 **`2` 条 ref** 而非 `51` 条）。已通过 **`3/3` 个 TLA+ 规约**（TLC、`0` 错误 / `100%` 动作覆盖）及 **`20×20` 并发压测**（`bench/test_track3_ref_stress.py`，并发宿主 `git gc`、静默期 `git pack-refs --all && git gc --prune=now && git fsck --strict --full`、`0` 残留 ref）验证。在显式执行 `metafs commit` 前，宿主仓库的工作树、`HEAD`、索引和分支完全不受影响。
 - **策略驱动的按语言缓存隔离。** 明确区分源码、被忽略的种子文件（`.env.local`、本地配置）和构建临时目录（`build/`、`cmake-build-*`、`target/`、`.zig-cache/`、`zig-out/`），避免缓存互相污染。
 - **四分类 diff-only 防陈旧回滚。** 只还原有变化的受跟踪文件，保留种子文件与构建产物，把还原文件 mtime 抬高到产物之上，并把未来时间戳的构建产物（`> now + 1s`）钳制到 `now - 2s`，避免 Ninja/Cargo/Zig 漏编或因时钟偏移死循环。
-- **SQLite WAL 全局编译槽位池。** 通过持久化进程组（`PGID`）租约和崩溃恢复（`doctor --repair`）统一管控 CPU/内存并发预算；在 Linux 上通过 `getdents64` 扫描 `/proc` 识别未回收的 `<defunct>` 进程组首领。
+- **SQLite WAL 全局编译槽位池、统一活性判定与受控运维恢复。** 通过持久化进程组（`PGID`）租约、`op_journal.pid_start_time_ms` PID 复用检测、只读 `metafs leases [--json]`、带审计告警的显式 `metafs doctor --revoke-lease <slot_id> --ack-unsafe`、嵌套 pooled `exec` 拒绝（`NESTED_POOLED_EXEC`，退出码 `3`）及 Linux `getdents64` `/proc` 僵尸首领扫描，统一管控 CPU/内存资源准入。
+- **动态工作区绑定与磁盘空间下限守卫。** 可选 `.metafs.json` `"bindings"` 为每个仓库分配最小可用 `slot`（`port_base = base + slot * stride`），在 `work/` 外物化只读（`0444`）`bindings.json` / `bindings.env` 与独占 `dirs`（随 `metafs rm` 删除），对回环端口执行非阻塞探测告警，保护 `METAFS_*`/`GIT_*`/`PATH`/适配器变量，并在 `fork` 时重新分配新绑定。`min_free_disk_mb`（默认 `512`）在 `create`/`fork` 前通过 `statfs` 校验剩余空间（`DISK_SPACE_LOW`，退出码 `5`）。
+
+*诚实边界：* `bindings` 提供的是**跨工作区唯一分配与回环探测**，**不是**内核级端口预留、OS 级安全沙箱、具名令牌或二维 CPU/RAM 池。端口被占用时 `metafs exec` 只告警不阻塞；`min_free_disk_mb` 仅在 `create`/`fork` 前置检查剩余空间，不提供运行时磁盘配额。
 
 ```text
   宿主 Git 仓库（工作树、HEAD、index、分支全程不受影响）
@@ -44,7 +47,8 @@
 | 从历史快照分叉（`--at ckpt-N`） | **内置**（含种子文件回溯） | 手工建分支再拷贝 | 手工 | 手工管理快照 |
 | 防陈旧构建回滚 | **内置**（四分类 diff + mtime 钳制） | 粗暴 checkout | 无 | 无 |
 | 编译 / 链接 I/O 路径 | **原生文件系统** | 原生文件系统 | 原生文件系统 | 用户态 VFS 税 |
-| 全局编译槽位池 | **内置**（SQLite WAL + PGID 租约） | 无 | 无 | 无 |
+| 全局编译槽位池 | **内置**（SQLite WAL + PGID 租约 + `leases` + 嵌套保护） | 无 | 无 | 无 |
+| 动态绑定与磁盘守卫 | **内置**（`slot` / 端口 / `runtime/` + `min_free_disk_mb`） | 手工 | 手工 | 手工 |
 
 ## 实测数据（不注水）
 
@@ -101,8 +105,8 @@ Claude Code、Codex CLI、Cursor、Aider 等工具常会执行 `git status` 或 
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf metafs-0.2.0-<target>.tar.gz
-sudo install -m 0755 metafs-0.2.0-<target>/metafs /usr/local/bin/metafs
+tar -xzf metafs-0.3.0-<target>.tar.gz
+sudo install -m 0755 metafs-0.3.0-<target>/metafs /usr/local/bin/metafs
 metafs --version --json
 ```
 
@@ -154,6 +158,7 @@ metafs gc --purge-tombstones --purge-warm-cache
 
 ## 文档与许可
 
+- [skills/metafs/SKILL.md](skills/metafs/SKILL.md) — 运行时 AI Agent 决策契约（动态绑定覆盖优先级、四面文件纪律、`--no-slot` 与 pooled `exec` 分工、错误码恢复表）
 - [DESIGN.md](DESIGN.md) — 架构设计、CoW 存储引擎、SQLite WAL 模式、Git plumbing 不变量与 §9.2 验收指标
 - [docs/JSON_SCHEMA_V1.md](docs/JSON_SCHEMA_V1.md) — 冻结的 v1 `--json` 响应信封、退出码与全部命令字段
 - [CHANGELOG.md](CHANGELOG.md) — 版本变更记录

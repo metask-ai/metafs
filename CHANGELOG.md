@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.3.0 (2026-12-27)
+
+Resource admission, dynamic workspace bindings, unified op/lease liveness, disk floor guard, runtime AI agent contract, and TLA+ model updates (`schema_version: 1` strictly additive).
+
+### Added
+- **Module 1 — Dynamic Workspace Bindings (`930b78b`)**: SQLite `PRAGMA user_version = 3` adding `clone_nodes.slot` with partial unique index `idx_clone_nodes_active_slot` and smallest-free slot allocation (`0, 1, 2, ...`); zero-libc declarative `bindings` schema and evaluator (`src/core/bindings.zig`: `port_pool`, `ports`, `dirs`, `shared`, `env` allowlisted placeholders, ephemeral-range warnings); runtime materialization outside `work/` (`<metafs_home>/repos/<repo_id>/runtime/<node_id>/`, read-only `0444` `bindings.json` / `bindings.env`, removed on `metafs rm`); loopback TCP port probing (non-blocking warnings on `create`, `fork`, `status`, `exec`); fresh recalculation on `fork`; additive `bindings` JSON on `create`/`fork`/`status`; and `bindings.env` protection for `METAFS_*`, `GIT_*`, `PATH`, and adapter/git-shim keys.
+- **Module 2 — Leases Inspection, Safe Revocation, Unified Liveness & Nested Exec Guard (`1cc342b`)**: Read-only `metafs leases [--json]` (`global_max_jobs`, `used_pooled_jobs`, 9-field `leases[]` without creating `state.db` or mutating schema — compatible with pre-v2 DBs); `metafs doctor --revoke-lease <slot_id> --ack-unsafe` (`ACK_UNSAFE_REQUIRED` exit `2`, `LEASE_NOT_FOUND` exit `3`, `AUDIT` warning); unified `src/store/liveness.zig` with `op_journal.pid_start_time_ms` v2→v3 migration and PID-reuse detection; `METAFS_LEASE_MODE` / `METAFS_LEASE_ID` injection locked against `bindings.env` overrides; and nested pooled `exec` rejection (`NESTED_POOLED_EXEC`, exit `3`).
+- **Module 3 — Disk Free Space Floor Guard (`c13e43f`)**: `min_free_disk_mb` in `.metafs.json` (default `512`, `0` disables) checked via `statfs` before `create` and `fork` reservations (`DISK_SPACE_LOW`, exit `5`, zero partial DB rows or dirs).
+- **Module 4 — Runtime AI Agent Decision Contract (`f3f3beb`)**: Added concise `skills/metafs/SKILL.md` (`61` lines) covering dynamic binding override priority, four-surface file discipline, `--no-slot` vs pooled `exec`, read-only `git` shim fallback, and deterministic error-code recovery; bundled in release tarballs via `scripts/build_release.sh`.
+- **Module 5 — TLA+ Integration, E2E Suite, Version Bump & Docs**: Folded `specs/tla/MetaFSBuildSlots.tla`, `MetaFSBuildSlots.cfg`, and `COVERAGE_MATRIX.md` (modeling unified op/lease liveness, `doctor --revoke-lease`, and orthogonal node slots — 3/3 TLC passing, 100% action coverage); added `Db.openFileReadOnly` + `listActiveBuildSlotsReadOnly` for pre-v2 `cmdLeases` compatibility; added E2E 39–40 covering bindings lifecycle/concurrency/probing/validation/env protection, `DISK_SPACE_LOW`, 9-field `leases`, and pre-v2 DB read-only inspection; bumped version to `0.3.0`; and calibrated `docs/JSON_SCHEMA_V1.md`, `README.md`, and `README.zh-CN.md`.
+
+### Honest Boundaries
+- `bindings` provides **cross-workspace unique slot allocation and loopback probing**, **not** kernel-level port reservation, OS-level sandboxing, named tokens, hot-reload/Vault, or 2D CPU/RAM pools.
+- `metafs exec` warns (never blocks) when a loopback port probe is `in_use` or `probe_error`.
+- `min_free_disk_mb` is a pre-flight `statfs` check on `create`/`fork`, not a live filesystem quota.
+- Existing v0.2.0 boundaries (`--git-shim=readonly` guardrail vs sandbox, host `git gc --prune=now`, non-interactive `metafs exec`, macOS-only `50k` latency measurements) continue to apply.
+
 ## v0.2.0 (2026-12-27)
 
 Tracks 1–4 production hardening release (macOS `aarch64` / APFS & Linux `btrfs`/`xfs (reflink=1)` Ready; Linux `ext4`/`overlay` Preview).

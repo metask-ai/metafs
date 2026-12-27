@@ -184,6 +184,7 @@ pub const bindBuildSlotToChildPgid = slots.bindBuildSlotToChildPgid;
 pub const releaseBuildSlot = slots.releaseBuildSlot;
 pub const revokeBuildSlotLocked = slots.revokeBuildSlotLocked;
 pub const listActiveBuildSlots = slots.listActiveBuildSlots;
+pub const listActiveBuildSlotsReadOnly = slots.listActiveBuildSlotsReadOnly;
 
 test {
     _ = liveness;
