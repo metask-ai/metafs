@@ -1,5 +1,10 @@
 import fs from "node:fs";
-import { detectWorktreeIntercept, isMetaFsRepoSync } from "./metafs-lib.mjs";
+import {
+  detectWorktreeIntercept,
+  evaluateJailToolCall,
+  isMetaFsRepoSync,
+  resolveConversationJail,
+} from "./metafs-lib.mjs";
 
 function readStdin() {
   try {
@@ -36,6 +41,22 @@ function main() {
   const tc = input.toolCall && typeof input.toolCall === "object" ? input.toolCall : {};
   const toolName = String(tc.name || "");
   const args = tc.args && typeof tc.args === "object" ? tc.args : {};
+
+  const jail = resolveConversationJail(input.conversationId, input.transcriptPath);
+  if (jail) {
+    const result = evaluateJailToolCall(toolName, args, jail);
+    appendDebugLog({
+      ts: Date.now(),
+      conv: input.conversationId || "",
+      tool: toolName,
+      jailed: true,
+      jailWs: jail.ws,
+      decision: result.decision,
+      overwritten: Boolean(result.overwrite),
+    });
+    emit(result);
+    return;
+  }
 
   const intercept = detectWorktreeIntercept(toolName, args);
   if (!intercept) {

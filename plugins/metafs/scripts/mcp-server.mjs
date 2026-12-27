@@ -64,7 +64,7 @@ const TOOLS = [
   {
     name: "metafs_prepare_worker",
     description:
-      "Provision an isolated MetaFS CoW workspace for a parallel agent or `/swarm` worker (replacing `git worktree` / `workspace: \"share\"`). Runs `metafs create <name> --from <from> --json` and returns `work_path`, `bindings`, `effects`, and a ready-to-paste `worker_brief` for `swarm(action: \"add\", workspace: \"inherit\")`.",
+      "Provision an isolated MetaFS CoW workspace for a parallel agent or `/swarm` worker (replacing `git worktree` / `workspace: \"share\"`). Runs `metafs create <name> --from <from> --json` and returns `work_path`, `bindings`, `effects`, `recommended_subagent_call`, `recommended_swarm_call`, and a jail-marked `worker_brief`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -833,6 +833,7 @@ async function handlePrepareWorker(args) {
   const workPath = data.work_path || `<dry-run:${name}/work>`;
   const workerBrief = buildWorkerBrief({
     name,
+    nodeId: data.node_id || "",
     hostRoot: gitRoot,
     workPath,
     bindings: data.bindings || null,
@@ -852,6 +853,10 @@ async function handlePrepareWorker(args) {
     bindings: data.bindings ?? null,
     effects: res.json.effects ?? null,
     warnings: res.json.warnings ?? [],
+    recommended_subagent_call: {
+      TypeName: "self",
+      Workspace: "inherit",
+    },
     recommended_swarm_call: {
       action: "add",
       name,

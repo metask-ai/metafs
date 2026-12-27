@@ -11,7 +11,7 @@
   "metafs-no-worktree": {
     "PreToolUse": [
       {
-        "matcher": "run_command|.*swarm.*|.*subagent.*",
+        "matcher": "run_command|read_file|edit_file|write_file|view_file|write_to_file|replace_file_content|multi_replace_file_content|.*swarm.*|.*subagent.*|.*agy-fast.*",
         "hooks": [
           {
             "type": "command",

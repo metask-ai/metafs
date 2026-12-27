@@ -13,9 +13,23 @@ Use this runbook whenever you coordinate parallel coding agents, Antigravity `/s
 - **Global build concurrency control (`Lease`)**: `metafs exec <ws> -- <cmd>` throttles parallel heavy builds automatically instead of OOM-thrashing the host.
 - **Zero `.git/worktrees/` or host branch pollution**: O(1) `snap`, `restore`, `try`, `diff`, `export`, and `rm`.
 
-## 1. Coordinator Loop (Antigravity `/swarm`)
+## Isolation Modes (Honest Enforcement Matrix)
 
-Remember: Antigravity does **not** mount plugin MCP servers, `rules/`, or `hooks.json` into spawned swarm workers. Therefore the **Coordinator** provisions workspaces and passes a self-contained brief; **Workers** use `read_file` / `edit_file` / `write_file` directly on `<work_path>` and run builds/tests via `metafs exec`.
+Choose the isolation mode that matches your runner and threat model:
+
+1. **Hard Path-Jail — `invoke_subagent(TypeName: "self", Workspace: "inherit")` (Recommended)**
+   - `metafs_prepare_worker` puts a `[metafs-jail v1 ...]` marker on line 1 of `worker_brief` and returns `recommended_subagent_call`.
+   - `PreToolUse` activates only when the conversation transcript's first lines contain a `SYSTEM` / `SYSTEM_MESSAGE` with `[Message] ... sender=... content=[metafs-jail v1 ...]` (never jailing the Coordinator, even if the marker appears in `MODEL` or `GENERIC` output).
+   - Harness-enforced even for `flash` models: remaps host paths to `work_path` on built-in file tools and `mcp_agy-fast`, blocks direct host `.git` access, blocks nested `workspace: "share"|"branch"`, blocks cross-workspace or destructive `metafs` subcommands, and wraps `run_command` in `metafs exec <ws> --git-shim=<readonly|off> -- sh -c '...'`.
+2. **Hard OS Isolation — External CLI (`agy` / `claude` / `codex`)**
+   - `metafs exec <ws> --no-slot --git-shim=readonly -- agy|claude -p "<task>"` enforces OS-level `cwd = work_path`, `METAFS_NODE_ID`, `METAFS_BINDINGS_FILE`, and read-only `ro-gitdir`.
+3. **Cooperative `/swarm` — `swarm(action: "add", workspace: "inherit")`**
+   - Antigravity `/swarm` workers do **not** execute plugin `PreToolUse` hooks or mount plugin MCP/`rules/`.
+   - The **shell layer** stays hard-isolated via `metafs exec`; the **file layer** is brief-enforced and must be post-checked with `metafs_overview` (`host_dirty_count`) before landing.
+
+## 1. Coordinator Loop (`invoke_subagent` / Antigravity `/swarm`)
+
+The **Coordinator** provisions workspaces and passes the self-contained, jail-marked `worker_brief` returned by `metafs_prepare_worker`.
 
 ### Step 0: Check State
 - Call `metafs_overview` (or `metafs ls --json`).
@@ -29,13 +43,14 @@ Remember: Antigravity does **not** mount plugin MCP servers, `rules/`, or `hooks
   - `owner_scope`: exact file/module ownership
   - `done_criteria`: exact verification commands & acceptance criteria
   - `git_shim`: `"readonly"` (default; supports `git rev-parse`/`git status` in build tools while failing closed with exit `126` on mutating `git`) or `"off"`
-- `metafs_prepare_worker` runs `metafs create` and returns `work_path`, `bindings`, and a ready-to-paste `worker_brief`.
+- `metafs_prepare_worker` runs `metafs create` and returns `work_path`, `bindings`, `recommended_subagent_call`, `recommended_swarm_call`, and the jail-marked `worker_brief`.
 - Read-only investigators and verifiers do **not** need a new workspace — spawn them with `workspace: "inherit"` pointed at the host or target worker's `work_path`.
 
-### Step 2: Spawn Swarm Worker with `workspace: "inherit"`
-- Call `swarm(action: "add", name: "<name>", workspace: "inherit", brief: <worker_brief>)`.
+### Step 2: Spawn Worker with `workspace: "inherit"`
+- **Recommended (Hard Path-Jail)**: invoke `invoke_subagent(TypeName: "self", Workspace: "inherit", Prompt: <worker_brief>)` (keep line 1 `[metafs-jail v1 ...]` untouched so `PreToolUse` activates).
+- **Cooperative `/swarm`**: call `swarm(action: "add", name: "<name>", workspace: "inherit", brief: <worker_brief>)`. Remember `/swarm` workers do not execute `PreToolUse` hooks; rely on `metafs exec` for shell isolation and `metafs_overview` for file post-checks.
 - Because `workspace` is `"inherit"`, Antigravity creates **zero `git worktree`s**.
-- The worker edits files directly inside `<work_path>` (outside host repo, verified zero permission friction), runs builds/tests through `metafs exec <name> --git-shim=readonly -- <cmd>`, and finishes with `metafs snap <name> -m "<summary>" --json`.
+- The worker edits files inside `<work_path>`, runs builds/tests through `metafs exec <name> --git-shim=readonly -- <cmd>`, and finishes with `metafs snap <name> -m "<summary>" --json`.
 
 ### Step 3: Verify, Land, and Clean Up
 1. Call `metafs_overview` — check `host_dirty_count` to confirm no worker accidentally touched the host working tree.
