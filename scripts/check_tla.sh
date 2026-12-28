@@ -111,7 +111,6 @@ if zero:
 PY
 }
 
-run_spec "MetaFSNodeLifecycle"
 run_spec "MetaFSBuildSlots"
 run_spec "MetaFSGitWorktree"
 run_spec "MetaFSNodeLifecycleV2"

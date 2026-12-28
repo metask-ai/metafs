@@ -13,12 +13,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
       - uses: actions/cache@v6
         with:
           path: .cache/tla
           key: tla2tools-v1.8.0-660e7b331afb
       - name: Run TLC model checker and verify 100% action coverage
         run: ./scripts/check_tla.sh
+      - name: Run Layer 3 ledger delta trace validation
+        run: ./scripts/check_tla_trace.sh
 
   test-linux:
     runs-on: ubuntu-latest
@@ -30,8 +35,8 @@ jobs:
           version: 0.16.0
       - name: Run test suite (Linux)
         run: |
-          zig build
           zig build test --summary all
+          zig build -Doptimize=ReleaseSafe
           python3 bench/test_track3_ref_stress.py --bin zig-out/bin/metafs
 
   linux-reflink-smoke:
