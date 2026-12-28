@@ -411,6 +411,13 @@ pub fn updateWorkspaceReady(
     host_dirty_state: core.HostDirtyState,
     updated_at_ms: i64,
 ) Error!void {
+    try core.rv.require(
+        core.isFullHexSha(base_commit_sha) and core.isFullHexSha(cursor_commit_sha),
+        "ws_ready_requires_40hex_shas",
+    );
+    if (public_base_sha) |p| {
+        try core.rv.require(core.isFullHexSha(p), "ws_ready_public_base_40hex");
+    }
     var stmt = try db.prepare(
         \\UPDATE workspaces
         \\SET state = 'ready',
@@ -468,6 +475,7 @@ pub fn updateWorkspaceCursor(
     bump_build_generation: bool,
     updated_at_ms: i64,
 ) Error!void {
+    try core.rv.require(core.isFullHexSha(cursor_commit_sha), "ws_cursor_requires_40hex_sha");
     const sql: [:0]const u8 = if (bump_build_generation)
         \\UPDATE workspaces
         \\SET cursor_commit_sha = ?,

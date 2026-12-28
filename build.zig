@@ -141,7 +141,7 @@ pub fn build(b: *std.Build) void {
     }
     run_step.dependOn(&run_cmd.step);
 
-    const test_step = b.step("test", "Run unit tests for all modules and entrypoint");
+    const test_step = b.step("test", "Run unit tests and parallel E2E suites");
     const test_modules = [_]*std.Build.Module{
         core_mod,
         store_mod,
@@ -156,10 +156,66 @@ pub fn build(b: *std.Build) void {
             .root_module = mod,
         });
         const run_unit_tests = b.addRunArtifact(unit_tests);
-        if (mod == cli_mod) {
-            run_unit_tests.step.dependOn(b.getInstallStep());
-            run_unit_tests.setEnvironmentVariable("METAFS_TEST_BIN", b.getInstallPath(.bin, "metafs"));
-        }
         test_step.dependOn(&run_unit_tests.step);
     }
+
+    const e2e_imports = [_]std.Build.Module.Import{
+        .{ .name = "core", .module = core_mod },
+        .{ .name = "store", .module = store_mod },
+        .{ .name = "cow", .module = cow_mod },
+        .{ .name = "git", .module = git_mod },
+        .{ .name = "adapter", .module = adapter_mod },
+        .{ .name = "cli", .module = cli_mod },
+    };
+    const e2e_suites = [_][]const u8{
+        "src/cli/e2e/suite_core.zig",
+        "src/cli/e2e/suite_safety.zig",
+        "src/cli/e2e/suite_runtime.zig",
+        "src/cli/e2e/suite_synthesis.zig",
+    };
+    for (e2e_suites) |suite_path| {
+        const suite_mod = b.createModule(.{
+            .root_source_file = b.path(suite_path),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &e2e_imports,
+        });
+        const suite_tests = b.addTest(.{ .root_module = suite_mod });
+        const run_suite_tests = b.addRunArtifact(suite_tests);
+        run_suite_tests.step.dependOn(b.getInstallStep());
+        run_suite_tests.setEnvironmentVariable("METAFS_TEST_BIN", b.getInstallPath(.bin, "metafs"));
+        test_step.dependOn(&run_suite_tests.step);
+    }
+
+    const test_toolchains_step = b.step("test-toolchains", "Run external compiler E2E tests (zig build, cargo build)");
+    const tc_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli/e2e/toolchain_heavy_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &e2e_imports,
+    });
+    const tc_tests = b.addTest(.{ .root_module = tc_mod });
+    const run_tc_tests = b.addRunArtifact(tc_tests);
+    run_tc_tests.step.dependOn(b.getInstallStep());
+    run_tc_tests.setEnvironmentVariable("METAFS_TEST_BIN", b.getInstallPath(.bin, "metafs"));
+    test_toolchains_step.dependOn(&run_tc_tests.step);
+
+    const test_ledger_trace_step = b.step("test-ledger-trace", "Run two-repo MetaFSResourceLedger ground-truth trace test");
+    const lt_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli/e2e/suite_synthesis.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &e2e_imports,
+    });
+    const lt_tests = b.addTest(.{
+        .root_module = lt_mod,
+        .filters = &.{"E2E Synthesis 4"},
+    });
+    const run_lt_tests = b.addRunArtifact(lt_tests);
+    run_lt_tests.step.dependOn(b.getInstallStep());
+    run_lt_tests.setEnvironmentVariable("METAFS_TEST_BIN", b.getInstallPath(.bin, "metafs"));
+    test_ledger_trace_step.dependOn(&run_lt_tests.step);
 }

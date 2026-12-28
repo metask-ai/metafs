@@ -2,6 +2,7 @@
 //! `build_slot_leases` active-lease checks (schema v4).
 
 const std = @import("std");
+const core = @import("core");
 const sqlite = @import("sqlite.zig");
 const layout = @import("layout.zig");
 const types = @import("types.zig");
@@ -145,10 +146,19 @@ pub fn markOpStatus(
     now_ms: i64,
 ) Error!void {
     if (op_id.len == 0) return error.InvalidInput;
+    const cur_status = blk: {
+        var sel = try db.prepare("SELECT status FROM op_journal WHERE op_id = ? LIMIT 1;");
+        defer sel.deinit();
+        try sel.bindText(1, op_id);
+        if (!try sel.step()) return error.NotFound;
+        break :blk try types.OpStatus.fromDbName(sel.columnText(0));
+    };
+    if (!cur_status.canTransitionTo(status)) return error.InvalidStateTransition;
+
     var stmt = try db.prepare(
         \\UPDATE op_journal
         \\SET status = ?, error_message = ?, updated_at_ms = ?
-        \\WHERE op_id = ?;
+        \\WHERE op_id = ? AND status = ?;
     );
     defer stmt.deinit();
 
@@ -156,6 +166,7 @@ pub fn markOpStatus(
     try stmt.bindOptText(2, error_message_opt);
     try stmt.bindInt64(3, now_ms);
     try stmt.bindText(4, op_id);
+    try stmt.bindText(5, cur_status.dbName());
     stmt.execDone() catch |err| {
         if (err == error.ConstraintViolation and db.extendedErrCode() == sqlite.SQLITE_CONSTRAINT_UNIQUE) {
             return error.PendingOpExists;
@@ -163,7 +174,7 @@ pub fn markOpStatus(
         return err;
     };
 
-    if (db.changes() != 1) return error.NotFound;
+    if (db.changes() != 1) return error.StateConflict;
 }
 
 /// Inspects any `pending` `op_journal` row holding `node_id`. If
@@ -222,7 +233,7 @@ pub fn beginOp(
     repo_id: []const u8,
     node_id_opt: ?[]const u8,
     op_type: types.OpType,
-    step: []const u8,
+    step: types.OpStep,
     payload_json: []const u8,
     pid: i64,
     now_ms: i64,
@@ -253,13 +264,19 @@ pub fn beginOpWithStartTime(
     repo_id: []const u8,
     node_id_opt: ?[]const u8,
     op_type: types.OpType,
-    step: []const u8,
+    step: types.OpStep,
     payload_json: []const u8,
     pid: i64,
     pid_start_time_ms: i64,
     now_ms: i64,
 ) Error!void {
-    if (op_id.len == 0 or repo_id.len == 0 or step.len == 0) return error.InvalidInput;
+    if (op_id.len == 0 or repo_id.len == 0) return error.InvalidInput;
+    if (!step.isValidStartFor(op_type)) return error.InvalidStateTransition;
+    try core.rv.requireImplies(
+        op_type == .create or op_type == .snap or op_type == .rm,
+        node_id_opt != null and node_id_opt.?.len > 0,
+        "op_requires_node_id",
+    );
     var stmt = try db.prepare(
         \\INSERT INTO op_journal (
         \\    op_id, repo_id, node_id, op_type, step, status, payload_json,
@@ -272,7 +289,7 @@ pub fn beginOpWithStartTime(
     try stmt.bindText(2, repo_id);
     try stmt.bindOptText(3, node_id_opt);
     try stmt.bindText(4, op_type.dbName());
-    try stmt.bindText(5, step);
+    try stmt.bindText(5, step.dbName());
     try stmt.bindText(6, payload_json);
     try stmt.bindInt64(7, pid);
     try stmt.bindInt64(8, pid_start_time_ms);
@@ -289,19 +306,34 @@ pub fn beginOpWithStartTime(
 pub fn updateOpStep(
     db: *Db,
     op_id: []const u8,
-    step: []const u8,
+    step: types.OpStep,
     payload_json_opt: ?[]const u8,
     now_ms: i64,
 ) Error!void {
-    if (op_id.len == 0 or step.len == 0) return error.InvalidInput;
+    if (op_id.len == 0) return error.InvalidInput;
+    const cur = blk: {
+        var sel = try db.prepare("SELECT op_type, step, status FROM op_journal WHERE op_id = ? LIMIT 1;");
+        defer sel.deinit();
+        try sel.bindText(1, op_id);
+        if (!try sel.step()) return error.NotFound;
+        break :blk .{
+            .op_type = try types.OpType.fromDbName(sel.columnText(0)),
+            .step = try types.OpStep.fromDbName(sel.columnText(1)),
+            .status = try types.OpStatus.fromDbName(sel.columnText(2)),
+        };
+    };
+    if (cur.status != .pending or !cur.step.canTransitionTo(cur.op_type, step)) {
+        return error.InvalidStateTransition;
+    }
+
     if (payload_json_opt) |payload_json| {
         var stmt = try db.prepare(
             \\UPDATE op_journal
             \\SET step = ?, payload_json = ?, updated_at_ms = ?
-            \\WHERE op_id = ?;
+            \\WHERE op_id = ? AND status = 'pending';
         );
         defer stmt.deinit();
-        try stmt.bindText(1, step);
+        try stmt.bindText(1, step.dbName());
         try stmt.bindText(2, payload_json);
         try stmt.bindInt64(3, now_ms);
         try stmt.bindText(4, op_id);
@@ -310,15 +342,15 @@ pub fn updateOpStep(
         var stmt = try db.prepare(
             \\UPDATE op_journal
             \\SET step = ?, updated_at_ms = ?
-            \\WHERE op_id = ?;
+            \\WHERE op_id = ? AND status = 'pending';
         );
         defer stmt.deinit();
-        try stmt.bindText(1, step);
+        try stmt.bindText(1, step.dbName());
         try stmt.bindInt64(2, now_ms);
         try stmt.bindText(3, op_id);
         try stmt.execDone();
     }
-    if (db.changes() != 1) return error.NotFound;
+    if (db.changes() != 1) return error.StateConflict;
 }
 
 pub fn finishOp(
@@ -329,10 +361,19 @@ pub fn finishOp(
     now_ms: i64,
 ) Error!void {
     if (op_id.len == 0 or status == .pending) return error.InvalidInput;
+    const cur_status = blk: {
+        var sel = try db.prepare("SELECT status FROM op_journal WHERE op_id = ? LIMIT 1;");
+        defer sel.deinit();
+        try sel.bindText(1, op_id);
+        if (!try sel.step()) return error.NotFound;
+        break :blk try types.OpStatus.fromDbName(sel.columnText(0));
+    };
+    if (!cur_status.canTransitionTo(status)) return error.InvalidStateTransition;
+
     var stmt = try db.prepare(
         \\UPDATE op_journal
         \\SET status = ?, error_message = ?, updated_at_ms = ?
-        \\WHERE op_id = ?;
+        \\WHERE op_id = ? AND status = ?;
     );
     defer stmt.deinit();
 
@@ -340,9 +381,10 @@ pub fn finishOp(
     try stmt.bindOptText(2, err_msg_opt);
     try stmt.bindInt64(3, now_ms);
     try stmt.bindText(4, op_id);
+    try stmt.bindText(5, cur_status.dbName());
     try stmt.execDone();
 
-    if (db.changes() != 1) return error.NotFound;
+    if (db.changes() != 1) return error.StateConflict;
 }
 
 fn queryOps(

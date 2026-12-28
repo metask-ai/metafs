@@ -1892,7 +1892,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
 
     const op_id = store.generateId(a, "op", env.io) catch return .general_error;
     defer a.free(op_id);
-    store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, ws.node_id, .warm, "build_warm", "{}", commands.currentPid(), commands.nowMs(env.io)) catch {};
+    store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, ws.node_id, .warm, .build_warm, "{}", commands.currentPid(), commands.nowMs(env.io)) catch {};
     var op_done = false;
     defer if (!op_done) store.finishOp(&ctx.db, op_id, .aborted, "warm failed", commands.nowMs(env.io)) catch {};
 
@@ -2163,4 +2163,62 @@ test "spawnWithLaunchBarrier succeeding bind_cb runs in cwd with env, exits 42, 
     const expected = try std.fmt.allocPrint(gpa, "{s}|ok_value_42", .{tmp_abs});
     defer gpa.free(expected);
     try std.testing.expectEqualStrings(expected, got);
+}
+
+test "buildExecArgv injects -j for zig build and skips explicit -j, help, post-separator, and non-zig commands" {
+    const gpa = std.testing.allocator;
+
+    // 1. `zig build` injects `-j2` right after `build`.
+    {
+        const cmd = [_][:0]const u8{ "/opt/zig/zig", "build", "--summary", "all" };
+        const res = try buildExecArgv(gpa, &cmd, 2);
+        defer gpa.free(res.argv);
+        defer if (res.injected_flag) |f| gpa.free(f);
+        try std.testing.expectEqual(@as(usize, 5), res.argv.len);
+        try std.testing.expectEqualStrings("/opt/zig/zig", res.argv[0]);
+        try std.testing.expectEqualStrings("build", res.argv[1]);
+        try std.testing.expectEqualStrings("-j2", res.argv[2]);
+        try std.testing.expectEqualStrings("--summary", res.argv[3]);
+        try std.testing.expectEqualStrings("all", res.argv[4]);
+        try std.testing.expect(res.injected_flag != null);
+        try std.testing.expectEqualStrings("-j2", res.injected_flag.?);
+    }
+
+    // 2. `granted_jobs == 0` clamps to `-j1`.
+    {
+        const cmd = [_][:0]const u8{ "zig", "build" };
+        const res = try buildExecArgv(gpa, &cmd, 0);
+        defer gpa.free(res.argv);
+        defer if (res.injected_flag) |f| gpa.free(f);
+        try std.testing.expectEqualStrings("-j1", res.argv[2]);
+    }
+
+    // 3. Explicit `-j5` or `-j` skips injection.
+    for ([_][]const [:0]const u8{
+        &.{ "zig", "build", "-j5" },
+        &.{ "zig", "build", "-j", "3" },
+        &.{ "zig", "build", "--help" },
+        &.{ "zig", "build", "-h" },
+        &.{ "cargo", "build" },
+        &.{ "zig", "test" },
+    }) |cmd| {
+        const res = try buildExecArgv(gpa, cmd, 2);
+        defer gpa.free(res.argv);
+        defer if (res.injected_flag) |f| gpa.free(f);
+        try std.testing.expect(res.injected_flag == null);
+        try std.testing.expectEqual(cmd.len, res.argv.len);
+        for (cmd, res.argv) |want, got| {
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+
+    // 4. `-j` after `--` does NOT suppress injection (belongs to child args).
+    {
+        const cmd = [_][:0]const u8{ "zig", "build", "run", "--", "-j4" };
+        const res = try buildExecArgv(gpa, &cmd, 3);
+        defer gpa.free(res.argv);
+        defer if (res.injected_flag) |f| gpa.free(f);
+        try std.testing.expect(res.injected_flag != null);
+        try std.testing.expectEqualStrings("-j3", res.argv[2]);
+    }
 }

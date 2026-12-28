@@ -160,6 +160,14 @@ pub fn freePoolItem(allocator: std.mem.Allocator, item: core.SlotPoolItem) void 
     }
 }
 
+fn validateOpaqueOwnerToken(owner_token: []const u8) Error!void {
+    try core.rv.require(
+        std.mem.indexOfScalar(u8, owner_token, '/') == null and
+            std.mem.indexOfScalar(u8, owner_token, '\\') == null,
+        "host_ledger_opaque_owner_token",
+    );
+}
+
 /// Claims `count` distinct TCP ports inside `[min_port, max_port]` from `host_resource_allocations`
 /// under pool `"__ports__"` keyed by opaque `owner_token`. Call inside a `BEGIN IMMEDIATE` tx on `res_db`.
 /// Idempotent if `owner_token` already holds ports for `slot_key` prefix.
@@ -176,6 +184,7 @@ pub fn claimHostPorts(
 ) Error![]u16 {
     if (count == 0) return try allocator.alloc(u16, 0);
     if (owner_token.len == 0 or min_port > max_port) return error.InvalidInput;
+    try validateOpaqueOwnerToken(owner_token);
 
     // 1. Check existing claims for idempotent retry.
     var existing: std.ArrayList(u16) = .empty;
@@ -260,6 +269,7 @@ pub fn claimHostPoolItem(
     now_ms: i64,
 ) Error!core.SlotPoolItem {
     if (pool_name.len == 0 or owner_token.len == 0 or items.len == 0) return error.InvalidInput;
+    try validateOpaqueOwnerToken(owner_token);
 
     // Idempotent retry check.
     {
@@ -322,6 +332,7 @@ pub fn claimHostPoolItem(
 /// Idempotently releases every host resource allocation owned by `owner_token`.
 pub fn releaseAllHostAllocations(res_db: *Db, owner_token: []const u8) Error!u64 {
     if (owner_token.len == 0) return 0;
+    try validateOpaqueOwnerToken(owner_token);
     var del = try res_db.prepare("DELETE FROM host_resource_allocations WHERE owner_token = ?;");
     defer del.deinit();
     try del.bindText(1, owner_token);

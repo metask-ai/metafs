@@ -1,0 +1,440 @@
+//! Consolidated E2E exec, build-slot lease, PGID survival, try signal recovery, disk floor, and WAL concurrency tests.
+//! Consolidates legacy E2E 4, 5 (ACTIVE_LEASE), 10, 16, 18, 38, 40, 47 (try), 59 (try + needs_doctor).
+
+const std = @import("std");
+const core = @import("core");
+const store = @import("store");
+const cli = @import("cli");
+const hmod = @import("harness.zig");
+const Harness = hmod.Harness;
+const parseJsonTree = hmod.parseJsonTree;
+const assertEffectsObjectKeys = hmod.assertEffectsObjectKeys;
+const expectCliErrorCode = hmod.expectCliErrorCode;
+const runMetafsSubproc = hmod.runMetafsSubproc;
+const Io = std.Io;
+const Dir = Io.Dir;
+
+test "E2E Exec & Lease 1: subprocess pooled/--no-slot leases, SIGKILL PGID survival, revoke, try signals, and needs_doctor guard" {
+    const gpa = std.testing.allocator;
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    // 1. `metafs leases` before init is read-only and creates neither METAFS_HOME nor state.db (E2E 38).
+    const base_dir = Dir.path.dirname(h.metafs_home).?;
+    const missing_home = try Dir.path.join(gpa, &.{ base_dir, "nonexistent-metafs-home" });
+    defer gpa.free(missing_home);
+    {
+        var ro_env = try h.env_map.clone(gpa);
+        defer ro_env.deinit();
+        try ro_env.put("METAFS_HOME", missing_home);
+        var out_buf: [4096]u8 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        var out_w: Io.Writer = .fixed(&out_buf);
+        var err_w: Io.Writer = .fixed(&err_buf);
+        const code = cli.runWithEnv(gpa, h.io, &ro_env, h.repo_root, &.{ "metafs", "leases", "--json" }, &out_w, &err_w);
+        try std.testing.expectEqual(core.ExitCode.ok, code);
+        var j = try parseJsonTree(gpa, out_w.buffered());
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("global_max_jobs").?.integer >= 1);
+        try std.testing.expectEqual(@as(i64, 0), data.get("used_pooled_jobs").?.integer);
+        try std.testing.expectEqual(@as(usize, 0), data.get("leases").?.array.items.len);
+        try std.testing.expect(!h.fileExists(missing_home, "state.db"));
+    }
+    {
+        var out_buf: [1024]u8 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        var out_w: Io.Writer = .fixed(&out_buf);
+        var err_w: Io.Writer = .fixed(&err_buf);
+        const code = cli.runWithEnv(gpa, h.io, &h.env_map, h.repo_root, &.{ "metafs", "leases" }, &out_w, &err_w);
+        try std.testing.expectEqual(core.ExitCode.ok, code);
+        try std.testing.expectEqualStrings("(no active or zombie leases)\n", out_w.buffered());
+        try std.testing.expect(!h.fileExists(h.metafs_home, "state.db"));
+    }
+
+    // Initialize repo and workspace.
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--adapters", "zig", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var ws_id: []u8 = undefined;
+    var ws_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "exec-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        ws_id = try gpa.dupe(u8, d.get("node_id").?.string);
+        ws_work = try gpa.dupe(u8, d.get("work_path").?.string);
+    }
+    defer gpa.free(ws_id);
+    defer gpa.free(ws_work);
+
+    const db_plain = try h.projectDbPath(gpa);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+    const locks_dir = try h.projectLocksDir(gpa);
+    defer gpa.free(locks_dir);
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    const rlocks_dir = try h.resourcesLocksDir(gpa);
+    defer gpa.free(rlocks_dir);
+    var rdb = try store.Db.openFile(rdb_z);
+    defer rdb.close();
+    try rdb.initHostResourcesSchema();
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
+    defer repo_rec.deinit(gpa);
+    var ws_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
+    defer ws_rec.deinit(gpa);
+    const ws_tok = ws_rec.host_alloc_token orelse ws_id;
+
+    // 2. Real exec METAFS_* env, exit 42 passthrough, METAFS_LEASE_MODE/ID, nested pooled guard (E2E 10, 38).
+    {
+        var out_w: Io.Writer.Allocating = .init(gpa);
+        defer out_w.deinit();
+        var err_w: Io.Writer.Allocating = .init(gpa);
+        defer err_w.deinit();
+        const code = cli.runWithEnvCode(gpa, h.io, &h.env_map, h.repo_root, &.{
+            "metafs", "exec", "exec-ws", "--jobs", "2", "--", "sh", "-c",
+            "printf '%s|%s|%s|%s' \"$METAFS_NODE_ID\" \"$METAFS_BUILD_JOBS\" \"$METAFS_LEASE_MODE\" \"$METAFS_LEASE_ID\" > env_out.txt",
+        }, &out_w.writer, &err_w.writer);
+        try std.testing.expectEqual(@as(u8, 0), code);
+        const env_out = try h.readFile(ws_work, "env_out.txt");
+        defer gpa.free(env_out);
+        const prefix = try std.fmt.allocPrint(gpa, "{s}|2|pooled|", .{ws_id});
+        defer gpa.free(prefix);
+        try std.testing.expect(std.mem.startsWith(u8, env_out, prefix));
+        try std.testing.expect(env_out.len > prefix.len);
+    }
+    {
+        var out_w: Io.Writer.Allocating = .init(gpa);
+        defer out_w.deinit();
+        var err_w: Io.Writer.Allocating = .init(gpa);
+        defer err_w.deinit();
+        const code = cli.runWithEnvCode(gpa, h.io, &h.env_map, h.repo_root, &.{
+            "metafs", "exec", "exec-ws", "--no-slot", "--", "sh", "-c",
+            "printf '%s|%s' \"$METAFS_LEASE_MODE\" \"$METAFS_LEASE_ID\" > env_unp.txt && exit 42",
+        }, &out_w.writer, &err_w.writer);
+        try std.testing.expectEqual(@as(u8, 42), code);
+        const body = try h.readFile(ws_work, "env_unp.txt");
+        defer gpa.free(body);
+        try std.testing.expect(std.mem.startsWith(u8, body, "unpooled|"));
+    }
+    {
+        const active = try store.listActiveBuildSlots(gpa, &rdb);
+        defer store.freeRecords(store.BuildSlotLeaseRecord, gpa, active);
+        try std.testing.expectEqual(@as(usize, 0), active.len);
+    }
+    {
+        var pooled_env = try h.env_map.clone(gpa);
+        defer pooled_env.deinit();
+        try pooled_env.put("METAFS_LEASE_MODE", "pooled");
+        for (&[_]bool{ false, true }) |dry| {
+            var out_buf: [2048]u8 = undefined;
+            var err_buf: [1024]u8 = undefined;
+            var out_w: Io.Writer = .fixed(&out_buf);
+            var err_w: Io.Writer = .fixed(&err_buf);
+            const argv_real = [_][:0]const u8{ "metafs", "exec", "exec-ws", "--json", "--", "true" };
+            const argv_dry = [_][:0]const u8{ "metafs", "exec", "exec-ws", "--dry-run", "--json", "--", "true" };
+            const code = cli.runWithEnvCode(gpa, h.io, &pooled_env, h.repo_root, if (dry) &argv_dry else &argv_real, &out_w, &err_w);
+            try std.testing.expectEqual(@as(u8, 3), code);
+            var j = try parseJsonTree(gpa, out_w.buffered());
+            defer j.deinit();
+            try std.testing.expectEqualStrings("NESTED_POOLED_EXEC", j.value.object.get("error").?.object.get("code").?.string);
+        }
+        var out_buf: [1024]u8 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        var out_w: Io.Writer = .fixed(&out_buf);
+        var err_w: Io.Writer = .fixed(&err_buf);
+        try std.testing.expectEqual(@as(u8, 0), cli.runWithEnvCode(gpa, h.io, &pooled_env, h.repo_root, &.{ "metafs", "exec", "exec-ws", "--no-slot", "--dry-run", "--json", "--", "true" }, &out_w, &err_w));
+    }
+
+    // 3. Real subprocess pooled (holder_pgid) & --no-slot block restore/rm, and SIGKILL wrapper retains grandchild lease (E2E 16, 18).
+    {
+        var child = try std.process.spawn(h.io, .{
+            .argv = &.{ test_bin, "exec", "exec-ws", "--jobs", "1", "--", "sh", "-c", "echo $$ > pg.pid; sleep 0.6" },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        var waited = false;
+        defer if (!waited) {
+            _ = child.wait(h.io) catch {};
+        };
+        var tries: usize = 0;
+        while (tries < 150 and !h.fileExists(ws_work, "pg.pid")) : (tries += 1) {
+            try h.io.sleep(Io.Duration.fromMilliseconds(20), .awake);
+        }
+        try std.testing.expect(h.fileExists(ws_work, "pg.pid"));
+        const active = try store.listActiveBuildSlots(gpa, &rdb);
+        defer store.freeRecords(store.BuildSlotLeaseRecord, gpa, active);
+        try std.testing.expectEqual(@as(usize, 1), active.len);
+        try std.testing.expect(active[0].holder_pgid > 0 and active[0].pgid_start_time_ms > 0);
+        try std.testing.expectEqual(store.LeaseMode.pooled, active[0].lease_mode);
+
+        var rb_res = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "restore", "exec-ws", "exec-ws@base", "--json" });
+        defer rb_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 3), rb_res.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, rb_res.stdout, "ACTIVE_LEASE") != null);
+        var rm_res = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "rm", "exec-ws", "--discard-unexported", "--json" });
+        defer rm_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 3), rm_res.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, rm_res.stdout, "ACTIVE_LEASE") != null);
+        try std.testing.expectEqual(@as(u8, 0), (try child.wait(h.io)).exited);
+        waited = true;
+    }
+    {
+        var child = try std.process.spawn(h.io, .{
+            .argv = &.{ test_bin, "exec", "exec-ws", "--no-slot", "--", "sh", "-c", "sleep 10 & gc=$!; echo $$ > sh.pid; echo $gc > gc.pid; wait $gc" },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        var tries: usize = 0;
+        while (tries < 150 and (!h.fileExists(ws_work, "gc.pid") or !h.fileExists(ws_work, "sh.pid"))) : (tries += 1) {
+            try h.io.sleep(Io.Duration.fromMilliseconds(20), .awake);
+        }
+        try std.testing.expect(h.fileExists(ws_work, "gc.pid") and h.fileExists(ws_work, "sh.pid"));
+        const sh_pid_raw = try h.readFile(ws_work, "sh.pid");
+        defer gpa.free(sh_pid_raw);
+        const sh_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, sh_pid_raw, " \t\r\n"), 10);
+        const gc_pid_raw = try h.readFile(ws_work, "gc.pid");
+        defer gpa.free(gc_pid_raw);
+        const gc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, gc_pid_raw, " \t\r\n"), 10);
+        defer _ = std.c.kill(-sh_pid, std.posix.SIG.KILL);
+
+        // First verify live --no-slot blocks restore/rm before SIGKILLing wrapper.
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "restore", "exec-ws", "exec-ws@base", "--json" }, .state_conflict, "ACTIVE_LEASE");
+        _ = std.c.kill(child.id.?, std.posix.SIG.KILL);
+        _ = try child.wait(h.io);
+
+        {
+            const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            try std.testing.expectEqual(@as(i64, 0), j.value.object.get("data").?.object.get("zombie_slots_found").?.integer);
+        }
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "exec-ws", "--discard-unexported", "--json" }, .state_conflict, "ACTIVE_LEASE");
+        _ = std.c.kill(gc_pid, std.posix.SIG.KILL);
+        var wait_i: usize = 0;
+        while (wait_i < 150 and std.c.kill(-sh_pid, @enumFromInt(0)) == 0) : (wait_i += 1) {
+            try h.io.sleep(Io.Duration.fromMilliseconds(20), .awake);
+        }
+        {
+            const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--repair", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            try std.testing.expectEqual(@as(i64, 1), j.value.object.get("data").?.object.get("zombie_slots_reclaimed").?.integer);
+        }
+    }
+
+    // 4. Saturating lease (SLOT_TIMEOUT), 9-field leases schema, sys lease revoke --ack-unsafe, reused-PID op doctor, zombie & Spotlight (E2E 10, 38, 40).
+    const my_pid = store.currentPid();
+    const my_start = store.getProcessStartTimeMs(my_pid) orelse return error.TestUnexpectedResult;
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "lease", "revoke", "0", "--ack-unsafe", "--json" }, .usage_or_config, "INVALID_ARGUMENT");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "lease", "revoke", "1", "--json" }, .usage_or_config, "ACK_UNSAFE_REQUIRED");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "lease", "revoke", "99999", "--ack-unsafe", "--json" }, .state_conflict, "LEASE_NOT_FOUND");
+    {
+        var ins = try rdb.prepare("INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms) VALUES (?, ?, ?, 999, 1024, 1, 1);");
+        defer ins.deinit();
+        try ins.bindInt64(1, my_pid);
+        try ins.bindInt64(2, my_start);
+        try ins.bindText(3, ws_tok);
+        try ins.execDone();
+    }
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", "exec-ws", "--slot-wait-timeout", "0", "--json", "--", "true" }, .slot_timeout, "SLOT_TIMEOUT");
+    try rdb.exec("DELETE FROM build_slot_leases;");
+    const live_slot = try store.acquireBuildSlot(gpa, h.io, &rdb, rlocks_dir, .{
+        .owner_token = ws_tok, .repo_db = &db, .repo_node_id = ws_id, .repo_locks_dir = locks_dir,
+        .requested_jobs = 1, .global_max_jobs_override = 4, .lease_mode = .pooled,
+    });
+    try rdb.exec("INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode) VALUES (999999999, 1000, 0, 0, NULL, 2, 1800, 5, 5, 'pooled');");
+    const dead_slot_id = rdb.lastInsertRowId();
+    {
+        const r = try h.runCli(&.{ "metafs", "leases", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expectEqual(@as(i64, 3), data.get("used_pooled_jobs").?.integer);
+        const leases = data.get("leases").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), leases.len);
+        const item = leases[0].object;
+        for ([_][]const u8{ "slot_id", "owner_token", "workspace_name", "holder_pid", "holder_pgid", "jobs_granted", "lease_mode", "acquired_at_ms", "alive_status" }) |k| {
+            try std.testing.expect(item.get(k) != null);
+        }
+        try std.testing.expectEqualStrings("alive", item.get("alive_status").?.string);
+        try std.testing.expectEqual(dead_slot_id, leases[1].object.get("slot_id").?.integer);
+        try std.testing.expectEqualStrings("dead", leases[1].object.get("alive_status").?.string);
+    }
+    var live_id_buf: [32]u8 = undefined;
+    const live_id_z = try std.fmt.bufPrintZ(&live_id_buf, "{d}", .{live_slot.slot_id});
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "lease", "revoke", live_id_z, "--ack-unsafe", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("data").?.object.get("lease_revoked").?.bool);
+        try std.testing.expect(std.mem.indexOf(u8, j.value.object.get("warnings").?.array.items[0].string, "AUDIT") != null);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "lease", "revoke", live_id_z, "--ack-unsafe" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stderr, "AUDIT: force-revoked build slot lease") != null);
+    }
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "lease", "revoke", live_id_z, "--ack-unsafe", "--json" }, .state_conflict, "LEASE_NOT_FOUND");
+    // Reused-PID op + dead lease + missing Spotlight marker repaired by doctor --repair.
+    try store.beginOpWithStartTime(&db, "op_reused_pid01", repo_rec.repo_id, ws_id, .snap, .write_snap, "{}", my_pid, my_start + 60_000, 100);
+    if (@import("builtin").os.tag == .macos) {
+        const ws_marker = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, ".metadata_never_index" });
+        defer gpa.free(ws_marker);
+        Dir.cwd().deleteFile(h.io, ws_marker) catch {};
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("healthy").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), data.get("ops_reconciled").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), data.get("zombie_slots_reclaimed").?.integer);
+        if (@import("builtin").os.tag == .macos) {
+            try std.testing.expectEqual(@as(i64, 1), data.get("spotlight_markers_repaired").?.integer);
+        }
+    }
+
+    // Pre-v2 leases DB read-only compat (E2E 40).
+    {
+        const legacy_home = try Dir.path.join(gpa, &.{ base_dir, "legacy-home" });
+        defer gpa.free(legacy_home);
+        try Dir.cwd().createDirPath(h.io, legacy_home);
+        const ldb_plain = try store.hostResourcesDbPath(gpa, legacy_home);
+        defer gpa.free(ldb_plain);
+        const ldb_z = try gpa.dupeZ(u8, ldb_plain);
+        defer gpa.free(ldb_z);
+        {
+            var ldb = try store.Db.openFile(ldb_z);
+            defer ldb.close();
+            try ldb.exec("CREATE TABLE build_slot_leases (slot_id INTEGER PRIMARY KEY AUTOINCREMENT, holder_pid INTEGER NOT NULL, pid_start_time_ms INTEGER NOT NULL, node_id TEXT, adapter TEXT NOT NULL, jobs_granted INTEGER NOT NULL, mem_budget_mb INTEGER NOT NULL, acquired_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER NOT NULL, command TEXT NOT NULL DEFAULT ''); INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command) VALUES (999999999, 1000, NULL, 'rust', 2, 1800, 10, 10, 'pre-v2-cmd');");
+        }
+        var ro_env = try h.env_map.clone(gpa);
+        defer ro_env.deinit();
+        try ro_env.put("METAFS_HOME", legacy_home);
+        var out_buf: [4096]u8 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        var out_w: Io.Writer = .fixed(&out_buf);
+        var err_w: Io.Writer = .fixed(&err_buf);
+        try std.testing.expectEqual(core.ExitCode.ok, cli.runWithEnv(gpa, h.io, &ro_env, h.repo_root, &.{ "metafs", "leases", "--json" }, &out_w, &err_w));
+        var j = try parseJsonTree(gpa, out_w.buffered());
+        defer j.deinit();
+        const item = j.value.object.get("data").?.object.get("leases").?.array.items[0].object;
+        try std.testing.expectEqual(@as(i64, 0), item.get("holder_pgid").?.integer);
+        try std.testing.expectEqualStrings("pooled", item.get("lease_mode").?.string);
+        try std.testing.expectEqualStrings("dead", item.get("alive_status").?.string);
+        try std.testing.expect(item.get("owner_token").? == .null);
+        var ldb_ro = try store.Db.openFileReadOnly(ldb_z);
+        defer ldb_ro.close();
+        try std.testing.expect(!(try ldb_ro.hasColumn("PRAGMA table_info(build_slot_leases);", "holder_pgid")));
+    }
+
+    // 5. `try` batch: dry-run, exit 0, exit 7, SIGINT/SIGTERM, failed auto-restore single JSON line, and exec needs_doctor NODE_BUSY (E2E 47, 59).
+    try h.writeFile(ws_work, "src.txt", "before-try\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "try", "exec-ws", "--dry-run", "--json", "--", "true" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const eff = try assertEffectsObjectKeys(j.value.object.get("effects").?);
+        try std.testing.expect(eff.get("snapshots_created").?.array.items.len >= 1);
+    }
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "try", "exec-ws", "--json", "--", "sh", "-c", "printf 'kept\\n' > src.txt" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        const got = try h.readFile(ws_work, "src.txt");
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("kept\n", got);
+    }
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "try", "exec-ws", "--json", "--", "sh", "-c", "printf 'reverted\\n' > src.txt; exit 7" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 7), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(j.value.object.get("data").?.object.get("auto_restored").?.bool);
+        const got = try h.readFile(ws_work, "src.txt");
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("kept\n", got);
+    }
+    for ([_]std.posix.SIG{ std.posix.SIG.INT, std.posix.SIG.TERM }) |sig| {
+        const marker_rel = if (sig == std.posix.SIG.INT) "sigint.ready" else "sigterm.ready";
+        const cmd_str = try std.fmt.allocPrint(gpa, "printf 'mid-sig\\n' > src.txt; touch {s}; sleep 10", .{marker_rel});
+        defer gpa.free(cmd_str);
+        var child = try std.process.spawn(h.io, .{
+            .argv = &.{ test_bin, "try", "exec-ws", "--", "sh", "-c", cmd_str },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        var tries: usize = 0;
+        while (tries < 150 and !h.fileExists(ws_work, marker_rel)) : (tries += 1) {
+            try h.io.sleep(Io.Duration.fromMilliseconds(20), .awake);
+        }
+        try std.testing.expect(h.fileExists(ws_work, marker_rel));
+        _ = std.c.kill(child.id.?, sig);
+        _ = try child.wait(h.io);
+        const got = try h.readFile(ws_work, "src.txt");
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("kept\n", got);
+    }
+    // Failed auto-restore emits strictly ONE JSON line + warning (E2E 59 / B.11).
+    {
+        const cmd_str = try std.fmt.allocPrint(gpa, "rm -f '{s}'; mkdir '{s}'; exit 7", .{ ws_rec.index_path, ws_rec.index_path });
+        defer gpa.free(cmd_str);
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "try", "exec-ws", "--no-slot", "--json", "--", "sh", "-c", cmd_str });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 7), r.exit_code);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, r.stdout, "\n"));
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("data").?.object.get("auto_restored").?.bool);
+        try std.testing.expect(j.value.object.get("warnings").?.array.items.len >= 1);
+    }
+    // exec rejects needs_doctor op with NODE_BUSY.
+    try store.beginOp(&db, "op_nd_exec_b11", repo_rec.repo_id, ws_id, .snap, .write_snap, "{}", 999_999_999, 1);
+    try store.updateOpStep(&db, "op_nd_exec_b11", .ref_written, "{}", 1);
+    try store.markOpStatus(&db, "op_nd_exec_b11", .needs_doctor, "stuck", 2);
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", "exec-ws", "--no-slot", "--json", "--", "true" }, .state_conflict, "NODE_BUSY");
+}

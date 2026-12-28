@@ -15,6 +15,7 @@ pub const lock = @import("lock.zig");
 pub const gc = @import("gc.zig");
 pub const slots = @import("slots.zig");
 pub const resources = @import("resources.zig");
+pub const ledger_trace = @import("ledger_trace.zig");
 pub const liveness = @import("liveness.zig");
 
 // Core SQLite bindings & database handle
@@ -50,6 +51,7 @@ pub const SnapshotKind = types.SnapshotKind;
 pub const PolicyEntryKind = types.PolicyEntryKind;
 pub const SeedOrigin = types.SeedOrigin;
 pub const OpType = types.OpType;
+pub const OpStep = types.OpStep;
 pub const OpStatus = types.OpStatus;
 pub const freeRecords = types.freeRecords;
 
@@ -66,9 +68,6 @@ pub const PolicyEntryRecord = types.PolicyEntryRecord;
 pub const SeedEntryInput = types.SeedEntryInput;
 pub const SeedEntryRecord = types.SeedEntryRecord;
 pub const OpJournalRecord = types.OpJournalRecord;
-pub const V3PinRename = types.V3PinRename;
-pub const V3MigratedPin = types.V3MigratedPin;
-pub const V3GitMigrationPlan = types.V3GitMigrationPlan;
 
 // ID & layout helpers
 pub const computeRepoId = layout.computeRepoId;
@@ -220,6 +219,7 @@ pub const listProjectAllocationsForNode = resources.listProjectAllocationsForNod
 test {
     _ = liveness;
     _ = slots;
+    _ = ledger_trace;
     _ = @import("state_matrix_tests.zig");
 }
 
@@ -260,10 +260,8 @@ test "schema v4 enforces 4-state check, FK rules, no node_id FK on op_journal/le
     var db = try Db.openMemory();
     defer db.close();
 
-    try std.testing.expect(!try db.isV3OrOlder());
     try db.initSchemaV2();
     try std.testing.expectEqual(@as(i64, 5), try db.getUserVersion());
-    try std.testing.expect(!try db.isV3OrOlder());
 
     const mode = (try db.queryTextAlloc(gpa, "PRAGMA journal_mode;")).?;
     defer gpa.free(mode);
@@ -605,20 +603,20 @@ test "NodeLock contention, op_journal uniqueness, and hasActiveBuildLeases" {
     defer db.close();
     const repo_id = try setupTestRepo(&db);
 
-    try beginOp(&db, "op_1", &repo_id, "ws_1", .snap, "init", "{\"k\":1}", 100, 1);
+    try beginOp(&db, "op_1", &repo_id, "ws_1", .snap, .write_snap, "{\"k\":1}", 100, 1);
     try std.testing.expectError(
         error.PendingOpExists,
-        beginOp(&db, "op_2", &repo_id, "ws_1", .rm, "init", "{}", 101, 2),
+        beginOp(&db, "op_2", &repo_id, "ws_1", .rm, .deleting, "{}", 101, 2),
     );
-    try updateOpStep(&db, "op_1", "write_tree", "{\"k\":2}", 3);
+    try updateOpStep(&db, "op_1", .ref_written, "{\"k\":2}", 3);
 
     const pending = try listPendingOps(gpa, &db, &repo_id);
     defer freeRecords(OpJournalRecord, gpa, pending);
     try std.testing.expectEqual(@as(usize, 1), pending.len);
-    try std.testing.expectEqualStrings("write_tree", pending[0].step);
+    try std.testing.expectEqualStrings("ref_written", pending[0].step);
 
     try finishOp(&db, "op_1", .committed, null, 4);
-    try beginOp(&db, "op_3", &repo_id, "ws_1", .rm, "check", "{}", 102, 5);
+    try beginOp(&db, "op_3", &repo_id, "ws_1", .rm, .deleting, "{}", 102, 5);
     try finishOp(&db, "op_3", .needs_doctor, "simulated crash", 6);
     const recoverable = try listRecoverableOps(gpa, &db, &repo_id);
     defer freeRecords(OpJournalRecord, gpa, recoverable);
@@ -748,10 +746,10 @@ test "isPidAlive, reclaimDeadPendingOp, getPendingOpForNode, and markOpStatus" {
     try std.testing.expect((try getPendingOpForNode(gpa, &db, "ws_dead")) == null);
     try std.testing.expect((try reclaimDeadPendingOp(gpa, &db, "ws_dead", 10)) == null);
 
-    try beginOp(&db, "op_dead", &repo_id, "ws_dead", .snap, "write_ref", "{\"seq\":1}", dead_pid, 10);
+    try beginOp(&db, "op_dead", &repo_id, "ws_dead", .snap, .write_snap, "{\"seq\":1}", dead_pid, 10);
     try std.testing.expectError(
         error.PendingOpExists,
-        beginOp(&db, "op_dead_2", &repo_id, "ws_dead", .snap, "init", "{}", my_pid, 11),
+        beginOp(&db, "op_dead_2", &repo_id, "ws_dead", .snap, .write_snap, "{}", my_pid, 11),
     );
 
     var reclaimed = (try reclaimDeadPendingOp(gpa, &db, "ws_dead", 12)).?;
@@ -759,14 +757,14 @@ test "isPidAlive, reclaimDeadPendingOp, getPendingOpForNode, and markOpStatus" {
     try std.testing.expectEqual(OpStatus.needs_doctor, reclaimed.status);
     try std.testing.expectEqualStrings(dead_holder_error_message, reclaimed.error_message.?);
 
-    try beginOp(&db, "op_dead_2", &repo_id, "ws_dead", .snap, "init", "{}", my_pid, 14);
+    try beginOp(&db, "op_dead_2", &repo_id, "ws_dead", .snap, .write_snap, "{}", my_pid, 14);
     try markOpStatus(&db, "op_dead", .committed, null, 15);
-    try std.testing.expectError(error.PendingOpExists, markOpStatus(&db, "op_dead", .pending, null, 16));
+    try std.testing.expectError(error.InvalidStateTransition, markOpStatus(&db, "op_dead", .pending, null, 16));
     try std.testing.expectError(error.NotFound, markOpStatus(&db, "op_missing", .aborted, "nope", 16));
     try markOpStatus(&db, "op_dead_2", .aborted, "rolled back", 17);
     try std.testing.expect((try getPendingOpForNode(gpa, &db, "ws_dead")) == null);
 
-    try beginOp(&db, "op_live", &repo_id, "ws_live", .restore, "restore", "{}", my_pid, 20);
+    try beginOp(&db, "op_live", &repo_id, "ws_live", .restore, .checkout, "{}", my_pid, 20);
     try std.testing.expect((try reclaimDeadPendingOp(gpa, &db, "ws_live", 21)) == null);
     var still_live = (try getPendingOpForNode(gpa, &db, "ws_live")).?;
     defer still_live.deinit(gpa);

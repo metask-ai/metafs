@@ -1,4 +1,4 @@
-//! Exhaustive schema v4 state-machine, deletion, hygiene, v3 -> v4 migration,
+//! Exhaustive schema v5 state-machine, deletion, hygiene, schema guard,
 //! quiescent guard, backup, and liveness truth-table tests.
 //! Zero leaks enforced under `std.testing.allocator`.
 
@@ -53,199 +53,6 @@ fn insertWsInState(
         .created_at_ms = 10,
         .updated_at_ms = 10,
     });
-}
-
-fn seedSampleV3Db(db: *Db) Error!void {
-    try db.exec(
-        \\CREATE TABLE repos (
-        \\    repo_id          TEXT PRIMARY KEY,
-        \\    host_root_path   TEXT NOT NULL UNIQUE,
-        \\    git_dir_path     TEXT NOT NULL,
-        \\    ws_root_path     TEXT NOT NULL,
-        \\    fs_type          TEXT NOT NULL,
-        \\    cow_capability   TEXT NOT NULL,
-        \\    default_adapters TEXT NOT NULL DEFAULT '[]',
-        \\    default_excludes TEXT NOT NULL DEFAULT '[]',
-        \\    created_at_ms    INTEGER NOT NULL,
-        \\    updated_at_ms    INTEGER NOT NULL
-        \\);
-        \\CREATE TABLE clone_nodes (
-        \\    node_id              TEXT PRIMARY KEY,
-        \\    repo_id              TEXT NOT NULL REFERENCES repos(repo_id) ON DELETE RESTRICT,
-        \\    name                 TEXT NOT NULL,
-        \\    node_kind            TEXT NOT NULL,
-        \\    parent_node_id       TEXT REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
-        \\    origin_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
-        \\    depth                INTEGER NOT NULL,
-        \\    state                TEXT NOT NULL,
-        \\    backend_used         TEXT NOT NULL,
-        \\    work_path            TEXT NOT NULL,
-        \\    ephemeral_root_path  TEXT,
-        \\    index_path           TEXT,
-        \\    base_commit_sha      TEXT,
-        \\    host_head_sha        TEXT,
-        \\    public_base_sha      TEXT,
-        \\    host_dirty_state     TEXT NOT NULL DEFAULT 'clean',
-        \\    active_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE SET NULL,
-        \\    last_export_ref      TEXT,
-        \\    last_export_sha      TEXT,
-        \\    last_export_tree_sha TEXT,
-        \\    build_generation     INTEGER NOT NULL DEFAULT 0,
-        \\    created_at_ms        INTEGER NOT NULL,
-        \\    updated_at_ms        INTEGER NOT NULL,
-        \\    pruned_at_ms         INTEGER,
-        \\    metadata_json        TEXT NOT NULL DEFAULT '{}',
-        \\    slot                 INTEGER
-        \\);
-        \\CREATE TABLE checkpoints (
-        \\    checkpoint_id        TEXT PRIMARY KEY,
-        \\    node_id              TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
-        \\    seq                  INTEGER NOT NULL CHECK (seq >= 0),
-        \\    kind                 TEXT NOT NULL CHECK (kind IN ('base', 'checkpoint', 'export')),
-        \\    git_commit_sha       TEXT NOT NULL,
-        \\    git_ref              TEXT NOT NULL,
-        \\    parent_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
-        \\    message              TEXT NOT NULL DEFAULT '',
-        \\    files_changed        INTEGER NOT NULL DEFAULT 0 CHECK (files_changed >= 0),
-        \\    pinned_for_fork      INTEGER NOT NULL DEFAULT 0 CHECK (pinned_for_fork >= 0),
-        \\    created_at_ms        INTEGER NOT NULL,
-        \\    UNIQUE (node_id, seq)
-        \\);
-        \\CREATE TABLE node_git_refs (
-        \\    ref_name          TEXT PRIMARY KEY,
-        \\    node_id           TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
-        \\    ref_kind          TEXT NOT NULL CHECK (ref_kind IN ('base', 'head', 'pin', 'legacy_ckpt')),
-        \\    tip_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
-        \\    tip_commit_sha    TEXT NOT NULL,
-        \\    created_at_ms     INTEGER NOT NULL,
-        \\    updated_at_ms     INTEGER NOT NULL
-        \\);
-        \\CREATE TABLE node_policy_map (
-        \\    node_id     TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE CASCADE,
-        \\    rel_path    TEXT NOT NULL,
-        \\    entry_kind  TEXT NOT NULL,
-        \\    policy      TEXT NOT NULL,
-        \\    placement   TEXT NOT NULL DEFAULT 'in_work_tree',
-        \\    seed_mode   TEXT NOT NULL DEFAULT 'empty',
-        \\    source_rule TEXT NOT NULL,
-        \\    bytes_hint  INTEGER NOT NULL DEFAULT 0,
-        \\    PRIMARY KEY (node_id, rel_path)
-        \\);
-        \\CREATE TABLE node_seed_entries (
-        \\    node_id    TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE CASCADE,
-        \\    rel_path   TEXT NOT NULL,
-        \\    origin     TEXT NOT NULL,
-        \\    entry_kind TEXT NOT NULL,
-        \\    size_bytes INTEGER,
-        \\    mtime_ns   INTEGER NOT NULL,
-        \\    mode       INTEGER NOT NULL,
-        \\    sha256     TEXT,
-        \\    PRIMARY KEY (node_id, rel_path)
-        \\);
-        \\CREATE TABLE build_slot_leases (
-        \\    slot_id            INTEGER PRIMARY KEY AUTOINCREMENT,
-        \\    holder_pid         INTEGER NOT NULL,
-        \\    pid_start_time_ms  INTEGER NOT NULL,
-        \\    holder_pgid        INTEGER NOT NULL DEFAULT 0,
-        \\    pgid_start_time_ms INTEGER NOT NULL DEFAULT 0,
-        \\    node_id            TEXT REFERENCES clone_nodes(node_id) ON DELETE SET NULL,
-        \\    adapter            TEXT NOT NULL,
-        \\    jobs_granted       INTEGER NOT NULL CHECK (jobs_granted > 0),
-        \\    mem_budget_mb      INTEGER NOT NULL CHECK (mem_budget_mb >= 0),
-        \\    acquired_at_ms     INTEGER NOT NULL,
-        \\    heartbeat_at_ms    INTEGER NOT NULL,
-        \\    command            TEXT NOT NULL DEFAULT '',
-        \\    lease_mode         TEXT NOT NULL DEFAULT 'pooled'
-        \\);
-        \\CREATE TABLE op_journal (
-        \\    op_id             TEXT PRIMARY KEY,
-        \\    repo_id           TEXT NOT NULL REFERENCES repos(repo_id) ON DELETE RESTRICT,
-        \\    node_id           TEXT REFERENCES clone_nodes(node_id) ON DELETE SET NULL,
-        \\    op_type           TEXT NOT NULL,
-        \\    step              TEXT NOT NULL,
-        \\    status            TEXT NOT NULL,
-        \\    payload_json      TEXT NOT NULL DEFAULT '{}',
-        \\    pid               INTEGER NOT NULL,
-        \\    pid_start_time_ms INTEGER NOT NULL DEFAULT 0,
-        \\    started_at_ms     INTEGER NOT NULL,
-        \\    updated_at_ms     INTEGER NOT NULL,
-        \\    error_message     TEXT
-        \\);
-        \\
-        \\INSERT INTO repos VALUES ('r_v3', '/v3', '/v3/.git', '/v3-ws', 'apfs', 'clonefile', '["zig"]', '[]', 1, 1);
-        \\-- Fake host_root row (must be stripped).
-        \\INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, depth, state, backend_used, work_path, created_at_ms, updated_at_ms)
-        \\VALUES ('n_host', 'r_v3', 'host_root', 'host_root', 0, 'ready', 'host_direct', '/v3', 1, 1);
-        \\-- Pruned parent with base + checkpoint seq 2 referenced by live child n_child!
-        \\INSERT INTO clone_nodes (
-        \\    node_id, repo_id, name, node_kind, parent_node_id, depth, state, backend_used,
-        \\    work_path, index_path, base_commit_sha, host_head_sha, public_base_sha,
-        \\    last_export_ref, last_export_sha, created_at_ms, updated_at_ms, pruned_at_ms, metadata_json, slot
-        \\) VALUES (
-        \\    'n_pruned', 'r_v3', 'old-ws', 'workspace', 'n_host', 1, 'pruned', 'clonefile',
-        \\    '/v3-ws/n_pruned/work', '/v3-ws/n_pruned/index', '1111111111111111111111111111111111111111',
-        \\    '1111111111111111111111111111111111111111', '1111111111111111111111111111111111111111',
-        \\    'refs/heads/metafs/old-ws', '2222222222222222222222222222222222222222',
-        \\    10, 50, 50, '{"born_dirty":true}', 0
-        \\);
-        \\-- Pruned node with NULL base_commit_sha (creating -> corrupted -> pruned).
-        \\INSERT INTO clone_nodes (
-        \\    node_id, repo_id, name, node_kind, parent_node_id, depth, state, backend_used,
-        \\    work_path, index_path, base_commit_sha, created_at_ms, updated_at_ms, pruned_at_ms
-        \\) VALUES (
-        \\    'n_pruned_null', 'r_v3', 'aborted-ws', 'workspace', 'n_host', 1, 'pruned', 'clonefile',
-        \\    '/v3-ws/n_pn/work', NULL, NULL, 12, 15, 15
-        \\);
-        \\-- Live child forked from n_pruned ckpt seq=2, carrying public_base_sha and pin-1 ref!
-        \\INSERT INTO clone_nodes (
-        \\    node_id, repo_id, name, node_kind, parent_node_id, origin_checkpoint_id, depth, state, backend_used,
-        \\    work_path, index_path, base_commit_sha, public_base_sha, active_checkpoint_id,
-        \\    created_at_ms, updated_at_ms, metadata_json, slot
-        \\) VALUES (
-        \\    'n_child', 'r_v3', 'child-ws', 'workspace', 'n_pruned', NULL, 2, 'ready', 'clonefile',
-        \\    '/v3-ws/n_child/work', '/v3-ws/n_child/index', '2222222222222222222222222222222222222222',
-        \\    '1111111111111111111111111111111111111111', NULL,
-        \\    20, 60, '{}', 1
-        \\);
-        \\-- Live corrupted node with NULL base_commit_sha and NULL index_path.
-        \\INSERT INTO clone_nodes (
-        \\    node_id, repo_id, name, node_kind, parent_node_id, depth, state, backend_used,
-        \\    work_path, index_path, base_commit_sha, created_at_ms, updated_at_ms
-        \\) VALUES (
-        \\    'n_corrupt_null', 'r_v3', 'broken-ws', 'workspace', 'n_host', 1, 'corrupted', 'copy_fallback',
-        \\    '/v3-ws/n_broken/work', NULL, NULL, 25, 26
-        \\);
-        \\INSERT INTO checkpoints VALUES ('c_p0', 'n_pruned', 0, 'base', '1111111111111111111111111111111111111111', 'refs/metafs/nodes/n_pruned/base', NULL, 'base', 0, 0, 10);
-        \\INSERT INTO checkpoints VALUES ('c_p2', 'n_pruned', 2, 'checkpoint', '2222222222222222222222222222222222222222', 'refs/metafs/nodes/n_pruned/head', 'c_p0', 'fork src', 3, 1, 15);
-        \\INSERT INTO checkpoints VALUES ('c_k0', 'n_child', 0, 'base', '2222222222222222222222222222222222222222', 'refs/metafs/nodes/n_child/base', NULL, '', 0, 0, 20);
-        \\INSERT INTO checkpoints VALUES ('c_k1', 'n_child', 1, 'checkpoint', '3333333333333333333333333333333333333333', 'refs/metafs/nodes/n_child/pin-1', 'c_k0', 'branch 1', 1, 0, 21);
-        \\INSERT INTO checkpoints VALUES ('c_k3', 'n_child', 3, 'checkpoint', '4444444444444444444444444444444444444444', 'refs/metafs/nodes/n_child/head', 'c_k0', 'tip 3', 2, 0, 22);
-        \\INSERT INTO checkpoints VALUES ('c_k_exp', 'n_child', 4, 'export', '5555555555555555555555555555555555555555', 'refs/heads/metafs/child', 'c_k3', 'exp', 1, 0, 23);
-        \\UPDATE clone_nodes SET origin_checkpoint_id = 'c_p2', active_checkpoint_id = 'c_k3' WHERE node_id = 'n_child';
-        \\
-        \\INSERT INTO node_git_refs VALUES ('refs/metafs/nodes/n_pruned/pin-9', 'n_pruned', 'pin', 'c_p2', '2222222222222222222222222222222222222222', 15, 15);
-        \\INSERT INTO node_git_refs VALUES ('refs/metafs/nodes/n_child/base', 'n_child', 'base', 'c_k0', '2222222222222222222222222222222222222222', 20, 20);
-        \\INSERT INTO node_git_refs VALUES ('refs/metafs/nodes/n_child/pin-1', 'n_child', 'pin', 'c_k1', '3333333333333333333333333333333333333333', 21, 21);
-        \\INSERT INTO node_git_refs VALUES ('refs/metafs/nodes/n_child/head', 'n_child', 'head', 'c_k3', '4444444444444444444444444444444444444444', 22, 22);
-        \\
-        \\INSERT INTO node_policy_map VALUES ('n_host', 'target', 'dir', 'ephemeral', 'in_work_tree', 'empty', 'host', 0);
-        \\INSERT INTO node_policy_map VALUES ('n_pruned', 'target', 'dir', 'ephemeral', 'in_work_tree', 'empty', 'pruned', 0);
-        \\INSERT INTO node_policy_map VALUES ('n_child', 'target', 'dir', 'ephemeral', 'external_dir', 'cow_from_warm_base', 'rust', 4096);
-        \\INSERT INTO node_seed_entries VALUES ('n_pruned', '.env', 'host_ignored', 'file', 10, 100, 384, NULL);
-        \\INSERT INTO node_seed_entries VALUES ('n_child', '.env', 'parent_inherited', 'file', 12, 101, 384, 'abcd');
-        \\
-        \\-- Dead zombie build lease (must NOT block quiescent migration and must survive).
-        \\INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, command)
-        \\VALUES (999999999, 1000, 'n_pruned', 'zig', 1, 900, 5, 5, 'zombie-v3');
-        \\
-        \\-- Committed ops exercising every legacy op_type mapping.
-        \\INSERT INTO op_journal VALUES ('op_ckpt', 'r_v3', 'n_child', 'checkpoint', 'done', 'committed', '{}', 1, 0, 1, 2, NULL);
-        \\INSERT INTO op_journal VALUES ('op_rb', 'r_v3', 'n_child', 'rollback', 'done', 'committed', '{}', 1, 0, 3, 4, NULL);
-        \\INSERT INTO op_journal VALUES ('op_cm', 'r_v3', 'n_pruned', 'commit', 'done', 'committed', '{}', 1, 0, 5, 6, NULL);
-        \\INSERT INTO op_journal VALUES ('op_fk', 'r_v3', 'n_child', 'fork', 'done', 'committed', '{}', 1, 0, 7, 8, NULL);
-        \\INSERT INTO op_journal VALUES ('op_init', 'r_v3', 'n_host', 'init', 'done', 'committed', '{}', 1, 0, 9, 10, NULL);
-        \\PRAGMA user_version = 3;
-    );
 }
 
 test "exhaustive 4x4 SQLite transitionWorkspaceState matrix and CAS conflicts" {
@@ -382,7 +189,7 @@ test "O(1) completeWorkspaceDeletion frees name and slot, cascades child tables,
         .mtime_ns = 10,
         .mode = 0o600,
     }});
-    try store.beginOp(&db, "op_rm_del", &repo_id, "ws_del", .rm, "deleting", "{}", store.currentPid(), 12);
+    try store.beginOp(&db, "op_rm_del", &repo_id, "ws_del", .rm, .deleting, "{}", store.currentPid(), 12);
 
     // Cannot complete deletion while state == 'ready'.
     try std.testing.expectError(error.StateConflict, store.completeWorkspaceDeletion(&db, .{
@@ -454,15 +261,15 @@ test "purgeOldFinishedOps and listOps filters preserve pending/needs_doctor and 
     const repo_id = try setupMatrixRepo(&db);
     try insertWsInState(&db, &repo_id, "ws_keep", "keep", .ready, 0);
 
-    try store.beginOp(&db, "op_old_c", &repo_id, "ws_keep", .snap, "done", "{}", 1, 10);
+    try store.beginOp(&db, "op_old_c", &repo_id, "ws_keep", .snap, .write_snap, "{}", 1, 10);
     try store.finishOp(&db, "op_old_c", .committed, null, 100);
-    try store.beginOp(&db, "op_old_a", &repo_id, "ws_keep", .restore, "done", "{}", 1, 20);
+    try store.beginOp(&db, "op_old_a", &repo_id, "ws_keep", .restore, .checkout, "{}", 1, 20);
     try store.finishOp(&db, "op_old_a", .aborted, "err", 150);
-    try store.beginOp(&db, "op_new_c", &repo_id, "ws_keep", .@"export", "done", "{}", 1, 30);
+    try store.beginOp(&db, "op_new_c", &repo_id, "ws_keep", .@"export", .export_branch, "{}", 1, 30);
     try store.finishOp(&db, "op_new_c", .committed, null, 300);
-    try store.beginOp(&db, "op_old_nd", &repo_id, "ws_keep", .rm, "err", "{}", 1, 40);
+    try store.beginOp(&db, "op_old_nd", &repo_id, "ws_keep", .rm, .deleting, "{}", 1, 40);
     try store.finishOp(&db, "op_old_nd", .needs_doctor, "boom", 50);
-    try store.beginOp(&db, "op_old_p", &repo_id, "ws_keep", .doctor, "run", "{}", 1, 50);
+    try store.beginOp(&db, "op_old_p", &repo_id, "ws_keep", .doctor, .reconcile, "{}", 1, 50);
 
     const purged = try store.purgeOldFinishedOps(&db, 200);
     try std.testing.expectEqual(@as(u64, 2), purged);
@@ -480,263 +287,6 @@ test "purgeOldFinishedOps and listOps filters preserve pending/needs_doctor and 
     var kept = (try store.getWorkspaceById(gpa, &db, "ws_keep")).?;
     defer kept.deinit(gpa);
     try std.testing.expectEqual(core.NodeState.ready, kept.state);
-}
-
-test "v3 -> v4 migration: backup, git plan, NULL-safe backfill, op mapping, idempotency" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_abs);
-
-    const db_path = try std.Io.Dir.path.joinZ(gpa, &.{ dir_abs, "state.db" });
-    defer gpa.free(db_path);
-    const bak_path = try std.Io.Dir.path.join(gpa, &.{ dir_abs, "state.db.v3.bak" });
-    defer gpa.free(bak_path);
-    const bak_z = try gpa.dupeZ(u8, bak_path);
-    defer gpa.free(bak_z);
-
-    var db = try Db.openFile(db_path);
-    defer db.close();
-    try seedSampleV3Db(&db);
-    try std.testing.expect(try db.isV3OrOlder());
-    try db.checkQuiescentForV4Migration();
-
-    // Backup via VACUUM INTO succeeds and preserves v3 user_version.
-    try db.backupDbToFile(bak_path);
-    {
-        var bak_db = try Db.openFileReadOnly(bak_z);
-        defer bak_db.close();
-        try std.testing.expectEqual(@as(i64, 3), try bak_db.getUserVersion());
-        try std.testing.expect(try bak_db.hasTable("clone_nodes"));
-    }
-
-    // Collect Git ref migration plan before DB migration.
-    var plan = try db.collectV3GitMigrationPlan(gpa);
-    defer plan.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 1), plan.pin_renames.len);
-    try std.testing.expectEqualStrings("n_child", plan.pin_renames[0].node_id);
-    try std.testing.expectEqualStrings("refs/metafs/nodes/n_child/pin-1", plan.pin_renames[0].old_ref_name);
-    try std.testing.expectEqualStrings("refs/metafs/nodes/n_child/branch/1", plan.pin_renames[0].new_ref_name);
-
-    try std.testing.expectEqual(@as(usize, 1), plan.migrated_pins.len);
-    try std.testing.expectEqualStrings("n_pruned", plan.migrated_pins[0].pruned_node_id);
-    try std.testing.expectEqual(@as(i64, 2), plan.migrated_pins[0].seq);
-    try std.testing.expectEqualStrings("migrated-n_pruned-ckpt-2", plan.migrated_pins[0].pin_name);
-    try std.testing.expectEqualStrings("refs/metafs/pins/migrated-n_pruned-ckpt-2", plan.migrated_pins[0].pin_ref_name);
-    try std.testing.expectEqualStrings(sha_b, plan.migrated_pins[0].git_commit_sha);
-
-    try std.testing.expectEqual(@as(usize, 2), plan.pruned_node_ids.len);
-    try std.testing.expectEqualStrings("n_pruned", plan.pruned_node_ids[0]);
-    try std.testing.expectEqualStrings("n_pruned_null", plan.pruned_node_ids[1]);
-
-    // Execute migration via initSchemaV2().
-    try db.initSchemaV2();
-    try std.testing.expectEqual(@as(i64, 5), try db.getUserVersion());
-    try std.testing.expect(!try db.isV3OrOlder());
-
-    // Old tables dropped.
-    try std.testing.expect(!try db.hasTable("clone_nodes"));
-    try std.testing.expect(!try db.hasTable("checkpoints"));
-    try std.testing.expect(!try db.hasTable("node_git_refs"));
-
-    // host_root stripped; only n_child and n_corrupt_null live in workspaces.
-    const live = try store.listWorkspaces(gpa, &db, "r_v3");
-    defer store.freeRecords(store.WorkspaceRecord, gpa, live);
-    try std.testing.expectEqual(@as(usize, 2), live.len);
-
-    var child = (try store.getWorkspaceById(gpa, &db, "n_child")).?;
-    defer child.deinit(gpa);
-    try std.testing.expectEqualStrings(sha_b, child.base_commit_sha);
-    try std.testing.expectEqualStrings("4444444444444444444444444444444444444444", child.cursor_commit_sha);
-    try std.testing.expectEqualStrings(sha_a, child.public_base_sha.?);
-    try std.testing.expectEqual(@as(i64, 5), child.next_seq); // MAX(seq=4) + 1
-    try std.testing.expectEqual(core.OriginKind.workspace, child.origin_kind);
-    try std.testing.expectEqualStrings("n_pruned", child.origin_source_node_id.?);
-    try std.testing.expectEqualStrings("old-ws", child.origin_source_name.?);
-    try std.testing.expectEqualStrings(sha_b, child.origin_commit_sha.?);
-    try std.testing.expectEqual(@as(?i64, 1), child.slot);
-
-    var broken = (try store.getWorkspaceById(gpa, &db, "n_corrupt_null")).?;
-    defer broken.deinit(gpa);
-    try std.testing.expectEqual(core.NodeState.corrupted, broken.state);
-    try std.testing.expectEqualStrings("", broken.base_commit_sha);
-    try std.testing.expectEqualStrings("", broken.cursor_commit_sha);
-    try std.testing.expectEqualStrings("", broken.index_path);
-    try std.testing.expectEqual(@as(i64, 1), broken.next_seq);
-    try std.testing.expectEqual(core.OriginKind.host, broken.origin_kind);
-    try std.testing.expect(broken.origin_source_node_id == null);
-    try std.testing.expectEqualStrings("host", broken.origin_source_name.?);
-
-    // Pruned nodes moved to deleted_workspaces (born_dirty preserved, NULL base -> '').
-    const deleted = try store.listDeletedWorkspaces(gpa, &db, "r_v3");
-    defer store.freeRecords(store.DeletedWorkspaceRecord, gpa, deleted);
-    try std.testing.expectEqual(@as(usize, 2), deleted.len);
-    try std.testing.expectEqualStrings("n_pruned", deleted[0].node_id);
-    try std.testing.expect(deleted[0].born_dirty);
-    try std.testing.expectEqual(@as(?i64, 0), deleted[0].slot_released);
-    try std.testing.expectEqualStrings("n_pruned_null", deleted[1].node_id);
-    try std.testing.expectEqualStrings("", deleted[1].base_commit_sha);
-
-    // snapshot_cache keeps n_child's base + checkpoint rows (excludes export seq=4 and pruned).
-    const snaps = try store.listSnapshotCache(gpa, &db, "n_child");
-    defer store.freeRecords(store.SnapshotCacheRecord, gpa, snaps);
-    try std.testing.expectEqual(@as(usize, 3), snaps.len);
-    try std.testing.expectEqual(store.SnapshotKind.base, snaps[0].kind);
-    try std.testing.expectEqual(store.SnapshotKind.snap, snaps[1].kind);
-    try std.testing.expectEqualStrings(sha_b, snaps[1].parent_commit_sha.?);
-    try std.testing.expectEqual(@as(i64, 3), snaps[2].seq);
-
-    // Layer B1/B2 kept only for active workspaces.
-    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM node_policy_map;"));
-    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM node_seed_entries;"));
-
-    // Dead zombie lease survived without FK error.
-    const leases = try store.listActiveBuildSlots(gpa, &db);
-    defer store.freeRecords(store.BuildSlotLeaseRecord, gpa, leases);
-    try std.testing.expectEqual(@as(usize, 1), leases.len);
-    try std.testing.expectEqual(@as(u32, 1), leases[0].jobs_granted);
-
-    // All 5 op_journal rows survived with mapped op_types.
-    const ops = try store.listOps(gpa, &db, "r_v3", null, true);
-    defer store.freeRecords(store.OpJournalRecord, gpa, ops);
-    try std.testing.expectEqual(@as(usize, 5), ops.len);
-    try std.testing.expectEqual(store.OpType.init, ops[0].op_type);
-    try std.testing.expectEqual(store.OpType.create, ops[1].op_type);
-    try std.testing.expectEqual(store.OpType.@"export", ops[2].op_type);
-    try std.testing.expectEqual(store.OpType.restore, ops[3].op_type);
-    try std.testing.expectEqual(store.OpType.snap, ops[4].op_type);
-
-    // Calling initSchemaV2 on migrated v4 upgrades cleanly to v5.
-    try db.initSchemaV2();
-    try std.testing.expectEqual(@as(i64, 5), try db.getUserVersion());
-    try std.testing.expectEqual(@as(i64, 2), try db.queryInt("SELECT COUNT(*) FROM workspaces;"));
-}
-
-test "checkQuiescentForV4Migration rejects pending, needs_doctor, live lease, and pruning" {
-    const my_pid = store.currentPid();
-    const my_start = store.getProcessStartTimeMs(my_pid) orelse return error.TestUnexpectedResult;
-
-    // 1. pending op
-    {
-        var db = try Db.openMemory();
-        defer db.close();
-        try seedSampleV3Db(&db);
-        try db.exec("INSERT INTO op_journal VALUES ('op_p', 'r_v3', 'n_child', 'checkpoint', 'w', 'pending', '{}', 999999999, 0, 1, 1, NULL);");
-        try std.testing.expectError(error.MigrationRequiresQuiescent, db.initSchemaV2());
-        try std.testing.expectEqual(@as(i64, 3), try db.getUserVersion());
-    }
-    // 2. needs_doctor op
-    {
-        var db = try Db.openMemory();
-        defer db.close();
-        try seedSampleV3Db(&db);
-        try db.exec("INSERT INTO op_journal VALUES ('op_nd', 'r_v3', 'n_child', 'rm', 'w', 'needs_doctor', '{}', 999999999, 0, 1, 1, 'err');");
-        try std.testing.expectError(error.MigrationRequiresQuiescent, db.initSchemaV2());
-    }
-    // 3. live build lease
-    {
-        var db = try Db.openMemory();
-        defer db.close();
-        try seedSampleV3Db(&db);
-        var stmt = try db.prepare(
-            "INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, node_id, adapter, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms) " ++
-                "VALUES (?, ?, 'n_child', 'zig', 1, 900, 1, 1);",
-        );
-        defer stmt.deinit();
-        try stmt.bindInt64(1, my_pid);
-        try stmt.bindInt64(2, my_start);
-        try stmt.execDone();
-        try std.testing.expectError(error.MigrationRequiresQuiescent, db.initSchemaV2());
-    }
-    // 4. clone_nodes.state = 'pruning'
-    {
-        var db = try Db.openMemory();
-        defer db.close();
-        try seedSampleV3Db(&db);
-        try db.exec("UPDATE clone_nodes SET state = 'pruning', pruned_at_ms = NULL WHERE node_id = 'n_child';");
-        try std.testing.expectError(error.MigrationRequiresQuiescent, db.initSchemaV2());
-    }
-}
-
-test "pre-v3 (v1) DB upgrades through v3 cleanly into v4" {
-    const gpa = std.testing.allocator;
-    var db = try Db.openMemory();
-    defer db.close();
-
-    try db.exec(
-        \\CREATE TABLE repos (
-        \\    repo_id          TEXT PRIMARY KEY,
-        \\    host_root_path   TEXT NOT NULL UNIQUE,
-        \\    git_dir_path     TEXT NOT NULL,
-        \\    ws_root_path     TEXT NOT NULL,
-        \\    fs_type          TEXT NOT NULL,
-        \\    cow_capability   TEXT NOT NULL,
-        \\    default_adapters TEXT NOT NULL DEFAULT '[]',
-        \\    created_at_ms    INTEGER NOT NULL,
-        \\    updated_at_ms    INTEGER NOT NULL
-        \\);
-        \\CREATE TABLE clone_nodes (
-        \\    node_id              TEXT PRIMARY KEY,
-        \\    repo_id              TEXT NOT NULL REFERENCES repos(repo_id) ON DELETE RESTRICT,
-        \\    name                 TEXT NOT NULL,
-        \\    node_kind            TEXT NOT NULL,
-        \\    parent_node_id       TEXT REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
-        \\    origin_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
-        \\    depth                INTEGER NOT NULL,
-        \\    state                TEXT NOT NULL,
-        \\    backend_used         TEXT NOT NULL,
-        \\    work_path            TEXT NOT NULL,
-        \\    ephemeral_root_path  TEXT,
-        \\    index_path           TEXT,
-        \\    base_commit_sha      TEXT,
-        \\    host_head_sha        TEXT,
-        \\    public_base_sha      TEXT,
-        \\    host_dirty_state     TEXT NOT NULL DEFAULT 'clean',
-        \\    active_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE SET NULL,
-        \\    last_export_ref      TEXT,
-        \\    last_export_sha      TEXT,
-        \\    last_export_tree_sha TEXT,
-        \\    build_generation     INTEGER NOT NULL DEFAULT 0,
-        \\    created_at_ms        INTEGER NOT NULL,
-        \\    updated_at_ms        INTEGER NOT NULL,
-        \\    pruned_at_ms         INTEGER,
-        \\    metadata_json        TEXT NOT NULL DEFAULT '{}'
-        \\);
-        \\CREATE TABLE checkpoints (
-        \\    checkpoint_id        TEXT PRIMARY KEY,
-        \\    node_id              TEXT NOT NULL REFERENCES clone_nodes(node_id) ON DELETE RESTRICT,
-        \\    seq                  INTEGER NOT NULL CHECK (seq >= 0),
-        \\    kind                 TEXT NOT NULL CHECK (kind IN ('base', 'checkpoint', 'export')),
-        \\    git_commit_sha       TEXT NOT NULL,
-        \\    git_ref              TEXT NOT NULL UNIQUE,
-        \\    parent_checkpoint_id TEXT REFERENCES checkpoints(checkpoint_id) ON DELETE RESTRICT,
-        \\    message              TEXT NOT NULL DEFAULT '',
-        \\    files_changed        INTEGER NOT NULL DEFAULT 0 CHECK (files_changed >= 0),
-        \\    pinned_for_fork      INTEGER NOT NULL DEFAULT 0 CHECK (pinned_for_fork >= 0),
-        \\    created_at_ms        INTEGER NOT NULL,
-        \\    UNIQUE (node_id, seq)
-        \\);
-        \\INSERT INTO repos VALUES ('r_v1', '/v1', '/v1/.git', '/v1-ws', 'apfs', 'clonefile', '[]', 1, 1);
-        \\INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, depth, state, backend_used, work_path, created_at_ms, updated_at_ms)
-        \\VALUES ('n_r1', 'r_v1', 'host_root', 'host_root', 0, 'ready', 'host_direct', '/v1', 1, 1);
-        \\INSERT INTO clone_nodes (node_id, repo_id, name, node_kind, parent_node_id, depth, state, backend_used, work_path, base_commit_sha, created_at_ms, updated_at_ms)
-        \\VALUES ('n_w1', 'r_v1', 'w1', 'workspace', 'n_r1', 1, 'ready', 'clonefile', '/v1-ws/w1/work', '1111111111111111111111111111111111111111', 2, 2);
-        \\INSERT INTO checkpoints VALUES ('c_v1_0', 'n_w1', 0, 'base', '1111111111111111111111111111111111111111', 'refs/metafs/nodes/n_w1/base', NULL, '', 0, 0, 2);
-        \\PRAGMA user_version = 1;
-    );
-
-    try std.testing.expect(try db.isV3OrOlder());
-    try db.initSchemaV2();
-    try std.testing.expectEqual(@as(i64, 5), try db.getUserVersion());
-    try std.testing.expect(!try db.hasTable("clone_nodes"));
-
-    var w1 = (try store.getWorkspaceById(gpa, &db, "n_w1")).?;
-    defer w1.deinit(gpa);
-    try std.testing.expectEqualStrings(sha_a, w1.base_commit_sha);
-    try std.testing.expectEqual(@as(i64, 1), w1.next_seq);
-    try std.testing.expect(w1.slot == null);
 }
 
 test "isLeaseRecordAlive full holder_pid x holder_pgid truth table" {
@@ -814,12 +364,12 @@ test "isOpHolderAlive, classifyLeaseLiveness, and inspectRecoverableOpForNode" {
     try std.testing.expectEqual(store.NodeOpStatus.clear, try store.inspectRecoverableOpForNode(&db, "ws_insp"));
     try std.testing.expect(!try store.hasRecoverableOpForNode(&db, "ws_insp"));
 
-    try store.beginOp(&db, "op_live", &repo_id, "ws_insp", .snap, "w", "{}", my_pid, 1);
+    try store.beginOp(&db, "op_live", &repo_id, "ws_insp", .snap, .write_snap, "{}", my_pid, 1);
     try std.testing.expectEqual(store.NodeOpStatus.live_pending, try store.inspectRecoverableOpForNode(&db, "ws_insp"));
     try std.testing.expect(try store.hasRecoverableOpForNode(&db, "ws_insp"));
     try store.finishOp(&db, "op_live", .committed, null, 2);
 
-    try store.beginOpWithStartTime(&db, "op_reused", &repo_id, "ws_insp", .snap, "w", "{}", my_pid, my_start + 60_000, 3);
+    try store.beginOpWithStartTime(&db, "op_reused", &repo_id, "ws_insp", .snap, .write_snap, "{}", my_pid, my_start + 60_000, 3);
     try std.testing.expectEqual(store.NodeOpStatus.dead_pending, try store.inspectRecoverableOpForNode(&db, "ws_insp"));
     try std.testing.expect(try store.hasRecoverableOpForNode(&db, "ws_insp"));
 
@@ -933,24 +483,6 @@ test "Db.openFileReadOnly and listActiveBuildSlotsReadOnly handle empty, pre-v2,
         try std.testing.expect(!(try rdb.hasColumn("PRAGMA table_info(build_slot_leases);", "holder_pgid")));
     }
 
-    // 3. v3 DB read-only (must stay at user_version = 3).
-    const v3_path = try std.Io.Dir.path.joinZ(gpa, &.{ dir_abs, "v3.db" });
-    defer gpa.free(v3_path);
-    {
-        var wdb = try store.Db.openFile(v3_path);
-        defer wdb.close();
-        try seedSampleV3Db(&wdb);
-    }
-    {
-        var rdb = try store.Db.openFileReadOnly(v3_path);
-        defer rdb.close();
-        const rows = try store.listActiveBuildSlotsReadOnly(gpa, &rdb);
-        defer store.freeRecords(store.BuildSlotLeaseRecord, gpa, rows);
-        try std.testing.expectEqual(@as(usize, 1), rows.len);
-        try std.testing.expectEqual(@as(u32, 1), rows[0].jobs_granted);
-        try std.testing.expectEqual(@as(i64, 3), try rdb.getUserVersion());
-    }
-
     // 4. v5 DB read-only (must stay at user_version = 5).
     const v4_path = try std.Io.Dir.path.joinZ(gpa, &.{ dir_abs, "v4.db" });
     defer gpa.free(v4_path);
@@ -975,148 +507,38 @@ test "Db.openFileReadOnly and listActiveBuildSlotsReadOnly handle empty, pre-v2,
     }
 }
 
-test "schema uv > 5 rejected with UnsupportedFutureSchema" {
-    var db = try Db.openMemory();
-    defer db.close();
-    try db.exec("PRAGMA user_version = 6;");
-
-    try std.testing.expectError(error.UnsupportedFutureSchema, db.isV3OrOlder());
-    try std.testing.expectError(error.UnsupportedFutureSchema, db.migrateV3ToV4InTx());
-    try std.testing.expectError(error.UnsupportedFutureSchema, db.initSchemaV2());
-    try std.testing.expectEqual(@as(i64, 6), try db.getUserVersion());
-}
-
-test "sentinel clone_nodes view created on fresh init, v3->v4 migration, and missing v4 heal" {
-    // 1. Fresh initSchemaV2().
+test "schema guards reject future uv > 5 and legacy uv < 5 or legacy tables" {
+    // 1. uv > 5 -> UnsupportedFutureSchema.
+    {
+        var db = try Db.openMemory();
+        defer db.close();
+        try db.exec("PRAGMA user_version = 6;");
+        try std.testing.expectError(error.UnsupportedFutureSchema, db.initSchemaV2());
+        try std.testing.expectEqual(@as(i64, 6), try db.queryInt("PRAGMA user_version;"));
+    }
+    // 2. uv = 3 and uv = 4 -> UnsupportedLegacySchema.
+    inline for ([_][:0]const u8{ "PRAGMA user_version = 3;", "PRAGMA user_version = 4;" }) |sql| {
+        var db = try Db.openMemory();
+        defer db.close();
+        try db.exec(sql);
+        try std.testing.expectError(error.UnsupportedLegacySchema, db.initSchemaV2());
+    }
+    // 3. uv = 0 with legacy clone_nodes table -> UnsupportedLegacySchema.
+    {
+        var db = try Db.openMemory();
+        defer db.close();
+        try db.exec("CREATE TABLE clone_nodes (node_id TEXT PRIMARY KEY);");
+        try std.testing.expectError(error.UnsupportedLegacySchema, db.initSchemaV2());
+    }
+    // 4. Fresh uv = 0 -> succeeds with uv = 5, idempotent, zero clone_nodes object.
     {
         var db = try Db.openMemory();
         defer db.close();
         try db.initSchemaV2();
-        try std.testing.expect(!try db.hasTable("clone_nodes"));
-        try std.testing.expectEqual(
-            @as(i64, 1),
-            try db.queryInt("SELECT COUNT(*) FROM sqlite_master WHERE type = 'view' AND name = 'clone_nodes';"),
-        );
-        try std.testing.expectError(error.ExecFailed, db.exec("CREATE INDEX idx_bad ON clone_nodes(repo_id);"));
-    }
-
-    // 2. After v3 -> v4 migration.
-    {
-        var db = try Db.openMemory();
-        defer db.close();
-        try seedSampleV3Db(&db);
         try db.initSchemaV2();
-        try std.testing.expect(!try db.hasTable("clone_nodes"));
-        try std.testing.expectEqual(
-            @as(i64, 1),
-            try db.queryInt("SELECT COUNT(*) FROM sqlite_master WHERE type = 'view' AND name = 'clone_nodes';"),
-        );
-        try std.testing.expectError(error.ExecFailed, db.exec("CREATE INDEX idx_bad ON clone_nodes(repo_id);"));
+        try std.testing.expectEqual(@as(i64, 5), try db.queryInt("PRAGMA user_version;"));
+        try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM sqlite_master WHERE name = 'clone_nodes';"));
     }
-
-    // 3. Restored when missing on an existing user_version = 4 DB.
-    {
-        var db = try Db.openMemory();
-        defer db.close();
-        try db.initSchemaV2();
-        try db.exec("DROP VIEW clone_nodes;");
-        try std.testing.expect(!try db.hasObject("clone_nodes"));
-        try db.initSchemaV2();
-        try std.testing.expectEqual(
-            @as(i64, 1),
-            try db.queryInt("SELECT COUNT(*) FROM sqlite_master WHERE type = 'view' AND name = 'clone_nodes';"),
-        );
-        try std.testing.expectError(error.ExecFailed, db.exec("CREATE INDEX idx_bad ON clone_nodes(repo_id);"));
-    }
-}
-
-test "uv < 4 with workspaces and empty legacy tables self-heals to v4 and sentinel view" {
-    const gpa = std.testing.allocator;
-    var db = try Db.openMemory();
-    defer db.close();
-    const repo_id = try setupMatrixRepo(&db);
-    try insertWsInState(&db, &repo_id, "ws_ok", "ws-ok", .ready, 0);
-
-    // Simulate a downgraded v0.3.0 run that created empty legacy tables and lowered user_version.
-    try db.exec(
-        \\DROP VIEW clone_nodes;
-        \\CREATE TABLE clone_nodes (
-        \\    node_id        TEXT PRIMARY KEY,
-        \\    repo_id        TEXT NOT NULL,
-        \\    parent_node_id TEXT REFERENCES clone_nodes(node_id)
-        \\);
-        \\CREATE TABLE checkpoints (
-        \\    checkpoint_id TEXT PRIMARY KEY,
-        \\    node_id       TEXT NOT NULL REFERENCES clone_nodes(node_id)
-        \\);
-        \\CREATE TABLE node_git_refs (
-        \\    ref_name TEXT PRIMARY KEY,
-        \\    node_id  TEXT NOT NULL REFERENCES clone_nodes(node_id)
-        \\);
-        \\PRAGMA user_version = 3;
-    );
-
-    try std.testing.expect(!try db.isV3OrOlder());
-    try db.initSchemaV2();
-    try std.testing.expectEqual(@as(i64, 5), try db.getUserVersion());
-    try std.testing.expect(!try db.hasTable("clone_nodes"));
-    try std.testing.expect(!try db.hasTable("checkpoints"));
-    try std.testing.expect(!try db.hasTable("node_git_refs"));
-    try std.testing.expectEqual(
-        @as(i64, 1),
-        try db.queryInt("SELECT COUNT(*) FROM sqlite_master WHERE type = 'view' AND name = 'clone_nodes';"),
-    );
-
-    var ws = (try store.getWorkspaceById(gpa, &db, "ws_ok")).?;
-    defer ws.deinit(gpa);
-    try std.testing.expectEqualStrings("ws-ok", ws.name);
-}
-
-test "uv < 4 with workspaces and non-empty legacy clone_nodes returns MixedSchemaState" {
-    var db = try Db.openMemory();
-    defer db.close();
-    const repo_id = try setupMatrixRepo(&db);
-    try insertWsInState(&db, &repo_id, "ws_keep", "ws-keep", .ready, 0);
-
-    try db.exec(
-        \\DROP VIEW clone_nodes;
-        \\CREATE TABLE clone_nodes (
-        \\    node_id TEXT PRIMARY KEY,
-        \\    repo_id TEXT NOT NULL
-        \\);
-        \\INSERT INTO clone_nodes (node_id, repo_id) VALUES ('legacy_row', 'r_old');
-        \\PRAGMA user_version = 3;
-    );
-
-    try std.testing.expect(!try db.isV3OrOlder());
-    try std.testing.expectError(error.MixedSchemaState, db.initSchemaV2());
-    try std.testing.expectError(error.MixedSchemaState, db.migrateV3ToV4InTx());
-    try std.testing.expectEqual(@as(i64, 3), try db.getUserVersion());
-    try std.testing.expect(try db.hasTable("clone_nodes"));
-    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM clone_nodes;"));
-    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM workspaces;"));
-}
-
-test "migrateV3ToV4InTx rolls back cleanly when pre-commit foreign_key_check fails" {
-    var db = try Db.openMemory();
-    defer db.close();
-    try seedSampleV3Db(&db);
-
-    // Inject an orphan repo_id into clone_nodes; copied into workspaces it violates repos FK.
-    try db.exec("PRAGMA foreign_keys = OFF;");
-    try db.exec(
-        \\INSERT INTO clone_nodes (
-        \\    node_id, repo_id, name, node_kind, depth, state, backend_used, work_path, created_at_ms, updated_at_ms
-        \\) VALUES (
-        \\    'n_bad_fk', 'missing_repo', 'bad-fk', 'workspace', 1, 'ready', 'clonefile', '/bad', 1, 1
-        \\);
-    );
-    try db.exec("PRAGMA foreign_keys = ON;");
-
-    try std.testing.expectError(error.ConstraintViolation, db.migrateV3ToV4InTx());
-    try std.testing.expectEqual(@as(i64, 3), try db.getUserVersion());
-    try std.testing.expect(try db.hasTable("clone_nodes"));
-    try std.testing.expect(!try db.hasTable("workspaces"));
 }
 
 test "acquireBuildSlot with validate_node_ready rejects needs_doctor op with NodeBusy" {
@@ -1132,7 +554,7 @@ test "acquireBuildSlot with validate_node_ready rejects needs_doctor op with Nod
     const repo_id = try setupMatrixRepo(&db);
     try insertWsInState(&db, &repo_id, "ws_doc", "ws-doc", .ready, 0);
 
-    try store.beginOp(&db, "op_doc", &repo_id, "ws_doc", .snap, "mid", "{}", store.currentPid(), 100);
+    try store.beginOp(&db, "op_doc", &repo_id, "ws_doc", .snap, .write_snap, "{}", store.currentPid(), 100);
     try store.markOpStatus(&db, "op_doc", .needs_doctor, "simulated crash", 101);
 
     try std.testing.expectError(
@@ -1147,4 +569,93 @@ test "acquireBuildSlot with validate_node_ready rejects needs_doctor op with Nod
         }),
     );
     try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM build_slot_leases;"));
+}
+
+test "OpStep and OpStatus compiled-in DFA enforces valid starts, jumps, and terminal states" {
+    const all_types = std.enums.values(store.OpType);
+    const all_steps = std.enums.values(store.OpStep);
+    for (all_types) |ot| {
+        for (all_steps) |st| {
+            const expected_start = switch (ot) {
+                .init => st == .register_repo,
+                .create => st == .clone_tree,
+                .snap => st == .write_snap,
+                .restore => st == .checkout or st == .pin_cursor,
+                .@"export" => st == .export_snapshot or st == .export_branch,
+                .rm => st == .deleting,
+                .gc => st == .hygiene,
+                .warm => st == .build_warm,
+                .doctor => st == .reconcile or st == .revoke_lease,
+                .pool => st == .pool_op,
+            };
+            try std.testing.expectEqual(expected_start, st.isValidStartFor(ot));
+            for (all_steps) |nx| {
+                const expected_next = switch (ot) {
+                    .create => st == .clone_tree and nx == .base_frozen,
+                    .snap => st == .write_snap and nx == .ref_written,
+                    .restore => (st == .checkout and nx == .cursor_committed) or
+                        (st == .pin_cursor and (nx == .cursor_pinned_direct or nx == .cursor_next_pinned)) or
+                        ((st == .cursor_pinned_direct or st == .cursor_next_pinned) and nx == .cursor_committed),
+                    else => false,
+                };
+                try std.testing.expectEqual(expected_next, st.canTransitionTo(ot, nx));
+            }
+        }
+    }
+
+    const all_statuses = std.enums.values(store.OpStatus);
+    for (all_statuses) |s| {
+        for (all_statuses) |n| {
+            const expected = switch (s) {
+                .pending => n == .committed or n == .aborted or n == .needs_doctor,
+                .needs_doctor => n == .committed or n == .aborted or n == .needs_doctor,
+                .committed, .aborted => false,
+            };
+            try std.testing.expectEqual(expected, s.canTransitionTo(n));
+        }
+    }
+
+    var db = try Db.openMemory();
+    defer db.close();
+    const repo_id = try setupMatrixRepo(&db);
+    try insertWsInState(&db, &repo_id, "ws_dfa", "ws-dfa", .ready, 0);
+
+    // Invalid start step and missing node_id for node-scoped ops.
+    try std.testing.expectError(error.InvalidStateTransition, store.beginOp(&db, "op_bad_start", &repo_id, "ws_dfa", .snap, .deleting, "{}", 1, 1));
+    try std.testing.expectError(error.InvariantViolation, store.beginOp(&db, "op_no_nid_c", &repo_id, null, .create, .clone_tree, "{}", 1, 1));
+    try std.testing.expectError(error.InvariantViolation, store.beginOp(&db, "op_no_nid_s", &repo_id, null, .snap, .write_snap, "{}", 1, 1));
+    try std.testing.expectError(error.InvariantViolation, store.beginOp(&db, "op_no_nid_r", &repo_id, null, .rm, .deleting, "{}", 1, 1));
+
+    // Illegal step jump & updates after leaving pending.
+    try store.beginOp(&db, "op_rs_dfa", &repo_id, "ws_dfa", .restore, .pin_cursor, "{}", 1, 10);
+    try std.testing.expectError(error.InvalidStateTransition, store.updateOpStep(&db, "op_rs_dfa", .cursor_committed, null, 11));
+    try store.updateOpStep(&db, "op_rs_dfa", .cursor_next_pinned, null, 12);
+    try std.testing.expectError(error.InvalidStateTransition, store.updateOpStep(&db, "op_rs_dfa", .cursor_pinned_direct, null, 13));
+    try store.finishOp(&db, "op_rs_dfa", .needs_doctor, "paused", 14);
+    try std.testing.expectError(error.InvalidStateTransition, store.updateOpStep(&db, "op_rs_dfa", .cursor_committed, null, 15));
+    try store.markOpStatus(&db, "op_rs_dfa", .needs_doctor, "still waiting", 16);
+    try store.finishOp(&db, "op_rs_dfa", .committed, null, 17);
+    try std.testing.expectError(error.InvalidStateTransition, store.finishOp(&db, "op_rs_dfa", .aborted, "nope", 18));
+    try std.testing.expectError(error.InvalidStateTransition, store.markOpStatus(&db, "op_rs_dfa", .aborted, "nope", 19));
+}
+
+test "store paired invariants reject non-40-hex SHAs and path-containing host owner tokens" {
+    const gpa = std.testing.allocator;
+    var db = try Db.openMemory();
+    defer db.close();
+    const repo_id = try setupMatrixRepo(&db);
+    try insertWsInState(&db, &repo_id, "ws_inv", "ws-inv", .creating, 0);
+
+    const valid_sha = "1" ** 40;
+    try std.testing.expectError(error.InvariantViolation, store.updateWorkspaceReady(&db, "ws_inv", "badsha", valid_sha, null, null, false, .clean, 10));
+    try std.testing.expectError(error.InvariantViolation, store.updateWorkspaceReady(&db, "ws_inv", valid_sha, valid_sha, "short", null, false, .clean, 10));
+    try std.testing.expectError(error.InvariantViolation, store.updateWorkspaceCursor(&db, "ws_inv", "not-a-sha", false, 10));
+
+    var rdb = try Db.openMemory();
+    defer rdb.close();
+    try rdb.initHostResourcesSchema();
+    const items = [_]core.SlotPoolItem{.{ .scalar = "val0" }};
+    try std.testing.expectError(error.InvariantViolation, store.claimHostPoolItem(gpa, &rdb, "p", &items, "/Users/me/repo", 10));
+    try std.testing.expectError(error.InvariantViolation, store.claimHostPorts(gpa, &rdb, "tok\\bad", "__ports__", "PORT", 1, 20000, 20010, 10));
+    try std.testing.expectError(error.InvariantViolation, store.releaseAllHostAllocations(&rdb, "a/b"));
 }

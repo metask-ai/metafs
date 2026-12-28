@@ -87,6 +87,64 @@ pub const OpType = enum {
     }
 };
 
+pub const OpStep = enum {
+    register_repo,
+    clone_tree,
+    base_frozen,
+    write_snap,
+    ref_written,
+    checkout,
+    pin_cursor,
+    cursor_pinned_direct,
+    cursor_next_pinned,
+    cursor_committed,
+    export_snapshot,
+    export_branch,
+    deleting,
+    hygiene,
+    build_warm,
+    reconcile,
+    revoke_lease,
+    pool_op,
+
+    pub fn dbName(self: OpStep) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromDbName(raw: []const u8) Error!OpStep {
+        return std.meta.stringToEnum(OpStep, raw) orelse error.InvalidEnum;
+    }
+
+    pub fn isValidStartFor(self: OpStep, op_type: OpType) bool {
+        return switch (op_type) {
+            .init => self == .register_repo,
+            .create => self == .clone_tree,
+            .snap => self == .write_snap,
+            .restore => self == .checkout or self == .pin_cursor,
+            .@"export" => self == .export_snapshot or self == .export_branch,
+            .rm => self == .deleting,
+            .gc => self == .hygiene,
+            .warm => self == .build_warm,
+            .doctor => self == .reconcile or self == .revoke_lease,
+            .pool => self == .pool_op,
+        };
+    }
+
+    pub fn canTransitionTo(self: OpStep, op_type: OpType, next: OpStep) bool {
+        return switch (op_type) {
+            .create => self == .clone_tree and next == .base_frozen,
+            .snap => self == .write_snap and next == .ref_written,
+            .restore => switch (self) {
+                .checkout => next == .cursor_committed,
+                .pin_cursor => next == .cursor_pinned_direct or next == .cursor_next_pinned,
+                .cursor_pinned_direct, .cursor_next_pinned => next == .cursor_committed,
+                else => false,
+            },
+            else => false,
+        };
+    }
+};
+
 pub const OpStatus = enum {
     pending,
     committed,
@@ -99,6 +157,14 @@ pub const OpStatus = enum {
 
     pub fn fromDbName(raw: []const u8) Error!OpStatus {
         return std.meta.stringToEnum(OpStatus, raw) orelse error.InvalidEnum;
+    }
+
+    pub fn canTransitionTo(self: OpStatus, next: OpStatus) bool {
+        return switch (self) {
+            .pending => next == .committed or next == .aborted or next == .needs_doctor,
+            .needs_doctor => next == .committed or next == .aborted or next == .needs_doctor,
+            .committed, .aborted => false,
+        };
     }
 };
 
@@ -435,47 +501,5 @@ pub const OpJournalRecord = struct {
         allocator.free(self.step);
         allocator.free(self.payload_json);
         freeOpt(allocator, self.error_message);
-    }
-};
-
-pub const V3PinRename = struct {
-    node_id: []u8,
-    old_ref_name: []u8,
-    new_ref_name: []u8,
-    tip_commit_sha: []u8,
-
-    pub fn deinit(self: *V3PinRename, allocator: std.mem.Allocator) void {
-        allocator.free(self.node_id);
-        allocator.free(self.old_ref_name);
-        allocator.free(self.new_ref_name);
-        allocator.free(self.tip_commit_sha);
-    }
-};
-
-pub const V3MigratedPin = struct {
-    pruned_node_id: []u8,
-    seq: i64,
-    pin_name: []u8,
-    pin_ref_name: []u8,
-    git_commit_sha: []u8,
-
-    pub fn deinit(self: *V3MigratedPin, allocator: std.mem.Allocator) void {
-        allocator.free(self.pruned_node_id);
-        allocator.free(self.pin_name);
-        allocator.free(self.pin_ref_name);
-        allocator.free(self.git_commit_sha);
-    }
-};
-
-pub const V3GitMigrationPlan = struct {
-    pin_renames: []V3PinRename,
-    migrated_pins: []V3MigratedPin,
-    pruned_node_ids: [][]u8,
-
-    pub fn deinit(self: *V3GitMigrationPlan, allocator: std.mem.Allocator) void {
-        freeRecords(V3PinRename, allocator, self.pin_renames);
-        freeRecords(V3MigratedPin, allocator, self.migrated_pins);
-        for (self.pruned_node_ids) |nid| allocator.free(nid);
-        allocator.free(self.pruned_node_ids);
     }
 };

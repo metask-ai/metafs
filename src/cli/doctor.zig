@@ -311,7 +311,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
     if ((do_repair or (args.rebuild_cache and !env.dry_run))) {
         const oid = store.generateId(a, "op", env.io) catch return .general_error;
         doctor_op_id = oid;
-        store.beginOp(&ctx.db, oid, ctx.repo.repo_id, null, .doctor, "reconcile", "{}", commands.currentPid(), commands.nowMs(env.io)) catch {};
+        store.beginOp(&ctx.db, oid, ctx.repo.repo_id, null, .doctor, .reconcile, "{}", commands.currentPid(), commands.nowMs(env.io)) catch {};
     }
     defer if (doctor_op_id) |oid| {
         store.finishOp(&ctx.db, oid, .committed, null, commands.nowMs(env.io)) catch {};
@@ -362,6 +362,11 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                 if (reclaimed) |rv| {
                     var r = rv;
                     r.deinit(a);
+                    if (fresh_op.op_type == .create) {
+                        store.ledger_trace.emitRepoPlaneEvent(a, .CrashPendingCreate, ctx.repo.repo_id, nid, null, &ctx.db, ctx.resDb());
+                    } else if (fresh_op.op_type == .rm) {
+                        store.ledger_trace.emitRepoPlaneEvent(a, .CrashPendingRm, ctx.repo.repo_id, nid, null, &ctx.db, ctx.resDb());
+                    }
                 } else continue;
             } else {
                 store.markOpStatus(&ctx.db, fresh_op.op_id, .needs_doctor, "holder pid died before completion", commands.nowMs(env.io)) catch continue;
@@ -391,6 +396,8 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                         if (!releaseNodeResourcesBestEffort(env.io, &ctx, nid, tok_opt)) {
                             final_status = .needs_doctor;
                             final_msg = "failed to release host/project slot allocations for crashed create";
+                        } else {
+                            core.rv.hit(.doctor_repair_create_release_host);
                         }
                     }
                     if (ws_opt) |ws| {
@@ -501,6 +508,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                                     break :blk true;
                                 };
                                 if (adopt_ok) {
+                                    core.rv.hit(.doctor_repair_snap_adopt);
                                     // Clear redundant cursor ref if covered by head.
                                     if (git.formatCursorRef(a, nid)) |cref| {
                                         defer a.free(cref);
@@ -536,6 +544,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                                         break :blk true;
                                     };
                                 if (rev_ok) {
+                                    core.rv.hit(.doctor_repair_snap_revert);
                                     if (pl.pin_ref) |pr| {
                                         if (pl.pin_sha) |ps| {
                                             if (git.parseShaHex(ps)) |p_arr| {
@@ -572,7 +581,8 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                         const old_sha_arr = if (pl.old_sha) |s| (git.parseShaHex(s) orelse git.zero_sha) else git.zero_sha;
                         const new_sha_opt = if (pl.new_sha) |s| git.parseShaHex(s) else null;
 
-                        if (std.mem.eql(u8, fresh_op.step, "cursor_committed")) {
+                        const parsed_step = store.OpStep.fromDbName(fresh_op.step) catch null;
+                        if (parsed_step == .cursor_committed) {
                             // Post-Step-3: promote cursor A -> B and CAS-delete cursor-next: B!
                             if (new_sha_opt) |b_sha| {
                                 if (cref.len > 0 and !git.isZeroSha(old_sha_arr) and !std.mem.eql(u8, &old_sha_arr, &b_sha)) {
@@ -580,6 +590,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                                         if (std.mem.eql(u8, &cur_c, &old_sha_arr)) {
                                             if (git.updateRefCas(a, env.io, ctx.repo.git_dir_path, cref, b_sha, old_sha_arr, env.environ_map)) |_| {
                                                 cursor_next_promoted += 1;
+                                                core.rv.hit(.doctor_repair_restore_promote_cursor_next);
                                                 effects.addRefWritten(a, .{
                                                     .ref = commands.ownStr(a, &owned_strs, cref) catch "",
                                                     .old_sha = commands.ownStr(a, &owned_strs, &old_sha_arr) catch null,
@@ -620,6 +631,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                                 if (git.readRefIfExists(a, env.io, ctx.repo.git_dir_path, cnref, env.environ_map) catch null) |cur_cn| {
                                     if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, cnref, cur_cn, env.environ_map)) |_| {
                                         cursor_next_reclaimed += 1;
+                                        core.rv.hit(.doctor_repair_restore_reclaim_cursor_next);
                                         effects.addRefDeleted(a, .{
                                             .ref = commands.ownStr(a, &owned_strs, cnref) catch "",
                                             .old_sha = commands.ownStr(a, &owned_strs, &cur_cn) catch "",
@@ -645,6 +657,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                                         if (!db_matches) {
                                             if (git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, cref, cur_c, env.environ_map)) |_| {
                                                 cursor_next_reclaimed += 1;
+                                                core.rv.hit(.doctor_repair_restore_reclaim_cursor_next);
                                                 effects.addRefDeleted(a, .{
                                                     .ref = commands.ownStr(a, &owned_strs, cref) catch "",
                                                     .old_sha = commands.ownStr(a, &owned_strs, &cur_c) catch "",
@@ -670,6 +683,8 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                         if (ws.state == .deleting) {
                             if (finishDeletingWithEnv(a, env.io, &ctx, env.environ_map, ws, fresh_op.op_id, pl.host_alloc_token, pl.discard_unexported orelse false, &effects, &owned_strs)) {
                                 deleting_nodes_finished += 1;
+                                core.rv.hit(.doctor_repair_rm_finish_deleting);
+                                store.ledger_trace.emitRepoPlaneEvent(a, .DoctorRepairRm, ctx.repo.repo_id, nid, pl.host_alloc_token, &ctx.db, ctx.resDb());
                                 ops_reconciled += 1;
                                 continue;
                             }
@@ -698,6 +713,11 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             unrepaired_issues += 1;
             continue;
         };
+        if (fresh_op.op_type == .create and final_status != .needs_doctor) {
+            if (fresh_op.node_id) |nid| {
+                store.ledger_trace.emitRepoPlaneEvent(a, .DoctorRepairCreate, ctx.repo.repo_id, nid, pl.host_alloc_token, &ctx.db, ctx.resDb());
+            }
+        }
         if (final_status != .needs_doctor) {
             ops_reconciled += 1;
         } else {
@@ -1132,6 +1152,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                         unrepaired_issues += 1;
                         continue;
                     };
+                    core.rv.hit(.doctor_rebuild_cache_from_git);
                 }
                 cache_nodes_rebuilt += 1;
                 cache_rows_rebuilt += inserts.items.len;
@@ -1291,7 +1312,7 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
 
     const op_id = store.generateId(a, "op", env.io) catch return .general_error;
     defer a.free(op_id);
-    store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, null, .doctor, "revoke_lease", "{}", commands.currentPid(), commands.nowMs(env.io)) catch {};
+    store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, null, .doctor, .revoke_lease, "{}", commands.currentPid(), commands.nowMs(env.io)) catch {};
     var op_done = false;
     defer if (!op_done) store.finishOp(&ctx.db, op_id, .aborted, "lease revoke failed", commands.nowMs(env.io)) catch {};
 

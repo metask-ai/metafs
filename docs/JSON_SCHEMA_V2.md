@@ -170,9 +170,9 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 | Exit | Category | Error Codes |
 | --- | --- | --- |
 | `0` | `ok` | Command succeeded |
-| `1` | `general_error` | `INTERNAL_ERROR`, `ENV_REQUIRED`, `DB_OPEN_FAILED`, `DB_QUERY_FAILED`, `DB_INSERT_FAILED`, `DB_TX_FAILED`, `DB_COMMIT_FAILED`, `LOCK_FAILED`, `JOURNAL_FAILED`, `CLONE_FAILED`, `MKDIR_FAILED`, `REMOVE_FAILED`, `REALPATH_FAILED`, `PATH_FAILED`, `FS_PROBE_FAILED`, `CONFIG_READ_FAILED`, `POLICY_LOAD_FAILED`, `BINDINGS_FAILED`, `BINDINGS_MATERIALIZE_FAILED`, `IMAGE_CREATE_FAILED`, `IMAGE_PUBLISH_FAILED`, `TRUNCATE_FAILED`, `MKFS_FAILED`, `OOM`, `MIGRATION_FAILED` |
+| `1` | `general_error` | `INTERNAL_ERROR`, `INTERNAL_INVARIANT_VIOLATION`, `ENV_REQUIRED`, `DB_OPEN_FAILED`, `DB_QUERY_FAILED`, `DB_INSERT_FAILED`, `DB_TX_FAILED`, `DB_COMMIT_FAILED`, `LOCK_FAILED`, `JOURNAL_FAILED`, `CLONE_FAILED`, `MKDIR_FAILED`, `REMOVE_FAILED`, `REALPATH_FAILED`, `PATH_FAILED`, `FS_PROBE_FAILED`, `CONFIG_READ_FAILED`, `POLICY_LOAD_FAILED`, `BINDINGS_FAILED`, `BINDINGS_MATERIALIZE_FAILED`, `IMAGE_CREATE_FAILED`, `IMAGE_PUBLISH_FAILED`, `TRUNCATE_FAILED`, `MKFS_FAILED`, `OOM` |
 | `2` | `usage_or_config` | `INVALID_ARGUMENT`, `CLI_V1_REMOVED`, `FORCE_FLAG_REMOVED`, `INVALID_NAME`, `INVALID_CONFIG`, `INVALID_SELECTOR`, `INVALID_REF`, `INVALID_PATH`, `SEEDS_FLAG_REQUIRED`, `MUTUALLY_EXCLUSIVE_FLAGS`, `ACK_UNSAFE_REQUIRED`, `FORK_ONTO_BASE_FORBIDDEN`, `POOL_LINUX_ONLY`, `UNTRUSTED_PARENT_DIR`, `UNKNOWN_ADAPTER`, `SYMLINK_ESCAPE` |
-| `3` | `state_conflict` | `TARGET_NOT_FOUND`, `SEED_SOURCE_DELETED`, `SNAPSHOT_NOT_FOUND`, `PIN_NOT_FOUND`, `NAME_CONFLICT`, `REPO_NOT_INITIALIZED`, `INVALID_STATE`, `DIRTY_WORKTREE`, `SOURCE_DIRTY`, `BORN_DIRTY`, `UNEXPORTED_CHANGES`, `ACTIVE_LEASE`, `NESTED_POOLED_EXEC`, `NODE_BUSY`, `LEASE_NOT_FOUND`, `MIGRATION_REQUIRES_QUIESCENT`, `UNSUPPORTED_FUTURE_SCHEMA`, `MIXED_SCHEMA_STATE`, `MISSING_BASE`, `MISSING_INDEX`, `POOL_IMAGE_EXISTS`, `POOL_DIR_NOT_EMPTY`, `POOL_IMAGE_TAMPERED` |
+| `3` | `state_conflict` | `TARGET_NOT_FOUND`, `SEED_SOURCE_DELETED`, `SNAPSHOT_NOT_FOUND`, `PIN_NOT_FOUND`, `NAME_CONFLICT`, `REPO_NOT_INITIALIZED`, `INVALID_STATE`, `DIRTY_WORKTREE`, `SOURCE_DIRTY`, `BORN_DIRTY`, `UNEXPORTED_CHANGES`, `ACTIVE_LEASE`, `NESTED_POOLED_EXEC`, `NODE_BUSY`, `LEASE_NOT_FOUND`, `UNSUPPORTED_LEGACY_SCHEMA`, `UNSUPPORTED_FUTURE_SCHEMA`, `MISSING_BASE`, `MISSING_INDEX`, `POOL_IMAGE_EXISTS`, `POOL_DIR_NOT_EMPTY`, `POOL_IMAGE_TAMPERED` |
 | `4` | `git_conflict` | `NOT_A_GIT_REPO`, `NO_HOST_HEAD`, `NESTED_GIT_UNSUPPORTED`, `SUBMODULE_GITLINK_UNSUPPORTED`, `CANNOT_OVERWRITE_HOST_HEAD`, `CHECKED_OUT_BRANCH_CONFLICT`, `SYMBOLIC_REF_FORBIDDEN`, `DIRTY_HOST_ONTO_REQUIRED`, `REF_NOT_FAST_FORWARD`, `REF_CAS_CONFLICT`, `INVALID_EXPORT_NAMESPACE`, `AMBIGUOUS_SHA`, `OBJECT_PRUNED`, `CACHE_TRAILER_MISMATCH` *(diagnostic)*, `DUPLICATE_SEQ_CONFLICT`, `GIT_FAILED` |
 | `5` | `env_missing` | `EXDEV_CROSS_FS`, `DISK_SPACE_LOW`, `CACHE_TOOL_MISSING`, `MKFS_TOOL_MISSING`, `MOUNT_PERMISSION_REQUIRED` |
 | `6` | `slot_timeout` | `SLOT_TIMEOUT` |
@@ -200,7 +200,7 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 | `NESTED_POOLED_EXEC` | `3` | `false` | Pooled `exec` called while `METAFS_LEASE_MODE=pooled` (use `--no-slot` for outer sessions) |
 | `NODE_BUSY` | `3` | `true` | Pending or `needs_doctor` op in `op_journal` blocks mutation / `exec` / `warm` |
 | `SLOT_RESOURCE_EXHAUSTED` | `3` | `false` | Finite project/host `slots` pool or port range (`20000–29999`) is full |
-| `MIGRATION_REQUIRES_QUIESCENT` | `3` | `false` | `v3 -> v4` migration refused due to pending/needs_doctor ops, live leases, or `pruning` nodes |
+| `UNSUPPORTED_LEGACY_SCHEMA` | `3` | `false` | Pre-v1.0 `state.db` schema (`user_version < 5` or legacy tables present) is unsupported; remove `<repo>/.metafs/state.db` and re-run `metafs sys init` |
 | `POOL_IMAGE_TAMPERED` | `3` | `false` | Staged or published loopback pool image `(st_dev, st_ino)` identity changed before `mkfs`, publish, or `mount` |
 | `DIRTY_HOST_ONTO_REQUIRED` | `4` | `false` | Workspace created from a dirty host requires explicit `--onto head` or `--onto base` on `export` |
 | `DISK_SPACE_LOW` | `5` | `false` | Free volume space on `ws_root` below `min_free_disk_mb` |
@@ -208,10 +208,9 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 | `REALPATH_FAILED` | `1` | `false` | Canonical path resolution (`realpath`) failed for repository root, `git_dir`, or `ws_root` |
 | `FS_PROBE_FAILED` | `1` | `false` | Filesystem capability or same-FS probe failed |
 | `JOURNAL_FAILED` | `1` | `true`/`false` | Failed to insert or finalize an `op_journal` entry |
+| `INTERNAL_INVARIANT_VIOLATION` | `1` | `false` | Fail-closed runtime verification check rejected an illegal `op_journal` step/status transition or malformed op payload |
 | `REMOVE_FAILED` | `1` | `true` | Failed to safely remove workspace directories during `rm` |
 | `UNSUPPORTED_FUTURE_SCHEMA` | `3` | `false` | `state.db` `PRAGMA user_version > 5` rejected (host `resources.db` uses `PRAGMA user_version = 1`; `sqlite.Error.UnsupportedFutureSchema` mapped to exit `3` by `emitOpenHomeDbError`) |
-| `MIXED_SCHEMA_STATE` | `3` | `false` | `user_version < 4` alongside `workspaces` and non-empty legacy tables (`sqlite.Error.MixedSchemaState` mapped to exit `3` by `emitOpenHomeDbError`) |
-| `MIGRATION_FAILED` | `1` | `false` | Aborted `v3 -> v4` schema migration (e.g. pre-`COMMIT` `foreign_key_check` failure; emitted by `emitOpenHomeDbError` when `in_migration == true`) |
 | `CACHE_TRAILER_MISMATCH` | `4` | `false` | Diagnostic: commit claiming `MetaFS-Node == node_id` has missing/malformed `MetaFS-Seq` or `MetaFS-Kind` trailer (foreign `MetaFS-Node` and non-MetaFS commits never trigger this) |
 | `DUPLICATE_SEQ_CONFLICT` | `4` | `false` | Two distinct commit SHAs claim the same `(MetaFS-Node, MetaFS-Seq)` during cache rebuild |
 

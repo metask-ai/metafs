@@ -20,6 +20,19 @@ const barrier = @import("barrier.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
 
+/// Test-only one-shot crash points for real production failpoint recovery testing.
+/// Compiled away to `void` in non-test builds (zero runtime overhead).
+pub const TestFailpoint = enum {
+    none,
+    create_after_base_frozen,
+    create_host_clone_window_drift,
+    snap_after_ref_written,
+    restore_after_cursor_next_pinned,
+    restore_after_cursor_committed,
+    rm_after_deleting_committed,
+};
+pub var test_failpoint: if (builtin.is_test) TestFailpoint else void = if (builtin.is_test) .none else {};
+
 pub const ExecEnv = struct {
     allocator: std.mem.Allocator,
     io: Io,
@@ -121,158 +134,144 @@ pub fn hydrateWsSlice(allocator: std.mem.Allocator, repo_store: []const u8, wss:
     for (wss) |*w| hydrateWs(allocator, repo_store, w);
 }
 
-const MutationOpPayload = struct {
-    seq: ?u64 = null,
-    git_ref: ?[]const u8 = null,
-    expected_old_sha: ?[]const u8 = null,
-    proposed_sha: ?[]const u8 = null,
-    parent_sha: ?[]const u8 = null,
+const CreateCloneTreePayload = struct {
+    seq: u64 = 0,
+    git_ref: []const u8,
+    expected_old_sha: []const u8,
+    host_alloc_token: []const u8,
+};
+
+const CreateBaseFrozenPayload = struct {
+    seq: u64 = 0,
+    git_ref: []const u8,
+    expected_old_sha: []const u8,
+    proposed_sha: []const u8,
+    host_alloc_token: []const u8,
+};
+
+const SnapWritePayload = struct {
+    seq: u64,
+    git_ref: []const u8,
+    expected_old_sha: []const u8,
+    parent_sha: []const u8,
     pin_ref: ?[]const u8 = null,
     pin_sha: ?[]const u8 = null,
-    cursor_ref: ?[]const u8 = null,
-    cursor_next_ref: ?[]const u8 = null,
-    old_sha: ?[]const u8 = null,
-    new_sha: ?[]const u8 = null,
-    external: ?bool = null,
-    message: ?[]const u8 = null,
-    discard_unexported: ?bool = null,
+    message: []const u8,
+};
+
+const SnapRefWrittenPayload = struct {
+    seq: u64,
+    git_ref: []const u8,
+    expected_old_sha: []const u8,
+    proposed_sha: []const u8,
+    parent_sha: []const u8,
+    pin_ref: ?[]const u8 = null,
+    pin_sha: ?[]const u8 = null,
+    message: []const u8,
+};
+
+const RestoreOpPayload = struct {
+    cursor_ref: []const u8,
+    cursor_next_ref: []const u8,
+    old_sha: []const u8,
+    new_sha: []const u8,
+    external: bool,
+};
+
+const ExportSnapshotPayload = struct {
+    git_ref: []const u8,
+    proposed_sha: []const u8,
+    message: []const u8,
+};
+
+const ExportBranchPayload = struct {
+    git_ref: []const u8,
+    expected_old_sha: []const u8,
+    message: []const u8,
+};
+
+const RmDeletingPayload = struct {
+    discard_unexported: bool,
     host_alloc_token: ?[]const u8 = null,
 };
 
-fn serializeOpPayload(allocator: std.mem.Allocator, payload: MutationOpPayload) ![]u8 {
+fn isMetafsRefPrefix(ref_name: []const u8) bool {
+    return ref_name.len > "refs/metafs/".len and std.mem.startsWith(u8, ref_name, "refs/metafs/");
+}
+
+fn isRefsPrefix(ref_name: []const u8) bool {
+    return ref_name.len > "refs/".len and std.mem.startsWith(u8, ref_name, "refs/");
+}
+
+fn serializeTypedPayload(allocator: std.mem.Allocator, payload: anytype) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, payload, .{ .emit_null_optional_fields = false });
 }
 
-fn lookupLegacyNodeGitDir(
-    allocator: std.mem.Allocator,
-    db: *store.Db,
-    node_id: []const u8,
-) ?[]u8 {
-    var stmt = db.prepare(
-        \\SELECT r.git_dir_path
-        \\FROM clone_nodes cn
-        \\JOIN repos r ON r.repo_id = cn.repo_id
-        \\WHERE cn.node_id = ? LIMIT 1;
-    ) catch return null;
-    defer stmt.deinit();
-    stmt.bindText(1, node_id) catch return null;
-    if (!(stmt.step() catch return null)) return null;
-    return stmt.columnTextDupe(allocator, 0) catch null;
+fn serializeCreateCloneTree(allocator: std.mem.Allocator, payload: CreateCloneTreePayload) ![]u8 {
+    try core.rv.require(payload.host_alloc_token.len > 0, "create_payload_requires_host_token");
+    try core.rv.require(isMetafsRefPrefix(payload.git_ref), "create_payload_requires_metafs_ref");
+    try core.rv.require(core.isFullHexSha(payload.expected_old_sha), "create_payload_requires_40hex_old_sha");
+    return serializeTypedPayload(allocator, payload);
 }
 
-fn checkGitDirAccessible(io: Io, git_dir: []const u8) !void {
-    var d = try Dir.cwd().openDir(io, git_dir, .{ .follow_symlinks = true });
-    d.close(io);
+fn serializeCreateBaseFrozen(allocator: std.mem.Allocator, payload: CreateBaseFrozenPayload) ![]u8 {
+    try core.rv.require(payload.host_alloc_token.len > 0, "create_frozen_requires_host_token");
+    try core.rv.require(isMetafsRefPrefix(payload.git_ref), "create_frozen_requires_metafs_ref");
+    try core.rv.require(core.isFullHexSha(payload.expected_old_sha), "create_frozen_requires_40hex_old_sha");
+    try core.rv.require(core.isFullHexSha(payload.proposed_sha), "create_frozen_requires_40hex_proposed_sha");
+    return serializeTypedPayload(allocator, payload);
 }
 
-fn warnMigrationSkip(stderr: *Io.Writer, msg: []const u8) void {
-    stderr.print("warning: v3->v4 migration: {s}\n", .{msg}) catch {};
+fn serializeSnapWrite(allocator: std.mem.Allocator, payload: SnapWritePayload) ![]u8 {
+    try core.rv.require(isMetafsRefPrefix(payload.git_ref), "snap_payload_requires_metafs_ref");
+    try core.rv.require(core.isFullHexSha(payload.expected_old_sha), "snap_payload_requires_40hex_old_sha");
+    try core.rv.require(core.isFullHexSha(payload.parent_sha), "snap_payload_requires_40hex_parent_sha");
+    try core.rv.require((payload.pin_ref != null) == (payload.pin_sha != null), "snap_pin_ref_sha_paired");
+    if (payload.pin_ref) |pr| {
+        try core.rv.require(isMetafsRefPrefix(pr), "snap_pin_ref_requires_metafs_ref");
+        try core.rv.require(core.isFullHexSha(payload.pin_sha.?), "snap_pin_sha_requires_40hex");
+    }
+    return serializeTypedPayload(allocator, payload);
 }
 
-/// Safe `v3 -> v4` migration sequence (RFC §6.2, Decision #5):
-/// 1. Check quiescent (`MIGRATION_REQUIRES_QUIESCENT`)
-/// 2. Atomically backup `<metafs_home>/state.db.v3.bak` via temp file + rename (preserve original if already exists)
-/// 3. Apply Git migration plan (`pin-<seq> -> branch/<seq>`, `migrated_pins`, pruned refs), skipping missing/inaccessible repos with warnings
-/// 4. `migrateV3ToV4InTx()`
-fn migrateV3DbSafely(
-    allocator: std.mem.Allocator,
-    io: Io,
-    db: *store.Db,
-    metafs_home: []const u8,
-    environ_map: *const std.process.Environ.Map,
-    stderr: *Io.Writer,
-) !void {
-    try db.checkQuiescentForV4Migration();
-
-    const bak_path = try Dir.path.join(allocator, &.{ metafs_home, "state.db.v3.bak" });
-    defer allocator.free(bak_path);
-    const bak_exists = blk: {
-        _ = Dir.cwd().statFile(io, bak_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => break :blk false,
-            else => return err,
-        };
-        break :blk true;
-    };
-    if (!bak_exists) {
-        const bak_tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ bak_path, currentPid() });
-        defer allocator.free(bak_tmp_path);
-        Dir.cwd().deleteFile(io, bak_tmp_path) catch {};
-        errdefer Dir.cwd().deleteFile(io, bak_tmp_path) catch {};
-        try db.backupDbToFile(bak_tmp_path);
-        try Dir.renameAbsolute(bak_tmp_path, bak_path, io);
+fn serializeSnapRefWritten(allocator: std.mem.Allocator, payload: SnapRefWrittenPayload) ![]u8 {
+    try core.rv.require(isMetafsRefPrefix(payload.git_ref), "snap_written_requires_metafs_ref");
+    try core.rv.require(core.isFullHexSha(payload.expected_old_sha), "snap_written_requires_40hex_old_sha");
+    try core.rv.require(core.isFullHexSha(payload.proposed_sha), "snap_written_requires_40hex_proposed_sha");
+    try core.rv.require(core.isFullHexSha(payload.parent_sha), "snap_written_requires_40hex_parent_sha");
+    try core.rv.require((payload.pin_ref != null) == (payload.pin_sha != null), "snap_written_pin_ref_sha_paired");
+    if (payload.pin_ref) |pr| {
+        try core.rv.require(isMetafsRefPrefix(pr), "snap_written_pin_ref_requires_metafs_ref");
+        try core.rv.require(core.isFullHexSha(payload.pin_sha.?), "snap_written_pin_sha_requires_40hex");
     }
+    return serializeTypedPayload(allocator, payload);
+}
 
-    var plan = try db.collectV3GitMigrationPlan(allocator);
-    defer plan.deinit(allocator);
+fn serializeRestoreOp(allocator: std.mem.Allocator, payload: RestoreOpPayload) ![]u8 {
+    try core.rv.require(isMetafsRefPrefix(payload.cursor_ref), "restore_cursor_ref_requires_metafs_ref");
+    try core.rv.require(isMetafsRefPrefix(payload.cursor_next_ref), "restore_cursor_next_ref_requires_metafs_ref");
+    try core.rv.require(core.isFullHexSha(payload.old_sha), "restore_old_sha_requires_40hex");
+    try core.rv.require(core.isFullHexSha(payload.new_sha), "restore_new_sha_requires_40hex");
+    return serializeTypedPayload(allocator, payload);
+}
 
-    // 1. Create `branch/<seq>` before deleting `pin-<seq>`.
-    for (plan.pin_renames) |rn| {
-        const gdir_owned = lookupLegacyNodeGitDir(allocator, db, rn.node_id);
-        defer if (gdir_owned) |g| allocator.free(g);
-        const gdir = gdir_owned orelse {
-            const msg = std.fmt.allocPrint(allocator, "skipping pin rename for node '{s}': legacy git_dir not found", .{rn.node_id}) catch continue;
-            defer allocator.free(msg);
-            warnMigrationSkip(stderr, msg);
-            continue;
-        };
-        checkGitDirAccessible(io, gdir) catch |err| {
-            const msg = std.fmt.allocPrint(allocator, "skipping pin rename for node '{s}': git_dir '{s}' inaccessible ({s})", .{ rn.node_id, gdir, @errorName(err) }) catch continue;
-            defer allocator.free(msg);
-            warnMigrationSkip(stderr, msg);
-            continue;
-        };
-        const sha = git.parseShaHex(rn.tip_commit_sha) orelse continue;
-        try git.renameRefCreateThenDelete(allocator, io, gdir, rn.old_ref_name, rn.new_ref_name, sha, environ_map);
+fn serializeExportSnapshot(allocator: std.mem.Allocator, payload: ExportSnapshotPayload) ![]u8 {
+    try core.rv.require(isRefsPrefix(payload.git_ref), "export_snap_requires_refs_prefix");
+    try core.rv.require(core.isFullHexSha(payload.proposed_sha), "export_snap_requires_40hex_sha");
+    return serializeTypedPayload(allocator, payload);
+}
+
+fn serializeExportBranch(allocator: std.mem.Allocator, payload: ExportBranchPayload) ![]u8 {
+    try core.rv.require(isRefsPrefix(payload.git_ref), "export_branch_requires_refs_prefix");
+    try core.rv.require(core.isFullHexSha(payload.expected_old_sha), "export_branch_requires_40hex_old_sha");
+    return serializeTypedPayload(allocator, payload);
+}
+
+fn serializeRmDeleting(allocator: std.mem.Allocator, payload: RmDeletingPayload) ![]u8 {
+    if (payload.host_alloc_token) |tok| {
+        try core.rv.require(tok.len > 0, "rm_host_token_non_empty");
     }
-
-    // 2. Pin pruned-node checkpoints referenced by live workspace origins.
-    for (plan.migrated_pins) |mp| {
-        const gdir_owned = lookupLegacyNodeGitDir(allocator, db, mp.pruned_node_id);
-        defer if (gdir_owned) |g| allocator.free(g);
-        const gdir = gdir_owned orelse {
-            const msg = std.fmt.allocPrint(allocator, "skipping migrated pin for pruned node '{s}': legacy git_dir not found", .{mp.pruned_node_id}) catch continue;
-            defer allocator.free(msg);
-            warnMigrationSkip(stderr, msg);
-            continue;
-        };
-        checkGitDirAccessible(io, gdir) catch |err| {
-            const msg = std.fmt.allocPrint(allocator, "skipping migrated pin for pruned node '{s}': git_dir '{s}' inaccessible ({s})", .{ mp.pruned_node_id, gdir, @errorName(err) }) catch continue;
-            defer allocator.free(msg);
-            warnMigrationSkip(stderr, msg);
-            continue;
-        };
-        const sha = git.parseShaHex(mp.git_commit_sha) orelse continue;
-        const existing_opt = try git.readRefIfExists(allocator, io, gdir, mp.pin_ref_name, environ_map);
-        if (existing_opt) |existing| {
-            if (std.mem.eql(u8, &existing, &sha)) continue;
-            try git.pinRefCas(allocator, io, gdir, mp.pin_name, sha, existing, environ_map);
-        } else {
-            try git.pinRefCas(allocator, io, gdir, mp.pin_name, sha, git.zero_sha, environ_map);
-        }
-    }
-
-    // 3. Delete private refs of pruned nodes after migrated pins are safely anchored.
-    for (plan.pruned_node_ids) |pid| {
-        const gdir_owned = lookupLegacyNodeGitDir(allocator, db, pid);
-        defer if (gdir_owned) |g| allocator.free(g);
-        const gdir = gdir_owned orelse {
-            const msg = std.fmt.allocPrint(allocator, "skipping ref cleanup for pruned node '{s}': legacy git_dir not found", .{pid}) catch continue;
-            defer allocator.free(msg);
-            warnMigrationSkip(stderr, msg);
-            continue;
-        };
-        checkGitDirAccessible(io, gdir) catch |err| {
-            const msg = std.fmt.allocPrint(allocator, "skipping ref cleanup for pruned node '{s}': git_dir '{s}' inaccessible ({s})", .{ pid, gdir, @errorName(err) }) catch continue;
-            defer allocator.free(msg);
-            warnMigrationSkip(stderr, msg);
-            continue;
-        };
-        const deleted = try git.deleteNodeRefsAtomic(allocator, io, gdir, pid, environ_map);
-        git.freeRefEntries(allocator, deleted);
-    }
-
-    // 4. Atomic SQLite v3 -> v4 schema migration.
-    try db.migrateV3ToV4InTx();
+    return serializeTypedPayload(allocator, payload);
 }
 
 const HostLedgerOpen = struct {
@@ -376,17 +375,12 @@ fn openProjectStoreAndDb(
     allocator: std.mem.Allocator,
     io: Io,
     raw_repo_store: []const u8,
-    environ_map: *const std.process.Environ.Map,
-    stderr: *Io.Writer,
-    in_migration: *bool,
 ) !struct {
     repo_store: []u8,
     locks: []u8,
     db_path: [:0]u8,
     db: store.Db,
 } {
-    in_migration.* = false;
-
     try Dir.cwd().createDirPath(io, raw_repo_store);
     const repo_store = try realPathOwned(allocator, io, raw_repo_store);
     errdefer allocator.free(repo_store);
@@ -402,29 +396,7 @@ fn openProjectStoreAndDb(
 
     var db = try store.Db.openFile(db_path);
     errdefer db.close();
-
-    if (try db.isV3OrOlder()) {
-        const mlock_path = try Dir.path.join(allocator, &.{ locks, "migrate_v4.lock" });
-        defer allocator.free(mlock_path);
-        const mlock_file = try Dir.cwd().createFile(io, mlock_path, .{
-            .truncate = false,
-            .read = true,
-        });
-        defer mlock_file.close(io);
-        try mlock_file.lock(io, .exclusive);
-        defer mlock_file.unlock(io);
-
-        if (try db.isV3OrOlder()) {
-            in_migration.* = true;
-            try migrateV3DbSafely(allocator, io, &db, repo_store, environ_map, stderr);
-            in_migration.* = false;
-            try db.initSchemaV2();
-        } else {
-            try db.initSchemaV2();
-        }
-    } else {
-        try db.initSchemaV2();
-    }
+    try db.initSchemaV2();
 
     return .{ .repo_store = repo_store, .locks = locks, .db_path = db_path, .db = db };
 }
@@ -490,7 +462,7 @@ fn serializeSlotsKvJson(allocator: std.mem.Allocator, items: []const core.SlotKv
     return try out.toOwnedSlice(allocator);
 }
 
-fn emitOpenHomeDbError(env: ExecEnv, cmd: []const u8, err: anyerror, in_migration: bool) core.ExitCode {
+fn emitOpenHomeDbError(env: ExecEnv, cmd: []const u8, err: anyerror) core.ExitCode {
     return switch (err) {
         error.UnsupportedFutureSchema => json_mod.emitErrorDry(
             env.stdout,
@@ -504,56 +476,30 @@ fn emitOpenHomeDbError(env: ExecEnv, cmd: []const u8, err: anyerror, in_migratio
             false,
             "upgrade the metafs binary to a version that supports this schema",
         ),
-        error.MixedSchemaState => json_mod.emitErrorDry(
+        error.UnsupportedLegacySchema => json_mod.emitErrorDry(
             env.stdout,
             env.stderr,
             env.json,
             .state_conflict,
             cmd,
             env.dry_run,
-            "MIXED_SCHEMA_STATE",
-            "state.db contains mixed legacy and v5 schema tables with non-empty legacy rows",
+            "UNSUPPORTED_LEGACY_SCHEMA",
+            "pre-v1.0 state.db schema is unsupported",
             false,
-            "inspect state.db and restore state.db.v3.bak if needed",
+            "remove <repo>/.metafs/state.db and re-run metafs sys init",
         ),
-        error.MigrationRequiresQuiescent => json_mod.emitErrorDry(
+        else => json_mod.emitErrorDry(
             env.stdout,
             env.stderr,
             env.json,
-            .state_conflict,
+            .general_error,
             cmd,
             env.dry_run,
-            "MIGRATION_REQUIRES_QUIESCENT",
-            "v3 -> v4 schema migration refused because pending/needs_doctor ops, live build leases, or pruning nodes exist",
+            "DB_OPEN_FAILED",
+            "failed to open <repo>/.metafs/state.db",
             false,
-            "finish active builds and drain ops/pruning nodes with v0.3 before upgrading",
+            "check <repo>/.metafs permissions",
         ),
-        else => if (in_migration)
-            json_mod.emitErrorDry(
-                env.stdout,
-                env.stderr,
-                env.json,
-                .general_error,
-                cmd,
-                env.dry_run,
-                "MIGRATION_FAILED",
-                "failed during schema migration of <repo>/.metafs/state.db",
-                false,
-                "inspect state.db and restore state.db.v3.bak if present",
-            )
-        else
-            json_mod.emitErrorDry(
-                env.stdout,
-                env.stderr,
-                env.json,
-                .general_error,
-                cmd,
-                env.dry_run,
-                "DB_OPEN_FAILED",
-                "failed to open <repo>/.metafs/state.db",
-                false,
-                "check <repo>/.metafs permissions",
-            ),
     };
 }
 
@@ -599,9 +545,8 @@ pub fn openRepoContextOrErr(env: ExecEnv, cmd: []const u8) RepoCtxResult {
         return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd, "REPO_NOT_INITIALIZED", "repository has not been initialized with project-local .metafs/", false, legacy_hint) };
     }
 
-    var in_migration = false;
-    var p = openProjectStoreAndDb(a, env.io, raw_repo_store, env.environ_map, env.stderr, &in_migration) catch |err| {
-        return .{ .exit_code = emitOpenHomeDbError(env, cmd, err, in_migration) };
+    var p = openProjectStoreAndDb(a, env.io, raw_repo_store) catch |err| {
+        return .{ .exit_code = emitOpenHomeDbError(env, cmd, err) };
     };
     errdefer {
         p.db.close();
@@ -2315,9 +2260,18 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     const common_git_dir = git.resolveCommonGitDir(a, env.io, git_dir, env.environ_map) catch (a.dupe(u8, git_dir) catch return .general_error);
     defer a.free(common_git_dir);
 
-    var in_migration = false;
-    var p = openProjectStoreAndDb(a, env.io, raw_repo_store, env.environ_map, env.stderr, &in_migration) catch |err| {
-        return emitOpenHomeDbError(env, t_cmd, err, in_migration);
+    if (args.ws_root) |ws| {
+        const pre_ws_root = resolveProposedPathCanonical(a, env.io, env.cwd, ws) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "failed to resolve --ws-root path", false, "check --ws-root path");
+        };
+        defer a.free(pre_ws_root);
+        if (isPathSameOrInside(pre_ws_root, host_root) and !isPathSameOrInside(pre_ws_root, raw_repo_store)) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path");
+        }
+    }
+
+    var p = openProjectStoreAndDb(a, env.io, raw_repo_store) catch |err| {
+        return emitOpenHomeDbError(env, t_cmd, err);
     };
     defer {
         p.db.close();
@@ -2504,7 +2458,7 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         }) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert repo record", false, "");
         };
-        store.beginOp(&p.db, oid, repo_id_owned, null, .init, "register_repo", "{}", currentPid(), now) catch {
+        store.beginOp(&p.db, oid, repo_id_owned, null, .init, .register_repo, "{}", currentPid(), now) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record init op", true, "retry");
         };
         store.finishOp(&p.db, oid, .committed, null, now) catch {
@@ -2643,7 +2597,7 @@ pub fn snapWorkspaceLocked(
     defer if (!oid_transferred) allocator.free(oid);
 
     const pin_sha_slice: ?[]const u8 = if (pin_sha_opt) |*ps| ps[0..] else null;
-    const payload = serializeOpPayload(allocator, .{
+    const payload = serializeSnapWrite(allocator, .{
         .seq = next_seq_u64,
         .git_ref = head_ref,
         .expected_old_sha = &expected_old_sha,
@@ -2651,12 +2605,18 @@ pub fn snapWorkspaceLocked(
         .pin_ref = branch_ref_owned,
         .pin_sha = pin_sha_slice,
         .message = message,
-    }) catch return .{ .exit_code = .general_error };
+    }) catch |err| switch (err) {
+        error.InvariantViolation => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "snap op payload violated runtime invariant", false, "") },
+        else => return .{ .exit_code = .general_error },
+    };
     defer allocator.free(payload);
 
-    store.beginOp(&ctx.db, oid, ctx.repo.repo_id, ws.node_id, .snap, "write_snap", payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
+    store.beginOp(&ctx.db, oid, ctx.repo.repo_id, ws.node_id, .snap, .write_snap, payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
         error.PendingOpExists => {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "NODE_BUSY", "another operation is pending on this workspace", true, "retry shortly") };
+        },
+        error.InvalidStateTransition, error.InvariantViolation => {
+            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "snap op state machine rejected beginOp", false, "") };
         },
         else => {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "JOURNAL_FAILED", "failed to record snap op", true, "retry") };
@@ -2699,6 +2659,7 @@ pub fn snapWorkspaceLocked(
     if (res.unchanged) {
         store.finishOp(&ctx.db, oid, .committed, null, now) catch {};
         op_done = true;
+        core.rv.hit(.snap_unchanged_noop);
         if (op_id_out) |out| {
             out.* = oid;
             oid_transferred = true;
@@ -2718,7 +2679,7 @@ pub fn snapWorkspaceLocked(
     }
 
     ref_published = true;
-    if (serializeOpPayload(allocator, .{
+    const rp = serializeSnapRefWritten(allocator, .{
         .seq = next_seq_u64,
         .git_ref = res.git_ref,
         .expected_old_sha = &expected_old_sha,
@@ -2727,10 +2688,24 @@ pub fn snapWorkspaceLocked(
         .pin_ref = branch_ref_owned,
         .pin_sha = pin_sha_slice,
         .message = message,
-    })) |rp| {
-        defer allocator.free(rp);
-        store.updateOpStep(&ctx.db, oid, "ref_written", rp, now) catch {};
-    } else |_| {}
+    }) catch |err| switch (err) {
+        error.InvariantViolation => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "snap ref_written payload violated runtime invariant", false, "") },
+        else => return .{ .exit_code = .general_error },
+    };
+    defer allocator.free(rp);
+    store.updateOpStep(&ctx.db, oid, .ref_written, rp, now) catch |err| switch (err) {
+        error.InvalidStateTransition, error.InvariantViolation => {
+            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "snap op state machine rejected ref_written step", false, "") };
+        },
+        else => {},
+    };
+    if (comptime builtin.is_test) {
+        if (test_failpoint == .snap_after_ref_written) {
+            test_failpoint = .none;
+            op_done = true;
+            return .{ .exit_code = .general_error };
+        }
+    }
 
     ctx.db.beginImmediate() catch {
         return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_TX_FAILED", "failed to begin snap finalize tx", true, "retry") };
@@ -2765,6 +2740,11 @@ pub fn snapWorkspaceLocked(
     };
     committed = true;
     op_done = true;
+    if (branch_ref_owned != null) {
+        core.rv.hit(.snap_divergent_branch_ref);
+    } else {
+        core.rv.hit(.snap_linear_advance);
+    }
     if (op_id_out) |out| {
         out.* = oid;
         oid_transferred = true;
@@ -3682,6 +3662,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
                         .exit_code => |code| return code,
                     };
                     defer snap_out.deinit(a);
+                    core.rv.hit(.create_from_ws_auto_snap);
                     origin_commit_sha_opt = snap_out.sha;
                 }
             } else {
@@ -3932,20 +3913,25 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
                 }
             }
         }
-        const op_payload = serializeOpPayload(a, .{
+        const op_payload = serializeCreateCloneTree(a, .{
             .seq = 0,
             .git_ref = base_ref,
             .expected_old_sha = &git.zero_sha,
             .host_alloc_token = host_alloc_token,
-        }) catch return .general_error;
+        }) catch |err| switch (err) {
+            error.InvariantViolation => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_INVARIANT_VIOLATION", "create clone_tree payload violated runtime invariant", false, ""),
+            else => return .general_error,
+        };
         defer a.free(op_payload);
-        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, new_node_id, .create, "clone_tree", op_payload, currentPid(), now) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record op_journal", true, "retry");
+        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, new_node_id, .create, .clone_tree, op_payload, currentPid(), now) catch |err| switch (err) {
+            error.InvalidStateTransition, error.InvariantViolation => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_INVARIANT_VIOLATION", "create op state machine rejected beginOp", false, ""),
+            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record op_journal", true, "retry"),
         };
         ctx.db.commit() catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit create reservation", true, "retry");
         };
         committed = true;
+        store.ledger_trace.emitRepoPlaneEvent(a, .CreateStep1_Begin, ctx.repo.repo_id, new_node_id, host_alloc_token, &ctx.db, ctx.resDb());
     }
 
     var finalized = false;
@@ -4094,6 +4080,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit host resource allocations", true, "retry");
             };
             r_committed = true;
+            store.ledger_trace.emitRepoPlaneEvent(a, .CreateStep2_ClaimHost, ctx.repo.repo_id, new_node_id, host_alloc_token, &ctx.db, rdb);
         }
     }
 
@@ -4136,6 +4123,14 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
                 else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to clone host tree", false, ""),
             };
             if (report.backend == .copy_fallback) actual_backend_used = .copy_fallback;
+            if (comptime builtin.is_test) {
+                if (test_failpoint == .create_host_clone_window_drift) {
+                    test_failpoint = .none;
+                    const drift_path = Dir.path.join(a, &.{ work_path, "src.txt" }) catch return .general_error;
+                    defer a.free(drift_path);
+                    Dir.cwd().writeFile(env.io, .{ .sub_path = drift_path, .data = "clone-window-drift\n" }) catch return .general_error;
+                }
+            }
 
             const post_host_head_sha = git.readHeadSha(a, env.io, ctx.repo.host_root_path, ctx.repo.git_dir_path, env.environ_map) catch pre_host_head_sha;
             const head_changed = !std.mem.eql(u8, if (pre_host_head_sha) |*s| s[0..] else "", if (post_host_head_sha) |*s| s[0..] else "");
@@ -4394,15 +4389,30 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         },
     }
 
-    if (serializeOpPayload(a, .{
+    const fp = serializeCreateBaseFrozen(a, .{
         .seq = 0,
         .git_ref = base_ref,
         .expected_old_sha = &git.zero_sha,
         .proposed_sha = &base_commit_sha,
-    })) |fp| {
-        defer a.free(fp);
-        store.updateOpStep(&ctx.db, op_id, "base_frozen", fp, nowMs(env.io)) catch {};
-    } else |_| {}
+        .host_alloc_token = host_alloc_token,
+    }) catch |err| switch (err) {
+        error.InvariantViolation => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_INVARIANT_VIOLATION", "create base_frozen payload violated runtime invariant", false, ""),
+        else => return .general_error,
+    };
+    defer a.free(fp);
+    store.updateOpStep(&ctx.db, op_id, .base_frozen, fp, nowMs(env.io)) catch |err| switch (err) {
+        error.InvalidStateTransition, error.InvariantViolation => {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_INVARIANT_VIOLATION", "create op state machine rejected base_frozen step", false, "");
+        },
+        else => {},
+    };
+    if (comptime builtin.is_test) {
+        if (test_failpoint == .create_after_base_frozen) {
+            test_failpoint = .none;
+            finalized = true;
+            return .general_error;
+        }
+    }
 
     if (cross_fs_copy) {
         if (a.dupe(u8, "cross-fs copy fallback used: source and ws_root are on different filesystems")) |w| create_warnings.append(a, w) catch a.free(w) else |_| {}
@@ -4630,8 +4640,15 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit create tx", true, "retry");
         };
         committed = true;
+        store.ledger_trace.emitRepoPlaneEvent(a, .CreateStep3_Ready, ctx.repo.repo_id, new_node_id, host_alloc_token, &ctx.db, ctx.resDb());
     }
     finalized = true;
+    if (born_dirty) core.rv.hit(.create_born_dirty);
+    switch (db_origin_kind) {
+        .host => core.rv.hit(.create_from_host),
+        .pin, .snapshot => core.rv.hit(.create_from_pin_or_snap),
+        .workspace => {},
+    }
     if (ctx.res_fallback_local) {
         effects.addDegradation(a, .{ .code = "LOCAL_RESOURCE_POOL_FALLBACK", .message = "using project-local resource pool fallback" }) catch {};
     }
@@ -5078,13 +5095,16 @@ pub fn restoreWorkspaceInternal(
         const oid = store.generateId(allocator, "op", env.io) catch return .{ .exit_code = .general_error };
         op_id_owned = oid;
         const old_sha_s: ?[]const u8 = if (existing_cursor) |*ec| ec[0..] else &git.zero_sha;
-        const payload = serializeOpPayload(allocator, .{
+        const payload = serializeRestoreOp(allocator, .{
             .cursor_ref = cursor_ref,
             .cursor_next_ref = cursor_next_ref,
-            .old_sha = old_sha_s,
+            .old_sha = old_sha_s.?,
             .new_sha = &target_sha,
             .external = external_snapshot,
-        }) catch return .{ .exit_code = .general_error };
+        }) catch |err| switch (err) {
+            error.InvariantViolation => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "restore op payload violated runtime invariant", false, "") },
+            else => return .{ .exit_code = .general_error },
+        };
         defer allocator.free(payload);
 
         {
@@ -5113,9 +5133,12 @@ pub fn restoreWorkspaceInternal(
         if (store.hasRecoverableOpForNode(&ctx.db, ws.node_id) catch false) {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "NODE_BUSY", "workspace has a pending or needs_doctor op", true, "run `metafs sys doctor --repair`") };
         }
-        store.beginOp(&ctx.db, oid, ctx.repo.repo_id, ws.node_id, .restore, if (external_snapshot) "pin_cursor" else "checkout", payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
+        store.beginOp(&ctx.db, oid, ctx.repo.repo_id, ws.node_id, .restore, if (external_snapshot) .pin_cursor else .checkout, payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
             error.PendingOpExists => {
                 return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "NODE_BUSY", "another op is pending on this workspace", true, "retry") };
+            },
+            error.InvalidStateTransition, error.InvariantViolation => {
+                return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "restore op state machine rejected beginOp", false, "") };
             },
             else => {
                 return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "JOURNAL_FAILED", "failed to record restore op", true, "retry") };
@@ -5167,9 +5190,21 @@ pub fn restoreWorkspaceInternal(
                 .old_sha = null,
                 .new_sha = ownStr(allocator, owned_strings, &target_sha) catch "",
             }) catch {};
-            store.updateOpStep(&ctx.db, oid, if (pinned_next) "cursor_next_pinned" else "cursor_pinned_direct", payload, nowMs(env.io)) catch {
-                return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "JOURNAL_FAILED", "failed to update restore op step after pinning ref", true, "run `metafs sys doctor --repair`") };
+            store.updateOpStep(&ctx.db, oid, if (pinned_next) .cursor_next_pinned else .cursor_pinned_direct, payload, nowMs(env.io)) catch |err| switch (err) {
+                error.InvalidStateTransition, error.InvariantViolation => {
+                    return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "INTERNAL_INVARIANT_VIOLATION", "restore op state machine rejected cursor pin step", false, "") };
+                },
+                else => {
+                    return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "JOURNAL_FAILED", "failed to update restore op step after pinning ref", true, "run `metafs sys doctor --repair`") };
+                },
             };
+            if (comptime builtin.is_test) {
+                if (test_failpoint == .restore_after_cursor_next_pinned) {
+                    test_failpoint = .none;
+                    op_done = true;
+                    return .{ .exit_code = .general_error };
+                }
+            }
         }
     } else if (external_snapshot) {
         if (existing_cursor == null) {
@@ -5303,13 +5338,16 @@ pub fn restoreWorkspaceInternal(
         // Step 3: Commit SQLite cursor_commit_sha = B, build_generation += 1, op step = "cursor_committed".
         const now = nowMs(env.io);
         const old_sha_s: ?[]const u8 = if (existing_cursor) |*ec| ec[0..] else &git.zero_sha;
-        const step3_payload = serializeOpPayload(allocator, .{
+        const step3_payload = serializeRestoreOp(allocator, .{
             .cursor_ref = cursor_ref,
             .cursor_next_ref = cursor_next_ref,
-            .old_sha = old_sha_s,
+            .old_sha = old_sha_s.?,
             .new_sha = &target_sha,
             .external = external_snapshot,
-        }) catch return .{ .exit_code = .general_error };
+        }) catch |err| switch (err) {
+            error.InvariantViolation => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "restore cursor_committed payload violated runtime invariant", false, "") },
+            else => return .{ .exit_code = .general_error },
+        };
         defer allocator.free(step3_payload);
 
         ctx.db.beginImmediate() catch {
@@ -5321,14 +5359,26 @@ pub fn restoreWorkspaceInternal(
         store.updateWorkspaceCursor(&ctx.db, ws.node_id, &target_sha, true, now) catch {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_QUERY_FAILED", "failed to update cursor_commit_sha", false, "") };
         };
-        store.updateOpStep(&ctx.db, op_id_owned.?, "cursor_committed", step3_payload, now) catch {
-            return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "JOURNAL_FAILED", "failed to update restore op step to cursor_committed", true, "run `metafs sys doctor --repair`") };
+        store.updateOpStep(&ctx.db, op_id_owned.?, .cursor_committed, step3_payload, now) catch |err| switch (err) {
+            error.InvalidStateTransition, error.InvariantViolation => {
+                return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "INTERNAL_INVARIANT_VIOLATION", "restore op state machine rejected cursor_committed step", false, "") };
+            },
+            else => {
+                return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "JOURNAL_FAILED", "failed to update restore op step to cursor_committed", true, "run `metafs sys doctor --repair`") };
+            },
         };
         ctx.db.commit() catch {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_COMMIT_FAILED", "failed to commit restore tx", true, "retry") };
         };
         committed = true;
         step3_committed = true;
+        if (comptime builtin.is_test) {
+            if (test_failpoint == .restore_after_cursor_committed) {
+                test_failpoint = .none;
+                op_done = true;
+                return .{ .exit_code = .general_error };
+            }
+        }
         new_gen = ws.build_generation + 1;
 
         allocator.free(ws.cursor_commit_sha);
@@ -5349,6 +5399,7 @@ pub fn restoreWorkspaceInternal(
                     .old_sha = ownStr(allocator, owned_strings, &old_a) catch null,
                     .new_sha = ownStr(allocator, owned_strings, &target_sha) catch "",
                 }) catch {};
+                core.rv.hit(.restore_external_cursor_next_promote);
             }
             // Step 5: CAS delete cursor-next: B.
             if (git.deleteRefCas(allocator, env.io, ctx.repo.git_dir_path, cursor_next_ref, target_sha, env.environ_map)) |_| {
@@ -5395,6 +5446,11 @@ pub fn restoreWorkspaceInternal(
         // Step 6: finishOp committed.
         store.finishOp(&ctx.db, op_id_owned.?, .committed, null, nowMs(env.io)) catch {};
         op_done = true;
+        if (!external_snapshot) {
+            core.rv.hit(.restore_internal);
+        } else if (pinned_direct) {
+            core.rv.hit(.restore_external_direct_cursor);
+        }
         op_id_out.* = op_id_owned;
         op_transferred = true;
 
@@ -5655,11 +5711,12 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
                 return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "OOM", "failed to generate op id", false, "");
             };
             defer a.free(op_id);
-            const payload = serializeOpPayload(a, .{ .git_ref = norm_branch_ref, .proposed_sha = &sr.sha, .message = args.message }) catch {
-                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "OOM", "failed to serialize export op payload", false, "");
+            const payload = serializeExportSnapshot(a, .{ .git_ref = norm_branch_ref, .proposed_sha = &sr.sha, .message = args.message }) catch |err| switch (err) {
+                error.InvariantViolation => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "INTERNAL_INVARIANT_VIOLATION", "export snapshot payload violated runtime invariant", false, ""),
+                else => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "OOM", "failed to serialize export op payload", false, ""),
             };
             defer a.free(payload);
-            store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, null, .@"export", "export_snapshot", payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
+            store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, null, .@"export", .export_snapshot, payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
                 error.PendingOpExists => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "NODE_BUSY", "another export op is pending", true, "retry"),
                 else => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "JOURNAL_FAILED", "failed to record snapshot export op", true, "retry"),
             };
@@ -5685,6 +5742,7 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
             defer res.deinit(a);
             store.finishOp(&ctx.db, op_id, .committed, null, nowMs(env.io)) catch {};
             op_done = true;
+            core.rv.hit(.export_snapshot);
 
             effects.addRefWritten(a, .{
                 .ref = ownStr(a, &owned_strs, res.branch_ref) catch "",
@@ -5798,13 +5856,16 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
             }
             const op_id = store.generateId(a, "op", env.io) catch return .general_error;
             defer a.free(op_id);
-            const payload = serializeOpPayload(a, .{
+            const payload = serializeExportBranch(a, .{
                 .git_ref = norm_branch_ref,
                 .expected_old_sha = ws.last_export_sha orelse &git.zero_sha,
                 .message = args.message,
-            }) catch return .general_error;
+            }) catch |err| switch (err) {
+                error.InvariantViolation => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_INVARIANT_VIOLATION", "export branch payload violated runtime invariant", false, ""),
+                else => return .general_error,
+            };
             defer a.free(payload);
-            store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, ws.node_id, .@"export", "export_branch", payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
+            store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, ws.node_id, .@"export", .export_branch, payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
                 error.PendingOpExists => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another op is pending on this workspace", true, "retry"),
                 else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record export op", true, "retry"),
             };
@@ -5836,6 +5897,7 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
             };
             store.finishOp(&ctx.db, op_id, .committed, null, now) catch {};
             op_done = true;
+            core.rv.hit(.export_workspace);
 
             effects.addRefWritten(a, .{
                 .ref = ownStr(a, &owned_strs, res.branch_ref) catch "",
@@ -5997,8 +6059,9 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "OOM", "failed to generate op id", false, "");
     };
     defer a.free(op_id);
-    const rm_payload = serializeOpPayload(a, .{ .discard_unexported = discarded_unexported, .host_alloc_token = ws.host_alloc_token }) catch {
-        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "OOM", "failed to serialize rm op payload", false, "");
+    const rm_payload = serializeRmDeleting(a, .{ .discard_unexported = discarded_unexported, .host_alloc_token = ws.host_alloc_token }) catch |err| switch (err) {
+        error.InvariantViolation => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "INTERNAL_INVARIANT_VIOLATION", "rm op payload violated runtime invariant", false, ""),
+        else => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "OOM", "failed to serialize rm op payload", false, ""),
     };
     defer a.free(rm_payload);
 
@@ -6038,7 +6101,7 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         }) {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "NODE_BUSY", "workspace has a pending or needs_doctor operation", true, "run `metafs sys doctor --repair` first");
         }
-        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, ws.node_id, .rm, "deleting", rm_payload, currentPid(), now) catch |err| switch (err) {
+        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, ws.node_id, .rm, .deleting, rm_payload, currentPid(), now) catch |err| switch (err) {
             error.PendingOpExists => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "NODE_BUSY", "another op is pending on this workspace", true, "retry"),
             else => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "JOURNAL_FAILED", "failed to record rm op", true, "retry"),
         };
@@ -6051,6 +6114,15 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_COMMIT_FAILED", "failed to commit rm reservation", true, "retry");
         };
         committed = true;
+        if (start_state == .ready) {
+            store.ledger_trace.emitRepoPlaneEvent(a, .RmStep1_Begin, ctx.repo.repo_id, ws.node_id, ws.host_alloc_token, &ctx.db, ctx.resDb());
+        }
+    }
+    if (comptime builtin.is_test) {
+        if (test_failpoint == .rm_after_deleting_committed) {
+            test_failpoint = .none;
+            return .general_error;
+        }
     }
 
     // Step 2 (`resources.db` tx under HostResourceLock): re-verify zero live leases & release host allocations.
@@ -6084,6 +6156,9 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit host release", true, "run `metafs sys doctor --repair`");
         };
         r_committed = true;
+        if (start_state == .ready) {
+            store.ledger_trace.emitRepoPlaneEvent(a, .RmStep2_ReleaseHost, ctx.repo.repo_id, ws.node_id, ws.host_alloc_token, &ctx.db, rdb);
+        }
     }
 
     // Remove directories (`work/`, `ephemeral/<id>/`, `runtime/<id>/`, `index`, `ro-gitdir/`, `nodes/<id>/`).
@@ -6145,7 +6220,11 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_COMMIT_FAILED", "failed to commit deletion completion", true, "run `metafs sys doctor --repair`");
         };
         committed = true;
+        if (start_state == .ready) {
+            store.ledger_trace.emitRepoPlaneEvent(a, .RmStep3_Commit, ctx.repo.repo_id, ws.node_id, ws.host_alloc_token, &ctx.db, ctx.resDb());
+        }
     }
+    core.rv.hit(.rm_complete_o1);
 
     effects.addWorkspaceMutated(a, .{
         .node_id = ownStr(a, &owned_strs, ws.node_id) catch "",
@@ -6218,6 +6297,7 @@ pub fn cmdPin(env: ExecEnv, args: args_mod.PinArgs) core.ExitCode {
             error.SnapshotNotFound => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SNAPSHOT_NOT_FOUND", "target commit not found", false, ""),
             else => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to write pin ref", false, ""),
         };
+        core.rv.hit(.pin_create_or_overwrite);
     }
 
     if (env.json) {
@@ -6266,6 +6346,7 @@ pub fn cmdUnpin(env: ExecEnv, args: args_mod.UnpinArgs) core.ExitCode {
             error.CasMismatch => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_CAS_CONFLICT", "pin ref changed concurrently", true, "retry"),
             else => return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to delete pin ref", false, ""),
         };
+        core.rv.hit(.unpin_delete);
     }
 
     if (env.json) {
@@ -7294,7 +7375,7 @@ pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
         const oid = store.generateId(a, "op", env.io) catch return .general_error;
         op_id_owned = oid;
         const now = nowMs(env.io);
-        store.beginOp(&ctx.db, oid, ctx.repo.repo_id, null, .gc, "hygiene", "{}", currentPid(), now) catch {};
+        store.beginOp(&ctx.db, oid, ctx.repo.repo_id, null, .gc, .hygiene, "{}", currentPid(), now) catch {};
         old_ops_pruned = store.purgeOldFinishedOps(&ctx.db, cutoff_ms) catch 0;
         store.finishOp(&ctx.db, oid, .committed, null, nowMs(env.io)) catch {};
     }

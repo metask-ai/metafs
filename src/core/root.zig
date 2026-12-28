@@ -48,6 +48,7 @@ pub const parseTarget = address.parseTarget;
 pub const parseRange = address.parseRange;
 
 pub const effects = @import("effects.zig");
+pub const rv = @import("rv.zig");
 pub const FacetKind = effects.FacetKind;
 pub const SnapshotReason = effects.SnapshotReason;
 pub const WorkspaceAction = effects.WorkspaceAction;
@@ -483,6 +484,7 @@ test {
     _ = bindings;
     _ = address;
     _ = effects;
+    _ = rv;
 }
 
 test "MetafsConfig min_free_disk_mb defaults to 512 and parses custom values" {

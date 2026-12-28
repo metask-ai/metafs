@@ -506,6 +506,7 @@ pub const ReboundFrozenBindings = struct {
     owned_bindings_file: ?[]u8 = null,
     owned_env_file: ?[]u8 = null,
     owned_dirs: ?[]core.FrozenDir = null,
+    owned_shared: ?[]core.FrozenShared = null,
     owned_env: ?[]core.FrozenEnv = null,
     owned_slots: ?[]core.FrozenSlotKv = null,
 
@@ -516,6 +517,10 @@ pub const ReboundFrozenBindings = struct {
         if (self.owned_dirs) |dirs| {
             for (dirs) |d| allocator.free(d.path);
             allocator.free(dirs);
+        }
+        if (self.owned_shared) |shared| {
+            for (shared) |s| allocator.free(s.path);
+            allocator.free(shared);
         }
         if (self.owned_env) |entries| {
             for (entries) |e| allocator.free(e.value);
@@ -534,12 +539,29 @@ fn replacePrefixOwned(
     value: []const u8,
     old_prefix: []const u8,
     new_prefix: []const u8,
-) ![]u8 {
-    if (old_prefix.len > 0 and std.mem.startsWith(u8, value, old_prefix)) {
+) !?[]u8 {
+    if (old_prefix.len > 0 and new_prefix.len > 0 and std.mem.startsWith(u8, value, old_prefix)) {
         const rest = value[old_prefix.len..];
         if (rest.len == 0 or rest[0] == '/') {
-            return std.fmt.allocPrint(allocator, "{s}{s}", .{ new_prefix, rest });
+            return try std.fmt.allocPrint(allocator, "{s}{s}", .{ new_prefix, rest });
         }
+    }
+    return null;
+}
+
+fn replaceRepoPrefixesOwned(
+    allocator: std.mem.Allocator,
+    value: []const u8,
+    old_repo_store: []const u8,
+    new_repo_store: []const u8,
+    old_host_root: []const u8,
+    new_host_root: []const u8,
+) ![]u8 {
+    if (try replacePrefixOwned(allocator, value, old_repo_store, new_repo_store)) |replaced| {
+        return replaced;
+    }
+    if (try replacePrefixOwned(allocator, value, old_host_root, new_host_root)) |replaced| {
+        return replaced;
     }
     return allocator.dupe(u8, value);
 }
@@ -587,6 +609,30 @@ pub fn rebindFrozenBindingsForRepoStore(
         frozen_in.runtime_dir[0 .. frozen_in.runtime_dir.len - rt_suffix.len]
     else
         "";
+    const metafs_suffix = "/.metafs";
+    const old_host_root: []const u8 = if (std.mem.endsWith(u8, old_repo_store, metafs_suffix))
+        old_repo_store[0 .. old_repo_store.len - metafs_suffix.len]
+    else
+        "";
+    const new_host_root: []const u8 = if (std.mem.endsWith(u8, repo_store, metafs_suffix))
+        repo_store[0 .. repo_store.len - metafs_suffix.len]
+    else
+        "";
+
+    var new_shared = try allocator.alloc(core.FrozenShared, frozen_in.shared.len);
+    var shared_built: usize = 0;
+    errdefer {
+        for (new_shared[0..shared_built]) |s| allocator.free(s.path);
+        allocator.free(new_shared);
+    }
+    for (frozen_in.shared, 0..) |s, idx| {
+        new_shared[idx] = .{
+            .name = s.name,
+            .path = try replaceRepoPrefixesOwned(allocator, s.path, old_repo_store, repo_store, old_host_root, new_host_root),
+            .mode = s.mode,
+        };
+        shared_built += 1;
+    }
 
     var new_env = try allocator.alloc(core.FrozenEnv, frozen_in.env.len);
     var env_built: usize = 0;
@@ -597,7 +643,7 @@ pub fn rebindFrozenBindingsForRepoStore(
     for (frozen_in.env, 0..) |e, idx| {
         new_env[idx] = .{
             .key = e.key,
-            .value = try replacePrefixOwned(allocator, e.value, old_repo_store, repo_store),
+            .value = try replaceRepoPrefixesOwned(allocator, e.value, old_repo_store, repo_store, old_host_root, new_host_root),
         };
         env_built += 1;
     }
@@ -611,7 +657,7 @@ pub fn rebindFrozenBindingsForRepoStore(
     for (frozen_in.slots, 0..) |kv, idx| {
         new_slots[idx] = .{
             .key = kv.key,
-            .value = try replacePrefixOwned(allocator, kv.value, old_repo_store, repo_store),
+            .value = try replaceRepoPrefixesOwned(allocator, kv.value, old_repo_store, repo_store, old_host_root, new_host_root),
         };
         slots_built += 1;
     }
@@ -621,8 +667,21 @@ pub fn rebindFrozenBindingsForRepoStore(
     updated.bindings_file = new_bf;
     updated.env_file = new_ef;
     updated.dirs = new_dirs;
+    updated.shared = new_shared;
     updated.env = new_env;
     updated.slots = new_slots;
+
+    if (old_repo_store.len > 0 and
+        !std.mem.eql(u8, old_repo_store, repo_store) and
+        !std.mem.startsWith(u8, repo_store, old_repo_store))
+    {
+        std.debug.assert(!std.mem.startsWith(u8, new_rt, old_repo_store));
+        std.debug.assert(!std.mem.startsWith(u8, new_bf, old_repo_store));
+        std.debug.assert(!std.mem.startsWith(u8, new_ef, old_repo_store));
+        for (new_dirs) |d| std.debug.assert(!std.mem.startsWith(u8, d.path, old_repo_store));
+        for (new_shared) |s| std.debug.assert(!std.mem.startsWith(u8, s.path, old_repo_store));
+    }
+    core.rv.hit(.bindings_relocate_mv);
 
     return .{
         .relocated = true,
@@ -631,6 +690,7 @@ pub fn rebindFrozenBindingsForRepoStore(
         .owned_bindings_file = new_bf,
         .owned_env_file = new_ef,
         .owned_dirs = new_dirs,
+        .owned_shared = new_shared,
         .owned_env = new_env,
         .owned_slots = new_slots,
     };
@@ -858,4 +918,50 @@ test "NodeEffectiveConfig ArrayHashMap round-trip encode/decode preserves bindin
     try std.testing.expectEqual(@as(i64, 1), fr.slot);
     try std.testing.expectEqual(@as(u16, 22008), fr.port_base);
     try std.testing.expectEqualStrings("22008", fr.env[0].value);
+}
+
+test "rebindFrozenBindingsForRepoStore rewrites runtime_dir, dirs, in-repo shared, env, and slots while keeping external shared paths" {
+    const gpa = std.testing.allocator;
+    const dirs = [_]core.FrozenDir{.{ .name = "pg_data", .path = "/old/repo/.metafs/runtime/ws_1/pg_data" }};
+    const shared = [_]core.FrozenShared{
+        .{ .name = "in_repo", .path = "/old/repo/shared_fix", .mode = "ro" },
+        .{ .name = "external", .path = "/opt/shared_assets", .mode = "ro" },
+    };
+    const env = [_]core.FrozenEnv{
+        .{ .key = "RT_DIR", .value = "/old/repo/.metafs/runtime/ws_1" },
+        .{ .key = "FIX_DIR", .value = "/old/repo/shared_fix" },
+        .{ .key = "EXT_DIR", .value = "/opt/shared_assets" },
+        .{ .key = "SIBLING", .value = "/old/repo2/keep" },
+    };
+    const slots = [_]core.FrozenSlotKv{
+        .{ .key = "cache", .value = "/old/repo/cache_dir" },
+    };
+    const frozen_in: core.FrozenBindings = .{
+        .slot = 0,
+        .namespace = "ws_0",
+        .port_pool = .{ .base = 24000, .stride = 8 },
+        .port_base = 24000,
+        .runtime_dir = "/old/repo/.metafs/runtime/ws_1",
+        .bindings_file = "/old/repo/.metafs/runtime/ws_1/bindings.json",
+        .env_file = "/old/repo/.metafs/runtime/ws_1/bindings.env",
+        .ports = &.{},
+        .dirs = &dirs,
+        .shared = &shared,
+        .env = &env,
+        .slots = &slots,
+    };
+
+    var rebound = try rebindFrozenBindingsForRepoStore(gpa, "/new/moved/.metafs", "ws_1", &frozen_in);
+    defer rebound.deinit(gpa);
+
+    try std.testing.expect(rebound.relocated);
+    try std.testing.expectEqualStrings("/new/moved/.metafs/runtime/ws_1", rebound.frozen.runtime_dir);
+    try std.testing.expectEqualStrings("/new/moved/.metafs/runtime/ws_1/pg_data", rebound.frozen.dirs[0].path);
+    try std.testing.expectEqualStrings("/new/moved/shared_fix", rebound.frozen.shared[0].path);
+    try std.testing.expectEqualStrings("/opt/shared_assets", rebound.frozen.shared[1].path);
+    try std.testing.expectEqualStrings("/new/moved/.metafs/runtime/ws_1", rebound.frozen.env[0].value);
+    try std.testing.expectEqualStrings("/new/moved/shared_fix", rebound.frozen.env[1].value);
+    try std.testing.expectEqualStrings("/opt/shared_assets", rebound.frozen.env[2].value);
+    try std.testing.expectEqualStrings("/old/repo2/keep", rebound.frozen.env[3].value);
+    try std.testing.expectEqualStrings("/new/moved/cache_dir", rebound.frozen.slots[0].value);
 }

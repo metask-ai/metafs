@@ -4,9 +4,11 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const core = @import("core");
 const sqlite = @import("sqlite.zig");
 const lock = @import("lock.zig");
 const liveness = @import("liveness.zig");
+const ledger_trace = @import("ledger_trace.zig");
 
 pub const Db = sqlite.Db;
 pub const Error = sqlite.Error || error{ SlotTimeout, NodeNotReady, NodeBusy };
@@ -382,6 +384,7 @@ pub fn reclaimDeadBuildSlots(allocator: std.mem.Allocator, db: *Db) Error!u64 {
         const changed = db.changes();
         if (changed > 0) reclaimed += @intCast(changed);
     }
+    if (reclaimed > 0) core.rv.hit(.slot_reclaim_dead_lease);
     return reclaimed;
 }
 
@@ -466,6 +469,13 @@ pub fn acquireBuildSlot(
     locks_dir: []const u8,
     req: SlotRequest,
 ) Error!AcquiredSlot {
+    if (req.owner_token) |tok| {
+        try core.rv.require(
+            std.mem.indexOfScalar(u8, tok, '/') == null and
+                std.mem.indexOfScalar(u8, tok, '\\') == null,
+            "slot_lease_opaque_owner_token",
+        );
+    }
     const start_mono_ms: i64 = std.Io.Clock.awake.now(io).toMilliseconds();
     const my_pid = currentPid();
     const my_start_opt = getProcessStartTimeMs(my_pid);
@@ -519,6 +529,8 @@ pub fn acquireBuildSlot(
                 const slot_id = try insertBuildSlotRow(db, my_pid, pid_start_ms, req, granted, mem_budget_mb, now_ms);
                 try db.commit();
                 tx_open = false;
+                core.rv.hit(.slot_acquire_unpooled);
+                if (req.owner_token) |tok| ledger_trace.emitLeaseEvent(.ExecAcquireLease, tok, db);
 
                 return .{
                     .slot_id = slot_id,
@@ -543,6 +555,8 @@ pub fn acquireBuildSlot(
                 const slot_id = try insertBuildSlotRow(db, my_pid, pid_start_ms, req, granted, mem_budget_mb, now_ms);
                 try db.commit();
                 tx_open = false;
+                core.rv.hit(.slot_acquire_pooled);
+                if (req.owner_token) |tok| ledger_trace.emitLeaseEvent(.ExecAcquireLease, tok, db);
 
                 return .{
                     .slot_id = slot_id,
@@ -626,12 +640,16 @@ pub fn releaseBuildSlot(
     try db.beginImmediate();
     errdefer db.rollback();
 
+    var tok_buf: [128]u8 = undefined;
+    const owner_tok_opt = ledger_trace.captureLeaseOwnerToken(db, slot_id, &tok_buf);
+
     var del = try db.prepare("DELETE FROM build_slot_leases WHERE slot_id = ?;");
     defer del.deinit();
     try del.bindInt64(1, slot_id);
     try del.execDone();
 
     try db.commit();
+    if (owner_tok_opt) |tok| ledger_trace.emitLeaseEvent(.ExecReleaseLease, tok, db);
 }
 
 fn readBuildSlotRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!BuildSlotLeaseRecord {
@@ -896,6 +914,7 @@ test "reclaimDeadBuildSlots removes dead PID and mismatched start_time rows only
 
     const pid = currentPid();
     const ts = getProcessStartTimeMs(pid) orelse return error.TestUnexpectedResult;
+    const rv_before = core.rv.snapshot();
 
     var ins = try db.prepare(
         \\INSERT INTO build_slot_leases (
@@ -932,6 +951,7 @@ test "reclaimDeadBuildSlots removes dead PID and mismatched start_time rows only
 
     const reclaimed = try reclaimDeadBuildSlotsLocked(gpa, io, &db, locks_path);
     try std.testing.expectEqual(@as(u64, 2), reclaimed);
+    try core.rv.expectHitSince(rv_before, .slot_reclaim_dead_lease);
 
     const remaining = try listActiveBuildSlots(gpa, &db);
     defer {
@@ -1109,6 +1129,7 @@ test "unpooled lease bypasses pooled budget and counts as active node lease" {
         "INSERT INTO workspaces (node_id, repo_id, name, state, backend_used, work_path, index_path, base_commit_sha, cursor_commit_sha, origin_kind, created_at_ms, updated_at_ms) " ++
             "VALUES ('n_unpooled', 'r_unpooled', 'ws-unpooled', 'ready', 'clonefile', '/ws/u/work', '/ws/u/index', '0000000000000000000000000000000000000000', '0000000000000000000000000000000000000000', 'host', 1, 1);",
     );
+    const rv_before = core.rv.snapshot();
 
     const pooled = try acquireBuildSlot(gpa, io, &db, locks_path, .{
         .owner_token = "tok-pooled-fill",
@@ -1174,6 +1195,7 @@ test "unpooled lease bypasses pooled budget and counts as active node lease" {
     try std.testing.expectEqual(LeaseMode.unpooled, active[0].lease_mode);
     try std.testing.expectEqual(LeaseMode.unpooled, active[1].lease_mode);
     try std.testing.expectEqual(LeaseMode.pooled, active[2].lease_mode);
+    try core.rv.expectAllHitSince(rv_before, &.{ .slot_acquire_pooled, .slot_acquire_unpooled });
 }
 
 test "acquireBuildSlot validate_node_ready rejects deleting nodes and pending ops" {
@@ -1224,7 +1246,7 @@ test "acquireBuildSlot validate_node_ready rejects deleting nodes and pending op
     }));
 
     // Even a dead-PID pending op must return NodeBusy so doctor --repair reconciles it first.
-    try lock.beginOp(&db, "op_dead_busy", "r_val", "n_busy_dead", .snap, "write", "{}", 999_999_999, 10);
+    try lock.beginOp(&db, "op_dead_busy", "r_val", "n_busy_dead", .snap, .write_snap, "{}", 999_999_999, 10);
     try std.testing.expectError(error.NodeBusy, acquireBuildSlot(gpa, io, &db, locks_path, .{
         .owner_token = "n_busy_dead",
         .repo_db = &db,

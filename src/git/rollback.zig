@@ -539,6 +539,7 @@ pub fn rollbackWorkspace(
     ephemeral_rel_paths: []const []const u8,
 ) !RollbackReport {
     const target_sha = runner.parseShaHex(opts.target_commit_sha) orelse return error.InvalidSha;
+    std.debug.assert(core.isFullHexSha(&target_sha));
 
     const now_ns: i128 = @intCast(Io.Clock.real.now(io).toNanoseconds());
     const artifact_floor_ns: i128 = if (opts.artifact_max_mtime_ns) |am|
@@ -938,33 +939,34 @@ pub fn rollbackWorkspace(
         }
 
         // Refresh index stat cache for restored non-dir entries and rebuild valid `TREE`
-        // cache-tree so subsequent `diff`/`checkpoint` hit the fast path without invalidation.
-        if (restore_paths.items.len > 0 or remove_from_index.items.len > 0) {
-            if (restore_paths.items.len > 0) {
-                var refresh_buf: std.ArrayList(u8) = .empty;
-                defer refresh_buf.deinit(allocator);
-                for (restore_paths.items) |rel| {
-                    const te = target_map.get(rel) orelse continue;
-                    if (te.isDirLike()) continue;
-                    try refresh_buf.appendSlice(allocator, rel);
-                    try refresh_buf.append(allocator, 0);
-                }
-                if (refresh_buf.items.len > 0) {
-                    var rf_res = runner.runExtGitWithStdin(
-                        allocator,
-                        io,
-                        env,
-                        &.{ "update-index", "-z", "--stdin" },
-                        refresh_buf.items,
-                        false,
-                    ) catch null;
-                    if (rf_res) |*r| r.deinit(allocator);
-                }
+        // cache-tree so subsequent `diff`/`checkpoint` hit the fast path even on zero-diff
+        // rollbacks (line 671's `git add -A` may have invalidated `TREE` on touched mtimes).
+        if (restore_paths.items.len > 0) {
+            var refresh_buf: std.ArrayList(u8) = .empty;
+            defer refresh_buf.deinit(allocator);
+            for (restore_paths.items) |rel| {
+                const te = target_map.get(rel) orelse continue;
+                if (te.isDirLike()) continue;
+                try refresh_buf.appendSlice(allocator, rel);
+                try refresh_buf.append(allocator, 0);
             }
-
-            var wt_res = runner.runExtGit(allocator, io, env, &.{"write-tree"}, false) catch null;
-            if (wt_res) |*r| r.deinit(allocator);
+            if (refresh_buf.items.len > 0) {
+                var rf_res = runner.runExtGitWithStdin(
+                    allocator,
+                    io,
+                    env,
+                    &.{ "update-index", "-z", "--stdin" },
+                    refresh_buf.items,
+                    false,
+                ) catch null;
+                if (rf_res) |*r| r.deinit(allocator);
+            }
         }
+        if (restore_paths.items.len == 0 and remove_from_index.items.len == 0) {
+            core.rv.hit(.restore_zero_diff_write_tree);
+        }
+        var wt_res = runner.runExtGit(allocator, io, env, &.{"write-tree"}, false) catch null;
+        if (wt_res) |*r| r.deinit(allocator);
     }
 
     report.files = try entries.toOwnedSlice(allocator);

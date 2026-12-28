@@ -381,5 +381,4 @@ test {
     _ = pool;
     _ = git_shim;
     _ = bindings;
-    _ = @import("e2e_tests.zig");
 }
