@@ -2,6 +2,7 @@
 //! Constants and prototypes verified against:
 //!   /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/sys/clonefile.h
 //!   /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/sys/mount.h
+//!   /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/sys/xattr.h
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -69,10 +70,38 @@ pub const statfs = switch (builtin.cpu.arch) {
     else => statfs_private.statfs,
 };
 
-extern "c" fn fork() c_int;
-extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
-extern "c" fn _exit(status: c_int) noreturn;
-extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
+/// Verified from `<sys/xattr.h>`:
+pub const XATTR_NOFOLLOW: c_int = 0x0001;
+pub extern "c" fn setxattr(
+    path: [*:0]const u8,
+    name: [*:0]const u8,
+    value: ?*const anyopaque,
+    size: usize,
+    position: u32,
+    options: c_int,
+) c_int;
+pub extern "c" fn getxattr(
+    path: [*:0]const u8,
+    name: [*:0]const u8,
+    value: ?*anyopaque,
+    size: usize,
+    position: u32,
+    options: c_int,
+) isize;
+
+/// Sticky Time Machine exclusion xattr equivalent to `/usr/bin/tmutil addexclusion`.
+pub const tm_exclude_xattr_name: [*:0]const u8 = "com.apple.metadata:com_apple_backup_excludeItem";
+pub const tm_exclude_bplist = [61]u8{
+    0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30,
+    0x5f, 0x10, 0x11,
+    'c',  'o',  'm',  '.',  'a',  'p',  'p',  'l',  'e',  '.',  'b',  'a',  'c',  'k',  'u',  'p',  'd',
+    0x08,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1c,
+};
 
 pub fn staticFsTypeName(raw: []const u8) []const u8 {
     if (std.mem.eql(u8, raw, "apfs")) return "apfs";
@@ -125,41 +154,12 @@ pub fn probeFs(src: []const u8, dst_parent: []const u8) CowError!struct {
     };
 }
 
-/// Best-effort Time Machine exclusion using `/usr/bin/tmutil addexclusion`.
-/// Never fails or writes to stdout/stderr.
+/// Best-effort sticky Time Machine exclusion via `setxattr(2)` (no `backupd` XPC stall).
+/// Never follows symlinks, never fails, and never writes to stdout/stderr.
 pub fn excludeFromTimeMachine(dst: []const u8) void {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dst_z = posix.toCStr(&path_buf, dst) catch return;
-
-    const pid = fork();
-    if (pid < 0) return;
-    if (pid == 0) {
-        // Silence child stdio before exec.
-        const devnull = std.c.openat(std.c.AT.FDCWD, "/dev/null", .{
-            .ACCMODE = .RDWR,
-            .CLOEXEC = true,
-        });
-        if (devnull >= 0) {
-            _ = dup2(devnull, 0);
-            _ = dup2(devnull, 1);
-            _ = dup2(devnull, 2);
-            if (devnull > 2) posix.closeFd(devnull);
-        }
-        const argv = [_:null]?[*:0]const u8{
-            "/usr/bin/tmutil",
-            "addexclusion",
-            dst_z,
-        };
-        _ = execv("/usr/bin/tmutil", &argv);
-        _exit(127);
-    }
-
-    var status: c_int = 0;
-    while (true) {
-        const w = std.c.waitpid(pid, &status, 0);
-        if (w >= 0) break;
-        if (std.c.errno(w) != .INTR) break;
-    }
+    _ = setxattr(dst_z, tm_exclude_xattr_name, &tm_exclude_bplist, tm_exclude_bplist.len, 0, XATTR_NOFOLLOW);
 }
 
 pub const ApfsCloneStats = struct {

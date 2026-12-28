@@ -1384,7 +1384,7 @@ pub fn classifyRefUpdateFailure(stderr: []const u8) RefUpdateFailure {
     return .fatal;
 }
 
-pub const ref_lock_retry_delays_ms: []const u64 = &.{ 20, 40, 60, 80, 120, 180, 250 };
+pub const ref_lock_retry_delays_ms: []const u64 = &.{ 20, 40, 80, 160 };
 const obj_write_retry_delays_ms: []const u64 = &.{ 10, 20, 40, 80, 120, 200 };
 
 /// Atomically updates `ref_name` from `expected_old_sha` to `new_sha` (`--no-deref`) with
@@ -1407,9 +1407,9 @@ pub fn updateRefCas(
             git_dir,
             &.{
                 "-c",
-                "core.filesRefLockTimeout=5000",
+                "core.filesRefLockTimeout=400",
                 "-c",
-                "core.packedRefsTimeout=5000",
+                "core.packedRefsTimeout=800",
                 "update-ref",
                 "--no-deref",
                 ref_name,
@@ -1452,9 +1452,9 @@ pub fn deleteRefCas(
             git_dir,
             &.{
                 "-c",
-                "core.filesRefLockTimeout=5000",
+                "core.filesRefLockTimeout=400",
                 "-c",
-                "core.packedRefsTimeout=5000",
+                "core.packedRefsTimeout=800",
                 "update-ref",
                 "--no-deref",
                 "-d",

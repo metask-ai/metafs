@@ -390,9 +390,9 @@ pub fn deleteNodeRefsAtomic(
                 git_dir,
                 &.{
                     "-c",
-                    "core.filesRefLockTimeout=5000",
+                    "core.filesRefLockTimeout=400",
                     "-c",
-                    "core.packedRefsTimeout=5000",
+                    "core.packedRefsTimeout=800",
                     "update-ref",
                     "--no-deref",
                     "--stdin",

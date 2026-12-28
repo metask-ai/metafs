@@ -842,3 +842,44 @@ test "availableDiskBytes returns positive bytes for current directory" {
     const avail = try availableDiskBytes(".");
     try std.testing.expect(avail > 0);
 }
+
+test "excludeFromTimeMachine sets sticky xattr quickly without following symlinks" {
+    if (builtin.os.tag != .macos) return;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "real_dir");
+    try tmp.dir.createDirPath(io, "target_dir");
+    try tmp.dir.symLink(io, "target_dir", "dir_link", .{});
+
+    const base_abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base_abs);
+    const real_abs = try std.Io.Dir.path.join(allocator, &.{ base_abs, "real_dir" });
+    defer allocator.free(real_abs);
+    const target_abs = try std.Io.Dir.path.join(allocator, &.{ base_abs, "target_dir" });
+    defer allocator.free(target_abs);
+    const link_abs = try std.Io.Dir.path.join(allocator, &.{ base_abs, "dir_link" });
+    defer allocator.free(link_abs);
+
+    const t0 = posix.nowMs();
+    excludeFromTimeMachine(real_abs);
+    const elapsed_ms = posix.nowMs() -| t0;
+    try std.testing.expect(elapsed_ms < 500);
+
+    const real_z = try allocator.dupeZ(u8, real_abs);
+    defer allocator.free(real_z);
+    var buf: [128]u8 = undefined;
+    const got_len = macos.getxattr(real_z, macos.tm_exclude_xattr_name, &buf, buf.len, 0, macos.XATTR_NOFOLLOW);
+    try std.testing.expectEqual(@as(isize, macos.tm_exclude_bplist.len), got_len);
+    try std.testing.expectEqualSlices(u8, &macos.tm_exclude_bplist, buf[0..@intCast(got_len)]);
+
+    // Calling on a symlink must not propagate the xattr to its target directory.
+    excludeFromTimeMachine(link_abs);
+    const target_z = try allocator.dupeZ(u8, target_abs);
+    defer allocator.free(target_z);
+    const target_len = macos.getxattr(target_z, macos.tm_exclude_xattr_name, &buf, buf.len, 0, macos.XATTR_NOFOLLOW);
+    try std.testing.expect(target_len < 0);
+}
