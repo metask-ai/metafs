@@ -94,6 +94,7 @@ pub const SeedEntry = seeds.SeedEntry;
 pub const freeSeedEntries = seeds.freeSeedEntries;
 pub const matchesPathPattern = seeds.matchesPathPattern;
 pub const matchesAnyPattern = seeds.matchesAnyPattern;
+pub const isBuiltinReservedSeedPath = seeds.isBuiltinReservedSeedPath;
 pub const scanIgnoredSeeds = seeds.scanIgnoredSeeds;
 
 // Status, diff, tree SHA, and checkpoints

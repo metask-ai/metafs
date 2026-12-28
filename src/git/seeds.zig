@@ -84,6 +84,15 @@ pub fn matchesAnyPattern(rel_path: []const u8, patterns: []const []const u8) boo
     return false;
 }
 
+/// Root-anchored reserved metadata paths that must never be discovered, copied,
+/// or deleted as ignored seed entries.
+pub fn isBuiltinReservedSeedPath(norm: []const u8) bool {
+    return std.mem.eql(u8, norm, ".git") or
+        std.mem.startsWith(u8, norm, ".git/") or
+        std.mem.eql(u8, norm, ".metafs") or
+        std.mem.startsWith(u8, norm, ".metafs/");
+}
+
 fn computeFileSha256HexAt(io: Io, parent_dir: Dir, leaf: []const u8) !?[64]u8 {
     const file = parent_dir.openFile(io, leaf, .{
         .mode = .read_only,
@@ -198,6 +207,7 @@ fn appendSeedCandidate(
 ) !void {
     const norm = runner.normalizeRelPath(raw_rel);
     if (!isSafeWorkTreeRelPath(raw_rel, norm)) return;
+    if (isBuiltinReservedSeedPath(norm)) return;
     if (matchesAnyPattern(norm, ephemeral_patterns)) return;
     if (seen.contains(norm)) return;
 

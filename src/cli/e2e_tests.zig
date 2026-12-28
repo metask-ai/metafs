@@ -496,6 +496,8 @@ test "E2E 2: 3-level lineage, tombstone-free O(1) rm, explicit pin survival, and
         try std.testing.expectEqualStrings("host", data.get("seed_source").?.string);
         const path_d = data.get("work_path").?.string;
         try std.testing.expect(h.fileExists(path_d, ".env.local"));
+        try std.testing.expect(!h.fileExists(path_d, ".metafs"));
+        try std.testing.expect(!h.fileExists(path_d, ".git"));
         const d_src = try h.readFile(path_d, "src.txt");
         defer gpa.free(d_src);
         try std.testing.expectEqualStrings("from-A\n", d_src);

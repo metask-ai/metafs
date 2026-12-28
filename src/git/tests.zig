@@ -3148,6 +3148,45 @@ test "scanIgnoredSeeds rejects path traversal, absolute paths, and symlink inter
     try std.testing.expect(found_leaf_link);
 }
 
+test "scanIgnoredSeeds excludes root .metafs/ and .git/ even via info/exclude and seed_include" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    try repo.writeHostFile(gpa, io, ".gitignore", ".env.local\n");
+    try repo.writeHostFile(gpa, io, ".env.local", "KEEP=1\n");
+    try repo.writeHostFile(gpa, io, "a.txt", "hello\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", ".gitignore", "a.txt" });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "init" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+
+    try repo.copyHostToWs(gpa, io);
+    _ = try git.freezeBase(gpa, io, repo.env, "n_seed_reserved", repo.host_path, head_sha, null);
+
+    // Put /.metafs/ in info/exclude and create .metafs/state.db inside the workspace.
+    const exclude_path = try Dir.path.join(gpa, &.{ repo.git_dir, "info", "exclude" });
+    defer gpa.free(exclude_path);
+    if (Dir.path.dirname(exclude_path)) |dir_p| try Dir.cwd().createDirPath(io, dir_p);
+    try Dir.cwd().writeFile(io, .{ .sub_path = exclude_path, .data = "/.metafs/\n" });
+    try repo.writeWsFile(gpa, io, ".metafs/state.db", "secret-db\n");
+    try repo.writeWsFile(gpa, io, ".metafs/nodes/ws_1/work/x", "nested\n");
+    try repo.writeWsFile(gpa, io, ".git/HEAD", "ref: refs/heads/main\n");
+    try repo.writeWsFile(gpa, io, ".env.local", "KEEP=1\n");
+
+    const includes = [_][]const u8{ ".metafs", ".metafs/state.db", ".git", "./.git/HEAD", ".env.local" };
+    const seeds = try git.scanIgnoredSeeds(gpa, io, repo.env, &includes, git.default_ephemeral_patterns);
+    defer git.freeSeedEntries(gpa, seeds);
+
+    var found_env = false;
+    for (seeds) |s| {
+        try std.testing.expect(!git.isBuiltinReservedSeedPath(s.rel_path));
+        if (std.mem.eql(u8, s.rel_path, ".env.local")) found_env = true;
+    }
+    try std.testing.expect(found_env);
+}
+
 test "currentWorkTreeSha uses clean index_fast path and matches write-tree when dirty or untracked" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

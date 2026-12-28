@@ -213,6 +213,8 @@ const DirFanoutCtx = struct {
     safe_alloc: std.mem.Allocator,
     src_root_fd: posix.Fd,
     dst_root_fd: posix.Fd,
+    dst_dev: u64,
+    dst_ino: u64,
     dirs: []const []u8,
     policy: *const CompiledPolicy,
     clone_file_fn: CloneFileFn,
@@ -298,6 +300,8 @@ fn processDirInline(
     safe_alloc: std.mem.Allocator,
     src_root_fd: posix.Fd,
     dst_root_fd: posix.Fd,
+    dst_dev: u64,
+    dst_ino: u64,
     rel_dir: []const u8,
     policy: *const CompiledPolicy,
     clone_file_fn: CloneFileFn,
@@ -334,6 +338,7 @@ fn processDirInline(
             .dir => {
                 const src_meta = try posix.statAtNoFollow(src_dir.fd, entry.name.ptr);
                 if (src_meta.kind != .dir) return CowError.SymlinkEscape;
+                if (src_meta.dev == dst_dev and src_meta.ino == dst_ino) return CowError.SymlinkEscape;
                 try posix.mkdirAt(dst_dir.fd, entry.name.ptr, src_meta.mode | 0o700);
                 try recordModeRestore(safe_alloc, out_mode_restores, rel_path, src_meta.mode);
                 out_next_dirs.append(safe_alloc, rel_path) catch return CowError.OutOfMemory;
@@ -369,6 +374,8 @@ fn drainDirs(ctx: *DirFanoutCtx, slot: *DirWorkerSlot) void {
             ctx.safe_alloc,
             ctx.src_root_fd,
             ctx.dst_root_fd,
+            ctx.dst_dev,
+            ctx.dst_ino,
             ctx.dirs[dir_idx],
             ctx.policy,
             ctx.clone_file_fn,
@@ -391,6 +398,8 @@ fn processSingleDirWave(
     safe_alloc: std.mem.Allocator,
     src_root_fd: posix.Fd,
     dst_root_fd: posix.Fd,
+    dst_dev: u64,
+    dst_ino: u64,
     rel_dir: []const u8,
     policy: *const CompiledPolicy,
     clone_file_fn: CloneFileFn,
@@ -429,6 +438,7 @@ fn processSingleDirWave(
             .dir => {
                 const src_meta = try posix.statAtNoFollow(src_dir.fd, entry.name.ptr);
                 if (src_meta.kind != .dir) return CowError.SymlinkEscape;
+                if (src_meta.dev == dst_dev and src_meta.ino == dst_ino) return CowError.SymlinkEscape;
                 try posix.mkdirAt(dst_dir.fd, entry.name.ptr, src_meta.mode | 0o700);
                 try recordModeRestore(safe_alloc, mode_restores, rel_path, src_meta.mode);
                 next_dirs.append(safe_alloc, rel_path) catch return CowError.OutOfMemory;
@@ -509,6 +519,8 @@ fn processMultiDirWave(
     safe_alloc: std.mem.Allocator,
     src_root_fd: posix.Fd,
     dst_root_fd: posix.Fd,
+    dst_dev: u64,
+    dst_ino: u64,
     current_dirs: []const []u8,
     policy: *const CompiledPolicy,
     clone_file_fn: CloneFileFn,
@@ -535,6 +547,8 @@ fn processMultiDirWave(
         .safe_alloc = safe_alloc,
         .src_root_fd = src_root_fd,
         .dst_root_fd = dst_root_fd,
+        .dst_dev = dst_dev,
+        .dst_ino = dst_ino,
         .dirs = current_dirs,
         .policy = policy,
         .clone_file_fn = clone_file_fn,
@@ -592,6 +606,14 @@ pub fn cloneTreeParallel(
     var locked_alloc = SpinLockedAllocator.init(allocator);
     const safe_alloc = locked_alloc.allocator();
 
+    const src_root_meta = try posix.statFd(src_root_fd);
+    const dst_root_meta = try posix.statFd(dst_root_fd);
+    if (src_root_meta.dev == dst_root_meta.dev and src_root_meta.ino == dst_root_meta.ino) {
+        return CowError.SymlinkEscape;
+    }
+    const dst_dev = dst_root_meta.dev;
+    const dst_ino = dst_root_meta.ino;
+
     var current_dirs: std.ArrayList([]u8) = .empty;
     defer freeStringList(safe_alloc, &current_dirs);
 
@@ -615,6 +637,8 @@ pub fn cloneTreeParallel(
                 safe_alloc,
                 src_root_fd,
                 dst_root_fd,
+                dst_dev,
+                dst_ino,
                 current_dirs.items[0],
                 policy,
                 clone_file_fn,
@@ -628,6 +652,8 @@ pub fn cloneTreeParallel(
                 safe_alloc,
                 src_root_fd,
                 dst_root_fd,
+                dst_dev,
+                dst_ino,
                 current_dirs.items,
                 policy,
                 clone_file_fn,
@@ -642,6 +668,8 @@ pub fn cloneTreeParallel(
                     safe_alloc,
                     src_root_fd,
                     dst_root_fd,
+                    dst_dev,
+                    dst_ino,
                     rel_dir,
                     policy,
                     clone_file_fn,
@@ -1079,4 +1107,39 @@ test "parallel_walk 5: fallback_copies aggregates was_fallback accurately across
     try std.testing.expectEqual(@as(u64, 80), stats.entries_cloned);
     try std.testing.expectEqual(@as(u64, 40), stats.fallback_copies);
     try std.testing.expectEqual(@as(u64, 80 * 4), stats.bytes_logical);
+}
+
+test "parallel_walk 6: rejects self-contained dst_root_fd and identical src/dst root with SymlinkEscape" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src/nested_dst");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/file.txt", .data = "hello" });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root_abs);
+    const src_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "src" });
+    defer allocator.free(src_abs);
+    const dst_abs = try std.Io.Dir.path.join(allocator, &.{ root_abs, "src", "nested_dst" });
+    defer allocator.free(dst_abs);
+
+    const src_root_fd = try posix.openDirPathNoFollow(src_abs);
+    defer posix.closeFd(src_root_fd);
+    const dst_root_fd = try posix.openDirPathNoFollow(dst_abs);
+    defer posix.closeFd(dst_root_fd);
+
+    const compiled_policy: CompiledPolicy = .{};
+    const fds_before = countOpenFds();
+    try std.testing.expectError(
+        CowError.SymlinkEscape,
+        cloneTreeParallel(allocator, src_root_fd, src_root_fd, &compiled_policy, testCopyFileClone, 2),
+    );
+    try std.testing.expectError(
+        CowError.SymlinkEscape,
+        cloneTreeParallel(allocator, src_root_fd, dst_root_fd, &compiled_policy, testCopyFileClone, 2),
+    );
+    try std.testing.expectEqual(fds_before, countOpenFds());
 }

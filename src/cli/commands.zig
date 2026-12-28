@@ -2954,6 +2954,9 @@ fn copySeedsFromLiveTree(
     defer dst_work_dir.close(io);
 
     for (src_seeds) |ps| {
+        if (git.isBuiltinReservedSeedPath(git.runner.normalizeRelPath(ps.rel_path))) {
+            continue;
+        }
         if (!validateSafeRelPath(ps.rel_path)) {
             const msg = std.fmt.allocPrint(allocator, "seed copy skipped unsafe rel_path '{s}'", .{ps.rel_path}) catch continue;
             warnings.append(allocator, msg) catch allocator.free(msg);
@@ -3094,6 +3097,7 @@ fn removeClonedIgnoredEntries(
         if (raw.len == 0) continue;
         const norm = git.runner.normalizeRelPath(raw);
         if (!validateSafeRelPath(norm)) continue;
+        if (git.isBuiltinReservedSeedPath(norm)) continue;
         if (git.matchesAnyPattern(norm, ephemeral_patterns)) continue;
         const rel = std.fmt.allocPrint(allocator, "{s}/work/{s}", .{ node_id, norm }) catch continue;
         defer allocator.free(rel);
@@ -3133,6 +3137,9 @@ fn copyHostIgnoredSeeds(
     defer dwd.close(io);
 
     for (entries) |*e| {
+        if (git.isBuiltinReservedSeedPath(git.runner.normalizeRelPath(e.rel_path))) {
+            continue;
+        }
         if (!validateSafeRelPath(e.rel_path)) {
             const msg = std.fmt.allocPrint(allocator, "seed copy skipped unsafe rel_path '{s}'", .{e.rel_path}) catch continue;
             warnings.append(allocator, msg) catch allocator.free(msg);
