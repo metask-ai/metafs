@@ -47,13 +47,18 @@ TARGETS=(
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"
 
+if [[ ! -f "$REPO_ROOT/plugins/metafs/dist/studio.html" ]]; then
+  echo "error: missing plugins/metafs/dist/studio.html (rebuild from plugins/metafs/studio-ui first)" >&2
+  exit 1
+fi
+
 for target in "${TARGETS[@]}"; do
   stage_dir="$DIST_DIR/stage-$target"
   prefix_dir="$DIST_DIR/prefix-$target"
   pkg_name="metafs-${VERSION}-${target}"
   tar_path="$DIST_DIR/${pkg_name}.tar.gz"
 
-  mkdir -p "$stage_dir/$pkg_name/docs" "$stage_dir/$pkg_name/skills/metafs"
+  mkdir -p "$stage_dir/$pkg_name/docs" "$stage_dir/$pkg_name/skills/metafs" "$stage_dir/$pkg_name/plugins/metafs"
   zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dgit-commit="$GIT_COMMIT" -p "$prefix_dir" --prefix-exe-dir bin
 
   cp "$prefix_dir/bin/metafs" "$stage_dir/$pkg_name/metafs"
@@ -67,7 +72,17 @@ for target in "${TARGETS[@]}"; do
   cp "$REPO_ROOT/docs/JSON_SCHEMA_V1.md" "$stage_dir/$pkg_name/docs/JSON_SCHEMA_V1.md"
   cp "$REPO_ROOT/docs/JSON_SCHEMA_V2.md" "$stage_dir/$pkg_name/docs/JSON_SCHEMA_V2.md"
   cp "$REPO_ROOT/docs/RFC_V2_DOMAIN_MODEL.md" "$stage_dir/$pkg_name/docs/RFC_V2_DOMAIN_MODEL.md"
+  cp "$REPO_ROOT/docs/RFC_LOCAL_STORAGE_AND_SLOTS.md" "$stage_dir/$pkg_name/docs/RFC_LOCAL_STORAGE_AND_SLOTS.md"
   cp "$REPO_ROOT/skills/metafs/SKILL.md" "$stage_dir/$pkg_name/skills/metafs/SKILL.md"
+  for entry in "$REPO_ROOT/plugins/metafs"/* "$REPO_ROOT/plugins/metafs"/.*; do
+    base="$(basename "$entry")"
+    case "$base" in
+      .|..|studio-ui) continue ;;
+    esac
+    [[ -e "$entry" ]] || continue
+    cp -R "$entry" "$stage_dir/$pkg_name/plugins/metafs/$base"
+  done
+  rm -f "$stage_dir/$pkg_name/plugins/metafs/scripts/test_plugin.mjs"
 
   COPYFILE_DISABLE=1 tar -C "$stage_dir" -czf "$tar_path" "$pkg_name"
   rm -rf "$stage_dir" "$prefix_dir"

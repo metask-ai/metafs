@@ -1,7 +1,7 @@
 # RFC: Project-Local Storage (`<repo>/.metafs/`), Pure Host Resource Ledger, and Flexible `key:value` Slots
 
-- **Status**: Draft (Milestone 1 — Design & Formal Verification before Zig/Plugin implementation)
-- **Target**: Post-`v1.0.0` (builds on [`RFC_V2_DOMAIN_MODEL.md`](RFC_V2_DOMAIN_MODEL.md) and [`JSON_SCHEMA_V2.md`](JSON_SCHEMA_V2.md))
+- **Status**: Implemented (`v1.1.0` — Zig core/store/cli & Antigravity plugin landed; `7/7` TLA+ passing)
+- **Target**: `v1.1.0` (builds on [`RFC_V2_DOMAIN_MODEL.md`](RFC_V2_DOMAIN_MODEL.md) and [`JSON_SCHEMA_V2.md`](JSON_SCHEMA_V2.md))
 - **Formal Models**: [`specs/tla/MetaFSResourceLedger.tla`](../specs/tla/MetaFSResourceLedger.tla), [`specs/tla/MetaFSPreToolJail.tla`](../specs/tla/MetaFSPreToolJail.tla)
 
 This RFC freezes five architectural contracts ratified to support agent harnesses/sandboxes whose write-root is restricted to `<repo>`, make repositories safely relocatable via `mv`, eliminate cross-project port/resource collisions without leaking project metadata into `~/.metafs/`, generalize workspace `slots` into declarative `key:value` resource bindings, and keep the `PreToolUse` Path-Jail sound when `work_path` lives inside `host_root`.
@@ -14,7 +14,7 @@ There is **one** layout mode — no `--layout global|local` branching.
 
 | Plane | Location | Contents | Project Metadata Allowed? |
 | --- | --- | --- | --- |
-| **Project plane** | `<repo>/.metafs/` | `state.db` (`repos`, `workspaces`, `snapshot_cache`, `deleted_workspaces`, `op_journal`, project-scoped slot allocations), `locks/{store.lock,nodes/<id>.lock}`, `nodes/<id>/{work,index,ro-gitdir}`, `runtime/<id>/bindings.{json,env}`, `ephemeral/<id>`, `warm/` | Yes (self-contained) |
+| **Project plane** | `<repo>/.metafs/` | `state.db` (`repos`, `workspaces`, `snapshot_cache`, `deleted_workspaces`, `op_journal`, project-scoped slot allocations), `locks/{store.lock,nodes/<id>.lock}`, `nodes/<id>/{work,index,ro-gitdir}`, `runtime/<id>/bindings.{json,env}`, `ephemeral/<id>`, `warm/`, `cache/`, `shims/readonly/` | Yes (self-contained) |
 | **Host resource plane** | `~/.metafs/` | `resources.db` (`build_slot_leases`, `host_resource_allocations`, `global_config`), `resources.json` (optional user-defined host pools), `locks/resources.lock` | **No** (zero `repo_id`, `host_root_path`, repo name, or `work_path` — opaque `owner_token` only) |
 
 ### 1.1 Relocation & Stability Invariants

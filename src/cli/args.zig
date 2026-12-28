@@ -25,7 +25,7 @@ pub const ExcludeList = struct {
 };
 
 // ---------------------------------------------------------------------------
-// 24 canonical CLI v2 command argument structs
+// 26 canonical CLI v2 command argument structs
 // ---------------------------------------------------------------------------
 
 // A. Mutating (8)
@@ -155,7 +155,7 @@ pub const StatusArgs = struct {
     ws: []const u8,
 };
 
-// D. Ops `sys` (6)
+// D. Ops `sys` (8)
 
 pub const InitArgs = struct {
     ws_root: ?[]const u8 = null,
@@ -242,7 +242,7 @@ pub const Command = union(enum) {
     fork: ForkArgs,
     @"try": TryArgs,
     status: StatusArgs,
-    // Ops `sys` (6)
+    // Ops `sys` (8)
     sys_init: InitArgs,
     sys_doctor: DoctorArgs,
     sys_gc: GcArgs,
@@ -398,7 +398,7 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     if (std.mem.eql(u8, cmd_name, "try")) return parseTry(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "status")) return parseStatus(rest, json, dry_run);
 
-    // Ops `sys` (6)
+    // Ops `sys` (8)
     if (std.mem.eql(u8, cmd_name, "sys")) return parseSys(rest, json, dry_run);
 
     // Explicit `version` / `help` subcommands
@@ -1658,7 +1658,7 @@ fn parseSysLeaseRevoke(rest: []const [:0]const u8, json_in: bool, dry_in: bool) 
 // Unit tests
 // ---------------------------------------------------------------------------
 
-test "all 24 canonical CLI v2 commands parse accurately" {
+test "all 26 canonical CLI v2 commands parse accurately" {
     // 1. create (default from = null -> host)
     {
         const r = parse(&.{ "metafs", "create", "w1" });
@@ -1938,6 +1938,23 @@ test "all 24 canonical CLI v2 commands parse accurately" {
         try std.testing.expectEqualStrings("sys lease revoke", commandName(r.ok.command));
         try std.testing.expectEqual(@as(i64, 7), r.ok.command.sys_lease_revoke.slot_id);
         try std.testing.expect(r.ok.command.sys_lease_revoke.ack_unsafe);
+    }
+
+    // 25. sys resources ls
+    {
+        const r = parse(&.{ "metafs", "sys", "resources", "ls", "--json" });
+        try std.testing.expect(r == .ok);
+        try std.testing.expectEqualStrings("sys resources ls", commandName(r.ok.command));
+        try std.testing.expect(r.ok.json);
+    }
+
+    // 26. sys resources release
+    {
+        const r = parse(&.{ "metafs", "sys", "resources", "release", "tok_deadbeef", "--dry-run" });
+        try std.testing.expect(r == .ok);
+        try std.testing.expectEqualStrings("sys resources release", commandName(r.ok.command));
+        try std.testing.expectEqualStrings("tok_deadbeef", r.ok.command.sys_resources_release.owner_token);
+        try std.testing.expect(r.ok.dry_run);
     }
 
     // version and help

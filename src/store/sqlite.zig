@@ -125,10 +125,10 @@ pub fn isFts5Enabled() bool {
     return sqlite3_compileoption_used("ENABLE_FTS5") != 0;
 }
 
-/// Complete schema v2 DDL (`PRAGMA user_version = 4`, 8 tables, zero tombstones,
+/// Complete schema v2 DDL (`PRAGMA user_version = 5`, 11 tables, zero tombstones,
 /// zero cross-node FKs, `snapshot_cache` zero inbound FKs, `op_journal` / `build_slot_leases`
-/// without `node_id` FKs). Incorporates ratified additions: `workspaces.public_base_sha`,
-/// `workspaces.next_seq`, and dynamic `common_git_dir_path` (absent from `repos`).
+/// without `node_id` FKs). Includes ratified additions: `workspaces.{public_base_sha,next_seq,host_alloc_token,slot_values_json}`,
+/// dynamic `common_git_dir_path` (absent from `repos`), `project_slot_allocations`, `host_resource_allocations`, `global_config`, and `build_slot_leases.owner_token`.
 pub const schema_v2_sql: [:0]const u8 =
     \\CREATE TABLE IF NOT EXISTS repos (
     \\    repo_id          TEXT PRIMARY KEY,

@@ -233,7 +233,7 @@ pub fn runWithEnvCode(
                 .fork => |a| @intFromEnum(commands.cmdFork(env, a)),
                 .@"try" => |a| exec_env.cmdTry(env, a),
                 .status => |a| @intFromEnum(commands.cmdStatus(env, a)),
-                // Ops sys (6)
+                // Ops sys (8)
                 .sys_init => |a| @intFromEnum(commands.cmdInit(env, a)),
                 .sys_doctor => |a| @intFromEnum(doctor.cmdDoctor(env, a)),
                 .sys_gc => |a| @intFromEnum(commands.cmdGc(env, a)),

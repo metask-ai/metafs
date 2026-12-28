@@ -2,7 +2,7 @@
 
 `schema_version` is frozen at `2`. All `--json` responses emit **exact single-line JSON** to `stdout` matching either the success envelope or the error envelope below (exception: non-`--dry-run` `metafs exec` streams child stdout/stderr and preserves the child exit code `0–255` directly).
 
-> **Scope note (`v1.0.0`)**: Hard cut to `CLI v2` — zero `v1` aliases, zero `DEPRECATED` shims, zero `METAFS_DISABLE_V1_ALIASES`. MCP Server is **deferred to `v1.1.0+`** (pending plugin vs MCP design); `v1.0.0` exposes CLI `--json` only. For historical `v0.3.0` (`schema_version = 1`), see [`JSON_SCHEMA_V1.md`](JSON_SCHEMA_V1.md).
+> **Scope note (`v1.1.0`)**: Hard cut to `CLI v2` — zero `v1` aliases, zero `DEPRECATED` shims, zero `METAFS_DISABLE_V1_ALIASES`. While a full standalone CLI MCP Server covering all 26 commands remains deferred, `plugins/metafs/` ships an Antigravity stdio MCP wrapper (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio` + 3 app-only Studio tools) over `CLI v2 --json`. Two-plane local storage (`<repo>/.metafs/` + `~/.metafs/resources.db`), project `state.db` `PRAGMA user_version = 5`, flexible `.metafs.json` `"slots"`, and `sys resources ls`/`release` are strictly additive under `schema_version = 2`. For historical `v0.3.0` (`schema_version = 1`), see [`JSON_SCHEMA_V1.md`](JSON_SCHEMA_V1.md).
 
 ## Envelopes
 
@@ -118,13 +118,14 @@ Emitted on `create`, `fork`, `show <ws>`, and `status` (`null` for legacy `slot 
 - `namespace`: `string` (`"ws_<slot>"`)
 - `port_pool`: `{ base: integer, stride: integer }`
 - `port_base`: `integer` (`pool.base + slot * pool.stride`)
-- `runtime_dir`: `string` (`<metafs_home>/repos/<repo_id>/runtime/<node_id>`)
+- `runtime_dir`: `string` (`<repo>/.metafs/runtime/<node_id>`)
 - `bindings_file`: `string` (`<runtime_dir>/bindings.json`, mode `0444`)
 - `env_file`: `string` (`<runtime_dir>/bindings.env`, mode `0444`)
 - `ports`: `Record<string, { value: integer, probe: "free" | "in_use" | "probe_error" }>`
 - `dirs`: `Record<string, string>`
 - `shared`: `Record<string, { path: string, mode: "ro" | "rw" }>`
 - `env`: `Record<string, string>`
+- `slots`: `Record<string, string>` (resolved flat `key:value` map from `.metafs.json` `"slots"`)
 
 ### `NodeState`
 
@@ -134,7 +135,7 @@ Emitted on `create`, `fork`, `show <ws>`, and `status` (`null` for legacy `slot 
 
 - `min_free_disk_mb`: `integer` (default `512`; `0` disables the `statfs` floor check on `create` / `fork`; below floor returns exit `5` / `DISK_SPACE_LOW`).
 - `git_shim`: `"off" | "readonly"` (default `"off"`; overridable per invocation with `--git-shim=readonly|off`).
-  - Under `"readonly"`, `env`/`exec` prepend `$METAFS_HOME/shims/readonly` to `PATH`, scrub ambient `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `PAGER` / `MANPAGER` / `BROWSER` / `LESSOPEN` / `LESSCLOSE`, pin `--no-pager` / `-c core.pager=cat` / `-c diff.autoRefreshIndex=false` / `GIT_OPTIONAL_LOCKS=0`, and point `METAFS_GIT_SHIM_GIT_DIR` at canonical `<node_dir>/ro-gitdir` (dir `0755`, detached `HEAD` + canonical `commondir` files `0444`, **never** a GC root, **never** registered in `.git/worktrees/`).
+  - Under `"readonly"`, `env`/`exec` prepend `<repo>/.metafs/shims/readonly` to `PATH`, scrub ambient `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `PAGER` / `MANPAGER` / `BROWSER` / `LESSOPEN` / `LESSCLOSE`, pin `--no-pager` / `-c core.pager=cat` / `-c diff.autoRefreshIndex=false` / `GIT_OPTIONAL_LOCKS=0`, and point `METAFS_GIT_SHIM_GIT_DIR` at canonical `<node_dir>/ro-gitdir` (dir `0755`, detached `HEAD` + canonical `commondir` files `0444`, **never** a GC root, **never** registered in `.git/worktrees/`).
   - `common_git_dir` is resolved dynamically via pure-Zig `<git_dir>/commondir` + `realPath` (0 subprocesses) with `git rev-parse --path-format=absolute --git-common-dir` fallback; `repos` has **no** `common_git_dir_path` column.
   - Mutating git commands, `--output`, `--help`, `status -v`/`--verbose`, `grep -*O*`/`--open-files-in-pager`/`--no-index`/`--textconv`, `cat-file --textconv`/`--filters`, and missing/corrupt `ro-gitdir` all fail closed with **exit `126`** (never falling back to host `repo.git_dir_path`). Host/global `.gitattributes` `filter.<driver>.clean`/`.smudge` remain outside the shim rewrite boundary.
 - `bindings`: optional declarative block:
@@ -143,6 +144,7 @@ Emitted on `create`, `fork`, `show <ws>`, and `status` (`null` for legacy `slot 
   - `dirs`: `string[]` (exclusive dirs under `runtime/<node_id>/<name>`, deleted on `rm`; `"bindings.json"` and `"bindings.env"` forbidden).
   - `shared`: `Record<string, { path: string, mode?: "ro" | "rw" }>` (default `"ro"`; never touched on `rm`).
   - `env`: `Record<string, string>` (allowed placeholders only: `${slot}`, `${namespace}`, `${ws_name}`, `${node_id}`, `${work_dir}`, `${ports.<name>}`, `${dirs.<name>}`, `${shared.<name>}`; keys starting with `METAFS_` / `GIT_`, equal to `PATH`, or owned by adapters/git-shim are skipped with a warning).
+- `slots`: optional declarative `key:value` map (`pool`, `port`, `template`, `const`; resolved into `BindingsObject.slots`, `runtime/<node_id>/bindings.{json,env}`, and `METAFS_SLOT_<UPPER_KEY>` env vars; see [`RFC_LOCAL_STORAGE_AND_SLOTS.md`](RFC_LOCAL_STORAGE_AND_SLOTS.md)).
 
 ## Hard Cut: Removed `CLI v1` Commands & Flags
 
@@ -197,6 +199,7 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 | `ACTIVE_LEASE` | `3` | `true` | `alive` or `indeterminate` build lease blocks `rm` / `restore` (renamed from v1 `ACTIVE_BUILD_LEASE`) |
 | `NESTED_POOLED_EXEC` | `3` | `false` | Pooled `exec` called while `METAFS_LEASE_MODE=pooled` (use `--no-slot` for outer sessions) |
 | `NODE_BUSY` | `3` | `true` | Pending or `needs_doctor` op in `op_journal` blocks mutation / `exec` / `warm` |
+| `SLOT_RESOURCE_EXHAUSTED` | `3` | `false` | Finite project/host `slots` pool or port range (`20000–29999`) is full |
 | `MIGRATION_REQUIRES_QUIESCENT` | `3` | `false` | `v3 -> v4` migration refused due to pending/needs_doctor ops, live leases, or `pruning` nodes |
 | `POOL_IMAGE_TAMPERED` | `3` | `false` | Staged or published loopback pool image `(st_dev, st_ino)` identity changed before `mkfs`, publish, or `mount` |
 | `DIRTY_HOST_ONTO_REQUIRED` | `4` | `false` | Workspace created from a dirty host requires explicit `--onto head` or `--onto base` on `export` |
@@ -206,17 +209,17 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 | `FS_PROBE_FAILED` | `1` | `false` | Filesystem capability or same-FS probe failed |
 | `JOURNAL_FAILED` | `1` | `true`/`false` | Failed to insert or finalize an `op_journal` entry |
 | `REMOVE_FAILED` | `1` | `true` | Failed to safely remove workspace directories during `rm` |
-| `UNSUPPORTED_FUTURE_SCHEMA` | `3` | `false` | `state.db` `PRAGMA user_version > 4` rejected (`sqlite.Error.UnsupportedFutureSchema` mapped to exit `3` by `emitOpenHomeDbError`) |
+| `UNSUPPORTED_FUTURE_SCHEMA` | `3` | `false` | `state.db` `PRAGMA user_version > 5` rejected (host `resources.db` uses `PRAGMA user_version = 1`; `sqlite.Error.UnsupportedFutureSchema` mapped to exit `3` by `emitOpenHomeDbError`) |
 | `MIXED_SCHEMA_STATE` | `3` | `false` | `user_version < 4` alongside `workspaces` and non-empty legacy tables (`sqlite.Error.MixedSchemaState` mapped to exit `3` by `emitOpenHomeDbError`) |
 | `MIGRATION_FAILED` | `1` | `false` | Aborted `v3 -> v4` schema migration (e.g. pre-`COMMIT` `foreign_key_check` failure; emitted by `emitOpenHomeDbError` when `in_migration == true`) |
 | `CACHE_TRAILER_MISMATCH` | `4` | `false` | Diagnostic: commit claiming `MetaFS-Node == node_id` has missing/malformed `MetaFS-Seq` or `MetaFS-Kind` trailer (foreign `MetaFS-Node` and non-MetaFS commits never trigger this) |
 | `DUPLICATE_SEQ_CONFLICT` | `4` | `false` | Two distinct commit SHAs claim the same `(MetaFS-Node, MetaFS-Seq)` during cache rebuild |
 
-*(Degradation codes emitted in `effects.degradations[]`: `BORN_DIRTY`, `COPY_FALLBACK`, `RO_GITDIR_STALE`, `RO_GITDIR_UNAVAILABLE`. When `--git-shim=readonly` cannot resolve a valid `ro-gitdir`, `env`/`exec` fail closed with `INTERNAL_ERROR` and inside the shim subprocess with exit `126` — never falling back to host `repo.git_dir_path`.)*
+*(Degradation codes emitted in `effects.degradations[]`: `BORN_DIRTY`, `COPY_FALLBACK`, `RO_GITDIR_STALE`, `RO_GITDIR_UNAVAILABLE`, `LOCAL_RESOURCE_POOL_FALLBACK`. When `--git-shim=readonly` cannot resolve a valid `ro-gitdir`, `env`/`exec` fail closed with `INTERNAL_ERROR` and inside the shim subprocess with exit `126` — never falling back to host `repo.git_dir_path`.)*
 
 ---
 
-## Command `data` Schemas (24 CLI v2 Commands + `--version`)
+## Command `data` Schemas (26 CLI v2 Commands + `--version`)
 
 ### Version
 
@@ -341,7 +344,7 @@ Pure Git atomic CAS (`op_id: null`).
 #### 9. `ls` (`metafs ls [--deleted] --json`)
 - `repo_id`: `string`
 - `include_deleted`: `boolean`
-- `workspaces`: `Array<{ node_id: string, name: string, state: NodeState, slot: integer | null, backend_used: string, work_path: string, base_commit_sha: string, cursor_commit_sha: string, public_base_sha: string | null, next_seq: integer, origin_kind: "host"|"workspace"|"snapshot"|"pin", origin_commit_sha: string | null, origin_source_node_id: string | null, origin_source_name: string | null, export_fresh: boolean, last_export_ref: string | null, born_dirty: boolean, host_dirty_state: string, build_generation: integer }>`
+- `workspaces`: `Array<{ node_id: string, name: string, state: NodeState, slot: integer | null, backend_used: string, work_path: string, base_commit_sha: string, cursor_commit_sha: string, public_base_sha: string | null, next_seq: integer, origin_kind: "host"|"workspace"|"snapshot"|"pin", origin_commit_sha: string | null, origin_source_node_id: string | null, origin_source_name: string | null, export_fresh: boolean, last_export_ref: string | null, born_dirty: boolean, host_dirty_state: string, build_generation: integer, slots: Record<string, string> }>`
 - `deleted_workspaces`: `Array<{ node_id: string, name: string, origin_kind: "host"|"workspace"|"snapshot"|"pin", origin_commit_sha: string | null, origin_source_node_id: string | null, origin_source_name: string | null, base_commit_sha: string, last_cursor_commit_sha: string | null, last_export_ref: string | null, last_export_sha: string | null, born_dirty: boolean, discarded_unexported: boolean, slot_released: integer | null, created_at_ms: integer, deleted_at_ms: integer, deleted_by_op_id: string | null }>` *(empty `[]` unless `--deleted`)*
 
 #### 10. `show` (`metafs show <ws|snapshot> --json`)
@@ -381,10 +384,10 @@ Reads Git `refs/metafs/*` directly (no SQLite `node_git_refs` table).
 - `refs`: `Array<{ ref: string, sha: string, kind: "base" | "head" | "branch" | "cursor" | "cursor_next" | "pin", node_id: string | null, seq: integer | null, pin_name: string | null, transient: boolean }>`
 
 #### 13. `leases` (`metafs leases --json`)
-Read-only across `$METAFS_HOME/state.db` (never creates directories, `state.db`, or migrates schema).
+Read-only across `~/.metafs/resources.db` (or project `<repo>/.metafs/state.db` under `METAFS_HOST_RESOURCES=local` / fallback; never creates directories, DBs, or migrates schema).
 - `global_max_jobs`: `integer`
 - `used_pooled_jobs`: `integer`
-- `leases`: `Array<{ slot_id: integer, node_id: string | null, holder_pid: integer, holder_pgid: integer, jobs_granted: integer, lease_mode: "pooled" | "unpooled", acquired_at_ms: integer, alive_status: "alive" | "dead" | "indeterminate", command: string }>`
+- `leases`: `Array<{ slot_id: integer, owner_token: string | null, workspace_name: string | null, holder_pid: integer, holder_pgid: integer, jobs_granted: integer, lease_mode: "pooled" | "unpooled", acquired_at_ms: integer, alive_status: "alive" | "dead" | "indeterminate" }>`
 
 #### 14. `ops` (`metafs ops [--all] [--node <ws>] --json`)
 Default returns `status IN ('pending', 'needs_doctor')`; `--all` includes `committed` and `aborted`.
@@ -430,7 +433,7 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 - `additions`: `integer`
 - `deletions`: `integer`
 
-### D. 6 `sys` Operations Commands
+### D. 8 `sys` Operations Commands
 
 #### 19. `sys init` (`metafs sys init [--ws-root <path>] [--adapters csv] [--exclude pat] [--allow-cross-fs-copy] [--dry-run] --json`)
 `command: "sys init"`. `repos` table stores no `common_git_dir_path` column.
@@ -508,8 +511,17 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 #### 24. `sys lease revoke` (`metafs sys lease revoke <slot_id> --ack-unsafe [--dry-run] --json`)
 `command: "sys lease revoke"`. Requires `--ack-unsafe` (else exit `2` / `ACK_UNSAFE_REQUIRED`). Emits an `AUDIT` entry in `warnings[]`.
 - `slot_id`: `integer`
-- `node_id`: `string | null`
+- `owner_token`: `string | null`
 - `holder_pid`: `integer`
 - `holder_pgid`: `integer`
 - `alive_status`: `"alive" | "dead" | "indeterminate"`
 - `lease_revoked`: `boolean` (`false` on `--dry-run`)
+
+#### 25. `sys resources ls` (`metafs sys resources ls --json`)
+`command: "sys resources ls"`. Read-only (`op_id: null`, `effects: null`) across `~/.metafs/resources.db` (returns empty `allocations` if `resources.db` does not exist).
+- `allocations`: `Array<{ pool_name: string, item_key: string, value_json: string, owner_token: string, allocated_at_ms: integer }>`
+
+#### 26. `sys resources release` (`metafs sys resources release <owner_token> [--dry-run] --json`)
+`command: "sys resources release"`. Releases orphan host allocations keyed by opaque `owner_token` in `~/.metafs/resources.db` (`op_id: null`, `effects.facets_touched: ["runtime"]`).
+- `owner_token`: `string`
+- `released_count`: `integer`
