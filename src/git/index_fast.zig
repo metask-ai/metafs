@@ -845,6 +845,16 @@ fn checkFileDirty(
     return .modified_regular;
 }
 
+fn isSubDirEmpty(io: Io, parent_dir: Dir, name: []const u8) bool {
+    var sub = parent_dir.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch return false;
+    defer sub.close(io);
+    var it = sub.iterate();
+    while (it.next(io) catch return false) |entry| {
+        if (!std.mem.eql(u8, entry.name, ".") and !std.mem.eql(u8, entry.name, "..")) return false;
+    }
+    return true;
+}
+
 fn processDirEntry(
     allocator: std.mem.Allocator,
     io: Io,
@@ -878,6 +888,10 @@ fn processDirEntry(
         if (isProperPrefixOfAnyExclude(rel, shared.env.ephemeral_excludes)) {
             allocator.free(rel);
             out.needs_fallback = true;
+            return;
+        }
+        if (isSubDirEmpty(io, dir, meta.name)) {
+            allocator.free(rel);
             return;
         }
         try out.untracked.append(allocator, .{ .rel_path = rel, .is_dir = true });

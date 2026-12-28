@@ -47,6 +47,9 @@ pub const StatFsBuf = extern struct {
 };
 
 comptime {
+    if (builtin.os.tag == .linux and @sizeOf(usize) != 8) {
+        @compileError("MetaFS Linux backend requires 64-bit Linux (StatFsBuf / fstatfs ABI)");
+    }
     if (@sizeOf(usize) == 8) {
         if (@offsetOf(StatFsBuf, "f_type") != 0 or
             @offsetOf(StatFsBuf, "f_bsize") != 8 or
