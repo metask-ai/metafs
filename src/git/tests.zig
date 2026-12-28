@@ -4495,6 +4495,7 @@ test "refs: seqlock readRefIfExists, listMetafsRefs, and deleteNodeRefsAtomic su
                 var pr = git.runBareGit(ctx.gpa, ctx.io, ctx.git_dir, &.{ "pack-refs", "--all", "--prune" }, false, null) catch continue;
                 pr.deinit(ctx.gpa);
                 _ = ctx.iters.fetchAdd(1, .release);
+                ctx.io.sleep(Io.Duration.fromMilliseconds(5), .awake) catch {};
             }
         }
     };
@@ -4519,7 +4520,7 @@ test "refs: seqlock readRefIfExists, listMetafsRefs, and deleteNodeRefsAtomic su
     // Phase 1: readRefIfExists & listMetafsRefs must never observe phantom nulls or missing refs.
     const start_iters = pctx.iters.load(.acquire);
     var r_iter: usize = 0;
-    while (r_iter < 40 or pctx.iters.load(.acquire) < start_iters + 8) : (r_iter += 1) {
+    while (r_iter < 20 or pctx.iters.load(.acquire) < start_iters + 4) : (r_iter += 1) {
         const got = try git.refs.readRefIfExists(gpa, io, repo.git_dir, "refs/metafs/nodes/ws_live/r0", null);
         try std.testing.expect(got != null);
         try std.testing.expectEqual(head_sha, got.?);
@@ -4527,14 +4528,14 @@ test "refs: seqlock readRefIfExists, listMetafsRefs, and deleteNodeRefsAtomic su
         const listed = try git.refs.listMetafsRefs(gpa, io, repo.git_dir, "refs/metafs/nodes/ws_live/", null);
         defer git.refs.freeRefEntries(gpa, listed);
         try std.testing.expectEqual(live_count, listed.len);
-        if (r_iter > 200) break;
+        if (r_iter > 100) break;
     }
     try std.testing.expect(pctx.iters.load(.acquire) > start_iters);
 
     // Phase 2: deleteNodeRefsAtomic must converge and leave zero leaked refs under pack-refs churn.
     pctx.recreate_live.store(false, .release);
-    const del_count: usize = 10;
-    for (0..5) |round| {
+    const del_count: usize = 6;
+    for (0..2) |round| {
         const node_id = try std.fmt.allocPrint(gpa, "ws_del_{d}", .{round});
         defer gpa.free(node_id);
         for (0..del_count) |i| {

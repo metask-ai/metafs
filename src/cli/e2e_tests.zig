@@ -39,6 +39,17 @@ const Harness = struct {
         errdefer env_map.deinit();
         try env_map.put("METAFS_HOME", home);
         try env_map.put("HOME", home);
+        if (std.c.getenv("RUSTUP_HOME")) |rh| {
+            const rh_slice = std.mem.span(rh);
+            if (rh_slice.len > 0) try env_map.put("RUSTUP_HOME", rh_slice);
+        } else if (std.c.getenv("HOME")) |host_home| {
+            const hh_slice = std.mem.span(host_home);
+            if (hh_slice.len > 0) {
+                const rustup_home = try Dir.path.join(allocator, &.{ hh_slice, ".rustup" });
+                defer allocator.free(rustup_home);
+                try env_map.put("RUSTUP_HOME", rustup_home);
+            }
+        }
         try env_map.put("GIT_AUTHOR_NAME", "Test");
         try env_map.put("GIT_AUTHOR_EMAIL", "test@localhost");
         try env_map.put("GIT_COMMITTER_NAME", "Test");
