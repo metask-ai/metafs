@@ -234,7 +234,7 @@ test "sqlite compile options and v2 version constants" {
     try std.testing.expect(isLoadExtensionOmitted());
     try std.testing.expect(!isFts5Enabled());
     try std.testing.expectEqual(@as(u32, 2), core.schema_version);
-    try std.testing.expectEqualStrings("1.0.0", core.app_version);
+    try std.testing.expectEqualStrings("1.1.0", core.app_version);
 }
 
 test "Db.openFile enforces WAL, foreign_keys, and busy_timeout without initSchemaV2" {

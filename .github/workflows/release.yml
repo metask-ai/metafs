@@ -22,6 +22,7 @@ jobs:
 
   test-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
@@ -64,6 +65,7 @@ jobs:
   release:
     needs: [tla-model-check, test-linux, linux-reflink-smoke]
     runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:

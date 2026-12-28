@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.1.0 (2026-12-28)
+
+### Added
+- **Project-local `<repo>/.metafs/` single-layout storage & pure host resource ledger** (`docs/RFC_LOCAL_STORAGE_AND_SLOTS.md`): self-contained relocatable `<repo>/.metafs/` (two-layer `.git` barrier, `state.db` `PRAGMA user_version = 5`, `locks/`, `nodes/`, `runtime/`, `ephemeral/`, `warm/`, `cache/`, `shims/readonly/`) paired with zero-project-metadata `~/.metafs/resources.db` (`PRAGMA user_version = 1`, safe port range `20000–29999`, `METAFS_HOST_RESOURCES=local` / `LOCAL_RESOURCE_POOL_FALLBACK`).
+- **Flexible declarative `key:value` `.metafs.json` `"slots"`**: `pool`, `port`, `template`, and `const` entries exposed via `bindings.{json,env}`, `METAFS_SLOT_*`, and `show`/`ls` JSON (`SLOT_RESOURCE_EXHAUSTED` on exhaustion).
+- **Host resource ledger CLI (`26` operational CLI v2 commands total)**: added `sys resources ls` and `sys resources release <owner_token>`.
+- **Antigravity plugin & MetaFS Studio MCP App (`plugins/metafs/`)**: `3` eager model-visible MCP tools (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio`), `3` app-only Studio tools (`app_studio_state`, `app_studio_diff`, `app_studio_action`), self-contained `ui://metafs/studio.html`, `PreToolUse` Path-Jail for `invoke_subagent(TypeName: "self", Workspace: "inherit")`, and `test_plugin.mjs` in CI.
+- **Formal verification (`7/7` TLA+ specs)**: added `MetaFSGitStorage.tla`, `MetaFSPreToolJail.tla`, and `MetaFSResourceLedger.tla`; pinned `tla2tools.jar v1.8.0` SHA-256 in `scripts/check_tla.sh`.
+- **One-line POSIX installer (`install.sh`)**: `curl -fsSL https://raw.githubusercontent.com/metask-ai/metafs/main/install.sh | sh` with mandatory SHA-256 verification.
+
+### Changed
+- Rewrote `README.md` and `README.zh-CN.md` as developer- & AI-agent-focused homepages aligned with current `main`.
+- Updated `docs/JSON_SCHEMA_V2.md`, `docs/RFC_LOCAL_STORAGE_AND_SLOTS.md`, `src/cli/args.zig` / `src/cli/root.zig` / `src/store/sqlite.zig` comments, and `scripts/build_release.sh` (now bundles `docs/RFC_LOCAL_STORAGE_AND_SLOTS.md` and `plugins/metafs/`).
+- Added `timeout-minutes: 60` on CI/Release jobs (`test-macos`, `test-linux`, `release`) so regressions fail fast instead of hanging 6 hours.
+
+### Fixed
+- **`.metafs/` / `.git/` recursive seed cloning (`src/git/seeds.zig`, `src/cli/commands.zig`, `src/cow/parallel_walk.zig`)**: excluded root `.metafs` and `.git` (even via `info/exclude` or `seed_include`) via `isBuiltinReservedSeedPath`, and added a `(dst_dev, dst_ino)` self-containment guard in `cloneTreeParallel` returning `CowError.SymlinkEscape`. Previously caused Linux `E2E 2` to recurse infinitely in `parallel_walk` and macOS APFS `clonefileat` to silently clone `<repo>/.metafs/` into `work/.metafs/` during `--seeds host` creation.
+- **Linux reflink `SIGKILL` test DB path (`bench/run_linux_reflink_e2e.py`)**: updated `test_5_sigkill_recovery` to query `build_slot_leases` from `resources.db` instead of `state.db`.
+
+### Honest Boundaries
+- **`PreToolUse` Path-Jail** is a harness-layer guardrail (not an OS kernel sandbox); untrusted shell scripts running inside `metafs exec` can still access host files unless isolated in a container or VM.
+- **`.git/info/exclude`** hides `.metafs/` from Git and ripgrep, though raw `find` or unconfigured IDE indexers may still traverse it.
+- **`install.sh`** is POSIX-syntax checked (`sh -n`, `bash --posix -n`) and macOS `aarch64` E2E verified; native Linux/BusyBox container smoke testing is not yet wired into CI.
+- Existing `v1.0.0` boundaries (`ro-gitdir` guardrail vs sandbox, non-interactive `try`/`exec`, Linux `50k` / `btrfs_subvol` unverified) continue to apply.
+
 ## v1.0.0 (2026-12-27)
 
 Git-grade orthogonal 5-object domain model (`CLI v2` / `JSON_SCHEMA_V2`, `schema_version = 2`, SQLite `PRAGMA user_version = 4`), tombstone-free O(1) deletion, detached `ro-gitdir`, formal TLA+ v2 verification, and hard cut from `v1` commands and `--force`.

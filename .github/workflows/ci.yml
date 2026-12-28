@@ -22,6 +22,7 @@ jobs:
 
   test-macos:
     runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
@@ -36,6 +37,7 @@ jobs:
 
   test-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
