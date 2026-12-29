@@ -738,8 +738,19 @@ fn finalizeBuildSlot(
     locks_dir: []const u8,
     slot_id: i64,
     child_pgid: i64,
+    forwarded_sig: ?c_int,
 ) bool {
     if (child_pgid > 0 and store.isProcessGroupAlive(child_pgid)) {
+        // If the wrapper exited due to a forwarded SIGINT/SIGTERM, re-deliver
+        // once to close the POSIX fork()-vs-kill(-pgid) window where a
+        // grandchild spawned just as the group leader received the first signal.
+        if (forwarded_sig) |sig| {
+            if (sig == @intFromEnum(std.posix.SIG.INT)) {
+                _ = std.c.kill(-@as(std.posix.pid_t, @intCast(child_pgid)), std.posix.SIG.INT);
+            } else if (sig == @intFromEnum(std.posix.SIG.TERM)) {
+                _ = std.c.kill(-@as(std.posix.pid_t, @intCast(child_pgid)), std.posix.SIG.TERM);
+            }
+        }
         // Bounded poll up to 500ms so exiting grandchildren settle before deciding retention.
         var waited_ms: u32 = 0;
         while (waited_ms < 500 and store.isProcessGroupAlive(child_pgid)) {
@@ -1058,7 +1069,7 @@ fn runExecCore(
     // so `ExecOutcome.lease_retained` matches the exact release outcome. This `defer`
     // handles early error exits only.
     defer if (acquired_opt) |slot| {
-        _ = finalizeBuildSlot(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, slot.slot_id, child_pgid);
+        _ = finalizeBuildSlot(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, slot.slot_id, child_pgid, null);
     };
 
     if (!dry_run_only) {
@@ -1252,7 +1263,7 @@ fn runExecCore(
     var lease_retained = false;
     if (acquired_opt) |slot| {
         acquired_opt = null;
-        lease_retained = finalizeBuildSlot(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, slot.slot_id, child_pgid);
+        lease_retained = finalizeBuildSlot(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, slot.slot_id, child_pgid, res.term_signal);
     }
     return .{ .ok = .{
         .exit_code = res.exit_code,
