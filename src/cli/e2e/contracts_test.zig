@@ -75,7 +75,7 @@ test "E2E Contracts: frozen JSON_SCHEMA_V2 envelopes, --dry-run effects parity, 
         _ = try assertEffectsObjectKeys(j.value.object.get("effects").?);
     }
     {
-        const r = try h.runCli(&.{ "metafs", "sys", "init", "--adapters", "cpp", "--json" });
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--adapters", "cpp,zig", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         var j = try parseJsonTree(gpa, r.stdout);
@@ -266,4 +266,68 @@ test "E2E Schema Guard: CLI rejects legacy uv<5 and future uv>5 cleanly" {
         try db.exec("PRAGMA user_version = 99;");
     }
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "ls", "--json" }, .state_conflict, "UNSUPPORTED_FUTURE_SCHEMA");
+}
+
+test "E2E Warm Dispatch: polyglot rust+zig requires explicit --adapter and rejects cross-adapter flags" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--adapters", "rust,zig", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV2OkEnvelope(j.value, "sys init");
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "poly", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        _ = try assertV2OkEnvelope(j.value, "create");
+    }
+
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "poly", "--dry-run", "--json" }, .usage_or_config, "INVALID_ARGUMENT");
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "warm", "poly", "--adapter", "zig", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV2OkEnvelope(j.value, "sys warm");
+        try std.testing.expectEqualStrings("zig", data.get("adapter").?.string);
+        try std.testing.expectEqualStrings("", data.get("optimize").?.string);
+        try std.testing.expectEqualStrings("", data.get("step").?.string);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "warm", "poly", "--adapter", "rust", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV2OkEnvelope(j.value, "sys warm");
+        try std.testing.expectEqualStrings("rust", data.get("adapter").?.string);
+    }
+
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "poly", "--adapter", "zig", "--profile", "release", "--dry-run", "--json" }, .usage_or_config, "INVALID_ARGUMENT");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "poly", "--adapter", "rust", "--optimize", "ReleaseSafe", "--dry-run", "--json" }, .usage_or_config, "INVALID_ARGUMENT");
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "gc", "--purge-warm-cache", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV2OkEnvelope(j.value, "sys gc");
+        try std.testing.expectEqual(@as(i64, 0), data.get("warm_caches_purged").?.integer);
+    }
 }

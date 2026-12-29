@@ -34,7 +34,7 @@ test "E2E Bindings & Slots 1: bindings lifecycle, key:value slot pools, port pro
         const addr0: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
         var s0 = try addr0.listen(io, .{ .reuse_address = false });
         const p0 = s0.socket.address.ip4.port;
-        if (p0 >= 1024 and p0 <= 65535 - 16) {
+        if (p0 >= 1024 and p0 <= 65535 - 100) {
             const addr1: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(p0 + 8) };
             if (addr1.listen(io, .{ .reuse_address = false })) |s1| {
                 srv0_opt = s0;

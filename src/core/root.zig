@@ -260,9 +260,25 @@ pub const RustAdapterConfig = struct {
     warm_features: []const u8 = "",
 };
 
+pub const ZigAdapterConfig = struct {
+    warm_cache_cow: bool = false,
+    warm_step: []const u8 = "",
+    warm_optimize: []const u8 = "",
+    warm_target: ?[]const u8 = null,
+};
+
+pub fn isValidZigOptimize(opt: []const u8) bool {
+    return opt.len == 0 or
+        std.mem.eql(u8, opt, "Debug") or
+        std.mem.eql(u8, opt, "ReleaseSafe") or
+        std.mem.eql(u8, opt, "ReleaseFast") or
+        std.mem.eql(u8, opt, "ReleaseSmall");
+}
+
 pub const AdapterConfig = struct {
     enabled: ?[]const []const u8 = null,
     rust: RustAdapterConfig = .{},
+    zig: ZigAdapterConfig = .{},
 };
 
 pub const PathsConfig = struct {
@@ -320,7 +336,13 @@ test "parse minimal and full MetafsConfig" {
         \\  "version": 1,
         \\  "adapters": {
         \\    "enabled": ["rust", "cpp", "zig"],
-        \\    "rust": { "warm_target_cow": false }
+        \\    "rust": { "warm_target_cow": false },
+        \\    "zig": {
+        \\      "warm_cache_cow": true,
+        \\      "warm_step": "check",
+        \\      "warm_optimize": "ReleaseSafe",
+        \\      "warm_target": "x86_64-linux-musl"
+        \\    }
         \\  },
         \\  "paths": {
         \\    "seed_include": [".env.local", "config/local.yaml"],
@@ -340,6 +362,10 @@ test "parse minimal and full MetafsConfig" {
     try std.testing.expectEqual(@as(usize, 3), parsed.value.adapters.enabled.?.len);
     try std.testing.expectEqualStrings("rust", parsed.value.adapters.enabled.?[0]);
     try std.testing.expect(!parsed.value.adapters.rust.warm_target_cow);
+    try std.testing.expect(parsed.value.adapters.zig.warm_cache_cow);
+    try std.testing.expectEqualStrings("check", parsed.value.adapters.zig.warm_step);
+    try std.testing.expectEqualStrings("ReleaseSafe", parsed.value.adapters.zig.warm_optimize);
+    try std.testing.expectEqualStrings("x86_64-linux-musl", parsed.value.adapters.zig.warm_target.?);
     try std.testing.expectEqual(@as(usize, 2), parsed.value.paths.seed_include.len);
     try std.testing.expectEqual(@as(u32, 900), parsed.value.build.mem_per_job_mb);
     try std.testing.expectEqual(@as(u32, 8), parsed.value.build.max_jobs_per_ws);
@@ -352,6 +378,16 @@ test "parse minimal and full MetafsConfig" {
     try std.testing.expectEqualStrings("dev", defaults.value.adapters.rust.warm_profile);
     try std.testing.expect(defaults.value.adapters.rust.warm_target == null);
     try std.testing.expectEqualStrings("", defaults.value.adapters.rust.warm_features);
+    try std.testing.expect(!defaults.value.adapters.zig.warm_cache_cow);
+    try std.testing.expectEqualStrings("", defaults.value.adapters.zig.warm_step);
+    try std.testing.expectEqualStrings("", defaults.value.adapters.zig.warm_optimize);
+    try std.testing.expect(defaults.value.adapters.zig.warm_target == null);
+    try std.testing.expect(isValidZigOptimize(""));
+    try std.testing.expect(isValidZigOptimize("Debug"));
+    try std.testing.expect(isValidZigOptimize("ReleaseSafe"));
+    try std.testing.expect(isValidZigOptimize("ReleaseFast"));
+    try std.testing.expect(isValidZigOptimize("ReleaseSmall"));
+    try std.testing.expect(!isValidZigOptimize("Fast"));
     try std.testing.expectEqual(@as(u32, 0), defaults.value.build.max_jobs_per_ws);
 }
 

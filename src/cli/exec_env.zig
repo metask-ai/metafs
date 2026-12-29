@@ -34,6 +34,7 @@ pub const NodeEffectiveConfig = struct {
     git_shim: []const u8 = "off",
     adapters: ?[]const []const u8 = null,
     rust: core.RustAdapterConfig = .{},
+    zig: core.ZigAdapterConfig = .{},
     build: core.BuildConfig = .{},
     seed_include: []const []const u8 = &.{},
     ephemeral_exclude: []const []const u8 = &.{},
@@ -53,6 +54,19 @@ pub const WarmManifest = struct {
     target_triple: ?[]const u8 = null,
     features: []const u8,
     effective_rustflags: []const u8,
+    created_at_ms: i64,
+};
+
+pub const ZigWarmManifest = struct {
+    schema_version: u32 = 2,
+    adapter: []const u8 = "zig",
+    provenance: []const u8 = "",
+    warm_key: []const u8,
+    b0_tree_sha: []const u8,
+    zig_version: []const u8,
+    step: []const u8 = "",
+    optimize: []const u8 = "",
+    target_triple: ?[]const u8 = null,
     created_at_ms: i64,
 };
 
@@ -448,6 +462,64 @@ fn buildWarmCargoArgv(
     return argv.toOwnedSlice(allocator);
 }
 
+const OwnedArgv = struct {
+    argv: [][]const u8,
+    owned: [][]u8,
+
+    fn deinit(self: *OwnedArgv, allocator: std.mem.Allocator) void {
+        for (self.owned) |s| allocator.free(s);
+        allocator.free(self.owned);
+        allocator.free(self.argv);
+        self.* = undefined;
+    }
+};
+
+fn buildWarmZigArgv(
+    allocator: std.mem.Allocator,
+    step: []const u8,
+    optimize: []const u8,
+    target_triple: ?[]const u8,
+    jobs_opt: ?u32,
+) !OwnedArgv {
+    var argv: std.ArrayList([]const u8) = .empty;
+    errdefer argv.deinit(allocator);
+    var owned: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+
+    try argv.append(allocator, "zig");
+    try argv.append(allocator, "build");
+    if (jobs_opt) |j| {
+        if (j > 0) {
+            const jflag = try std.fmt.allocPrint(allocator, "-j{d}", .{j});
+            errdefer allocator.free(jflag);
+            try owned.append(allocator, jflag);
+            try argv.append(allocator, jflag);
+        }
+    }
+    if (step.len > 0) {
+        try argv.append(allocator, step);
+    }
+    if (optimize.len > 0) {
+        const oflag = try std.fmt.allocPrint(allocator, "-Doptimize={s}", .{optimize});
+        errdefer allocator.free(oflag);
+        try owned.append(allocator, oflag);
+        try argv.append(allocator, oflag);
+    }
+    if (target_triple) |triple| {
+        const tflag = try std.fmt.allocPrint(allocator, "-Dtarget={s}", .{triple});
+        errdefer allocator.free(tflag);
+        try owned.append(allocator, tflag);
+        try argv.append(allocator, tflag);
+    }
+    return .{
+        .argv = try argv.toOwnedSlice(allocator),
+        .owned = try owned.toOwnedSlice(allocator),
+    };
+}
+
 pub fn parseAdaptersCsv(allocator: std.mem.Allocator, csv: []const u8) ![][]u8 {
     var list: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -529,7 +601,10 @@ pub fn loadMetafsConfig(
         const bytes = try Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1024 * 1024));
         defer allocator.free(bytes);
         var parsed = core.parseConfig(allocator, bytes) catch return error.InvalidConfig;
-        if (core.GitShimMode.fromString(parsed.value.git_shim) == null) {
+        if (core.GitShimMode.fromString(parsed.value.git_shim) == null or
+            !core.isValidZigOptimize(parsed.value.adapters.zig.warm_optimize) or
+            std.mem.startsWith(u8, parsed.value.adapters.zig.warm_step, "-"))
+        {
             parsed.deinit();
             return error.InvalidConfig;
         }
@@ -543,7 +618,10 @@ pub fn loadMetafsConfig(
     };
     defer allocator.free(bytes);
     var parsed = core.parseConfig(allocator, bytes) catch return error.InvalidConfig;
-    if (core.GitShimMode.fromString(parsed.value.git_shim) == null) {
+    if (core.GitShimMode.fromString(parsed.value.git_shim) == null or
+        !core.isValidZigOptimize(parsed.value.adapters.zig.warm_optimize) or
+        std.mem.startsWith(u8, parsed.value.adapters.zig.warm_step, "-"))
+    {
         parsed.deinit();
         return error.InvalidConfig;
     }
@@ -618,6 +696,7 @@ fn loadEffectiveNodeState(
                 .adapters = .{
                     .enabled = eff_adapters,
                     .rust = pn.value.rust,
+                    .zig = pn.value.zig,
                 },
                 .paths = .{
                     .seed_include = pn.value.seed_include,
@@ -652,6 +731,27 @@ pub fn probeRustcVerboseVersion(
         .argv = &.{ "rustc", "-vV" },
         .environ_map = environ_map,
         .stdout_limit = .limited(16 * 1024),
+        .stderr_limit = .limited(4096),
+    }) catch return null;
+    defer {
+        allocator.free(res.stdout);
+        allocator.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) return null;
+    const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return allocator.dupe(u8, trimmed) catch null;
+}
+
+pub fn probeZigVersion(
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+) ?[]u8 {
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "version" },
+        .environ_map = environ_map,
+        .stdout_limit = .limited(4096),
         .stderr_limit = .limited(4096),
     }) catch return null;
     defer {
@@ -1269,19 +1369,8 @@ fn runExecCore(
     var child_env = env.environ_map.clone(a) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
     defer child_env.deinit();
     if (eff_git_shim == .off) {
-        const scrubbed_git_vars = [_][]const u8{
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_COMMON_DIR",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        };
-        for (scrubbed_git_vars) |k| _ = child_env.swapRemove(k);
         const trimmed_work = if (ws.work_path.len > 1) std.mem.trimEnd(u8, ws.work_path, "/") else ws.work_path;
-        if (Dir.path.dirname(trimmed_work)) |work_parent| {
-            child_env.put("GIT_CEILING_DIRECTORIES", work_parent) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
-        }
+        scrubGitEnvAndSetCeiling(&child_env, Dir.path.dirname(trimmed_work)) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
     }
     for (final_entries) |entry| {
         child_env.put(entry.key, entry.value) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
@@ -1807,6 +1896,265 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
 // Command: sys warm
 // ---------------------------------------------------------------------------
 
+fn scrubGitEnvAndSetCeiling(env_map: *std.process.Environ.Map, ceiling_dir: ?[]const u8) !void {
+    const scrubbed_git_vars = [_][]const u8{
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    };
+    for (scrubbed_git_vars) |k| _ = env_map.swapRemove(k);
+    if (ceiling_dir) |dir| {
+        try env_map.put("GIT_CEILING_DIRECTORIES", dir);
+    }
+}
+
+fn verifyWarmReadyAndNoActiveLeases(
+    a: std.mem.Allocator,
+    env: commands.ExecEnv,
+    ctx: *commands.RepoCtx,
+    ws: *store.WorkspaceRecord,
+    t_cmd: []const u8,
+) ?core.ExitCode {
+    var nlock = store.NodeLock.acquire(env.io, ctx.locks_dir, ws.node_id) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to lock workspace", true, "retry");
+    };
+    defer nlock.release();
+
+    const reloaded = (store.getWorkspaceById(a, &ctx.db, ws.node_id) catch return .general_error) orelse {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "TARGET_NOT_FOUND", "workspace removed concurrently", false, "");
+    };
+    ws.deinit(a);
+    ws.* = reloaded;
+    commands.hydrateWs(a, ctx.repo_store, ws);
+    if (ws.state != .ready) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "sys warm requires a ready workspace", false, "");
+    }
+    if (store.hasRecoverableOpForNode(&ctx.db, ws.node_id) catch false) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "workspace has a pending or needs_doctor op", true, "run `metafs sys doctor --repair`");
+    }
+
+    const rtok: []const u8 = ws.host_alloc_token orelse ws.node_id;
+    var slock = store.BuildSlotsLock.acquire(env.io, ctx.res_locks_dir) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry");
+    };
+    defer slock.release();
+    const rdb = ctx.resDb();
+    rdb.beginImmediate() catch return .general_error;
+    var tx_done = false;
+    defer if (!tx_done) rdb.rollback();
+    _ = store.reclaimDeadBuildSlots(a, rdb) catch {};
+    if (store.hasActiveBuildLeases(rdb, rtok) catch false) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before warming cache");
+    }
+    rdb.commit() catch return .general_error;
+    tx_done = true;
+    return null;
+}
+
+const WarmSlotGuard = struct {
+    slot_id: i64,
+    jobs_granted: u32,
+    child_pgid: i64 = 0,
+    retain_lease: bool = false,
+    released: bool = false,
+
+    const AcquireResult = union(enum) {
+        ok: WarmSlotGuard,
+        exit_code: core.ExitCode,
+    };
+
+    fn acquire(
+        a: std.mem.Allocator,
+        env: commands.ExecEnv,
+        ctx: *commands.RepoCtx,
+        ws: *const store.WorkspaceRecord,
+        eff: *const EffectiveNodeState,
+        args: args_mod.WarmArgs,
+        t_cmd: []const u8,
+        warm_global_max: u32,
+        lease_mode: store.LeaseMode,
+    ) AcquireResult {
+        const warm_owner_tok: []const u8 = ws.host_alloc_token orelse ws.node_id;
+        const slot = store.acquireBuildSlot(a, env.io, ctx.resDb(), ctx.res_locks_dir, .{
+            .owner_token = warm_owner_tok,
+            .repo_db = &ctx.db,
+            .repo_node_id = ws.node_id,
+            .repo_locks_dir = ctx.locks_dir,
+            .requested_jobs = args.jobs,
+            .mem_per_job_mb = eff.cfg.build.mem_per_job_mb,
+            .max_jobs_per_ws = eff.cfg.build.max_jobs_per_ws,
+            .timeout_ms = 300_000,
+            .lease_mode = lease_mode,
+            .validate_node_ready = true,
+        }) catch |err| switch (err) {
+            error.NodeNotReady => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "workspace is no longer ready", false, "") },
+            error.NodeBusy => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another op is pending on this workspace", true, "retry") },
+            error.SlotTimeout => return .{ .exit_code = emitSlotTimeoutError(a, env, ctx, t_cmd, warm_global_max) },
+            else => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to acquire build slot lease", true, "run `metafs sys doctor --repair`") },
+        };
+        return .{ .ok = .{
+            .slot_id = slot.slot_id,
+            .jobs_granted = slot.jobs_granted,
+        } };
+    }
+
+    fn finalize(self: *WarmSlotGuard, env: commands.ExecEnv, ctx: *commands.RepoCtx) void {
+        if (self.released) return;
+        self.released = true;
+        if (self.child_pgid > 0 and store.isProcessGroupAlive(self.child_pgid)) {
+            env.io.sleep(Io.Duration.fromMilliseconds(50), .awake) catch {};
+            if (store.isProcessGroupAlive(self.child_pgid)) {
+                env.stderr.print("warning: child process group {d} still alive after warm exit; retaining build slot lease {d}\n", .{ self.child_pgid, self.slot_id }) catch {};
+                self.retain_lease = true;
+            }
+        }
+        if (!self.retain_lease) {
+            store.releaseBuildSlot(env.io, ctx.resDb(), ctx.res_locks_dir, self.slot_id) catch {};
+        }
+    }
+};
+
+const WarmStaging = struct {
+    canon_warm_root: []u8,
+    op_id: []u8,
+    tmp_name: []u8,
+    tmp_dir: []u8,
+    build_work: []u8,
+    op_begun: bool = false,
+    op_done: bool = false,
+    promoted: bool = false,
+
+    const InitResult = union(enum) {
+        ok: WarmStaging,
+        exit_code: core.ExitCode,
+    };
+
+    fn initAndCheckoutB0(
+        a: std.mem.Allocator,
+        env: commands.ExecEnv,
+        ctx: *commands.RepoCtx,
+        ws_node_id: []const u8,
+        bucket_name: []const u8,
+        base_sha: [40]u8,
+        t_cmd: []const u8,
+    ) InitResult {
+        const warm_root = Dir.path.join(a, &.{ ctx.repo_store, "warm", bucket_name }) catch return .{ .exit_code = .general_error };
+        defer a.free(warm_root);
+        Dir.cwd().createDirPath(env.io, warm_root) catch return .{ .exit_code = .general_error };
+        const canon_warm_root = commands.realPathOwned(a, env.io, warm_root) catch return .{ .exit_code = .general_error };
+        var ok = false;
+        defer if (!ok) a.free(canon_warm_root);
+
+        const op_id = store.generateId(a, "op", env.io) catch return .{ .exit_code = .general_error };
+        defer if (!ok) a.free(op_id);
+        const op_begun = if (store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, ws_node_id, .warm, .build_warm, "{}", commands.currentPid(), commands.nowMs(env.io))) |_| true else |_| false;
+        defer if (!ok and op_begun) store.finishOp(&ctx.db, op_id, .aborted, "warm failed", commands.nowMs(env.io)) catch {};
+
+        const tmp_name = std.fmt.allocPrint(a, ".tmp-{s}", .{op_id}) catch return .{ .exit_code = .general_error };
+        defer if (!ok) a.free(tmp_name);
+        const tmp_dir = Dir.path.join(a, &.{ canon_warm_root, tmp_name }) catch return .{ .exit_code = .general_error };
+        defer if (!ok) a.free(tmp_dir);
+        const build_work = Dir.path.join(a, &.{ tmp_dir, "build_work" }) catch return .{ .exit_code = .general_error };
+        defer if (!ok) a.free(build_work);
+        const warm_index = Dir.path.join(a, &.{ tmp_dir, "warm.index" }) catch return .{ .exit_code = .general_error };
+        defer a.free(warm_index);
+
+        var tmp_created = false;
+        defer if (!ok and tmp_created) {
+            cow.removeSubtree(canon_warm_root, tmp_name) catch {};
+        };
+
+        Dir.cwd().createDirPath(env.io, tmp_dir) catch return .{ .exit_code = .general_error };
+        tmp_created = true;
+        Dir.cwd().createDirPath(env.io, build_work) catch return .{ .exit_code = .general_error };
+
+        const warm_git_env: git.GitEnv = .{
+            .git_dir = ctx.repo.git_dir_path,
+            .work_tree = build_work,
+            .index_file = warm_index,
+            .check_stat_minimal = false,
+            .base_environ = env.environ_map,
+            .ephemeral_excludes = &.{},
+        };
+        git.checkoutCommitToWorkTree(a, env.io, warm_git_env, &base_sha) catch {
+            return .{ .exit_code = json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, op_id, false, "GIT_FAILED", "failed to materialize immutable B0 commit for warm build", false, "", &.{}) };
+        };
+        Dir.cwd().deleteFile(env.io, warm_index) catch {};
+
+        ok = true;
+        return .{ .ok = .{
+            .canon_warm_root = canon_warm_root,
+            .op_id = op_id,
+            .tmp_name = tmp_name,
+            .tmp_dir = tmp_dir,
+            .build_work = build_work,
+            .op_begun = op_begun,
+        } };
+    }
+
+    fn promoteAtomic(
+        self: *WarmStaging,
+        a: std.mem.Allocator,
+        env: commands.ExecEnv,
+        ctx: *commands.RepoCtx,
+        warm_key: []const u8,
+        manifest_json: []const u8,
+    ) ![]u8 {
+        const manifest_path = try Dir.path.join(a, &.{ self.tmp_dir, "manifest.json" });
+        defer a.free(manifest_path);
+        try Dir.cwd().writeFile(env.io, .{ .sub_path = manifest_path, .data = manifest_json });
+
+        const final_dir = try Dir.path.join(a, &.{ self.canon_warm_root, warm_key });
+        errdefer a.free(final_dir);
+
+        const old_name = try std.fmt.allocPrint(a, ".old-{s}", .{self.op_id});
+        defer a.free(old_name);
+        const old_dir = try Dir.path.join(a, &.{ self.canon_warm_root, old_name });
+        defer a.free(old_dir);
+
+        const had_existing = (Dir.cwd().statFile(env.io, final_dir, .{ .follow_symlinks = false }) catch null) != null;
+        if (had_existing) {
+            try Dir.renameAbsolute(final_dir, old_dir, env.io);
+        }
+        Dir.renameAbsolute(self.tmp_dir, final_dir, env.io) catch |err| {
+            if (had_existing) Dir.renameAbsolute(old_dir, final_dir, env.io) catch {};
+            return err;
+        };
+        self.promoted = true;
+        if (had_existing) cow.removeSubtree(self.canon_warm_root, old_name) catch {};
+
+        if (self.op_begun) {
+            store.finishOp(&ctx.db, self.op_id, .committed, null, commands.nowMs(env.io)) catch {};
+        }
+        self.op_done = true;
+        return final_dir;
+    }
+
+    fn deinit(
+        self: *WarmStaging,
+        a: std.mem.Allocator,
+        env: commands.ExecEnv,
+        ctx: *commands.RepoCtx,
+        slot_guard: *WarmSlotGuard,
+    ) void {
+        slot_guard.finalize(env, ctx);
+        if (self.op_begun and !self.op_done) {
+            store.finishOp(&ctx.db, self.op_id, .aborted, "warm failed", commands.nowMs(env.io)) catch {};
+        }
+        if (!self.promoted and !slot_guard.retain_lease) {
+            cow.removeSubtree(self.canon_warm_root, self.tmp_name) catch {};
+        }
+        a.free(self.canon_warm_root);
+        a.free(self.op_id);
+        a.free(self.tmp_name);
+        a.free(self.tmp_dir);
+        a.free(self.build_work);
+    }
+};
+
 pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "sys warm";
@@ -1833,9 +2181,42 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     };
     defer eff.deinit(a);
 
-    const eff_profile: []const u8 = args.profile orelse eff.cfg.adapters.rust.warm_profile;
-    const eff_target: ?[]const u8 = args.target_triple orelse eff.cfg.adapters.rust.warm_target;
-    const eff_features: []const u8 = args.features_csv orelse eff.cfg.adapters.rust.warm_features;
+    const has_rust_flags = (args.profile != null or args.features_csv != null or args.offline);
+    const has_zig_flags = (args.optimize != null or args.step != null);
+    const rust_enabled = isAdapterEnabled(eff.enabled, "rust");
+    const zig_enabled = isAdapterEnabled(eff.enabled, "zig");
+
+    const WarmAdapter = enum { rust, zig };
+    const selected: WarmAdapter = if (args.adapter) |ad| blk: {
+        if (std.mem.eql(u8, ad, "rust")) {
+            if (!rust_enabled) {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNSUPPORTED_ADAPTER", "rust adapter is not enabled for this workspace", false, "enable rust in .metafs.json or pass --adapter zig");
+            }
+            break :blk .rust;
+        }
+        if (!zig_enabled) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNSUPPORTED_ADAPTER", "zig adapter is not enabled for this workspace", false, "enable zig in .metafs.json or pass --adapter rust");
+        }
+        break :blk .zig;
+    } else if (rust_enabled and !zig_enabled) blk: {
+        if (has_zig_flags) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_ARGUMENT", "zig-only flag passed for rust workspace", false, "use --profile, --features, --offline, and --target");
+        }
+        break :blk .rust;
+    } else if (zig_enabled and !rust_enabled) blk: {
+        if (has_rust_flags) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_ARGUMENT", "rust-only flag passed for zig workspace", false, "use --optimize, --step, and --target");
+        }
+        break :blk .zig;
+    } else if (rust_enabled and zig_enabled) blk: {
+        if (has_rust_flags) break :blk .rust;
+        if (has_zig_flags) break :blk .zig;
+        if (eff.cfg.adapters.rust.warm_target_cow and !eff.cfg.adapters.zig.warm_cache_cow) break :blk .rust;
+        if (eff.cfg.adapters.zig.warm_cache_cow and !eff.cfg.adapters.rust.warm_target_cow) break :blk .zig;
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_ARGUMENT", "both rust and zig adapters are enabled; pass --adapter rust or --adapter zig", false, "pass --adapter rust or --adapter zig explicitly");
+    } else {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNSUPPORTED_ADAPTER", "sys warm requires an enabled rust or zig adapter", false, "enable rust or zig in .metafs.json");
+    };
 
     var warm_eph = commands.loadNodeEphemeralExcludes(a, &ctx.db, ws.node_id) catch return .general_error;
     defer warm_eph.deinit(a);
@@ -1856,6 +2237,14 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     if (!clean_pre) {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "DIRTY_WORKTREE", "workspace tracked tree differs from B0; sys warm requires a clean baseline workspace", false, "create a clean workspace or restore to base first");
     }
+
+    if (selected == .zig) {
+        return cmdWarmZig(env, args, t_cmd, &ctx, &ws, &eff, base_sha, b0_tree_sha);
+    }
+
+    const eff_profile: []const u8 = args.profile orelse eff.cfg.adapters.rust.warm_profile;
+    const eff_target: ?[]const u8 = args.target_triple orelse eff.cfg.adapters.rust.warm_target;
+    const eff_features: []const u8 = args.features_csv orelse eff.cfg.adapters.rust.warm_features;
 
     const cargo_lock_spec = std.fmt.allocPrint(a, "{s}:Cargo.lock", .{b0_tree_sha[0..]}) catch return .general_error;
     defer a.free(cargo_lock_spec);
@@ -1902,6 +2291,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         }
         if (env.json) {
             return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
+                .adapter = "rust",
                 .node_id = ws.node_id,
                 .warm_key = &warm_key,
                 .b0_tree_sha = &b0_tree_sha,
@@ -1919,125 +2309,27 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         return .ok;
     }
 
-    {
-        var nlock = store.NodeLock.acquire(env.io, ctx.locks_dir, ws.node_id) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to lock workspace", true, "retry");
-        };
-        defer nlock.release();
-
-        const reloaded = (store.getWorkspaceById(a, &ctx.db, ws.node_id) catch return .general_error) orelse {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "TARGET_NOT_FOUND", "workspace removed concurrently", false, "");
-        };
-        ws.deinit(a);
-        ws = reloaded;
-        commands.hydrateWs(a, ctx.repo_store, &ws);
-        if (ws.state != .ready) {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "sys warm requires a ready workspace", false, "");
-        }
-        if (store.hasRecoverableOpForNode(&ctx.db, ws.node_id) catch false) {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "workspace has a pending or needs_doctor op", true, "run `metafs sys doctor --repair`");
-        }
-
-        const rtok: []const u8 = ws.host_alloc_token orelse ws.node_id;
-        var slock = store.BuildSlotsLock.acquire(env.io, ctx.res_locks_dir) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry");
-        };
-        defer slock.release();
-        const rdb = ctx.resDb();
-        rdb.beginImmediate() catch return .general_error;
-        var tx_done = false;
-        defer if (!tx_done) rdb.rollback();
-        _ = store.reclaimDeadBuildSlots(a, rdb) catch {};
-        if (store.hasActiveBuildLeases(rdb, rtok) catch false) {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before warming cache");
-        }
-        rdb.commit() catch return .general_error;
-        tx_done = true;
-    }
+    if (verifyWarmReadyAndNoActiveLeases(a, env, &ctx, &ws, t_cmd)) |code| return code;
 
     const warm_global_max = store.computeGlobalMaxJobs(store.probeHostResources(), eff.cfg.build.mem_per_job_mb);
-    const warm_owner_tok: []const u8 = ws.host_alloc_token orelse ws.node_id;
     const lease_mode: store.LeaseMode = if (args.no_slot) .unpooled else .pooled;
-    const slot = store.acquireBuildSlot(a, env.io, ctx.resDb(), ctx.res_locks_dir, .{
-        .owner_token = warm_owner_tok,
-        .repo_db = &ctx.db,
-        .repo_node_id = ws.node_id,
-        .repo_locks_dir = ctx.locks_dir,
-        .requested_jobs = args.jobs,
-        .mem_per_job_mb = eff.cfg.build.mem_per_job_mb,
-        .max_jobs_per_ws = eff.cfg.build.max_jobs_per_ws,
-        .timeout_ms = 300_000,
-        .lease_mode = lease_mode,
-        .validate_node_ready = true,
-    }) catch |err| switch (err) {
-        error.NodeNotReady => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "workspace is no longer ready", false, ""),
-        error.NodeBusy => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another op is pending on this workspace", true, "retry"),
-        error.SlotTimeout => return emitSlotTimeoutError(a, env, &ctx, t_cmd, warm_global_max),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to acquire build slot lease", true, "run `metafs sys doctor --repair`"),
+    var slot_guard = switch (WarmSlotGuard.acquire(a, env, &ctx, &ws, &eff, args, t_cmd, warm_global_max, lease_mode)) {
+        .ok => |g| g,
+        .exit_code => |code| return code,
     };
-    var child_pgid: i64 = 0;
-    var retain_lease = false;
-    defer {
-        if (child_pgid > 0 and store.isProcessGroupAlive(child_pgid)) {
-            env.io.sleep(Io.Duration.fromMilliseconds(50), .awake) catch {};
-            if (store.isProcessGroupAlive(child_pgid)) {
-                env.stderr.print("warning: child process group {d} still alive after warm exit; retaining build slot lease {d}\n", .{ child_pgid, slot.slot_id }) catch {};
-                retain_lease = true;
-            }
-        }
-        if (!retain_lease) {
-            store.releaseBuildSlot(env.io, ctx.resDb(), ctx.res_locks_dir, slot.slot_id) catch {};
-        }
-    }
+    defer slot_guard.finalize(env, &ctx);
 
-    const warm_root = Dir.path.join(a, &.{ ctx.repo_store, "warm", "rust-warm-target" }) catch return .general_error;
-    defer a.free(warm_root);
-    Dir.cwd().createDirPath(env.io, warm_root) catch return .general_error;
-    const canon_warm_root = commands.realPathOwned(a, env.io, warm_root) catch return .general_error;
-    defer a.free(canon_warm_root);
+    var staging = switch (WarmStaging.initAndCheckoutB0(a, env, &ctx, ws.node_id, "rust-warm-target", base_sha, t_cmd)) {
+        .ok => |s| s,
+        .exit_code => |code| return code,
+    };
+    defer staging.deinit(a, env, &ctx, &slot_guard);
 
-    const op_id = store.generateId(a, "op", env.io) catch return .general_error;
-    defer a.free(op_id);
-    store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, ws.node_id, .warm, .build_warm, "{}", commands.currentPid(), commands.nowMs(env.io)) catch {};
-    var op_done = false;
-    defer if (!op_done) store.finishOp(&ctx.db, op_id, .aborted, "warm failed", commands.nowMs(env.io)) catch {};
-
-    const tmp_name = std.fmt.allocPrint(a, ".tmp-{s}", .{op_id}) catch return .general_error;
-    defer a.free(tmp_name);
-    const tmp_dir = Dir.path.join(a, &.{ canon_warm_root, tmp_name }) catch return .general_error;
-    defer a.free(tmp_dir);
-    const build_work = Dir.path.join(a, &.{ tmp_dir, "build_work" }) catch return .general_error;
-    defer a.free(build_work);
-    const fresh_target = Dir.path.join(a, &.{ tmp_dir, "fresh_target" }) catch return .general_error;
+    const fresh_target = Dir.path.join(a, &.{ staging.tmp_dir, "fresh_target" }) catch return .general_error;
     defer a.free(fresh_target);
-    const warm_index = Dir.path.join(a, &.{ tmp_dir, "warm.index" }) catch return .general_error;
-    defer a.free(warm_index);
-
-    var tmp_created = false;
-    var promoted = false;
-    defer if (tmp_created and !promoted and !retain_lease) {
-        cow.removeSubtree(canon_warm_root, tmp_name) catch {};
-    };
-
-    Dir.cwd().createDirPath(env.io, tmp_dir) catch return .general_error;
-    tmp_created = true;
-    Dir.cwd().createDirPath(env.io, build_work) catch return .general_error;
     Dir.cwd().createDirPath(env.io, fresh_target) catch return .general_error;
 
-    const warm_git_env: git.GitEnv = .{
-        .git_dir = ctx.repo.git_dir_path,
-        .work_tree = build_work,
-        .index_file = warm_index,
-        .check_stat_minimal = false,
-        .base_environ = env.environ_map,
-        .ephemeral_excludes = &.{},
-    };
-    git.checkoutCommitToWorkTree(a, env.io, warm_git_env, &base_sha) catch {
-        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, op_id, false, "GIT_FAILED", "failed to materialize immutable B0 commit for warm build", false, "", &.{});
-    };
-    Dir.cwd().deleteFile(env.io, warm_index) catch {};
-
-    const locked_lock_path = Dir.path.join(a, &.{ build_work, "Cargo.lock" }) catch return .general_error;
+    const locked_lock_path = Dir.path.join(a, &.{ staging.build_work, "Cargo.lock" }) catch return .general_error;
     defer a.free(locked_lock_path);
     const locked_lock_bytes: ?[]u8 = Dir.cwd().readFileAlloc(env.io, locked_lock_path, a, .limited(16 * 1024 * 1024)) catch null;
     if (cargo_lock_bytes) |b| a.free(b);
@@ -2052,14 +2344,13 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         .effective_rustflags = effective_rustflags,
     });
 
-    const tmp_target = Dir.path.join(a, &.{ tmp_dir, "target" }) catch return .general_error;
+    const tmp_target = Dir.path.join(a, &.{ staging.tmp_dir, "target" }) catch return .general_error;
     defer a.free(tmp_target);
-    const final_dir = Dir.path.join(a, &.{ canon_warm_root, &warm_key }) catch return .general_error;
-    defer a.free(final_dir);
 
     var warm_env = env.environ_map.clone(a) catch return .general_error;
     defer warm_env.deinit();
-    const jobs_str = std.fmt.allocPrint(a, "{d}", .{@max(@as(u32, 1), slot.jobs_granted)}) catch return .general_error;
+    scrubGitEnvAndSetCeiling(&warm_env, staging.tmp_dir) catch return .general_error;
+    const jobs_str = std.fmt.allocPrint(a, "{d}", .{@max(@as(u32, 1), slot_guard.jobs_granted)}) catch return .general_error;
     defer a.free(jobs_str);
     warm_env.put("CARGO_INCREMENTAL", "0") catch return .general_error;
     warm_env.put("CARGO_TARGET_DIR", fresh_target) catch return .general_error;
@@ -2070,27 +2361,31 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         .io = env.io,
         .db = ctx.resDb(),
         .locks_dir = ctx.res_locks_dir,
-        .slot_id = slot.slot_id,
-        .out_child_pgid = &child_pgid,
+        .slot_id = slot_guard.slot_id,
+        .out_child_pgid = &slot_guard.child_pgid,
     };
     const build_res = spawnWithLaunchBarrier(a, env.io, .{
         .argv = cargo_argv,
-        .cwd = build_work,
+        .cwd = staging.build_work,
         .env_map = &warm_env,
         .install_signals = !builtin.is_test,
         .bind_ctx = &bind_ctx,
         .bind_cb = bindSlotCb,
     }) catch {
-        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, op_id, false, "INTERNAL_ERROR", "warm cargo build failed to launch", false, "ensure cargo is installed", &.{});
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, staging.op_id, false, "INTERNAL_ERROR", "warm cargo build failed to launch", false, "ensure cargo is installed", &.{});
     };
-    child_pgid = build_res.child_pgid;
+    slot_guard.child_pgid = build_res.child_pgid;
     if (build_res.exit_code != 0) {
-        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, op_id, false, "INTERNAL_ERROR", "clean-B0 cargo build failed", false, "fix build errors or pass --offline", &.{});
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, staging.op_id, false, "INTERNAL_ERROR", "clean-B0 cargo build failed", false, "fix build errors or pass --offline", &.{});
     }
 
-    Dir.renameAbsolute(fresh_target, tmp_target, env.io) catch return .general_error;
-    cow.removeSubtree(tmp_dir, "build_work") catch return .general_error;
-    commands.stripIncrementalDirsUnderAbsPath(a, env.io, tmp_dir, "target");
+    Dir.renameAbsolute(fresh_target, tmp_target, env.io) catch {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, staging.op_id, false, "INTERNAL_ERROR", "failed to stage warm cargo target directory", false, "", &.{});
+    };
+    cow.removeSubtree(staging.tmp_dir, "build_work") catch {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, staging.op_id, false, "INTERNAL_ERROR", "failed to remove temporary warm build_work directory", false, "", &.{});
+    };
+    commands.stripIncrementalDirsUnderAbsPath(a, env.io, staging.tmp_dir, "target");
 
     const now = commands.nowMs(env.io);
     const manifest: WarmManifest = .{
@@ -2107,31 +2402,15 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     };
     const manifest_json = std.json.Stringify.valueAlloc(a, manifest, .{}) catch return .general_error;
     defer a.free(manifest_json);
-    const manifest_path = Dir.path.join(a, &.{ tmp_dir, "manifest.json" }) catch return .general_error;
-    defer a.free(manifest_path);
-    Dir.cwd().writeFile(env.io, .{ .sub_path = manifest_path, .data = manifest_json }) catch return .general_error;
 
-    const old_name = std.fmt.allocPrint(a, ".old-{s}", .{op_id}) catch return .general_error;
-    defer a.free(old_name);
-    const old_dir = Dir.path.join(a, &.{ canon_warm_root, old_name }) catch return .general_error;
-    defer a.free(old_dir);
-
-    const had_existing = (Dir.cwd().statFile(env.io, final_dir, .{ .follow_symlinks = false }) catch null) != null;
-    if (had_existing) {
-        Dir.renameAbsolute(final_dir, old_dir, env.io) catch return .general_error;
-    }
-    Dir.renameAbsolute(tmp_dir, final_dir, env.io) catch {
-        if (had_existing) Dir.renameAbsolute(old_dir, final_dir, env.io) catch {};
-        return .general_error;
+    const final_dir = staging.promoteAtomic(a, env, &ctx, &warm_key, manifest_json) catch {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, staging.op_id, false, "INTERNAL_ERROR", "failed to promote warm cargo cache atomically", false, "", &.{});
     };
-    promoted = true;
-    if (had_existing) cow.removeSubtree(canon_warm_root, old_name) catch {};
-
-    store.finishOp(&ctx.db, op_id, .committed, null, commands.nowMs(env.io)) catch {};
-    op_done = true;
+    defer a.free(final_dir);
 
     if (env.json) {
-        return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id, false, .{
+        return json_mod.emitSuccess(env.stdout, true, t_cmd, staging.op_id, false, .{
+            .adapter = "rust",
             .node_id = ws.node_id,
             .warm_key = &warm_key,
             .b0_tree_sha = &b0_tree_sha,
@@ -2143,6 +2422,274 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             .rustc_vv = rustc_vv,
             .effective_rustflags = effective_rustflags,
             .cargo_argv = cargo_argv,
+        }, effects.build(), &.{});
+    }
+    env.stdout.print("warmed {s} -> {s} [key={s}]\n", .{ ws.name, final_dir, warm_key[0..12] }) catch return .general_error;
+    return .ok;
+}
+
+/// Contract (Zig 0.16.0 `std/Build/Cache.zig:84-103,700-825`):
+/// `Cache.findPrefixResolved` skips prefix 0 (`cwd`), so post-discovered files under
+/// `build_work` are recorded as `0 <abs_build_work>/<rel>`. Because `Cache.Manifest.hit()`
+/// hashes each entry's `bin_digest` sequentially and ignores `file_path`, rewriting those
+/// entries to `0 <rel>` before deleting `build_work` enables cross-workspace reuse and
+/// binds validation to each workspace's own files. Never deduplicate or reorder lines, and
+/// only touch manifest format version `"0"` so future Zig format changes degrade safely.
+fn relativizeZigCacheManifests(
+    allocator: std.mem.Allocator,
+    io: Io,
+    zig_cache_dir: []const u8,
+    build_work_dir: []const u8,
+) !void {
+    const canon_build_work = try commands.realPathOwned(allocator, io, build_work_dir);
+    defer allocator.free(canon_build_work);
+    const trimmed_root = std.mem.trimEnd(u8, canon_build_work, "/");
+    if (trimmed_root.len == 0) return;
+
+    const prefix_slash = try std.fmt.allocPrint(allocator, "{s}/", .{trimmed_root});
+    defer allocator.free(prefix_slash);
+
+    const h_dir = try Dir.path.join(allocator, &.{ zig_cache_dir, "h" });
+    defer allocator.free(h_dir);
+
+    var h_handle = Dir.cwd().openDir(io, h_dir, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer h_handle.close(io);
+
+    var it = h_handle.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".txt")) continue;
+
+        const bytes = try h_handle.readFileAlloc(io, entry.name, allocator, .limited(64 * 1024 * 1024));
+        defer allocator.free(bytes);
+
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        const first_raw = lines.next() orelse continue;
+        const first = std.mem.trimEnd(u8, first_raw, "\r");
+        if (!std.mem.eql(u8, first, "0")) continue;
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.appendSlice(allocator, "0\n");
+
+        var changed = false;
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0) {
+                if (lines.index == null) break;
+                try out.append(allocator, '\n');
+                continue;
+            }
+            var tok = std.mem.tokenizeScalar(u8, line, ' ');
+            const size_s = tok.next();
+            const inode_s = tok.next();
+            const mtime_s = tok.next();
+            const digest_s = tok.next();
+            const prefix_s = tok.next();
+            const file_path = tok.rest();
+            if (size_s != null and inode_s != null and mtime_s != null and
+                digest_s != null and digest_s.?.len == 32 and
+                prefix_s != null and std.mem.eql(u8, prefix_s.?, "0") and
+                std.mem.startsWith(u8, file_path, prefix_slash))
+            {
+                const rel = file_path[prefix_slash.len..];
+                if (rel.len > 0 and rel[0] != '/') {
+                    const rewritten = try std.fmt.allocPrint(allocator, "{s} {s} {s} {s} 0 {s}\n", .{
+                        size_s.?, inode_s.?, mtime_s.?, digest_s.?, rel,
+                    });
+                    defer allocator.free(rewritten);
+                    try out.appendSlice(allocator, rewritten);
+                    changed = true;
+                    continue;
+                }
+            }
+            try out.appendSlice(allocator, line);
+            try out.append(allocator, '\n');
+        }
+
+        if (changed) {
+            try h_handle.writeFile(io, .{ .sub_path = entry.name, .data = out.items });
+        }
+    }
+}
+
+fn cmdWarmZig(
+    env: commands.ExecEnv,
+    args: args_mod.WarmArgs,
+    t_cmd: []const u8,
+    ctx: *commands.RepoCtx,
+    ws: *store.WorkspaceRecord,
+    eff: *const EffectiveNodeState,
+    base_sha: [40]u8,
+    b0_tree_sha: [40]u8,
+) core.ExitCode {
+    const a = env.allocator;
+    const eff_step: []const u8 = args.step orelse eff.cfg.adapters.zig.warm_step;
+    const eff_optimize: []const u8 = args.optimize orelse eff.cfg.adapters.zig.warm_optimize;
+    const eff_target: ?[]const u8 = args.target_triple orelse eff.cfg.adapters.zig.warm_target;
+
+    const zig_ver_owned = probeZigVersion(a, env.io, env.environ_map);
+    defer if (zig_ver_owned) |v| a.free(v);
+    if (!env.dry_run and zig_ver_owned == null) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "zig not found in PATH", false, "install zig and retry");
+    }
+    const zig_version: []const u8 = zig_ver_owned orelse "unknown";
+
+    const warm_key = adapter.computeZigWarmKeyV1(.{
+        .b0_tree_sha = &b0_tree_sha,
+        .zig_version = zig_version,
+        .step = eff_step,
+        .optimize = eff_optimize,
+        .target_triple = eff_target,
+    });
+
+    const preview_final_dir = Dir.path.join(a, &.{ ctx.repo_store, "warm", "zig-warm-cache", &warm_key }) catch return .general_error;
+    defer a.free(preview_final_dir);
+
+    const warm_global_max = store.computeGlobalMaxJobs(store.probeHostResources(), eff.cfg.build.mem_per_job_mb);
+    const lease_mode: store.LeaseMode = if (args.no_slot) .unpooled else .pooled;
+
+    var effects: core.EffectsBuilder = .empty;
+    defer effects.deinit(a);
+    effects.addFacet(a, .ephemeral) catch {};
+    effects.addRuntimePath(a, preview_final_dir) catch {};
+
+    const ws_token: []const u8 = ws.host_alloc_token orelse ws.node_id;
+    if (env.dry_run) {
+        if (store.hasActiveBuildLeases(ctx.resDb(), ws_token) catch false) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before warming cache");
+        }
+        const preview_jobs = store.computeGrantedJobs(lease_mode, warm_global_max, warm_global_max, args.jobs, eff.cfg.build.max_jobs_per_ws);
+        var preview_argv = buildWarmZigArgv(a, eff_step, eff_optimize, eff_target, preview_jobs) catch return .general_error;
+        defer preview_argv.deinit(a);
+        if (env.json) {
+            return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
+                .adapter = "zig",
+                .node_id = ws.node_id,
+                .warm_key = &warm_key,
+                .b0_tree_sha = &b0_tree_sha,
+                .cache_dir = preview_final_dir,
+                .step = eff_step,
+                .optimize = eff_optimize,
+                .target_triple = eff_target,
+                .provenance = warm_provenance,
+                .zig_version = @as(?[]const u8, null),
+                .zig_argv = preview_argv.argv,
+            }, effects.build(), &.{});
+        }
+        env.stdout.print("dry-run sys warm {s} -> {s}\n", .{ ws.name, preview_final_dir }) catch return .general_error;
+        return .ok;
+    }
+
+    if (verifyWarmReadyAndNoActiveLeases(a, env, ctx, ws, t_cmd)) |code| return code;
+
+    var slot_guard = switch (WarmSlotGuard.acquire(a, env, ctx, ws, eff, args, t_cmd, warm_global_max, lease_mode)) {
+        .ok => |g| g,
+        .exit_code => |code| return code,
+    };
+    defer slot_guard.finalize(env, ctx);
+
+    var staging = switch (WarmStaging.initAndCheckoutB0(a, env, ctx, ws.node_id, "zig-warm-cache", base_sha, t_cmd)) {
+        .ok => |s| s,
+        .exit_code => |code| return code,
+    };
+    defer staging.deinit(a, env, ctx, &slot_guard);
+
+    const fresh_cache = Dir.path.join(a, &.{ staging.build_work, ".zig-cache" }) catch return .general_error;
+    defer a.free(fresh_cache);
+
+    const cache_root = ensureCacheRoot(a, env.io, ctx.repo_store) catch return .general_error;
+    defer a.free(cache_root);
+    const zig_global = Dir.path.join(a, &.{ cache_root, "zig-global" }) catch return .general_error;
+    defer a.free(zig_global);
+    Dir.cwd().createDirPath(env.io, zig_global) catch return .general_error;
+
+    var zig_argv = buildWarmZigArgv(a, eff_step, eff_optimize, eff_target, @max(@as(u32, 1), slot_guard.jobs_granted)) catch return .general_error;
+    defer zig_argv.deinit(a);
+
+    var warm_env = env.environ_map.clone(a) catch return .general_error;
+    defer warm_env.deinit();
+    scrubGitEnvAndSetCeiling(&warm_env, staging.tmp_dir) catch return .general_error;
+    warm_env.put("ZIG_GLOBAL_CACHE_DIR", zig_global) catch return .general_error;
+    warm_env.put("ZIG_LOCAL_CACHE_DIR", fresh_cache) catch return .general_error;
+
+    var bind_ctx: SlotBindCtx = .{
+        .io = env.io,
+        .db = ctx.resDb(),
+        .locks_dir = ctx.res_locks_dir,
+        .slot_id = slot_guard.slot_id,
+        .out_child_pgid = &slot_guard.child_pgid,
+    };
+    const build_res = spawnWithLaunchBarrier(a, env.io, .{
+        .argv = zig_argv.argv,
+        .cwd = staging.build_work,
+        .env_map = &warm_env,
+        .install_signals = !builtin.is_test,
+        .bind_ctx = &bind_ctx,
+        .bind_cb = bindSlotCb,
+    }) catch {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, staging.op_id, false, "INTERNAL_ERROR", "warm zig build failed to launch", false, "ensure zig is installed", &.{});
+    };
+    slot_guard.child_pgid = build_res.child_pgid;
+    if (build_res.exit_code != 0) {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, staging.op_id, false, "INTERNAL_ERROR", "clean-B0 zig build failed", false, "fix build errors and retry", &.{});
+    }
+
+    const fc_stat = Dir.cwd().statFile(env.io, fresh_cache, .{ .follow_symlinks = false }) catch null;
+    if (fc_stat == null or fc_stat.?.kind != .directory) {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, staging.op_id, false, "INTERNAL_ERROR", "clean-B0 zig build produced no .zig-cache directory", false, "", &.{});
+    }
+    cow.removeSubtree(fresh_cache, "tmp") catch {};
+    relativizeZigCacheManifests(a, env.io, fresh_cache, staging.build_work) catch {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, staging.op_id, false, "INTERNAL_ERROR", "failed to relativize warm zig cache manifests", false, "", &.{});
+    };
+
+    const tmp_cache = Dir.path.join(a, &.{ staging.tmp_dir, ".zig-cache" }) catch return .general_error;
+    defer a.free(tmp_cache);
+
+    Dir.renameAbsolute(fresh_cache, tmp_cache, env.io) catch {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, staging.op_id, false, "INTERNAL_ERROR", "failed to stage warm zig cache directory", false, "", &.{});
+    };
+    cow.removeSubtree(staging.tmp_dir, "build_work") catch {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, staging.op_id, false, "INTERNAL_ERROR", "failed to remove temporary warm build_work directory", false, "", &.{});
+    };
+
+    const now = commands.nowMs(env.io);
+    const manifest: ZigWarmManifest = .{
+        .schema_version = 2,
+        .adapter = "zig",
+        .provenance = warm_provenance,
+        .warm_key = &warm_key,
+        .b0_tree_sha = &b0_tree_sha,
+        .zig_version = zig_version,
+        .step = eff_step,
+        .optimize = eff_optimize,
+        .target_triple = eff_target,
+        .created_at_ms = now,
+    };
+    const manifest_json = std.json.Stringify.valueAlloc(a, manifest, .{}) catch return .general_error;
+    defer a.free(manifest_json);
+
+    const final_dir = staging.promoteAtomic(a, env, ctx, &warm_key, manifest_json) catch {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, staging.op_id, false, "INTERNAL_ERROR", "failed to promote warm zig cache atomically", false, "", &.{});
+    };
+    defer a.free(final_dir);
+
+    if (env.json) {
+        return json_mod.emitSuccess(env.stdout, true, t_cmd, staging.op_id, false, .{
+            .adapter = "zig",
+            .node_id = ws.node_id,
+            .warm_key = &warm_key,
+            .b0_tree_sha = &b0_tree_sha,
+            .cache_dir = final_dir,
+            .step = eff_step,
+            .optimize = eff_optimize,
+            .target_triple = eff_target,
+            .provenance = warm_provenance,
+            .zig_version = zig_version,
+            .zig_argv = zig_argv.argv,
         }, effects.build(), &.{});
     }
     env.stdout.print("warmed {s} -> {s} [key={s}]\n", .{ ws.name, final_dir, warm_key[0..12] }) catch return .general_error;
@@ -2327,4 +2874,72 @@ test "buildExecArgv injects -j for zig build and skips explicit -j, help, post-s
         try std.testing.expect(res.injected_flag != null);
         try std.testing.expectEqualStrings("-j3", res.argv[2]);
     }
+}
+
+test "relativizeZigCacheManifests rewrites only v0 prefix-0 build_work paths idempotently" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    const build_work = try Dir.path.join(gpa, &.{ tmp_abs, "build work" });
+    defer gpa.free(build_work);
+    const cache_dir = try Dir.path.join(gpa, &.{ tmp_abs, ".zig-cache" });
+    defer gpa.free(cache_dir);
+    const h_dir = try Dir.path.join(gpa, &.{ cache_dir, "h" });
+    defer gpa.free(h_dir);
+    try Dir.cwd().createDirPath(io, build_work);
+    try Dir.cwd().createDirPath(io, h_dir);
+
+    const d = "0123456789abcdef0123456789abcdef";
+    const v0_in = try std.fmt.allocPrint(gpa,
+        \\0
+        \\10 1 100 {s} 0 {s}/src/my file.zig
+        \\20 2 200 {s} 0 src/main.zig
+        \\30 3 300 {s} 0 /usr/include/stdio.h
+        \\40 4 400 {s} 1 std/std.zig
+        \\50 5 500 {s} 2 o/abc/dependencies.zig
+        \\
+    , .{ d, build_work, d, d, d, d });
+    defer gpa.free(v0_in);
+    const v0_expected = try std.fmt.allocPrint(gpa,
+        \\0
+        \\10 1 100 {s} 0 src/my file.zig
+        \\20 2 200 {s} 0 src/main.zig
+        \\30 3 300 {s} 0 /usr/include/stdio.h
+        \\40 4 400 {s} 1 std/std.zig
+        \\50 5 500 {s} 2 o/abc/dependencies.zig
+        \\
+    , .{ d, d, d, d, d });
+    defer gpa.free(v0_expected);
+    const v1_in = try std.fmt.allocPrint(gpa,
+        \\1
+        \\10 1 100 {s} 0 {s}/src/main.zig
+        \\
+    , .{ d, build_work });
+    defer gpa.free(v1_in);
+
+    const v0_path = try Dir.path.join(gpa, &.{ h_dir, "v0.txt" });
+    defer gpa.free(v0_path);
+    const v1_path = try Dir.path.join(gpa, &.{ h_dir, "v1.txt" });
+    defer gpa.free(v1_path);
+    try Dir.cwd().writeFile(io, .{ .sub_path = v0_path, .data = v0_in });
+    try Dir.cwd().writeFile(io, .{ .sub_path = v1_path, .data = v1_in });
+
+    try relativizeZigCacheManifests(gpa, io, cache_dir, build_work);
+    const v0_after1 = try Dir.cwd().readFileAlloc(io, v0_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(v0_after1);
+    const v1_after1 = try Dir.cwd().readFileAlloc(io, v1_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(v1_after1);
+    try std.testing.expectEqualStrings(v0_expected, v0_after1);
+    try std.testing.expectEqualStrings(v1_in, v1_after1);
+
+    // Idempotency check.
+    try relativizeZigCacheManifests(gpa, io, cache_dir, build_work);
+    const v0_after2 = try Dir.cwd().readFileAlloc(io, v0_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(v0_after2);
+    try std.testing.expectEqualStrings(v0_expected, v0_after2);
 }

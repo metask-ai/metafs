@@ -138,6 +138,7 @@ const CreateData = struct {
     copied_build_dirs: []const []const u8,
     adapters: []const []const u8,
     rust_warm_seeded: bool,
+    zig_warm_seeded: bool,
     bindings: bindings_cli.BindingsJsonView,
     duration_ms: i64,
 };
@@ -884,7 +885,10 @@ fn emitCreateDryRun(
     }) catch {};
     effects.addFacet(a, .versioned) catch {};
     if (seed_spec.* != .none) effects.addFacet(a, .seed) catch {};
-    if (args.copy_build_cache or (isAdapterEnabled(policy.enabled_adapters, "rust") and cfg_val.adapters.rust.warm_target_cow)) {
+    if (args.copy_build_cache or
+        (isAdapterEnabled(policy.enabled_adapters, "rust") and cfg_val.adapters.rust.warm_target_cow) or
+        (isAdapterEnabled(policy.enabled_adapters, "zig") and cfg_val.adapters.zig.warm_cache_cow))
+    {
         effects.addFacet(a, .ephemeral) catch {};
     }
     effects.addFacet(a, .runtime) catch {};
@@ -923,6 +927,7 @@ fn emitCreateDryRun(
         .copied_build_dirs = &.{},
         .adapters = policy.enabled_adapters,
         .rust_warm_seeded = false,
+        .zig_warm_seeded = false,
         .bindings = .{ .frozen = &eval_b.frozen, .probes = probes.statuses },
         .duration_ms = nowMs(env.io) - t_start,
     };
@@ -1503,7 +1508,10 @@ fn seedRustWarmTargetIfEnabled(
                             stripIncrementalDirsUnderAbsPath(a, env.io, work_path, "target");
                             rust_warm_seeded = true;
                             setPolicySeedMode(policy.policy_entries, "target", .cow_from_warm_base);
-                        } else |_| {}
+                        } else |err| {
+                            cow.removeSubtree(work_path, "target") catch {};
+                            if (std.fmt.allocPrint(a, "rust warm_target_cow clone failed and was cleaned up: {s}", .{@errorName(err)})) |w| create_warnings.append(a, w) catch a.free(w) else |_| {}
+                        }
                     }
                 }
             }
@@ -1511,6 +1519,78 @@ fn seedRustWarmTargetIfEnabled(
     }
 
     return rust_warm_seeded;
+}
+
+fn seedZigWarmCacheIfEnabled(
+    a: std.mem.Allocator,
+    env: ExecEnv,
+    ctx: *const RepoCtx,
+    backend: cow.CowBackend,
+    policy: *const LoadedPolicy,
+    cfg_val: core.MetafsConfig,
+    base_commit_sha: [40]u8,
+    work_path: []const u8,
+    create_warnings: *std.ArrayList([]u8),
+) bool {
+    var zig_warm_seeded = false;
+    if (isAdapterEnabled(policy.enabled_adapters, "zig") and cfg_val.adapters.zig.warm_cache_cow) {
+        const dst_cache = Dir.path.join(a, &.{ work_path, ".zig-cache" }) catch return false;
+        defer a.free(dst_cache);
+        if ((Dir.cwd().statFile(env.io, dst_cache, .{ .follow_symlinks = false }) catch null) != null) {
+            return false;
+        }
+        if (!hasActiveEphemeralRule(policy.rules, ".zig-cache")) {
+            if (a.dupe(u8, "zig warm_cache_cow skipped: .zig-cache/ contains tracked files")) |w| create_warnings.append(a, w) catch a.free(w) else |_| {}
+        } else if (git.resolveTreeSha(a, env.io, ctx.repo.git_dir_path, base_commit_sha, env.environ_map) catch null) |b0_tree_sha| {
+            const zig_ver_owned = exec_env.probeZigVersion(a, env.io, env.environ_map);
+            defer if (zig_ver_owned) |v| a.free(v);
+            const zig_ver: []const u8 = zig_ver_owned orelse return false;
+            const warm_key = adapter.computeZigWarmKeyV1(.{
+                .b0_tree_sha = &b0_tree_sha,
+                .zig_version = zig_ver,
+                .step = cfg_val.adapters.zig.warm_step,
+                .optimize = cfg_val.adapters.zig.warm_optimize,
+                .target_triple = cfg_val.adapters.zig.warm_target,
+            });
+            const warm_dir = Dir.path.join(a, &.{ ctx.repo_store, "warm", "zig-warm-cache", &warm_key }) catch null;
+            defer if (warm_dir) |p| a.free(p);
+            const warm_cache = if (warm_dir) |wd| Dir.path.join(a, &.{ wd, ".zig-cache" }) catch null else null;
+            defer if (warm_cache) |p| a.free(p);
+            const mp_opt = if (warm_dir) |wd| Dir.path.join(a, &.{ wd, "manifest.json" }) catch null else null;
+            defer if (mp_opt) |p| a.free(p);
+            const manifest_ok = blk: {
+                const mp = mp_opt orelse break :blk false;
+                const mbytes = Dir.cwd().readFileAlloc(env.io, mp, a, .limited(1024 * 1024)) catch break :blk false;
+                defer a.free(mbytes);
+                var mparsed = std.json.parseFromSlice(exec_env.ZigWarmManifest, a, mbytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch break :blk false;
+                defer mparsed.deinit();
+                const m = mparsed.value;
+                break :blk m.schema_version == 2 and
+                    std.mem.eql(u8, m.adapter, "zig") and
+                    std.mem.eql(u8, m.provenance, exec_env.warm_provenance) and
+                    std.mem.eql(u8, m.warm_key, &warm_key) and
+                    std.mem.eql(u8, m.b0_tree_sha, &b0_tree_sha) and
+                    std.mem.eql(u8, m.zig_version, zig_ver) and
+                    std.mem.eql(u8, m.step, cfg_val.adapters.zig.warm_step) and
+                    std.mem.eql(u8, m.optimize, cfg_val.adapters.zig.warm_optimize) and
+                    optStrEql(m.target_triple, cfg_val.adapters.zig.warm_target);
+            };
+            if (warm_cache) |wc| {
+                const st_opt = Dir.cwd().statFile(env.io, wc, .{ .follow_symlinks = false }) catch null;
+                if (manifest_ok and st_opt != null and st_opt.?.kind == .directory) {
+                    const empty_pol: core.CompiledPolicy = .{};
+                    if (backend.cloneTree(a, wc, dst_cache, &empty_pol)) |_| {
+                        zig_warm_seeded = true;
+                        setPolicySeedMode(policy.policy_entries, ".zig-cache", .cow_from_warm_base);
+                    } else |err| {
+                        cow.removeSubtree(work_path, ".zig-cache") catch {};
+                        if (std.fmt.allocPrint(a, "zig warm_cache_cow clone failed and was cleaned up: {s}", .{@errorName(err)})) |w| create_warnings.append(a, w) catch a.free(w) else |_| {}
+                    }
+                }
+            }
+        }
+    }
+    return zig_warm_seeded;
 }
 
 fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8) core.ExitCode {
@@ -2227,8 +2307,19 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         effects.addDegradation(a, .{ .code = "COPY_FALLBACK", .message = "copy_fallback used" }) catch {};
     }
 
-    // Opt-in Rust warm_target_cow seeding.
+    // Opt-in Rust warm_target_cow and Zig warm_cache_cow seeding.
     const rust_warm_seeded = seedRustWarmTargetIfEnabled(
+        a,
+        env,
+        &ctx,
+        backend,
+        &policy,
+        cfg_val,
+        base_commit_sha,
+        work_path,
+        &create_warnings,
+    );
+    const zig_warm_seeded = seedZigWarmCacheIfEnabled(
         a,
         env,
         &ctx,
@@ -2326,6 +2417,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         .git_shim = cfg_val.git_shim,
         .adapters = policy.enabled_adapters,
         .rust = cfg_val.adapters.rust,
+        .zig = cfg_val.adapters.zig,
         .build = cfg_val.build,
         .seed_include = cfg_val.paths.seed_include,
         .ephemeral_exclude = cfg_val.paths.ephemeral_exclude,
@@ -2421,7 +2513,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     }) catch {};
     effects.addFacet(a, .versioned) catch {};
     if (seed_spec != .none) effects.addFacet(a, .seed) catch {};
-    if (copied_build_dirs.items.len > 0 or rust_warm_seeded) effects.addFacet(a, .ephemeral) catch {};
+    if (copied_build_dirs.items.len > 0 or rust_warm_seeded or zig_warm_seeded) effects.addFacet(a, .ephemeral) catch {};
     effects.addFacet(a, .runtime) catch {};
     effects.addFacet(a, .binding_files) catch {};
     effects.addFacet(a, .git_refs) catch {};
@@ -2458,6 +2550,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         .copied_build_dirs = copied_build_dirs.items,
         .adapters = policy.enabled_adapters,
         .rust_warm_seeded = rust_warm_seeded,
+        .zig_warm_seeded = zig_warm_seeded,
         .bindings = .{ .frozen = &eval_bindings.frozen, .probes = mat_bindings.probes },
         .duration_ms = nowMs(env.io) - t_start,
     };

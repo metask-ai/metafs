@@ -253,6 +253,7 @@ Read-only (`op_id: null`, `effects: null`).
 - `copied_build_dirs`: `string[]`
 - `adapters`: `string[]`
 - `rust_warm_seeded`: `boolean`
+- `zig_warm_seeded`: `boolean`
 - `bindings`: `BindingsObject`
 - `duration_ms`: `integer`
 
@@ -494,19 +495,29 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 - `commands`: `string[]`
 - `next_steps`: `string[]`
 
-#### 23. `sys warm` (`metafs sys warm <ws> [--profile dev|release] [--target triple] [--features csv] [--offline] [--jobs N] [--no-slot] [--dry-run] --json`)
+#### 23. `sys warm` (`metafs sys warm <ws> [--adapter rust|zig] [--profile dev|release] [--optimize Debug|ReleaseSafe|ReleaseFast|ReleaseSmall] [--step <step>] [--target triple] [--features csv] [--offline] [--jobs N] [--no-slot] [--dry-run] --json`)
 `command: "sys warm"`.
+Common fields:
+- `adapter`: `"rust" | "zig"` *(additive under `schema_version = 2`)*
 - `node_id`: `string`
 - `warm_key`: `string`
 - `b0_tree_sha`: `string`
 - `cache_dir`: `string`
-- `profile`: `string`
 - `target_triple`: `string | null`
-- `features`: `string`
 - `provenance`: `string`
+
+Rust-only fields:
+- `profile`: `string`
+- `features`: `string`
 - `rustc_vv`: `string | null` (`null` on `--dry-run`)
 - `effective_rustflags`: `string | null` (`null` on `--dry-run`)
 - `cargo_argv`: `string[]`
+
+Zig-only fields:
+- `step`: `string`
+- `optimize`: `string`
+- `zig_version`: `string | null` (`null` on `--dry-run`)
+- `zig_argv`: `string[]`
 
 #### 24. `sys lease revoke` (`metafs sys lease revoke <slot_id> --ack-unsafe [--dry-run] --json`)
 `command: "sys lease revoke"`. Requires `--ack-unsafe` (else exit `2` / `ACK_UNSAFE_REQUIRED`). Emits an `AUDIT` entry in `warnings[]`.

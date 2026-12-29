@@ -392,17 +392,21 @@ fn purgeWarmCaches(
     dry_run: bool,
     warnings: *std.ArrayList([]u8),
 ) !usize {
-    const warm_root = try Dir.path.join(allocator, &.{ repo_store, "warm", "rust-warm-target" });
-    defer allocator.free(warm_root);
+    const buckets = [_][]const u8{ "rust-warm-target", "zig-warm-cache" };
 
-    var warm_dir = Dir.cwd().openDir(io, warm_root, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return 0,
-        else => return err,
-    };
-    defer warm_dir.close(io);
-
-    const canon_warm_root = try realPathOwned(allocator, io, warm_root);
-    defer allocator.free(canon_warm_root);
+    var any_bucket_exists = false;
+    for (buckets) |bucket| {
+        const warm_root = try Dir.path.join(allocator, &.{ repo_store, "warm", bucket });
+        defer allocator.free(warm_root);
+        if (Dir.cwd().statFile(io, warm_root, .{ .follow_symlinks = false })) |_| {
+            any_bucket_exists = true;
+            break;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+    }
+    if (!any_bucket_exists) return 0;
 
     var slock = try store.BuildSlotsLock.acquire(io, locks_dir);
     defer slock.release();
@@ -420,34 +424,48 @@ fn purgeWarmCaches(
         tx_done = true;
     }
 
-    var names: std.ArrayList([]u8) = .empty;
-    defer {
-        for (names.items) |n| allocator.free(n);
-        names.deinit(allocator);
-    }
-    var it = warm_dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-        if (has_active_lease and (std.mem.startsWith(u8, entry.name, ".tmp-") or std.mem.startsWith(u8, entry.name, ".old-"))) {
-            const msg = std.fmt.allocPrint(allocator, "skipped warm cache staging entry '{s}' while build lease is active", .{entry.name}) catch continue;
-            warnings.append(allocator, msg) catch allocator.free(msg);
-            continue;
-        }
-        const dup = try allocator.dupe(u8, entry.name);
-        errdefer allocator.free(dup);
-        try names.append(allocator, dup);
-    }
-
     var purged: usize = 0;
-    for (names.items) |name| {
-        if (!dry_run) {
-            cow.removeSubtree(canon_warm_root, name) catch |err| {
-                const msg = std.fmt.allocPrint(allocator, "failed to purge warm cache entry '{s}': {s}", .{ name, @errorName(err) }) catch continue;
+    for (buckets) |bucket| {
+        const warm_root = try Dir.path.join(allocator, &.{ repo_store, "warm", bucket });
+        defer allocator.free(warm_root);
+
+        var warm_dir = Dir.cwd().openDir(io, warm_root, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer warm_dir.close(io);
+
+        const canon_warm_root = try realPathOwned(allocator, io, warm_root);
+        defer allocator.free(canon_warm_root);
+
+        var names: std.ArrayList([]u8) = .empty;
+        defer {
+            for (names.items) |n| allocator.free(n);
+            names.deinit(allocator);
+        }
+        var it = warm_dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+            if (has_active_lease and (std.mem.startsWith(u8, entry.name, ".tmp-") or std.mem.startsWith(u8, entry.name, ".old-"))) {
+                const msg = std.fmt.allocPrint(allocator, "skipped warm cache staging entry '{s}/{s}' while build lease is active", .{ bucket, entry.name }) catch continue;
                 warnings.append(allocator, msg) catch allocator.free(msg);
                 continue;
-            };
+            }
+            const dup = try allocator.dupe(u8, entry.name);
+            errdefer allocator.free(dup);
+            try names.append(allocator, dup);
         }
-        purged += 1;
+
+        for (names.items) |name| {
+            if (!dry_run) {
+                cow.removeSubtree(canon_warm_root, name) catch |err| {
+                    const msg = std.fmt.allocPrint(allocator, "failed to purge warm cache entry '{s}/{s}': {s}", .{ bucket, name, @errorName(err) }) catch continue;
+                    warnings.append(allocator, msg) catch allocator.free(msg);
+                    continue;
+                };
+            }
+            purged += 1;
+        }
     }
     return purged;
 }

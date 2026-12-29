@@ -195,7 +195,7 @@ pub fn composePolicyRules(
         }
     }
     if (flags.zig) {
-        for (zig_lang.policyRules()) |r| {
+        for (zig_lang.policyRules(&config.adapters)) |r| {
             try upsertPolicyRule(allocator, &list, r.rel_pattern, r.policy, r.source_rule, r.placement, r.seed_mode);
         }
     }
@@ -472,7 +472,7 @@ test "detectAdapters and resolveAdapters cover multi-language and unknown adapte
 test "composePolicyRules merges builtin .git, adapters, .metafs.json, and CLI --exclude" {
     const gpa = std.testing.allocator;
     const cfg: core.MetafsConfig = .{
-        .adapters = .{ .rust = .{ .warm_target_cow = true } },
+        .adapters = .{ .rust = .{ .warm_target_cow = true }, .zig = .{ .warm_cache_cow = true } },
         .paths = .{
             .seed_include = &.{ ".env.local", "config/local.yaml" },
             .ephemeral_exclude = &.{ "out/temp-bench", ".git" }, // attempt to override .git must be ignored
@@ -494,12 +494,15 @@ test "composePolicyRules merges builtin .git, adapters, .metafs.json, and CLI --
     try std.testing.expectEqualStrings("builtin:git", composed.rules[0].source_rule);
 
     var saw_target_warm = false;
+    var saw_zig_warm = false;
     var saw_seed_env = false;
     var saw_claude = false;
     var saw_temp_bench_cli = false;
     for (composed.rules) |rule| {
         if (std.mem.eql(u8, rule.rel_pattern, "target/")) {
             saw_target_warm = (rule.seed_mode == .cow_from_warm_base and rule.placement == .in_work_tree);
+        } else if (std.mem.eql(u8, rule.rel_pattern, ".zig-cache/")) {
+            saw_zig_warm = (rule.seed_mode == .cow_from_warm_base and rule.placement == .in_work_tree);
         } else if (std.mem.eql(u8, rule.rel_pattern, ".env.local")) {
             saw_seed_env = (rule.policy == .cow and std.mem.eql(u8, rule.source_rule, "config:.metafs.json"));
         } else if (std.mem.eql(u8, rule.rel_pattern, ".claude")) {
@@ -509,6 +512,7 @@ test "composePolicyRules merges builtin .git, adapters, .metafs.json, and CLI --
         }
     }
     try std.testing.expect(saw_target_warm);
+    try std.testing.expect(saw_zig_warm);
     try std.testing.expect(saw_seed_env);
     try std.testing.expect(saw_claude);
     try std.testing.expect(saw_temp_bench_cli);
