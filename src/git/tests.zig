@@ -3448,6 +3448,52 @@ test "v2: commit trailers on dirty base, clean base reuse, unborn base, and snap
         try std.testing.expect(!smeta.born_dirty);
         try std.testing.expect(!smeta.trailer_malformed);
     }
+
+    // 3. MetaFS-Public-Base & MetaFS-Host-Dirty round-trip + malformed/duplicate rejection.
+    {
+        const pbs_hex = "0123456789abcdef0123456789abcdef01234567";
+        const pbs = git.parseShaHex(pbs_hex).?;
+        const msg = try git.refs.formatCommitWithTrailersEx(
+            gpa,
+            "snap with public base",
+            "ws_pub",
+            2,
+            .snap,
+            null,
+            false,
+            .{ .public_base_sha = pbs, .host_dirty = true },
+        );
+        defer gpa.free(msg);
+        const raw = try std.fmt.allocPrint(gpa, "tree {s}\nauthor T <t@l> 100 +0000\ncommitter T <t@l> 100 +0000\n\n{s}", .{ pbs_hex, msg });
+        defer gpa.free(raw);
+        var parsed = try git.refs.parseRawCommitObject(gpa, pbs, raw);
+        defer parsed.deinit(gpa);
+        try std.testing.expect(!parsed.trailer_malformed);
+        try std.testing.expectEqualStrings("snap with public base", parsed.message);
+        try std.testing.expectEqual(pbs, parsed.public_base_sha.?);
+        try std.testing.expect(parsed.host_dirty);
+
+        const bad_dup = try std.fmt.allocPrint(
+            gpa,
+            "tree {s}\nauthor T <t@l> 100 +0000\n\nbad\n\nMetaFS-Node: ws_pub\nMetaFS-Seq: 1\nMetaFS-Kind: snap\nMetaFS-Public-Base: {s}\nMetaFS-Public-Base: {s}\n",
+            .{ pbs_hex, pbs_hex, pbs_hex },
+        );
+        defer gpa.free(bad_dup);
+        var p_dup = try git.refs.parseRawCommitObject(gpa, pbs, bad_dup);
+        defer p_dup.deinit(gpa);
+        try std.testing.expect(p_dup.trailer_malformed);
+
+        const bad_val = try std.fmt.allocPrint(
+            gpa,
+            "tree {s}\nauthor T <t@l> 100 +0000\n\nbad\n\nMetaFS-Node: ws_pub\nMetaFS-Seq: 1\nMetaFS-Kind: snap\nMetaFS-Public-Base: not-a-sha\nMetaFS-Host-Dirty: maybe\n",
+            .{pbs_hex},
+        );
+        defer gpa.free(bad_val);
+        var p_val = try git.refs.parseRawCommitObject(gpa, pbs, bad_val);
+        defer p_val.deinit(gpa);
+        try std.testing.expect(p_val.trailer_malformed);
+        try std.testing.expect(p_val.public_base_sha == null);
+    }
 }
 
 test "v2: walkOwnedCommitsForRebuild enforces Stop Rule 1, Stop Rule 2, Skip Rule, malformed, duplicate seq, and cursor rules" {

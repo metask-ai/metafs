@@ -184,6 +184,8 @@ pub fn snapWorkspaceLocked(
         .out_ref_published = &ref_published,
         .seq = next_seq_u64,
         .node_id = ws.node_id,
+        .public_base_sha = if (ws.public_base_sha) |pbs| git.parseShaHex(pbs) else null,
+        .host_dirty = ws.host_dirty_state != .clean,
     }, &parent_sha, message) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "failed to create snapshot ({s})", .{@errorName(err)}) catch "failed to create snapshot";
         defer if (!std.mem.eql(u8, msg, "failed to create snapshot")) allocator.free(msg);

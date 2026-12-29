@@ -32,6 +32,7 @@ pub const ownStr = cmd_ctx.ownStr;
 pub const freeOwnedStrs = cmd_ctx.freeOwnedStrs;
 pub const hydrateWs = cmd_ctx.hydrateWs;
 pub const hydrateWsSlice = cmd_ctx.hydrateWsSlice;
+pub const discoverHostRepoWithEnv = cmd_ctx.discoverHostRepoWithEnv;
 pub const openRepoContextOrErr = cmd_ctx.openRepoContextOrErr;
 pub const resolveTreeTargetOrErr = cmd_ctx.resolveTreeTargetOrErr;
 pub const resolveWorkspaceTargetOrErr = cmd_ctx.resolveWorkspaceTargetOrErr;

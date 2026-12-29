@@ -651,5 +651,46 @@ test "E2E Bindings & Slots 2: cross-project host port non-collision, resources.d
         try std.testing.expectEqual(@as(usize, 1), rj.value.object.get("data").?.object.get("allocations").?.array.items.len);
         try std.testing.expect(std.mem.indexOf(u8, r_res.stdout, "immutable read-only") != null);
     }
+
+    // 4. Default port_pool.base inherits ~/.metafs/resources.json port_range.min when .metafs.json has no bindings block.
+    {
+        const def_repo = try Dir.path.join(gpa, &.{ base_dir, "repo_default_port_range" });
+        defer gpa.free(def_repo);
+        try Dir.cwd().createDirPath(h.io, def_repo);
+        const def_home = try Dir.path.join(gpa, &.{ base_dir, "home_default_port_range" });
+        defer gpa.free(def_home);
+        try Dir.cwd().createDirPath(h.io, def_home);
+        try h.writeFile(def_home, "resources.json", "{\"port_range\":{\"min\":25000,\"max\":25999}}\n");
+        try h.writeFile(def_repo, "README.md", "hi\n");
+        {
+            var r1 = try git.runGitInCwd(gpa, h.io, def_repo, &.{ "init", "-b", "main" }, false);
+            defer r1.deinit(gpa);
+            var r2 = try git.runGitInCwd(gpa, h.io, def_repo, &.{ "add", "README.md" }, false);
+            defer r2.deinit(gpa);
+            var r3 = try git.runGitInCwd(gpa, h.io, def_repo, &.{ "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "init" }, false);
+            defer r3.deinit(gpa);
+            try std.testing.expectEqual(@as(u8, 0), r3.exit_code);
+        }
+        var env_pr = try h.env_map.clone(gpa);
+        defer env_pr.deinit();
+        try env_pr.put("METAFS_HOME", def_home);
+        var ri = try runMetafsSubproc(gpa, h.io, test_bin, def_repo, &env_pr, &.{ "sys", "init", "--json" });
+        defer ri.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ri.exit_code);
+
+        var r0 = try runMetafsSubproc(gpa, h.io, test_bin, def_repo, &env_pr, &.{ "create", "w0", "--json" });
+        defer r0.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r0.exit_code);
+        var j0 = try parseJsonTree(gpa, r0.stdout);
+        defer j0.deinit();
+        try std.testing.expectEqual(@as(i64, 25000), j0.value.object.get("data").?.object.get("bindings").?.object.get("port_base").?.integer);
+
+        var r1_ws = try runMetafsSubproc(gpa, h.io, test_bin, def_repo, &env_pr, &.{ "create", "w1", "--json" });
+        defer r1_ws.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r1_ws.exit_code);
+        var j1 = try parseJsonTree(gpa, r1_ws.stdout);
+        defer j1.deinit();
+        try std.testing.expectEqual(@as(i64, 25016), j1.value.object.get("data").?.object.get("bindings").?.object.get("port_base").?.integer);
+    }
     _ = cli;
 }

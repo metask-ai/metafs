@@ -61,10 +61,13 @@ pub const CheckpointRefTarget = struct {
     out_ref_published: ?*bool = null,
     /// Optional v2 trailer metadata. When `seq` is non-null, `createCheckpointAtRef`
     /// appends `MetaFS-Node`, `MetaFS-Seq`, `MetaFS-Kind: snap` (plus optional
-    /// `MetaFS-Origin` / `MetaFS-Born-Dirty`) trailers to the commit message.
+    /// `MetaFS-Origin` / `MetaFS-Public-Base` / `MetaFS-Host-Dirty` / `MetaFS-Born-Dirty`)
+    /// trailers to the commit message.
     seq: ?u64 = null,
     node_id: ?[]const u8 = null,
     origin_sha: ?[40]u8 = null,
+    public_base_sha: ?[40]u8 = null,
+    host_dirty: bool = false,
     born_dirty: bool = false,
 };
 
@@ -1103,7 +1106,7 @@ fn finalizeCheckpointCommit(
 
     const full_msg_owned: ?[]u8 = if (target.seq) |seq| blk: {
         const trailer_node = target.node_id orelse node_id;
-        break :blk try refs.formatCommitWithTrailers(
+        break :blk try refs.formatCommitWithTrailersEx(
             allocator,
             message,
             trailer_node,
@@ -1111,6 +1114,10 @@ fn finalizeCheckpointCommit(
             .snap,
             target.origin_sha,
             target.born_dirty,
+            .{
+                .public_base_sha = target.public_base_sha,
+                .host_dirty = target.host_dirty,
+            },
         );
     } else null;
     defer if (full_msg_owned) |m| allocator.free(m);

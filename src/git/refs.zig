@@ -541,6 +541,11 @@ pub fn resolveGitRev(
 // Commit trailer formatting & parsing
 // ---------------------------------------------------------------------------
 
+pub const TrailerExtras = struct {
+    public_base_sha: ?[40]u8 = null,
+    host_dirty: bool = false,
+};
+
 /// Formats a commit message with a standard trailing MetaFS Git trailer block.
 pub fn formatCommitWithTrailers(
     allocator: std.mem.Allocator,
@@ -550,6 +555,20 @@ pub fn formatCommitWithTrailers(
     kind: core.SnapshotKind,
     origin_sha: ?[40]u8,
     born_dirty: bool,
+) ![]u8 {
+    return formatCommitWithTrailersEx(allocator, message, node_id, seq, kind, origin_sha, born_dirty, .{});
+}
+
+/// Formats a commit message with MetaFS trailers including optional O(1) inheritance metadata.
+pub fn formatCommitWithTrailersEx(
+    allocator: std.mem.Allocator,
+    message: []const u8,
+    node_id: []const u8,
+    seq: u64,
+    kind: core.SnapshotKind,
+    origin_sha: ?[40]u8,
+    born_dirty: bool,
+    extras: TrailerExtras,
 ) ![]u8 {
     try runner.validateNodeId(node_id);
 
@@ -569,6 +588,12 @@ pub fn formatCommitWithTrailers(
     if (origin_sha) |origin| {
         try out.print(allocator, "MetaFS-Origin: {s}\n", .{origin});
     }
+    if (extras.public_base_sha) |pbs| {
+        try out.print(allocator, "MetaFS-Public-Base: {s}\n", .{pbs});
+    }
+    if (extras.host_dirty) {
+        try out.appendSlice(allocator, "MetaFS-Host-Dirty: true\n");
+    }
     if (born_dirty) {
         try out.appendSlice(allocator, "MetaFS-Born-Dirty: true\n");
     }
@@ -586,6 +611,8 @@ pub const CommitMeta = struct {
     seq: ?u64 = null,
     kind: ?[]u8 = null,
     origin_sha: ?[40]u8 = null,
+    public_base_sha: ?[40]u8 = null,
+    host_dirty: bool = false,
     born_dirty: bool = false,
     /// True if any `MetaFS-Node` trailer line appeared in the trailing trailer block
     /// (even if its value was empty or invalid).
@@ -715,6 +742,8 @@ pub fn parseRawCommitObject(
     var seen_seq = false;
     var seen_kind = false;
     var seen_origin = false;
+    var seen_public_base = false;
+    var seen_host_dirty = false;
     var seen_born_dirty = false;
 
     var msg_out: std.ArrayList(u8) = .empty;
@@ -793,6 +822,30 @@ pub fn parseRawCommitObject(
                 meta.origin_sha = origin;
             } else {
                 try setMalformed(allocator, &meta, "invalid MetaFS-Origin value");
+            }
+        } else if (std.mem.eql(u8, key, "MetaFS-Public-Base")) {
+            if (seen_public_base) {
+                try setMalformed(allocator, &meta, "duplicate MetaFS-Public-Base trailer");
+                continue;
+            }
+            seen_public_base = true;
+            if (runner.parseShaHex(val)) |pbs| {
+                meta.public_base_sha = pbs;
+            } else {
+                try setMalformed(allocator, &meta, "invalid MetaFS-Public-Base value");
+            }
+        } else if (std.mem.eql(u8, key, "MetaFS-Host-Dirty")) {
+            if (seen_host_dirty) {
+                try setMalformed(allocator, &meta, "duplicate MetaFS-Host-Dirty trailer");
+                continue;
+            }
+            seen_host_dirty = true;
+            if (std.mem.eql(u8, val, "true")) {
+                meta.host_dirty = true;
+            } else if (std.mem.eql(u8, val, "false")) {
+                meta.host_dirty = false;
+            } else {
+                try setMalformed(allocator, &meta, "invalid MetaFS-Host-Dirty value");
             }
         } else if (std.mem.eql(u8, key, "MetaFS-Born-Dirty")) {
             if (seen_born_dirty) {

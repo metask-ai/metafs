@@ -36,6 +36,50 @@ const serializeRmDeleting = cmd_ctx.serializeRmDeleting;
 const removeWorkspaceDirs = cmd_fs.removeWorkspaceDirs;
 const walkNonPrivateOriginSha = cmd_create.walkNonPrivateOriginSha;
 
+const DirtyBaseResolution = union(enum) {
+    ok: [40]u8,
+    fork_forbidden,
+    missing,
+};
+
+fn resolveDirtySnapshotBaseSha(
+    a: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    start_sha: [40]u8,
+    start_meta: *const git.CommitMeta,
+    environ_map: *const std.process.Environ.Map,
+) DirtyBaseResolution {
+    if (start_meta.parent_shas.len == 0) return .missing;
+    var visited: [64][40]u8 = undefined;
+    var visited_len: usize = 1;
+    visited[0] = start_sha;
+    var cur_opt: ?[40]u8 = start_meta.parent_shas[0];
+
+    while (cur_opt) |cur| {
+        if (visited_len >= visited.len) return .missing;
+        for (visited[0..visited_len]) |v| {
+            if (std.mem.eql(u8, &v, &cur)) return .missing;
+        }
+        visited[visited_len] = cur;
+        visited_len += 1;
+
+        var pmeta = git.readCommitTrailers(a, io, git_dir, cur, environ_map) catch return .missing;
+        defer pmeta.deinit(a);
+        if (!pmeta.has_metafs_node_trailer) {
+            return .{ .ok = cur };
+        }
+        if (pmeta.node_id != null and start_meta.node_id != null and !std.mem.eql(u8, pmeta.node_id.?, start_meta.node_id.?)) {
+            return .fork_forbidden;
+        }
+        if (pmeta.kind != null and std.mem.eql(u8, pmeta.kind.?, "base")) {
+            return .{ .ok = cur };
+        }
+        cur_opt = if (pmeta.parent_shas.len > 0) pmeta.parent_shas[0] else null;
+    }
+    return .missing;
+}
+
 // ---------------------------------------------------------------------------
 // Command: export (live `<ws>` OR immutable `<snapshot>`)
 // ---------------------------------------------------------------------------
@@ -96,13 +140,20 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
                 };
             }
 
+            const snap_is_dirty = if (src_ws_opt) |*sw| sw.host_dirty_state != .clean else meta.host_dirty;
             var resolved_base_sha: [40]u8 = git.zero_sha;
             var pub_base: [40]u8 = host_head orelse git.zero_sha;
             if (eff_onto == .base) {
                 const base_cand_opt: ?[40]u8 = if (src_ws_opt) |*sw|
                     git.parseShaHex(sw.base_commit_sha)
-                else
-                    meta.origin_sha;
+                else if (meta.origin_sha) |o|
+                    o
+                else if (meta.host_dirty) switch (resolveDirtySnapshotBaseSha(a, env.io, ctx.repo.git_dir_path, sr.sha, &meta, env.environ_map)) {
+                    .ok => |sha| sha,
+                    .fork_forbidden => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "FORK_ONTO_BASE_FORBIDDEN", "forked snapshots must flatten onto public_base_sha; --onto base is forbidden", false, "pass --onto head"),
+                    .missing => null,
+                } else
+                    meta.public_base_sha;
                 const base_cand = base_cand_opt orelse {
                     return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "MISSING_BASE", "cannot determine base commit for snapshot export", false, "use --onto head or export from live workspace");
                 };
@@ -151,7 +202,7 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
                         .tree_sha = @as(?[]const u8, null),
                         .parent_sha = @as(?[]const u8, null),
                         .flattened_fork = false,
-                        .includes_host_dirty = false,
+                        .includes_host_dirty = snap_is_dirty and eff_onto == .head,
                         .overwrote_ref = existing_branch_sha != null and args.overwrite_ref,
                     }, effects.build(), &.{});
                 }
@@ -214,7 +265,7 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
                     .tree_sha = res.tree_sha[0..],
                     .parent_sha = res.parent_sha[0..],
                     .flattened_fork = res.flattened_fork,
-                    .includes_host_dirty = false,
+                    .includes_host_dirty = snap_is_dirty and eff_onto == .head,
                     .overwrote_ref = res.previous_sha != null,
                 }, effects.build(), &.{});
             }

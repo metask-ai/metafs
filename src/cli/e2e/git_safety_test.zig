@@ -343,3 +343,394 @@ test "E2E Git Safety: dirty host, linked worktree, Git state matrix, nested .git
     try Dir.cwd().createDirPath(h.io, nested_git);
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "create", "nested-ws", "--json" }, .git_conflict, "NESTED_GIT_UNSUPPORTED");
 }
+
+test "E2E Workspace Auto-Discovery: metafs inside work/ resolves host while raw git stays barred" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    var ws_work: []u8 = undefined;
+    var ws_bindings: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "ws-in", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        ws_work = try gpa.dupe(u8, data.get("work_path").?.string);
+        const node_id = data.get("node_id").?.string;
+        ws_bindings = try Dir.path.join(gpa, &.{ h.repo_root, ".metafs", "runtime", node_id, "bindings.json" });
+    }
+    defer gpa.free(ws_work);
+    defer gpa.free(ws_bindings);
+
+    // Ensure bindings.json exists for the stale-env negative check below.
+    if (!h.fileExists(ws_work, "")) return error.TestUnexpectedResult;
+    const sub_dir = try Dir.path.join(gpa, &.{ ws_work, "sub", "dir" });
+    defer gpa.free(sub_dir);
+    try Dir.cwd().createDirPath(h.io, sub_dir);
+    try h.writeFile(ws_work, "src.txt", "edited-in-work\n");
+
+    // 1. Inside work/ and nested work/sub/dir/, repo-scoped commands resolve the host repo cleanly.
+    for ([_][]const u8{ ws_work, sub_dir }, 0..) |cwd, idx| {
+        {
+            const r = try h.runCliInDir(cwd, &.{ "metafs", "status", "ws-in", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            try std.testing.expect(j.value.object.get("ok").?.bool);
+        }
+        {
+            const r = try h.runCliInDir(cwd, &.{ "metafs", "ls", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            const wss = j.value.object.get("data").?.object.get("workspaces").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), wss.len);
+            try std.testing.expectEqualStrings("ws-in", wss[0].object.get("name").?.string);
+        }
+        {
+            const msg: [:0]const u8 = if (idx == 0) "from-work" else "from-work-sub";
+            const r = try h.runCliInDir(cwd, &.{ "metafs", "snap", "ws-in", "-m", msg, "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        }
+        {
+            const r = try h.runCliInDir(cwd, &.{ "metafs", "leases", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        }
+        {
+            const r = try h.runCliInDir(cwd, &.{ "metafs", "sys", "init", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+            var j = try parseJsonTree(gpa, r.stdout);
+            defer j.deinit();
+            try std.testing.expect(j.value.object.get("data").?.object.get("already_initialized").?.bool);
+            try std.testing.expect(!h.fileExists(ws_work, ".metafs"));
+        }
+    }
+
+    // 2. Direct `metafs exec` invoked from inside work/ runs inside workspace cleanly.
+    {
+        const r = try h.runCliInDir(ws_work, &.{
+            "metafs", "exec", "ws-in", "--git-shim=readonly", "--", "sh", "-c", "echo NESTED_OK > nested.txt",
+        });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        const nested = try h.readFile(ws_work, "nested.txt");
+        defer gpa.free(nested);
+        try std.testing.expectEqualStrings("NESTED_OK\n", nested);
+    }
+
+    // 3. Raw `git status` inside work/ MUST still hit the Layer-2 barrier (exit 128).
+    {
+        var raw_git = try git.runGitInCwd(gpa, h.io, ws_work, &.{"status"}, true);
+        defer raw_git.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 128), raw_git.exit_code);
+    }
+
+    // 4. Linked git worktree workspace work/ also resolves host cleanly.
+    const base_dir = Dir.path.dirname(h.repo_root).?;
+    const wt_dir = try Dir.path.join(gpa, &.{ base_dir, "linked_wt_auto" });
+    defer gpa.free(wt_dir);
+    {
+        var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "worktree", "add", "-b", "wt-auto", wt_dir, "HEAD" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    defer {
+        if (git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "worktree", "remove", "--force", wt_dir }, false)) |res_val| {
+            var res = res_val;
+            res.deinit(gpa);
+        } else |_| {}
+    }
+    {
+        const r = try h.runCliInDir(wt_dir, &.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var wt_ws_work: []u8 = undefined;
+    {
+        const r = try h.runCliInDir(wt_dir, &.{ "metafs", "create", "wt-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        wt_ws_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(wt_ws_work);
+    {
+        const r = try h.runCliInDir(wt_ws_work, &.{ "metafs", "status", "wt-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(j.value.object.get("ok").?.bool);
+    }
+
+    // 5. Fail-closed negative checks (use /tmp so parent repo `.git` never shadows non-git cases).
+    const tmp_neg = try std.fmt.allocPrint(gpa, "/tmp/metafs-autodisc-{s}", .{&h.tmp.sub_path});
+    defer gpa.free(tmp_neg);
+    Dir.cwd().deleteTree(h.io, tmp_neg) catch {};
+    try Dir.cwd().createDirPath(h.io, tmp_neg);
+    defer Dir.cwd().deleteTree(h.io, tmp_neg) catch {};
+
+    const nongit = try Dir.path.join(gpa, &.{ tmp_neg, "fake_nongit" });
+    defer gpa.free(nongit);
+    const fake_work = try Dir.path.join(gpa, &.{ nongit, ".metafs", "nodes", "ws_fake", "work" });
+    defer gpa.free(fake_work);
+    try Dir.cwd().createDirPath(h.io, fake_work);
+    // 5a. Missing state.db -> NOT_A_GIT_REPO
+    try expectCliErrorCode(gpa, &h, fake_work, &.{ "metafs", "status", "ws-in", "--json" }, .git_conflict, "NOT_A_GIT_REPO");
+    // 5b. Dummy state.db under non-git parent -> NOT_A_GIT_REPO
+    const fake_db = try Dir.path.join(gpa, &.{ nongit, ".metafs", "state.db" });
+    defer gpa.free(fake_db);
+    try Dir.cwd().writeFile(h.io, .{ .sub_path = fake_db, .data = "" });
+    try expectCliErrorCode(gpa, &h, fake_work, &.{ "metafs", "status", "ws-in", "--json" }, .git_conflict, "NOT_A_GIT_REPO");
+    // 5c. Inside <repo>/.metafs/locks (not under work/) -> NOT_A_GIT_REPO
+    const locks_dir = try h.projectLocksDir(gpa);
+    defer gpa.free(locks_dir);
+    try expectCliErrorCode(gpa, &h, locks_dir, &.{ "metafs", "status", "ws-in", "--json" }, .git_conflict, "NOT_A_GIT_REPO");
+    // 5d. Unrelated non-git dir with stale METAFS_WORK_DIR + METAFS_BINDINGS_FILE -> NOT_A_GIT_REPO
+    const unrelated = try Dir.path.join(gpa, &.{ tmp_neg, "unrelated_cwd" });
+    defer gpa.free(unrelated);
+    try Dir.cwd().createDirPath(h.io, unrelated);
+    try h.env_map.put("METAFS_WORK_DIR", ws_work);
+    defer _ = h.env_map.swapRemove("METAFS_WORK_DIR");
+    try h.env_map.put("METAFS_BINDINGS_FILE", ws_bindings);
+    defer _ = h.env_map.swapRemove("METAFS_BINDINGS_FILE");
+    try expectCliErrorCode(gpa, &h, unrelated, &.{ "metafs", "status", "ws-in", "--json" }, .git_conflict, "NOT_A_GIT_REPO");
+
+    // 5e. `<host>/.metafs/runtime/fake_node/work` lacks a Layer-2 barrier -> NOT_A_GIT_REPO.
+    const fake_rt_work = try Dir.path.join(gpa, &.{ h.repo_root, ".metafs", "runtime", "fake_node", "work" });
+    defer gpa.free(fake_rt_work);
+    try Dir.cwd().createDirPath(h.io, fake_rt_work);
+    try expectCliErrorCode(gpa, &h, fake_rt_work, &.{ "metafs", "status", "ws-in", "--json" }, .git_conflict, "NOT_A_GIT_REPO");
+
+    // 5f. `metafs sys init --json` from inside `work/` reports already_initialized=true.
+    {
+        const r = try h.runCliInDir(ws_work, &.{ "metafs", "sys", "init", "--ws-root", "../rel-ignored", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(j.value.object.get("data").?.object.get("already_initialized").?.bool);
+    }
+}
+
+test "E2E Pin Recovery Export: workspace created from pin after rm + git gc inherits public_base_sha" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    var head_res = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "rev-parse", "HEAD" }, true);
+    defer head_res.deinit(gpa);
+    const host_head_sha = git.parseShaHex(head_res.stdout).?;
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var orig_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "orig", "--from", "host", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        orig_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(orig_work);
+    try h.writeFile(orig_work, "src.txt", "v1-pin\n");
+    var snap_sha: [40]u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "snap", "orig", "-m", "v1 pin", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        snap_sha = git.parseShaHex(j.value.object.get("data").?.object.get("git_commit_sha").?.string).?;
+    }
+    // Snapshot commit carries MetaFS-Public-Base directly for O(1) inheritance lookup.
+    {
+        const git_dir = try Dir.path.join(gpa, &.{ h.repo_root, ".git" });
+        defer gpa.free(git_dir);
+        var smeta = try git.readCommitTrailers(gpa, h.io, git_dir, snap_sha, &h.env_map);
+        defer smeta.deinit(gpa);
+        try std.testing.expectEqual(host_head_sha, smeta.public_base_sha.?);
+        try std.testing.expect(!smeta.host_dirty);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "pin", "orig@ckpt-1", "keep-p1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "rm", "orig", "--discard-unexported", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "gc", "--prune=now" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    var rec_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "rec", "--from", "pin:keep-p1", "--seeds", "host", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        const pbs = data.get("public_base_sha").?;
+        try std.testing.expect(pbs == .string);
+        try std.testing.expectEqualStrings(&host_head_sha, pbs.string);
+        rec_work = try gpa.dupe(u8, data.get("work_path").?.string);
+    }
+    defer gpa.free(rec_work);
+
+    try h.writeFile(rec_work, "src.txt", "v2-recovered\n");
+    {
+        const r = try h.runCli(&.{ "metafs", "snap", "rec", "-m", "v2 rec", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "export", "rec", "--branch", "metafs/from-pin-ws", "--onto", "head", "-m", "recovered", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        var show_res = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "show", "metafs/from-pin-ws:src.txt" }, true);
+        defer show_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), show_res.exit_code);
+        try std.testing.expectEqualStrings("v2-recovered\n", show_res.stdout);
+    }
+
+    // Dirty-host workspace pin -> rm -> git gc -> recover preserves host_dirty_state=dirty and requires --onto.
+    try h.writeFile(h.repo_root, "src.txt", "dirty-host-wip\n");
+    var d_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "dirty-orig", "--from", "host", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("dirty", j.value.object.get("data").?.object.get("host_dirty_state").?.string);
+        d_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(d_work);
+    try h.writeFile(d_work, "ws_only.txt", "delta-only\n");
+    var d_snap_sha: [40]u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "snap", "dirty-orig", "-m", "dirty pin", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        d_snap_sha = git.parseShaHex(j.value.object.get("data").?.object.get("git_commit_sha").?.string).?;
+    }
+    {
+        const git_dir = try Dir.path.join(gpa, &.{ h.repo_root, ".git" });
+        defer gpa.free(git_dir);
+        var dmeta = try git.readCommitTrailers(gpa, h.io, git_dir, d_snap_sha, &h.env_map);
+        defer dmeta.deinit(gpa);
+        try std.testing.expectEqual(host_head_sha, dmeta.public_base_sha.?);
+        try std.testing.expect(dmeta.host_dirty);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "pin", "dirty-orig@ckpt-1", "keep-dirty", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "rm", "dirty-orig", "--discard-unexported", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "gc", "--prune=now" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "dirty-rec", "--from", "pin:keep-dirty", "--seeds", "host", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expectEqualStrings(&host_head_sha, data.get("public_base_sha").?.string);
+        try std.testing.expectEqualStrings("dirty", data.get("host_dirty_state").?.string);
+    }
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "export", "dirty-rec", "--branch", "metafs/dirty-no-onto", "-m", "nope", "--json" }, .git_conflict, "DIRTY_HOST_ONTO_REQUIRED");
+    // Exporting pinned dirty snapshot --onto base anchors at synthetic dirty base (delta only),
+    // while --onto head anchors at public_base_sha and sets includes_host_dirty=true.
+    {
+        const r = try h.runCli(&.{ "metafs", "export", "pin:keep-dirty", "--branch", "metafs/pin-dirty-base", "--onto", "base", "-m", "delta only", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(!data.get("includes_host_dirty").?.bool);
+        try std.testing.expect(!std.mem.eql(u8, &host_head_sha, data.get("parent_sha").?.string));
+        var df = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "diff", "--name-only", "metafs/pin-dirty-base~1..metafs/pin-dirty-base" }, true);
+        defer df.deinit(gpa);
+        try std.testing.expectEqualStrings("ws_only.txt\n", df.stdout);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "export", "pin:keep-dirty", "--branch", "metafs/pin-dirty-head", "--onto", "head", "-m", "with wip", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("includes_host_dirty").?.bool);
+        try std.testing.expectEqualStrings(&host_head_sha, data.get("parent_sha").?.string);
+        var df = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "diff", "--name-only", "metafs/pin-dirty-head~1..metafs/pin-dirty-head" }, true);
+        defer df.deinit(gpa);
+        try std.testing.expect(std.mem.indexOf(u8, df.stdout, "src.txt") != null);
+        try std.testing.expect(std.mem.indexOf(u8, df.stdout, "ws_only.txt") != null);
+    }
+}

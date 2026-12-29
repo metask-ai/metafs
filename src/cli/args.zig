@@ -218,9 +218,14 @@ pub const ResourcesReleaseArgs = struct {
     owner_token: []const u8,
 };
 
+pub const HelpArgs = struct {
+    topic: ?[]const u8 = null,
+    usage: ?[]const u8 = null,
+};
+
 pub const Command = union(enum) {
     version,
-    help,
+    help: HelpArgs,
     // Mutating (8)
     create: CreateArgs,
     snap: SnapArgs,
@@ -324,10 +329,53 @@ fn isForceFlag(tok: []const u8) bool {
     return std.mem.eql(u8, tok, "--force");
 }
 
+pub const usage = struct {
+    pub const create = "usage: metafs create <name> [--from <tree|snapshot>] [--seeds <tree|none>] [--no-snap-source] [--require-clean] [--copy-build-cache] [--config <path>] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]";
+    pub const snap = "usage: metafs snap <ws> -m <msg> [--dry-run] [--json]";
+    pub const restore = "usage: metafs restore <ws> <snapshot> [--discard-changes | --snap-first] [--clean-ignored] [--clean-build] [--dry-run] [--json]";
+    pub const export_cmd = "usage: metafs export <ws|snapshot> --branch metafs/<name> -m <msg> [--onto head|base] [--overwrite-ref] [--allow-branch-namespace] [--dry-run] [--json]";
+    pub const rm = "usage: metafs rm <ws> [--discard-unexported] [--dry-run] [--json]";
+    pub const pin = "usage: metafs pin <snapshot> <name> [--overwrite-ref] [--dry-run] [--json]";
+    pub const unpin = "usage: metafs unpin <name> [--dry-run] [--json]";
+    pub const exec = "usage: metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>";
+    pub const ls = "usage: metafs ls [--deleted] [--json]";
+    pub const show = "usage: metafs show <target> [--json]";
+    pub const diff = "usage: metafs diff <range|ws> [--stat] [--json]";
+    pub const refs = "usage: metafs refs [--node <ws>] [--pins] [--json]";
+    pub const leases = "usage: metafs leases [--json]";
+    pub const ops = "usage: metafs ops [--all] [--node <ws>] [--json]";
+    pub const env = "usage: metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] [--git-shim=readonly|off] [--json]";
+    pub const fork = "usage: metafs fork <src> <new> [--seeds <tree|none>] [--no-snap-source] [--require-clean] [--copy-build-cache] [--config <path>] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]";
+    pub const try_cmd = "usage: metafs try <ws> [-m <msg>] [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>";
+    pub const status = "usage: metafs status <ws> [--json]";
+    pub const sys = "usage: metafs sys <init|doctor|gc|pool init|warm|lease revoke|resources ls|resources release> [flags]";
+    pub const sys_init = "usage: metafs sys init [--ws-root <path>] [--adapters csv] [--exclude pat] [--allow-cross-fs-copy] [--dry-run] [--json]";
+    pub const sys_doctor = "usage: metafs sys doctor [--repair] [--rebuild-cache] [--dry-run] [--json]";
+    pub const sys_gc = "usage: metafs sys gc [--purge-warm-cache] [--dry-run] [--json]";
+    pub const sys_pool_init = "usage: metafs sys pool init [--size <N><M|G|T>] [--fs btrfs|xfs] [--path <dir>] [--dry-run] [--json]";
+    pub const sys_warm = "usage: metafs sys warm <ws> [--profile dev|release] [--target triple] [--features csv] [--offline] [--jobs N] [--no-slot] [--dry-run] [--json]";
+    pub const sys_lease_revoke = "usage: metafs sys lease revoke <slot_id> --ack-unsafe [--dry-run] [--json]";
+    pub const sys_resources = "usage: metafs sys resources <ls|release <owner_token>> [--json]";
+    pub const sys_resources_ls = "usage: metafs sys resources ls [--json]";
+    pub const sys_resources_release = "usage: metafs sys resources release <owner_token> [--dry-run] [--json]";
+};
+
+fn isHelpFlag(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "--help") or std.mem.eql(u8, tok, "-h");
+}
+
+fn helpResult(topic: []const u8, usage_str: []const u8, json_in: bool, rest_after: []const [:0]const u8, dry_run: bool) ParseResult {
+    return .{ .ok = .{
+        .command = .{ .help = .{ .topic = topic, .usage = usage_str } },
+        .json = json_in or hasFlagBeforeDoubleDash(rest_after, "--json", null),
+        .dry_run = dry_run,
+    } };
+}
+
 fn removedTopLevelHint(cmd_name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, cmd_name, "list")) return "use: ls [--deleted]";
     if (std.mem.eql(u8, cmd_name, "checkpoint")) return "use: snap <ws> -m <msg>";
-    if (std.mem.eql(u8, cmd_name, "commit")) return "use: export <ws|snapshot> --branch <name> -m <msg> [--onto head|base] [--overwrite-ref]";
+    if (std.mem.eql(u8, cmd_name, "commit")) return "use: export <ws|snapshot> --branch metafs/<name> -m <msg> [--onto head|base] [--overwrite-ref]";
     if (std.mem.eql(u8, cmd_name, "init")) return "use: sys init";
     if (std.mem.eql(u8, cmd_name, "doctor")) return "use: sys doctor [--repair] [--rebuild-cache]";
     if (std.mem.eql(u8, cmd_name, "gc")) return "use: sys gc [--purge-warm-cache]";
@@ -339,7 +387,7 @@ fn removedTopLevelHint(cmd_name: []const u8) ?[]const u8 {
 }
 
 pub fn parse(args: []const [:0]const u8) ParseResult {
-    if (args.len <= 1) return .{ .ok = .{ .command = .help } };
+    if (args.len <= 1) return .{ .ok = .{ .command = .{ .help = .{} } } };
 
     var json = false;
     var dry_run = false;
@@ -355,7 +403,7 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
         } else if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "-V")) {
             return parseVersionOrHelp(args[i + 1 ..], .version, json, dry_run);
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
-            return parseVersionOrHelp(args[i + 1 ..], .help, json, dry_run);
+            return parseVersionOrHelp(args[i + 1 ..], .{ .help = .{} }, json, dry_run);
         } else if (isForceFlag(a)) {
             return failForceRemoved("cli", "use --overwrite-ref (export/pin), --discard-unexported (rm), or --discard-changes/--snap-first (restore)");
         } else if (std.mem.startsWith(u8, a, "-")) {
@@ -366,12 +414,16 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
         }
     }
 
-    const start = cmd_idx orelse return .{ .ok = .{ .command = .help, .json = json, .dry_run = dry_run } };
+    const start = cmd_idx orelse return .{ .ok = .{ .command = .{ .help = .{} }, .json = json, .dry_run = dry_run } };
     const cmd_name = args[start];
     const rest = args[start + 1 ..];
 
     if (removedTopLevelHint(cmd_name)) |hint| {
         return failCode(cmd_name, "CLI_V1_REMOVED", "v1 command was removed in CLI v2", hint);
+    }
+
+    if (std.mem.eql(u8, cmd_name, "help")) {
+        return parseHelpSubcommand(rest, json, dry_run);
     }
 
     // Mutating (8)
@@ -401,11 +453,96 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     // Ops `sys` (8)
     if (std.mem.eql(u8, cmd_name, "sys")) return parseSys(rest, json, dry_run);
 
-    // Explicit `version` / `help` subcommands
+    // Explicit `version` subcommand
     if (std.mem.eql(u8, cmd_name, "version")) return parseVersionOrHelp(rest, .version, json, dry_run);
-    if (std.mem.eql(u8, cmd_name, "help")) return parseVersionOrHelp(rest, .help, json, dry_run);
 
     return fail("cli", cmd_name, "run `metafs --help` for supported commands");
+}
+
+fn hasFlagBeforeDoubleDash(rest: []const [:0]const u8, a: []const u8, b: ?[]const u8) bool {
+    for (rest) |tok| {
+        if (std.mem.eql(u8, tok, "--")) break;
+        if (std.mem.eql(u8, tok, a)) return true;
+        if (b) |bv| if (std.mem.eql(u8, tok, bv)) return true;
+    }
+    return false;
+}
+
+fn subcommandUsage(cmd_name: []const u8, rest: []const []const u8) ?HelpArgs {
+    if (std.mem.eql(u8, cmd_name, "create")) return if (rest.len == 0) .{ .topic = "create", .usage = usage.create } else null;
+    if (std.mem.eql(u8, cmd_name, "snap")) return if (rest.len == 0) .{ .topic = "snap", .usage = usage.snap } else null;
+    if (std.mem.eql(u8, cmd_name, "restore")) return if (rest.len == 0) .{ .topic = "restore", .usage = usage.restore } else null;
+    if (std.mem.eql(u8, cmd_name, "export")) return if (rest.len == 0) .{ .topic = "export", .usage = usage.export_cmd } else null;
+    if (std.mem.eql(u8, cmd_name, "rm")) return if (rest.len == 0) .{ .topic = "rm", .usage = usage.rm } else null;
+    if (std.mem.eql(u8, cmd_name, "pin")) return if (rest.len == 0) .{ .topic = "pin", .usage = usage.pin } else null;
+    if (std.mem.eql(u8, cmd_name, "unpin")) return if (rest.len == 0) .{ .topic = "unpin", .usage = usage.unpin } else null;
+    if (std.mem.eql(u8, cmd_name, "exec")) return if (rest.len == 0) .{ .topic = "exec", .usage = usage.exec } else null;
+    if (std.mem.eql(u8, cmd_name, "ls")) return if (rest.len == 0) .{ .topic = "ls", .usage = usage.ls } else null;
+    if (std.mem.eql(u8, cmd_name, "show")) return if (rest.len == 0) .{ .topic = "show", .usage = usage.show } else null;
+    if (std.mem.eql(u8, cmd_name, "diff")) return if (rest.len == 0) .{ .topic = "diff", .usage = usage.diff } else null;
+    if (std.mem.eql(u8, cmd_name, "refs")) return if (rest.len == 0) .{ .topic = "refs", .usage = usage.refs } else null;
+    if (std.mem.eql(u8, cmd_name, "leases")) return if (rest.len == 0) .{ .topic = "leases", .usage = usage.leases } else null;
+    if (std.mem.eql(u8, cmd_name, "ops")) return if (rest.len == 0) .{ .topic = "ops", .usage = usage.ops } else null;
+    if (std.mem.eql(u8, cmd_name, "env")) return if (rest.len == 0) .{ .topic = "env", .usage = usage.env } else null;
+    if (std.mem.eql(u8, cmd_name, "fork")) return if (rest.len == 0) .{ .topic = "fork", .usage = usage.fork } else null;
+    if (std.mem.eql(u8, cmd_name, "try")) return if (rest.len == 0) .{ .topic = "try", .usage = usage.try_cmd } else null;
+    if (std.mem.eql(u8, cmd_name, "status")) return if (rest.len == 0) .{ .topic = "status", .usage = usage.status } else null;
+    if (std.mem.eql(u8, cmd_name, "sys")) {
+        if (rest.len == 0) return .{ .topic = "sys", .usage = usage.sys };
+        const sub = rest[0];
+        if (std.mem.eql(u8, sub, "init")) return if (rest.len == 1) .{ .topic = "sys init", .usage = usage.sys_init } else null;
+        if (std.mem.eql(u8, sub, "doctor")) return if (rest.len == 1) .{ .topic = "sys doctor", .usage = usage.sys_doctor } else null;
+        if (std.mem.eql(u8, sub, "gc")) return if (rest.len == 1) .{ .topic = "sys gc", .usage = usage.sys_gc } else null;
+        if (std.mem.eql(u8, sub, "warm")) return if (rest.len == 1) .{ .topic = "sys warm", .usage = usage.sys_warm } else null;
+        if (std.mem.eql(u8, sub, "pool")) {
+            if (rest.len == 1) return .{ .topic = "sys pool", .usage = usage.sys_pool_init };
+            if (rest.len == 2 and std.mem.eql(u8, rest[1], "init")) return .{ .topic = "sys pool init", .usage = usage.sys_pool_init };
+            return null;
+        }
+        if (std.mem.eql(u8, sub, "lease")) {
+            if (rest.len == 1) return .{ .topic = "sys lease", .usage = usage.sys_lease_revoke };
+            if (rest.len == 2 and std.mem.eql(u8, rest[1], "revoke")) return .{ .topic = "sys lease revoke", .usage = usage.sys_lease_revoke };
+            return null;
+        }
+        if (std.mem.eql(u8, sub, "resources")) {
+            if (rest.len == 1) return .{ .topic = "sys resources", .usage = usage.sys_resources };
+            if (rest.len == 2 and std.mem.eql(u8, rest[1], "ls")) return .{ .topic = "sys resources ls", .usage = usage.sys_resources_ls };
+            if (rest.len == 2 and std.mem.eql(u8, rest[1], "release")) return .{ .topic = "sys resources release", .usage = usage.sys_resources_release };
+            return null;
+        }
+        return null;
+    }
+    return null;
+}
+
+fn parseHelpSubcommand(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
+    var json = json_in;
+    var dry_run = dry_in;
+    var topic_toks: [3][]const u8 = undefined;
+    var topic_len: usize = 0;
+    for (rest) |a| {
+        if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, a, "--dry-run")) {
+            dry_run = true;
+        } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            // allow trailing help
+        } else if (isForceFlag(a)) {
+            return failForceRemoved("cli", "use --overwrite-ref (export/pin) or --discard-unexported (rm)");
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return fail("cli", a, "run `metafs --help` for supported flags");
+        } else if (topic_len < topic_toks.len) {
+            topic_toks[topic_len] = a;
+            topic_len += 1;
+        } else {
+            return fail("cli", a, "run `metafs --help` for supported commands");
+        }
+    }
+    if (topic_len == 0) return .{ .ok = .{ .command = .{ .help = .{} }, .json = json, .dry_run = dry_run } };
+    if (subcommandUsage(topic_toks[0], topic_toks[1..topic_len])) |h| {
+        return .{ .ok = .{ .command = .{ .help = h }, .json = json, .dry_run = dry_run } };
+    }
+    return fail("cli", topic_toks[topic_len - 1], "run `metafs --help` for supported commands");
 }
 
 fn parseVersionOrHelp(rest: []const [:0]const u8, cmd: Command, json_in: bool, dry_in: bool) ParseResult {
@@ -447,7 +584,7 @@ fn parsePositiveSlotId(raw: []const u8) ?i64 {
 }
 
 fn parseCreate(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs create <name> [--from <tree|snapshot>] [--seeds <tree|none>] [--no-snap-source] [--require-clean] [--copy-build-cache] [--config <path>] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]";
+    const u = usage.create;
     var json = json_in;
     var dry_run = dry_in;
     var name: ?[]const u8 = null;
@@ -463,7 +600,9 @@ fn parseCreate(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("create", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -504,14 +643,14 @@ fn parseCreate(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
                 return fail("create", "too many --exclude flags", "limit --exclude to 64 patterns");
             }
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("create", a, usage);
+            return fail("create", a, u);
         } else if (name == null) {
             name = a;
         } else {
             return fail("create", a, "unexpected extra positional argument");
         }
     }
-    const ws_name = name orelse return fail("create", "missing workspace <name>", usage);
+    const ws_name = name orelse return fail("create", "missing workspace <name>", u);
     return .{ .ok = .{ .command = .{ .create = .{
         .name = ws_name,
         .from = from,
@@ -526,7 +665,7 @@ fn parseCreate(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
 }
 
 fn parseSnap(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs snap <ws> -m <msg> [--dry-run] [--json]";
+    const u = usage.snap;
     var json = json_in;
     var dry_run = dry_in;
     var ws: ?[]const u8 = null;
@@ -534,7 +673,9 @@ fn parseSnap(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("snap", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -547,21 +688,21 @@ fn parseSnap(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             i += 1;
             msg = rest[i];
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("snap", a, usage);
+            return fail("snap", a, u);
         } else if (ws == null) {
             ws = a;
         } else {
             return fail("snap", a, "unexpected extra positional argument");
         }
     }
-    const target = ws orelse return fail("snap", "missing <ws> argument", usage);
+    const target = ws orelse return fail("snap", "missing <ws> argument", u);
     const message = msg orelse return fail("snap", "missing -m <msg>", "pass -m <msg>");
     if (message.len == 0) return fail("snap", "snapshot message cannot be empty", "pass a non-empty -m <msg>");
     return .{ .ok = .{ .command = .{ .snap = .{ .ws = target, .message = message } }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseRestore(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs restore <ws> <snapshot> [--discard-changes | --snap-first] [--clean-ignored] [--clean-build] [--dry-run] [--json]";
+    const u = usage.restore;
     var json = json_in;
     var dry_run = dry_in;
     var ws: ?[]const u8 = null;
@@ -570,8 +711,10 @@ fn parseRestore(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
     var snap_first = false;
     var clean_ignored = false;
     var clean_build = false;
-    for (rest) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
+    for (rest, 0..) |a, idx| {
+        if (isHelpFlag(a)) {
+            return helpResult("restore", u, json, rest[idx + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -586,7 +729,7 @@ fn parseRestore(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
         } else if (std.mem.eql(u8, a, "--clean-build")) {
             clean_build = true;
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("restore", a, usage);
+            return fail("restore", a, u);
         } else if (ws == null) {
             ws = a;
         } else if (snapshot == null) {
@@ -603,8 +746,8 @@ fn parseRestore(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
             "pass either --discard-changes or --snap-first, not both",
         );
     }
-    const target = ws orelse return fail("restore", "missing <ws> argument", usage);
-    const snap = snapshot orelse return fail("restore", "missing <snapshot> argument", usage);
+    const target = ws orelse return fail("restore", "missing <ws> argument", u);
+    const snap = snapshot orelse return fail("restore", "missing <snapshot> argument", u);
     return .{ .ok = .{ .command = .{ .restore = .{
         .ws = target,
         .snapshot = snap,
@@ -616,7 +759,7 @@ fn parseRestore(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
 }
 
 fn parseExport(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs export <ws|snapshot> --branch <name> -m <msg> [--onto head|base] [--overwrite-ref] [--allow-branch-namespace] [--dry-run] [--json]";
+    const u = usage.export_cmd;
     var json = json_in;
     var dry_run = dry_in;
     var target: ?[]const u8 = null;
@@ -629,7 +772,9 @@ fn parseExport(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("export", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -664,14 +809,14 @@ fn parseExport(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
                 return fail("export", rest[i], "expected --onto head or --onto base");
             }
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("export", a, usage);
+            return fail("export", a, u);
         } else if (target == null) {
             target = a;
         } else {
             return fail("export", a, "unexpected extra positional argument");
         }
     }
-    const tgt = target orelse return fail("export", "missing <ws|snapshot> argument", usage);
+    const tgt = target orelse return fail("export", "missing <ws|snapshot> argument", u);
     const br = branch orelse return fail("export", "missing --branch <name>", "pass --branch <name>");
     const message = msg orelse return fail("export", "missing -m <msg>", "pass -m <msg>");
     if (message.len == 0) return fail("export", "export message cannot be empty", "pass a non-empty -m <msg>");
@@ -686,13 +831,15 @@ fn parseExport(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
 }
 
 fn parseRm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs rm <ws> [--discard-unexported] [--dry-run] [--json]";
+    const u = usage.rm;
     var json = json_in;
     var dry_run = dry_in;
     var ws: ?[]const u8 = null;
     var discard_unexported = false;
-    for (rest) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
+    for (rest, 0..) |a, idx| {
+        if (isHelpFlag(a)) {
+            return helpResult("rm", u, json, rest[idx + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -701,26 +848,28 @@ fn parseRm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult 
         } else if (std.mem.eql(u8, a, "--discard-unexported")) {
             discard_unexported = true;
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("rm", a, usage);
+            return fail("rm", a, u);
         } else if (ws == null) {
             ws = a;
         } else {
             return fail("rm", a, "unexpected extra positional argument");
         }
     }
-    const target = ws orelse return fail("rm", "missing <ws> argument", usage);
+    const target = ws orelse return fail("rm", "missing <ws> argument", u);
     return .{ .ok = .{ .command = .{ .rm = .{ .ws = target, .discard_unexported = discard_unexported } }, .json = json, .dry_run = dry_run } };
 }
 
 fn parsePin(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs pin <snapshot> <name> [--overwrite-ref] [--dry-run] [--json]";
+    const u = usage.pin;
     var json = json_in;
     var dry_run = dry_in;
     var snapshot: ?[]const u8 = null;
     var name: ?[]const u8 = null;
     var overwrite_ref = false;
-    for (rest) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
+    for (rest, 0..) |a, idx| {
+        if (isHelpFlag(a)) {
+            return helpResult("pin", u, json, rest[idx + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -729,7 +878,7 @@ fn parsePin(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
         } else if (std.mem.eql(u8, a, "--overwrite-ref")) {
             overwrite_ref = true;
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("pin", a, usage);
+            return fail("pin", a, u);
         } else if (snapshot == null) {
             snapshot = a;
         } else if (name == null) {
@@ -738,8 +887,8 @@ fn parsePin(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
             return fail("pin", a, "unexpected extra positional argument");
         }
     }
-    const snap = snapshot orelse return fail("pin", "missing <snapshot> argument", usage);
-    const pin_name = name orelse return fail("pin", "missing <name> argument", usage);
+    const snap = snapshot orelse return fail("pin", "missing <snapshot> argument", u);
+    const pin_name = name orelse return fail("pin", "missing <name> argument", u);
     return .{ .ok = .{ .command = .{ .pin = .{
         .snapshot = snap,
         .name = pin_name,
@@ -748,31 +897,33 @@ fn parsePin(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
 }
 
 fn parseUnpin(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs unpin <name> [--dry-run] [--json]";
+    const u = usage.unpin;
     var json = json_in;
     var dry_run = dry_in;
     var name: ?[]const u8 = null;
-    for (rest) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
+    for (rest, 0..) |a, idx| {
+        if (isHelpFlag(a)) {
+            return helpResult("unpin", u, json, rest[idx + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
         } else if (isForceFlag(a)) {
             return failForceRemoved("unpin", "use --overwrite-ref (export/pin) or --discard-unexported (rm)");
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("unpin", a, usage);
+            return fail("unpin", a, u);
         } else if (name == null) {
             name = a;
         } else {
             return fail("unpin", a, "unexpected extra positional argument");
         }
     }
-    const pin_name = name orelse return fail("unpin", "missing <name> argument", usage);
+    const pin_name = name orelse return fail("unpin", "missing <name> argument", u);
     return .{ .ok = .{ .command = .{ .unpin = .{ .name = pin_name } }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>";
+    const u = usage.exec;
     var json = json_in;
     var dry_run = dry_in;
     var ws: ?[]const u8 = null;
@@ -789,6 +940,8 @@ fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
         if (std.mem.eql(u8, a, "--")) {
             cmd_slice = rest[i + 1 ..];
             break;
+        } else if (isHelpFlag(a)) {
+            return helpResult("exec", u, json, rest[i + 1 ..], dry_run);
         } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
@@ -825,15 +978,15 @@ fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             i += 1;
             timeout_s = std.fmt.parseInt(u64, rest[i], 10) catch return fail("exec", rest[i], "expected non-negative integer seconds");
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("exec", a, usage);
+            return fail("exec", a, u);
         } else if (ws == null) {
             ws = a;
         } else {
             return fail("exec", a, "separate child command with `--`");
         }
     }
-    const target = ws orelse return fail("exec", "missing <ws> argument", usage);
-    if (cmd_slice.len == 0) return fail("exec", "missing command after `--`", usage);
+    const target = ws orelse return fail("exec", "missing <ws> argument", u);
+    if (cmd_slice.len == 0) return fail("exec", "missing command after `--`", u);
     return .{ .ok = .{ .command = .{ .exec = .{
         .ws = target,
         .jobs = jobs,
@@ -846,12 +999,14 @@ fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
 }
 
 fn parseLs(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs ls [--deleted] [--json]";
+    const u = usage.ls;
     var json = json_in;
     var dry_run = dry_in;
     var deleted = false;
-    for (rest) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
+    for (rest, 0..) |a, idx| {
+        if (isHelpFlag(a)) {
+            return helpResult("ls", u, json, rest[idx + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -860,44 +1015,48 @@ fn parseLs(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult 
         } else if (std.mem.eql(u8, a, "--deleted")) {
             deleted = true;
         } else {
-            return fail("ls", a, usage);
+            return fail("ls", a, u);
         }
     }
     return .{ .ok = .{ .command = .{ .ls = .{ .deleted = deleted } }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseShow(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs show <target> [--json]";
+    const u = usage.show;
     var json = json_in;
     var dry_run = dry_in;
     var target: ?[]const u8 = null;
-    for (rest) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
+    for (rest, 0..) |a, idx| {
+        if (isHelpFlag(a)) {
+            return helpResult("show", u, json, rest[idx + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
         } else if (isForceFlag(a)) {
             return failForceRemoved("show", "use --overwrite-ref (export/pin) or --discard-unexported (rm)");
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("show", a, usage);
+            return fail("show", a, u);
         } else if (target == null) {
             target = a;
         } else {
             return fail("show", a, "unexpected extra positional argument");
         }
     }
-    const tgt = target orelse return fail("show", "missing <target> argument", usage);
+    const tgt = target orelse return fail("show", "missing <target> argument", u);
     return .{ .ok = .{ .command = .{ .show = .{ .target = tgt } }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseDiff(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs diff <range|ws> [--stat] [--json]";
+    const u = usage.diff;
     var json = json_in;
     var dry_run = dry_in;
     var target: ?[]const u8 = null;
     var stat_only = false;
-    for (rest) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
+    for (rest, 0..) |a, idx| {
+        if (isHelpFlag(a)) {
+            return helpResult("diff", u, json, rest[idx + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -908,19 +1067,19 @@ fn parseDiff(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
         } else if (std.mem.eql(u8, a, "--stat")) {
             stat_only = true;
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("diff", a, usage);
+            return fail("diff", a, u);
         } else if (target == null) {
             target = a;
         } else {
             return fail("diff", a, "unexpected extra positional argument");
         }
     }
-    const tgt = target orelse return fail("diff", "missing <range|ws> argument", usage);
+    const tgt = target orelse return fail("diff", "missing <range|ws> argument", u);
     return .{ .ok = .{ .command = .{ .diff = .{ .target = tgt, .stat_only = stat_only } }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseRefs(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs refs [--node <ws>] [--pins] [--json]";
+    const u = usage.refs;
     var json = json_in;
     var dry_run = dry_in;
     var node: ?[]const u8 = null;
@@ -928,7 +1087,9 @@ fn parseRefs(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("refs", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -943,32 +1104,34 @@ fn parseRefs(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             i += 1;
             node = rest[i];
         } else {
-            return fail("refs", a, usage);
+            return fail("refs", a, u);
         }
     }
     return .{ .ok = .{ .command = .{ .refs = .{ .node = node, .pins = pins } }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseLeases(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs leases [--json]";
+    const u = usage.leases;
     var json = json_in;
     var dry_run = dry_in;
-    for (rest) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
+    for (rest, 0..) |a, idx| {
+        if (isHelpFlag(a)) {
+            return helpResult("leases", u, json, rest[idx + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
         } else if (isForceFlag(a)) {
             return failForceRemoved("leases", "use `metafs sys lease revoke <slot_id> --ack-unsafe`");
         } else {
-            return fail("leases", a, usage);
+            return fail("leases", a, u);
         }
     }
     return .{ .ok = .{ .command = .{ .leases = .{} }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseOps(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs ops [--all] [--node <ws>] [--json]";
+    const u = usage.ops;
     var json = json_in;
     var dry_run = dry_in;
     var all = false;
@@ -976,7 +1139,9 @@ fn parseOps(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("ops", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -991,14 +1156,14 @@ fn parseOps(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
             i += 1;
             node = rest[i];
         } else {
-            return fail("ops", a, usage);
+            return fail("ops", a, u);
         }
     }
     return .{ .ok = .{ .command = .{ .ops = .{ .all = all, .node = node } }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseEnv(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] [--git-shim=readonly|off] [--json]";
+    const u = usage.env;
     var json = json_in;
     var dry_run = dry_in;
     var ws: ?[]const u8 = null;
@@ -1009,7 +1174,9 @@ fn parseEnv(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("env", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -1051,14 +1218,14 @@ fn parseEnv(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
             i += 1;
             jobs = parsePositiveU32(rest[i]) orelse return fail("env", rest[i], "--jobs must be a positive integer >= 1");
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("env", a, usage);
+            return fail("env", a, u);
         } else if (ws == null) {
             ws = a;
         } else {
             return fail("env", a, "unexpected extra positional argument");
         }
     }
-    const target = ws orelse return fail("env", "missing <ws> argument", usage);
+    const target = ws orelse return fail("env", "missing <ws> argument", u);
     return .{ .ok = .{ .command = .{ .env = .{
         .ws = target,
         .format = format,
@@ -1069,7 +1236,7 @@ fn parseEnv(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
 }
 
 fn parseFork(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs fork <src> <new> [--seeds <tree|none>] [--no-snap-source] [--require-clean] [--copy-build-cache] [--config <path>] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]";
+    const u = usage.fork;
     var json = json_in;
     var dry_run = dry_in;
     var src: ?[]const u8 = null;
@@ -1085,7 +1252,9 @@ fn parseFork(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("fork", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -1122,7 +1291,7 @@ fn parseFork(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
                 return fail("fork", "too many --exclude flags", "limit --exclude to 64 patterns");
             }
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("fork", a, usage);
+            return fail("fork", a, u);
         } else if (src == null) {
             src = a;
         } else if (new_name == null) {
@@ -1131,8 +1300,8 @@ fn parseFork(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
             return fail("fork", a, "unexpected extra positional argument");
         }
     }
-    const s = src orelse return fail("fork", "missing <src> argument", usage);
-    const n = new_name orelse return fail("fork", "missing <new> argument", usage);
+    const s = src orelse return fail("fork", "missing <src> argument", u);
+    const n = new_name orelse return fail("fork", "missing <new> argument", u);
     return .{ .ok = .{ .command = .{ .fork = .{
         .src = s,
         .new_name = n,
@@ -1147,7 +1316,7 @@ fn parseFork(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
 }
 
 fn parseTry(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs try <ws> [-m <msg>] [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>";
+    const u = usage.try_cmd;
     var json = json_in;
     var dry_run = dry_in;
     var ws: ?[]const u8 = null;
@@ -1165,6 +1334,8 @@ fn parseTry(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
         if (std.mem.eql(u8, a, "--")) {
             cmd_slice = rest[i + 1 ..];
             break;
+        } else if (isHelpFlag(a)) {
+            return helpResult("try", u, json, rest[i + 1 ..], dry_run);
         } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
@@ -1210,15 +1381,15 @@ fn parseTry(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
             i += 1;
             timeout_s = std.fmt.parseInt(u64, rest[i], 10) catch return fail("try", rest[i], "expected non-negative integer seconds");
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("try", a, usage);
+            return fail("try", a, u);
         } else if (ws == null) {
             ws = a;
         } else {
             return fail("try", a, "separate child command with `--`");
         }
     }
-    const target = ws orelse return fail("try", "missing <ws> argument", usage);
-    if (cmd_slice.len == 0) return fail("try", "missing command after `--`", usage);
+    const target = ws orelse return fail("try", "missing <ws> argument", u);
+    if (cmd_slice.len == 0) return fail("try", "missing command after `--`", u);
     return .{ .ok = .{ .command = .{ .@"try" = .{
         .ws = target,
         .message = message,
@@ -1232,44 +1403,48 @@ fn parseTry(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
 }
 
 fn parseStatus(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs status <ws> [--json]";
+    const u = usage.status;
     var json = json_in;
     var dry_run = dry_in;
     var ws: ?[]const u8 = null;
-    for (rest) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
+    for (rest, 0..) |a, idx| {
+        if (isHelpFlag(a)) {
+            return helpResult("status", u, json, rest[idx + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
         } else if (isForceFlag(a)) {
             return failForceRemoved("status", "use --overwrite-ref (export/pin) or --discard-unexported (rm)");
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("status", a, usage);
+            return fail("status", a, u);
         } else if (ws == null) {
             ws = a;
         } else {
             return fail("status", a, "unexpected extra positional argument");
         }
     }
-    const target = ws orelse return fail("status", "missing <ws> argument", usage);
+    const target = ws orelse return fail("status", "missing <ws> argument", u);
     return .{ .ok = .{ .command = .{ .status = .{ .ws = target } }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseSys(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs sys <init|doctor|gc|pool init|warm|lease revoke|resources ls|resources release> [flags]";
+    const u = usage.sys;
     var json = json_in;
     var dry_run = dry_in;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("sys", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
         } else if (isForceFlag(a)) {
             return failForceRemoved("sys", "use --overwrite-ref (export/pin), --discard-unexported (rm), or --ack-unsafe (sys lease revoke)");
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("sys", a, usage);
+            return fail("sys", a, u);
         } else {
             const sub = a;
             const sub_rest = rest[i + 1 ..];
@@ -1280,59 +1455,65 @@ fn parseSys(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
             if (std.mem.eql(u8, sub, "warm")) return parseSysWarm(sub_rest, json, dry_run);
             if (std.mem.eql(u8, sub, "lease")) return parseSysLease(sub_rest, json, dry_run);
             if (std.mem.eql(u8, sub, "resources")) return parseSysResources(sub_rest, json, dry_run);
-            return fail("sys", sub, usage);
+            return fail("sys", sub, u);
         }
     }
-    return fail("sys", "missing sys subcommand", usage);
+    return fail("sys", "missing sys subcommand", u);
 }
 
 fn parseSysResources(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs sys resources <ls|release <owner_token>> [--json]";
+    const u = usage.sys_resources;
     var json = json_in;
     var dry_run = dry_in;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("sys resources", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("sys resources", a, usage);
+            return fail("sys resources", a, u);
         } else if (std.mem.eql(u8, a, "ls")) {
-            for (rest[i + 1 ..]) |b| {
-                if (std.mem.eql(u8, b, "--json")) json = true
+            for (rest[i + 1 ..], 0..) |b, j| {
+                if (isHelpFlag(b)) return helpResult("sys resources ls", usage.sys_resources_ls, json, rest[i + 1 + j + 1 ..], dry_run)
+                else if (std.mem.eql(u8, b, "--json")) json = true
                 else if (std.mem.eql(u8, b, "--dry-run")) dry_run = true
-                else return fail("sys resources ls", b, "usage: metafs sys resources ls [--json]");
+                else return fail("sys resources ls", b, usage.sys_resources_ls);
             }
             return .{ .ok = .{ .command = .sys_resources_ls, .json = json, .dry_run = dry_run } };
         } else if (std.mem.eql(u8, a, "release")) {
             var token: ?[]const u8 = null;
-            for (rest[i + 1 ..]) |b| {
-                if (std.mem.eql(u8, b, "--json")) json = true
+            for (rest[i + 1 ..], 0..) |b, j| {
+                if (isHelpFlag(b)) return helpResult("sys resources release", usage.sys_resources_release, json, rest[i + 1 + j + 1 ..], dry_run)
+                else if (std.mem.eql(u8, b, "--json")) json = true
                 else if (std.mem.eql(u8, b, "--dry-run")) dry_run = true
-                else if (std.mem.startsWith(u8, b, "-")) return fail("sys resources release", b, "usage: metafs sys resources release <owner_token> [--dry-run] [--json]")
+                else if (std.mem.startsWith(u8, b, "-")) return fail("sys resources release", b, usage.sys_resources_release)
                 else if (token == null) token = b
                 else return fail("sys resources release", b, "unexpected extra positional argument");
             }
-            const tok = token orelse return fail("sys resources release", "missing <owner_token>", "usage: metafs sys resources release <owner_token> [--dry-run] [--json]");
+            const tok = token orelse return fail("sys resources release", "missing <owner_token>", usage.sys_resources_release);
             return .{ .ok = .{ .command = .{ .sys_resources_release = .{ .owner_token = tok } }, .json = json, .dry_run = dry_run } };
         } else {
-            return fail("sys resources", a, usage);
+            return fail("sys resources", a, u);
         }
     }
-    return fail("sys resources", "missing resources subcommand", usage);
+    return fail("sys resources", "missing resources subcommand", u);
 }
 
 fn parseSysInit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs sys init [--ws-root <path>] [--adapters csv] [--exclude pat] [--allow-cross-fs-copy] [--dry-run] [--json]";
+    const u = usage.sys_init;
     var json = json_in;
     var dry_run = dry_in;
     var out: InitArgs = .{};
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("sys init", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -1361,20 +1542,22 @@ fn parseSysInit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
                 return fail("sys init", "too many --exclude flags", "limit --exclude to 64 patterns");
             }
         } else {
-            return fail("sys init", a, usage);
+            return fail("sys init", a, u);
         }
     }
     return .{ .ok = .{ .command = .{ .sys_init = out }, .json = json, .dry_run = dry_run } };
 }
 
 fn parseSysDoctor(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs sys doctor [--repair] [--rebuild-cache] [--dry-run] [--json]";
+    const u = usage.sys_doctor;
     var json = json_in;
     var dry_run = dry_in;
     var repair = false;
     var rebuild_cache = false;
-    for (rest) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
+    for (rest, 0..) |a, idx| {
+        if (isHelpFlag(a)) {
+            return helpResult("sys doctor", u, json, rest[idx + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -1387,7 +1570,7 @@ fn parseSysDoctor(rest: []const [:0]const u8, json_in: bool, dry_in: bool) Parse
         } else if (std.mem.eql(u8, a, "--rebuild-cache")) {
             rebuild_cache = true;
         } else {
-            return fail("sys doctor", a, usage);
+            return fail("sys doctor", a, u);
         }
     }
     return .{ .ok = .{ .command = .{ .sys_doctor = .{
@@ -1397,12 +1580,14 @@ fn parseSysDoctor(rest: []const [:0]const u8, json_in: bool, dry_in: bool) Parse
 }
 
 fn parseSysGc(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs sys gc [--purge-warm-cache] [--dry-run] [--json]";
+    const u = usage.sys_gc;
     var json = json_in;
     var dry_run = dry_in;
     var purge_warm_cache = false;
-    for (rest) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
+    for (rest, 0..) |a, idx| {
+        if (isHelpFlag(a)) {
+            return helpResult("sys gc", u, json, rest[idx + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -1413,7 +1598,7 @@ fn parseSysGc(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResu
         } else if (std.mem.eql(u8, a, "--purge-warm-cache")) {
             purge_warm_cache = true;
         } else {
-            return fail("sys gc", a, usage);
+            return fail("sys gc", a, u);
         }
     }
     return .{ .ok = .{ .command = .{ .sys_gc = .{ .purge_warm_cache = purge_warm_cache } }, .json = json, .dry_run = dry_run } };
@@ -1439,37 +1624,41 @@ pub fn parsePoolSizeBytes(raw: []const u8) ?u64 {
 }
 
 fn parseSysPool(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs sys pool init [--size <N><M|G|T>] [--fs btrfs|xfs] [--path <dir>] [--dry-run] [--json]";
+    const u = usage.sys_pool_init;
     var json = json_in;
     var dry_run = dry_in;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("sys pool", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
         } else if (isForceFlag(a)) {
             return failForceRemoved("sys pool init", "use --overwrite-ref (export/pin) or --discard-unexported (rm)");
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("sys pool init", a, usage);
+            return fail("sys pool init", a, u);
         } else {
-            if (!std.mem.eql(u8, a, "init")) return fail("sys pool", a, usage);
+            if (!std.mem.eql(u8, a, "init")) return fail("sys pool", a, u);
             return parseSysPoolInit(rest[i + 1 ..], json, dry_run);
         }
     }
-    return fail("sys pool", "missing pool subcommand", usage);
+    return fail("sys pool", "missing pool subcommand", u);
 }
 
 fn parseSysPoolInit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs sys pool init [--size <N><M|G|T>] [--fs btrfs|xfs] [--path <dir>] [--dry-run] [--json]";
+    const u = usage.sys_pool_init;
     var json = json_in;
     var dry_run = dry_in;
     var out: PoolInitArgs = .{};
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("sys pool init", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -1504,7 +1693,7 @@ fn parseSysPoolInit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) Par
             i += 1;
             out.path = rest[i];
         } else {
-            return fail("sys pool init", a, usage);
+            return fail("sys pool init", a, u);
         }
     }
 
@@ -1520,7 +1709,7 @@ fn parseSysPoolInit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) Par
 }
 
 fn parseSysWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs sys warm <ws> [--profile dev|release] [--target triple] [--features csv] [--offline] [--jobs N] [--no-slot] [--dry-run] [--json]";
+    const u = usage.sys_warm;
     var json = json_in;
     var dry_run = dry_in;
     var ws: ?[]const u8 = null;
@@ -1534,7 +1723,9 @@ fn parseSysWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("sys warm", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -1572,14 +1763,14 @@ fn parseSysWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
             i += 1;
             features_csv = rest[i];
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("sys warm", a, usage);
+            return fail("sys warm", a, u);
         } else if (ws == null) {
             ws = a;
         } else {
             return fail("sys warm", a, "unexpected extra positional argument");
         }
     }
-    const target_ws = ws orelse return fail("sys warm", "missing <ws> argument", usage);
+    const target_ws = ws orelse return fail("sys warm", "missing <ws> argument", u);
     return .{ .ok = .{ .command = .{ .sys_warm = .{
         .ws = target_ws,
         .profile = profile,
@@ -1592,36 +1783,40 @@ fn parseSysWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
 }
 
 fn parseSysLease(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs sys lease revoke <slot_id> --ack-unsafe [--dry-run] [--json]";
+    const u = usage.sys_lease_revoke;
     var json = json_in;
     var dry_run = dry_in;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (std.mem.eql(u8, a, "--json")) {
+        if (isHelpFlag(a)) {
+            return helpResult("sys lease", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
         } else if (isForceFlag(a)) {
             return failForceRemoved("sys lease revoke", "use --ack-unsafe instead of --force");
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("sys lease", a, usage);
+            return fail("sys lease", a, u);
         } else {
-            if (!std.mem.eql(u8, a, "revoke")) return fail("sys lease", a, usage);
+            if (!std.mem.eql(u8, a, "revoke")) return fail("sys lease", a, u);
             return parseSysLeaseRevoke(rest[i + 1 ..], json, dry_run);
         }
     }
-    return fail("sys lease", "missing lease subcommand", usage);
+    return fail("sys lease", "missing lease subcommand", u);
 }
 
 fn parseSysLeaseRevoke(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
-    const usage = "usage: metafs sys lease revoke <slot_id> --ack-unsafe [--dry-run] [--json]";
+    const u = usage.sys_lease_revoke;
     var json = json_in;
     var dry_run = dry_in;
     var slot_id: ?i64 = null;
     var ack_unsafe = false;
-    for (rest) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
+    for (rest, 0..) |a, idx| {
+        if (isHelpFlag(a)) {
+            return helpResult("sys lease revoke", u, json, rest[idx + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, a, "--dry-run")) {
             dry_run = true;
@@ -1630,7 +1825,7 @@ fn parseSysLeaseRevoke(rest: []const [:0]const u8, json_in: bool, dry_in: bool) 
         } else if (std.mem.eql(u8, a, "--ack-unsafe")) {
             ack_unsafe = true;
         } else if (std.mem.startsWith(u8, a, "-")) {
-            return fail("sys lease revoke", a, usage);
+            return fail("sys lease revoke", a, u);
         } else if (slot_id == null) {
             slot_id = parsePositiveSlotId(a) orelse {
                 return fail("sys lease revoke", a, "expected positive integer <slot_id>");
@@ -1639,7 +1834,7 @@ fn parseSysLeaseRevoke(rest: []const [:0]const u8, json_in: bool, dry_in: bool) 
             return fail("sys lease revoke", a, "unexpected extra positional argument");
         }
     }
-    const id = slot_id orelse return fail("sys lease revoke", "missing <slot_id> argument", usage);
+    const id = slot_id orelse return fail("sys lease revoke", "missing <slot_id> argument", u);
     if (!ack_unsafe) {
         return failCode(
             "sys lease revoke",
@@ -1970,7 +2165,7 @@ test "all 10 removed v1 commands return CLI_V1_REMOVED with exact v2 hint" {
     const cases = [_]Case{
         .{ .cmd = "list", .hint_substr = "ls [--deleted]" },
         .{ .cmd = "checkpoint", .hint_substr = "snap <ws> -m <msg>" },
-        .{ .cmd = "commit", .hint_substr = "export <ws|snapshot> --branch <name> -m <msg>" },
+        .{ .cmd = "commit", .hint_substr = "export <ws|snapshot> --branch metafs/<name> -m <msg>" },
         .{ .cmd = "init", .hint_substr = "sys init" },
         .{ .cmd = "doctor", .hint_substr = "sys doctor" },
         .{ .cmd = "gc", .hint_substr = "sys gc" },
@@ -2034,4 +2229,93 @@ test "removed v1 flags, mutual exclusion, and ACK_UNSAFE_REQUIRED" {
     try std.testing.expectEqualStrings("ACK_UNSAFE_REQUIRED", no_ack.err.error_code);
     const no_ack_dry = parse(&.{ "metafs", "sys", "lease", "revoke", "5", "--dry-run" });
     try std.testing.expectEqualStrings("ACK_UNSAFE_REQUIRED", no_ack_dry.err.error_code);
+}
+
+test "subcommand --help/-h and help <topic> return .help while exec -- --help passes through" {
+    {
+        const r = parse(&.{ "metafs", "create", "--help" });
+        try std.testing.expect(r == .ok and r.ok.command == .help);
+        try std.testing.expectEqualStrings("create", r.ok.command.help.topic.?);
+        try std.testing.expect(!r.ok.json);
+    }
+    {
+        const r = parse(&.{ "metafs", "create", "--help", "--json" });
+        try std.testing.expect(r == .ok and r.ok.command == .help and r.ok.json);
+        try std.testing.expectEqualStrings("create", r.ok.command.help.topic.?);
+    }
+    {
+        const r = parse(&.{ "metafs", "sys", "--help", "--json" });
+        try std.testing.expect(r == .ok and r.ok.command == .help and r.ok.json);
+        try std.testing.expectEqualStrings("sys", r.ok.command.help.topic.?);
+    }
+    {
+        const r = parse(&.{ "metafs", "sys", "init", "-h" });
+        try std.testing.expect(r == .ok and r.ok.command == .help);
+        try std.testing.expectEqualStrings("sys init", r.ok.command.help.topic.?);
+    }
+    {
+        const r = parse(&.{ "metafs", "sys", "resources", "ls", "--help" });
+        try std.testing.expect(r == .ok and r.ok.command == .help);
+        try std.testing.expectEqualStrings("sys resources ls", r.ok.command.help.topic.?);
+    }
+    {
+        const r = parse(&.{ "metafs", "help", "create", "--json" });
+        try std.testing.expect(r == .ok and r.ok.command == .help and r.ok.json);
+        try std.testing.expectEqualStrings("create", r.ok.command.help.topic.?);
+    }
+    {
+        const r = parse(&.{ "metafs", "exec", "ws", "--", "ls", "--help" });
+        try std.testing.expect(r == .ok and r.ok.command == .exec);
+        try std.testing.expectEqualStrings("--help", r.ok.command.exec.cmd[1]);
+    }
+    {
+        const r = parse(&.{ "metafs", "exec", "--help", "--json" });
+        try std.testing.expect(r == .ok and r.ok.command == .help and r.ok.json);
+        try std.testing.expectEqualStrings("exec", r.ok.command.help.topic.?);
+    }
+    {
+        const r = parse(&.{ "metafs", "snap", "ws", "-m", "-h" });
+        try std.testing.expect(r == .ok and r.ok.command == .snap);
+        try std.testing.expectEqualStrings("-h", r.ok.command.snap.message);
+    }
+    {
+        const r = parse(&.{ "metafs", "snap", "ws", "-m", "--help" });
+        try std.testing.expect(r == .ok and r.ok.command == .snap);
+        try std.testing.expectEqualStrings("--help", r.ok.command.snap.message);
+    }
+    {
+        const r = parse(&.{ "metafs", "export", "ws", "--branch", "metafs/x", "-m", "-h" });
+        try std.testing.expect(r == .ok and r.ok.command == .@"export");
+        try std.testing.expectEqualStrings("-h", r.ok.command.@"export".message);
+    }
+    {
+        const r = parse(&.{ "metafs", "sys", "bogus", "--help" });
+        try std.testing.expect(r == .err);
+        try std.testing.expectEqualStrings("INVALID_ARGUMENT", r.err.error_code);
+    }
+    {
+        const r = parse(&.{ "metafs", "help", "sys", "bogus" });
+        try std.testing.expect(r == .err);
+        try std.testing.expectEqualStrings("INVALID_ARGUMENT", r.err.error_code);
+    }
+    {
+        const r = parse(&.{ "metafs", "sys", "pool", "bogus", "--help" });
+        try std.testing.expect(r == .err);
+        try std.testing.expectEqualStrings("INVALID_ARGUMENT", r.err.error_code);
+    }
+    {
+        const r = parse(&.{ "metafs", "sys", "lease", "bogus", "--help" });
+        try std.testing.expect(r == .err);
+        try std.testing.expectEqualStrings("INVALID_ARGUMENT", r.err.error_code);
+    }
+    {
+        const r = parse(&.{ "metafs", "sys", "resources", "bogus", "--help" });
+        try std.testing.expect(r == .err);
+        try std.testing.expectEqualStrings("INVALID_ARGUMENT", r.err.error_code);
+    }
+    {
+        const r = parse(&.{ "metafs", "sys", "init", "--help", "--json" });
+        try std.testing.expect(r == .ok and r.ok.command == .help and r.ok.json);
+        try std.testing.expectEqualStrings("sys init", r.ok.command.help.topic.?);
+    }
 }

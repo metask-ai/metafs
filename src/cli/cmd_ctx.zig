@@ -7,6 +7,8 @@ const cow = @import("cow");
 const git = @import("git");
 const json_mod = @import("json.zig");
 const git_shim = @import("git_shim.zig");
+const cmd_fs = @import("cmd_fs.zig");
+const barrier = @import("barrier.zig");
 
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -544,9 +546,117 @@ pub fn emitOpenHomeDbError(env: ExecEnv, cmd: []const u8, err: anyerror) core.Ex
     };
 }
 
+fn hasValidLayer2Barrier(
+    allocator: std.mem.Allocator,
+    io: Io,
+    ws_root_cand: []const u8,
+) bool {
+    const l2_path = Dir.path.join(allocator, &.{ ws_root_cand, ".git" }) catch return false;
+    defer allocator.free(l2_path);
+    const st = Dir.cwd().statFile(io, l2_path, .{ .follow_symlinks = false }) catch return false;
+    if (st.kind != .file) return false;
+    const content = Dir.cwd().readFileAlloc(io, l2_path, allocator, .limited(4096)) catch return false;
+    defer allocator.free(content);
+    return std.mem.eql(u8, content, barrier.barrier_gitfile_content);
+}
+
+fn tryDiscoverHostFromMetafsDir(
+    allocator: std.mem.Allocator,
+    io: Io,
+    metafs_dir: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+) ?git.RepoInfo {
+    const candidate_host = Dir.path.dirname(metafs_dir) orelse return null;
+    if (candidate_host.len == 0) return null;
+    const db_path = store.projectStateDbPath(allocator, metafs_dir) catch return null;
+    defer allocator.free(db_path);
+    const st = Dir.cwd().statFile(io, db_path, .{ .follow_symlinks = false }) catch return null;
+    if (st.kind != .file) return null;
+    return git.discoverRepoWithEnv(allocator, io, candidate_host, environ_map) catch null;
+}
+
+/// Discovers the host git repository from `start_path`, falling back when invoked
+/// from inside an initialized workspace `work/` directory (without weakening raw
+/// `git`'s Layer-2 `.git` barrier).
+pub fn discoverHostRepoWithEnv(
+    allocator: std.mem.Allocator,
+    io: Io,
+    start_path: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+) !git.RepoInfo {
+    if (git.discoverRepoWithEnv(allocator, io, start_path, environ_map)) |info| {
+        return info;
+    } else |err| switch (err) {
+        error.NotAGitRepo => {},
+        else => return err,
+    }
+
+    const canon_cwd = realPathOwned(allocator, io, start_path) catch return error.NotAGitRepo;
+    defer allocator.free(canon_cwd);
+
+    // Strategy A: project-local structural walk `<host>/.metafs/.../<node_id>/work[/...]`.
+    var cur: []const u8 = canon_cwd;
+    while (cur.len > 0) {
+        if (std.mem.eql(u8, Dir.path.basename(cur), "work")) {
+            if (Dir.path.dirname(cur)) |node_dir| {
+                const node_base = Dir.path.basename(node_dir);
+                if (node_base.len > 0 and !std.mem.eql(u8, node_base, ".") and !std.mem.eql(u8, node_base, "..")) {
+                    if (Dir.path.dirname(node_dir)) |ws_root_cand| {
+                        if (hasValidLayer2Barrier(allocator, io, ws_root_cand)) {
+                            var p: []const u8 = ws_root_cand;
+                            while (p.len > 0) {
+                                if (std.mem.eql(u8, Dir.path.basename(p), ".metafs")) {
+                                    if (tryDiscoverHostFromMetafsDir(allocator, io, p, environ_map)) |info| {
+                                        return info;
+                                    }
+                                    break;
+                                }
+                                const parent = Dir.path.dirname(p) orelse break;
+                                if (std.mem.eql(u8, parent, p)) break;
+                                p = parent;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const parent = Dir.path.dirname(cur) orelse break;
+        if (std.mem.eql(u8, parent, cur)) break;
+        cur = parent;
+    }
+
+    // Strategy B: external `--ws-root` env-assisted fallback (strictly cwd-verified).
+    if (environ_map) |em| {
+        const env_work = em.get("METAFS_WORK_DIR") orelse "";
+        const env_bf = em.get("METAFS_BINDINGS_FILE") orelse "";
+        if (env_work.len > 0 and env_bf.len > 0) {
+            const canon_work = realPathOwned(allocator, io, env_work) catch return error.NotAGitRepo;
+            defer allocator.free(canon_work);
+            if (cmd_fs.isPathSameOrInside(canon_cwd, canon_work)) {
+                const canon_bf = realPathOwned(allocator, io, env_bf) catch return error.NotAGitRepo;
+                defer allocator.free(canon_bf);
+                var p: []const u8 = canon_bf;
+                while (p.len > 0) {
+                    if (std.mem.eql(u8, Dir.path.basename(p), ".metafs")) {
+                        if (tryDiscoverHostFromMetafsDir(allocator, io, p, environ_map)) |info| {
+                            return info;
+                        }
+                        break;
+                    }
+                    const parent = Dir.path.dirname(p) orelse break;
+                    if (std.mem.eql(u8, parent, p)) break;
+                    p = parent;
+                }
+            }
+        }
+    }
+
+    return error.NotAGitRepo;
+}
+
 pub fn openRepoContextOrErr(env: ExecEnv, cmd: []const u8) RepoCtxResult {
     const a = env.allocator;
-    var info = git.discoverRepoWithEnv(a, env.io, env.cwd, env.environ_map) catch {
+    var info = discoverHostRepoWithEnv(a, env.io, env.cwd, env.environ_map) catch {
         return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, cmd, "NOT_A_GIT_REPO", "current directory is not inside a git repository", false, "cd into a git repository and retry") };
     };
     defer info.deinit(a);

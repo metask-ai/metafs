@@ -1571,7 +1571,7 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
     var local_repo_id_opt: ?[]u8 = null;
     defer if (local_repo_id_opt) |rid| a.free(rid);
 
-    if (git.discoverRepo(a, env.io, env.cwd) catch null) |disc_val| {
+    if (commands.discoverHostRepoWithEnv(a, env.io, env.cwd, env.environ_map) catch null) |disc_val| {
         var disc = disc_val;
         defer disc.deinit(a);
         if (commands.realPathOwned(a, env.io, disc.host_root) catch null) |hr| {

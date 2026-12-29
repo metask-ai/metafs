@@ -60,6 +60,8 @@ flowchart LR
   - `MetaFS-Seq: <0 | 1..>`（必填；脏 `base` 为 `0`，`snap` 在节点内单调递增 `1, 2, ...`，`restore` 后绝不复用）
   - `MetaFS-Kind: base | snap`（必填）
   - `MetaFS-Origin: <40-hex>`（可选；`create --from <tree>` 或 `create --from <snapshot>` 的来源提交 SHA；无提交/unborn 场景省略）
+  - `MetaFS-Public-Base: <40-hex>`（可选；`snap` 写入的宿主公共基线提交 SHA，用于 `pin` / `<sha>` 继承时的 O(1) 基线解析）
+  - `MetaFS-Host-Dirty: true`（可选；`snap` 时若源工作区 `host_dirty_state != clean` 则写入，用于 `rm` 后经 `pin` 恢复或 `export --onto base|head` 时保留脏宿主语义）
   - `MetaFS-Born-Dirty: true`（可选；仅当克隆窗口检测到并发变更时写入）
 - **Clean `base` 复用规则**：当 `create --from host` 且宿主工作树与 index 干净、或 `create --from <snapshot>` 时，MetaFS **直接复用已有 commit SHA**（不制造空壳提交）。`refs/metafs/nodes/<node_id>/base` 本身确立该节点 `seq = 0`，因此**不要求**宿主或外部 Git commit 携带 `MetaFS-*` trailers。
 - **不可变性**：一旦 `Snapshot` commit 写入 Git 对象库，其 tree、parent 与 trailers 永不修改；存活完全取决于 §1.1(3) `Root` 可达性。
@@ -190,7 +192,7 @@ flowchart LR
 
 | 数据维度 | 唯一真相源（SoT） | 说明与重建能力 |
 | --- | --- | --- |
-| Snapshot commit 内容、tree、parent DAG、trailers (`MetaFS-Node`, `MetaFS-Seq`, `MetaFS-Kind`, `MetaFS-Origin`, `MetaFS-Born-Dirty`) | **Git 对象库** | 不可变；SQLite 只缓存摘要 |
+| Snapshot commit 内容、tree、parent DAG、trailers (`MetaFS-Node`, `MetaFS-Seq`, `MetaFS-Kind`, `MetaFS-Origin`, `MetaFS-Public-Base`, `MetaFS-Host-Dirty`, `MetaFS-Born-Dirty`) | **Git 对象库** | 不可变；SQLite 只缓存摘要 |
 | 存活根（`base` / `head` / `branch/<seq>` / `cursor` / `cursor-next`（瞬态） / `pins/<name>`） | **Git `refs/metafs/*`** | **废弃 `node_git_refs` 表**；所有 `refs` 查询直接读 Git `for-each-ref` |
 | `Workspace` 身份（`node_id`, `name`, `state`, `slot`, `base_commit_sha`, `cursor_commit_sha`, `public_base_sha`, `next_seq`, `build_generation`, `origin_*`, `last_export_*`） | **SQLite (`workspaces`)** | 仅存活动工作区状态、轻量 40-hex 锚点与单调序列计数器 |
 | `snapshot_cache`（`seq -> commit_sha` 快速索引、message、files_changed） | **Git（缓存于 SQLite）** | **零入站外键**，随时可丢弃并由 `sys doctor --rebuild-cache` 从 Git 完整重建 |

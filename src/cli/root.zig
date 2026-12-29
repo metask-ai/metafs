@@ -29,50 +29,47 @@ pub const ErrorPayload = json_mod.ErrorPayload;
 pub const VersionEnvelope = json_mod.SuccessEnvelope;
 pub const ErrorEnvelope = json_mod.ErrorEnvelope;
 
+fn stripUsagePrefix(comptime s: []const u8) []const u8 {
+    const prefix = "usage: ";
+    return if (std.mem.startsWith(u8, s, prefix)) s[prefix.len..] else s;
+}
+
 const usage_text =
-    \\metafs - CoW multi-workspace orchestrator for compiled-language AI agents (CLI v2)
-    \\
-    \\Usage:
-    \\  metafs --version [--json]
-    \\  metafs --help
-    \\
-    \\Mutating:
-    \\  metafs create <name> [--from <tree|snapshot>] [--seeds <tree|none>] [--no-snap-source] [--require-clean] [--copy-build-cache] [--config <path>] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]
-    \\  metafs snap <ws> -m <message> [--dry-run] [--json]
-    \\  metafs restore <ws> <snapshot> [--discard-changes | --snap-first] [--clean-ignored] [--clean-build] [--dry-run] [--json]
-    \\  metafs export <ws|snapshot> --branch <name> -m <msg> [--onto head|base] [--overwrite-ref] [--allow-branch-namespace] [--dry-run] [--json]
-    \\  metafs rm <ws> [--discard-unexported] [--dry-run] [--json]
-    \\  metafs pin <snapshot> <name> [--overwrite-ref] [--dry-run] [--json]
-    \\  metafs unpin <name> [--dry-run] [--json]
-    \\  metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>
-    \\
-    \\Read-only:
-    \\  metafs ls [--deleted] [--json]
-    \\  metafs show <ws|snapshot> [--json]
-    \\  metafs diff <range|ws> [--stat] [--json]
-    \\  metafs refs [--node <ws>] [--pins] [--json]
-    \\  metafs leases [--json]
-    \\  metafs ops [--all] [--node <ws>] [--json]
-    \\  metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] [--git-shim=readonly|off] [--json]
-    \\
-    \\Sugar:
-    \\  metafs fork <src> <new_name> [--seeds <tree|none>] [--no-snap-source] [--require-clean] [--copy-build-cache] [--config <path>] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]
-    \\  metafs try <ws> [-m <msg>] [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>
-    \\  metafs status <ws> [--json]
-    \\
-    \\Operations (sys):
-    \\  metafs sys init [--ws-root <path>] [--adapters cpp,rust,zig] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]
-    \\  metafs sys doctor [--repair] [--rebuild-cache] [--dry-run] [--json]
-    \\  metafs sys gc [--purge-warm-cache] [--dry-run] [--json]
-    \\  metafs sys pool init [--size <40G|512M|...>] [--fs <btrfs|xfs>] [--path <dir>] [--dry-run] [--json]
-    \\  metafs sys warm <ws> [--profile <dev|release>] [--target <triple>] [--features <csv>] [--offline] [--jobs N] [--no-slot] [--dry-run] [--json]
-    \\  metafs sys lease revoke <slot_id> --ack-unsafe [--dry-run] [--json]
-    \\  metafs sys resources ls [--json]
-    \\  metafs sys resources release <owner_token> [--dry-run] [--json]
-    \\
-    \\Warning: `metafs sys lease revoke <slot_id> --ack-unsafe` force-removes a lease and may race with live build processes.
-    \\
-;
+    "metafs - CoW multi-workspace orchestrator for compiled-language AI agents (CLI v2)\n\n" ++
+    "Usage:\n" ++
+    "  metafs --version [--json]\n" ++
+    "  metafs --help\n\n" ++
+    "Mutating:\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.create) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.snap) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.restore) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.export_cmd) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.rm) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.pin) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.unpin) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.exec) ++ "\n\n" ++
+    "Read-only:\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.ls) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.show) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.diff) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.refs) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.leases) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.ops) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.env) ++ "\n\n" ++
+    "Sugar:\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.fork) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.try_cmd) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.status) ++ "\n\n" ++
+    "Operations (sys):\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.sys_init) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.sys_doctor) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.sys_gc) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.sys_pool_init) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.sys_warm) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.sys_lease_revoke) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.sys_resources_ls) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.sys_resources_release) ++ "\n\n" ++
+    "Warning: `metafs sys lease revoke <slot_id> --ack-unsafe` force-removes a lease and may race with live build processes.\n";
 
 pub fn zigVersionString() []const u8 {
     return comptime std.fmt.comptimePrint(
@@ -106,10 +103,7 @@ pub fn run(
         },
         .ok => |parsed| switch (parsed.command) {
             .version => return writeVersion(stdout, parsed.json),
-            .help => {
-                stdout.writeAll(usage_text) catch return .general_error;
-                return .ok;
-            },
+            .help => |h| return writeHelp(stdout, parsed.json, h),
             else => return json_mod.emitError(stdout, stderr, parsed.json, .general_error, args_mod.commandName(parsed.command), "ENV_REQUIRED", "command requires Io and environment context", false, "call runWithEnv"),
         },
     }
@@ -208,10 +202,7 @@ pub fn runWithEnvCode(
             };
             const code: u8 = switch (parsed.command) {
                 .version => @intFromEnum(writeVersion(&cw.writer, parsed.json)),
-                .help => blk: {
-                    cw.writer.writeAll(usage_text) catch break :blk @intFromEnum(core.ExitCode.general_error);
-                    break :blk 0;
-                },
+                .help => |h| @intFromEnum(writeHelp(&cw.writer, parsed.json, h)),
                 // Mutating (8)
                 .create => |a| @intFromEnum(commands.cmdCreate(env, a)),
                 .snap => |a| @intFromEnum(commands.cmdSnap(env, a)),
@@ -271,6 +262,23 @@ pub fn runWithEnv(
         6 => .slot_timeout,
         else => .general_error,
     };
+}
+
+fn writeHelp(stdout: *std.Io.Writer, json_mode: bool, h: args_mod.HelpArgs) core.ExitCode {
+    const topic = h.topic orelse "metafs";
+    const usage = h.usage orelse usage_text;
+    if (json_mode) {
+        return json_mod.emitReadOnly(stdout, true, h.topic orelse "help", .{
+            .topic = topic,
+            .usage = usage,
+        }, &.{});
+    }
+    if (h.usage) |u| {
+        stdout.print("{s}\n", .{u}) catch return .general_error;
+    } else {
+        stdout.writeAll(usage_text) catch return .general_error;
+    }
+    return .ok;
 }
 
 fn writeVersion(stdout: *std.Io.Writer, json_mode: bool) core.ExitCode {
@@ -381,4 +389,5 @@ test {
     _ = pool;
     _ = git_shim;
     _ = bindings;
+    _ = commands.cmd_create;
 }

@@ -41,11 +41,42 @@ const InitData = struct {
     already_initialized: bool,
 };
 
+const InitWsRootResult = union(enum) {
+    ok: []u8,
+    exit_code: core.ExitCode,
+};
+
+fn resolveAndValidateInitWsRoot(
+    a: std.mem.Allocator,
+    env: ExecEnv,
+    t_cmd: []const u8,
+    host_root: []const u8,
+    raw_repo_store: []const u8,
+    cwd_canon: []const u8,
+    ws_root_opt: ?[]const u8,
+) InitWsRootResult {
+    const raw_target = if (ws_root_opt) |ws|
+        a.dupe(u8, ws) catch return .{ .exit_code = .general_error }
+    else
+        store.projectNodesDir(a, raw_repo_store) catch return .{ .exit_code = .general_error };
+    defer a.free(raw_target);
+
+    const ws_base = if (isPathSameOrInside(cwd_canon, raw_repo_store)) host_root else cwd_canon;
+    const proposed = resolveProposedPathCanonical(a, env.io, ws_base, raw_target) catch {
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "failed to resolve --ws-root path", false, "check --ws-root path") };
+    };
+    if (isPathSameOrInside(proposed, host_root) and !isPathSameOrInside(proposed, raw_repo_store)) {
+        a.free(proposed);
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path") };
+    }
+    return .{ .ok = proposed };
+}
+
 pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "sys init";
 
-    var info = git.discoverRepoWithEnv(a, env.io, env.cwd, env.environ_map) catch {
+    var info = cmd_ctx.discoverHostRepoWithEnv(a, env.io, env.cwd, env.environ_map) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "NOT_A_GIT_REPO", "current directory is not inside a git repository", false, "run inside a git working tree");
     };
     defer info.deinit(a);
@@ -65,13 +96,20 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     const common_git_dir = git.resolveCommonGitDir(a, env.io, git_dir, env.environ_map) catch (a.dupe(u8, git_dir) catch return .general_error);
     defer a.free(common_git_dir);
 
-    if (args.ws_root) |ws| {
-        const pre_ws_root = resolveProposedPathCanonical(a, env.io, env.cwd, ws) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "failed to resolve --ws-root path", false, "check --ws-root path");
-        };
-        defer a.free(pre_ws_root);
-        if (isPathSameOrInside(pre_ws_root, host_root) and !isPathSameOrInside(pre_ws_root, raw_repo_store)) {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path");
+    const cwd_canon_owned = realPathOwned(a, env.io, env.cwd) catch null;
+    defer if (cwd_canon_owned) |c| a.free(c);
+    const cwd_canon: []const u8 = cwd_canon_owned orelse env.cwd;
+
+    const db_plain_probe = store.projectStateDbPath(a, raw_repo_store) catch return .general_error;
+    defer a.free(db_plain_probe);
+    const store_db_exists = blk: {
+        _ = Dir.cwd().statFile(env.io, db_plain_probe, .{ .follow_symlinks = false }) catch break :blk false;
+        break :blk true;
+    };
+    if (!store_db_exists and args.ws_root != null) {
+        switch (resolveAndValidateInitWsRoot(a, env, t_cmd, host_root, raw_repo_store, cwd_canon, args.ws_root)) {
+            .ok => |p_ws| a.free(p_ws),
+            .exit_code => |code| return code,
         }
     }
 
@@ -152,19 +190,11 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     const repo_id_owned = store.generateId(a, "repo", env.io) catch return .general_error;
     defer a.free(repo_id_owned);
 
-    const raw_ws_root = if (args.ws_root) |ws|
-        a.dupe(u8, ws) catch return .general_error
-    else
-        store.projectNodesDir(a, p.repo_store) catch return .general_error;
-    defer a.free(raw_ws_root);
-
-    const proposed_ws_root = resolveProposedPathCanonical(a, env.io, env.cwd, raw_ws_root) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "failed to resolve --ws-root path", false, "check --ws-root path");
+    const proposed_ws_root = switch (resolveAndValidateInitWsRoot(a, env, t_cmd, host_root, p.repo_store, cwd_canon, args.ws_root)) {
+        .ok => |p_ws| p_ws,
+        .exit_code => |code| return code,
     };
     defer a.free(proposed_ws_root);
-    if (isPathSameOrInside(proposed_ws_root, host_root) and !isPathSameOrInside(proposed_ws_root, p.repo_store)) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path");
-    }
 
     const backend = cow.nativeBackend();
     const probe_target = if (env.dry_run) blk: {
@@ -174,16 +204,16 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
             cur = Dir.path.dirname(cur) orelse break :blk "/";
         }
     } else blk: {
-        Dir.cwd().createDirPath(env.io, raw_ws_root) catch {
+        Dir.cwd().createDirPath(env.io, proposed_ws_root) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create ws_root directory", false, "check permissions or --ws-root path");
         };
-        break :blk raw_ws_root;
+        break :blk proposed_ws_root;
     };
 
     const ws_root = if (env.dry_run)
         a.dupe(u8, proposed_ws_root) catch return .general_error
     else
-        realPathOwned(a, env.io, raw_ws_root) catch {
+        realPathOwned(a, env.io, proposed_ws_root) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve ws_root path", false, "");
         };
     defer a.free(ws_root);

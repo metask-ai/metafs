@@ -439,6 +439,18 @@ pub const OriginWalkResult = struct {
     saw_dirty_base: bool = false,
 };
 
+fn isDirtyMeta(meta: *const git.CommitMeta) bool {
+    return meta.host_dirty or
+        meta.born_dirty or
+        (meta.kind != null and std.mem.eql(u8, meta.kind.?, "base"));
+}
+
+fn nextOriginOrParent(meta: *const git.CommitMeta) ?[40]u8 {
+    if (meta.origin_sha) |o| return o;
+    if (meta.parent_shas.len > 0) return meta.parent_shas[0];
+    return null;
+}
+
 pub fn walkNonPrivateOriginSha(
     allocator: std.mem.Allocator,
     io: Io,
@@ -447,11 +459,15 @@ pub fn walkNonPrivateOriginSha(
     environ_map: *const std.process.Environ.Map,
 ) OriginWalkResult {
     var result: OriginWalkResult = .{
-        .saw_dirty_base = start_meta.born_dirty or
-            (start_meta.kind != null and std.mem.eql(u8, start_meta.kind.?, "base") and start_meta.origin_sha != null),
+        .saw_dirty_base = isDirtyMeta(start_meta),
     };
-    var cur_opt: ?[40]u8 = start_meta.origin_sha;
-    var visited: [16][40]u8 = undefined;
+    // O(1) fast path: commits written with MetaFS-Public-Base need zero history walks.
+    if (start_meta.public_base_sha) |pbs| {
+        result.public_base_sha = pbs;
+        return result;
+    }
+    var cur_opt: ?[40]u8 = nextOriginOrParent(start_meta);
+    var visited: [64][40]u8 = undefined;
     var visited_len: usize = 0;
 
     while (cur_opt) |cur| {
@@ -473,10 +489,14 @@ pub fn walkNonPrivateOriginSha(
             result.public_base_sha = cur;
             break;
         }
-        if (meta.born_dirty or (meta.kind != null and std.mem.eql(u8, meta.kind.?, "base") and meta.origin_sha != null)) {
+        if (isDirtyMeta(&meta)) {
             result.saw_dirty_base = true;
         }
-        cur_opt = meta.origin_sha;
+        if (meta.public_base_sha) |pbs| {
+            result.public_base_sha = pbs;
+            break;
+        }
+        cur_opt = nextOriginOrParent(&meta);
     }
     return result;
 }
@@ -695,6 +715,7 @@ fn emitCreateDryRun(
     seed_spec: *const ResolvedSeedSpec,
     policy: *const LoadedPolicy,
     cfg_val: core.MetafsConfig,
+    port_range_min_override: ?u16,
     new_node_id: []const u8,
     node_dir: []const u8,
     work_path: []const u8,
@@ -713,7 +734,10 @@ fn emitCreateDryRun(
     defer a.free(bindings_file);
     const env_file = store.projectNodeBindingsEnvPath(a, ctx.repo_store, new_node_id) catch return .general_error;
     defer a.free(env_file);
-    const bindings_spec_eff: core.BindingsConfig = cfg_val.bindings orelse .{};
+    var bindings_spec_eff: core.BindingsConfig = cfg_val.bindings orelse .{};
+    if (cfg_val.bindings == null) {
+        if (port_range_min_override) |pmin| bindings_spec_eff.port_pool.base = pmin;
+    }
     var norm_shared = bindings_cli.normalizeSharedBindings(a, env.io, ctx.repo.host_root_path, &bindings_spec_eff) catch return .general_error;
     defer norm_shared.deinit(a);
     var eval_b = core.evaluateBindings(a, &bindings_spec_eff, .{
@@ -1745,6 +1769,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
             &seed_spec,
             &policy,
             cfg_val,
+            if (host_res_cfg_opt) |hc| hc.value.port_range.min else null,
             new_node_id,
             node_dir,
             work_path,
@@ -2079,7 +2104,10 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     const slot_values_json = serializeSlotsKvJson(a, slot_kvs.items) catch return .general_error;
     defer a.free(slot_values_json);
 
-    const bindings_spec_eff: core.BindingsConfig = cfg_val.bindings orelse .{};
+    var bindings_spec_eff: core.BindingsConfig = cfg_val.bindings orelse .{};
+    if (cfg_val.bindings == null and host_res_cfg_opt != null) {
+        bindings_spec_eff.port_pool.base = port_range.min;
+    }
     var norm_shared = bindings_cli.normalizeSharedBindings(a, env.io, ctx.repo.host_root_path, &bindings_spec_eff) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "BINDINGS_FAILED", "failed to normalize shared binding paths", false, "");
     };
@@ -2266,4 +2294,48 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         env.stderr.print("warning: {s}\n", .{w}) catch {};
     }
     return .ok;
+}
+
+test "walkNonPrivateOriginSha uses O(1) public_base_sha fast path and flags unborn base dirty" {
+    const gpa = std.testing.allocator;
+    const pbs = [_]u8{'a'} ** 40;
+    const sha = [_]u8{'b'} ** 40;
+    const kind_base = try gpa.dupe(u8, "base");
+    defer gpa.free(kind_base);
+    var empty_env = std.process.Environ.Map.init(gpa);
+    defer empty_env.deinit();
+
+    // Passing a nonexistent git_dir proves zero git subprocesses are spawned.
+    const fast_meta: git.CommitMeta = .{
+        .sha = sha,
+        .parent_shas = &.{},
+        .message = @constCast(""),
+        .created_at_ms = 0,
+        .kind = null,
+        .origin_sha = null,
+        .public_base_sha = pbs,
+        .host_dirty = true,
+        .born_dirty = false,
+        .has_metafs_node_trailer = true,
+    };
+    const r_fast = walkNonPrivateOriginSha(gpa, std.testing.io, "/nonexistent-git-dir-o1-proof", &fast_meta, &empty_env);
+    try std.testing.expectEqual(pbs, r_fast.public_base_sha.?);
+    try std.testing.expect(r_fast.saw_dirty_base);
+
+    // Unborn base (`kind == "base"`, `origin_sha == null`, `born_dirty == false`) must set saw_dirty_base = true.
+    const unborn_meta: git.CommitMeta = .{
+        .sha = sha,
+        .parent_shas = &.{},
+        .message = @constCast(""),
+        .created_at_ms = 0,
+        .kind = kind_base,
+        .origin_sha = null,
+        .public_base_sha = null,
+        .host_dirty = false,
+        .born_dirty = false,
+        .has_metafs_node_trailer = true,
+    };
+    const r_unborn = walkNonPrivateOriginSha(gpa, std.testing.io, "/nonexistent-git-dir-o1-proof", &unborn_meta, &empty_env);
+    try std.testing.expect(r_unborn.public_base_sha == null);
+    try std.testing.expect(r_unborn.saw_dirty_base);
 }
