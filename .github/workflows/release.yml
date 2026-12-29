@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       sync_static_only:
-        description: "Only verify and sync install.sh, README*.md, and SKILL.md to Cloudflare R2 (no binary release)"
+        description: "Only verify and sync install.sh, INSTALL.md, README*.md, and SKILL.md to Cloudflare R2 (no binary release)"
         type: boolean
         default: false
 
@@ -179,6 +179,7 @@ jobs:
           put_r2 "latest/VERSION" "dist/VERSION" "text/plain; charset=utf-8"
           put_r2 "latest/SHA256SUMS.txt" "dist/SHA256SUMS.txt" "text/plain; charset=utf-8"
           put_r2 "install.sh" "install.sh" "text/plain; charset=utf-8"
+          put_r2 "INSTALL.md" "docs/AGENT_INSTALL.md" "text/markdown; charset=utf-8"
           put_r2 "README.md" "README.md" "text/markdown; charset=utf-8"
           put_r2 "README.zh-CN.md" "README.zh-CN.md" "text/markdown; charset=utf-8"
           put_r2 "SKILL.md" "skills/metafs/SKILL.md" "text/markdown; charset=utf-8"
@@ -201,6 +202,7 @@ jobs:
           set -euo pipefail
           sh -n install.sh
           bash --posix -n install.sh
+          test -s docs/AGENT_INSTALL.md
           diff -u \
             <(sed '2s/^name: metafs$/name: metafs-workspace/' skills/metafs/SKILL.md) \
             plugins/metafs/skills/metafs-workspace/SKILL.md
@@ -226,6 +228,7 @@ jobs:
               "https://api.cloudflare.com/client/v4/accounts/${CF_R2_ACCOUNT_ID}/r2/buckets/${CF_R2_BUCKET}/objects/${key}" >/dev/null
           }
           put_r2 "install.sh" "install.sh" "text/plain; charset=utf-8"
+          put_r2 "INSTALL.md" "docs/AGENT_INSTALL.md" "text/markdown; charset=utf-8"
           put_r2 "README.md" "README.md" "text/markdown; charset=utf-8"
           put_r2 "README.zh-CN.md" "README.zh-CN.md" "text/markdown; charset=utf-8"
           put_r2 "SKILL.md" "skills/metafs/SKILL.md" "text/markdown; charset=utf-8"

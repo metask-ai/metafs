@@ -9,9 +9,7 @@
 Paste this single prompt into **Antigravity**, **Claude Code**, **Codex**, or **Cursor** (works from any directory — installs MetaFS on your machine without touching any repo):
 
 ```text
-Install MetaFS on this machine by following https://metafs.metask.ai/README.md:
-run `curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto` and verify `~/.local/bin/metafs --version`.
-Do not run `metafs sys init` yet — wait until I ask to use MetaFS inside a specific Git repository.
+Install MetaFS by following https://metafs.metask.ai/INSTALL.md
 ```
 
 Start a fresh session (or reload plugins) so the installed plugin/skill activates; once active, it guides the agent on when to run `metafs sys init` inside a target Git repo.
@@ -242,6 +240,7 @@ Not every integration mechanism is equally reliable. **Prefer a native Plugin (d
 
 ### Further Reading
 
+- [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md) — Concise agent-facing machine-level installation runbook (`https://metafs.metask.ai/INSTALL.md`)
 - [docs/RFC_LOCAL_STORAGE_AND_SLOTS.md](docs/RFC_LOCAL_STORAGE_AND_SLOTS.md) — Project-local `<repo>/.metafs/`, pure host resource ledger, two-layer `.git` barrier, and flexible `slots`
 - [docs/RFC_V2_DOMAIN_MODEL.md](docs/RFC_V2_DOMAIN_MODEL.md) — 5-object domain model, lock ordering, `ro-gitdir`, and storage/migration internals
 - [docs/JSON_SCHEMA_V2.md](docs/JSON_SCHEMA_V2.md) — `JSON_SCHEMA_V2` envelopes, `effects`, exit codes, and CLI reference

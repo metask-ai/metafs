@@ -9,7 +9,7 @@
 把下面这句提示词直接粘贴给 **Antigravity**、**Claude Code**、**Codex** 或 **Cursor**（任意目录可执行，仅完成本机安装，不会改动任何项目）：
 
 ```text
-请按 https://metafs.metask.ai/README.zh-CN.md 在本机安装 MetaFS：执行 `curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto` 并校验 `~/.local/bin/metafs --version`。不要在当前目录执行 `metafs sys init`，等我在具体 Git 仓库需要使用时再初始化。
+请按 https://metafs.metask.ai/INSTALL.md 为我安装 MetaFS
 ```
 
 安装后重启或新开会话即可激活已安装的插件/Skill；后续你在具体 Git 仓库需要并发工作区时，插件与 Skill 会自动引导 Agent 执行 `metafs sys init`。
@@ -240,6 +240,7 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 
 ### 延伸阅读
 
+- [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md) — 面向 AI Agent 的极简本机安装手册（`https://metafs.metask.ai/INSTALL.md`）
 - [docs/RFC_LOCAL_STORAGE_AND_SLOTS.md](docs/RFC_LOCAL_STORAGE_AND_SLOTS.md) — 项目级 `<repo>/.metafs/`、纯宿主资源账本、两层 `.git` 屏障与灵活 `slots`
 - [docs/RFC_V2_DOMAIN_MODEL.md](docs/RFC_V2_DOMAIN_MODEL.md) — 五对象领域模型、锁顺序、`ro-gitdir` 与存储/迁移内部设计
 - [docs/JSON_SCHEMA_V2.md](docs/JSON_SCHEMA_V2.md) — `JSON_SCHEMA_V2` 输出信封、`effects`、退出码与 CLI 参考
