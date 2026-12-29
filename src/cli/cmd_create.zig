@@ -1846,7 +1846,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
                     },
                     .port => {
                         const port = store.claimProjectPort(a, &ctx.db, "__ports__", new_node_id, port_range.min, port_range.max, now) catch |err| switch (err) {
-                            error.SlotResourceExhausted => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", "project port range is exhausted", false, ""),
+                            error.SlotResourceExhausted => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", "project port range is exhausted", false, "remove an unused workspace with `metafs rm` or widen port_range in ~/.metafs/resources.json"),
                             else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim project port", false, ""),
                         };
                         const k = a.dupe(u8, sname) catch return .general_error;
