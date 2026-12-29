@@ -6,17 +6,24 @@
 
 ### Give This Prompt to Your Coding Agent (Fastest Start)
 
-Paste this single prompt into **Antigravity**, **Claude Code**, **Codex**, or **Cursor**:
+Paste this single prompt into **Antigravity**, **Claude Code**, **Codex**, or **Cursor** (works from any directory — installs MetaFS on your machine without touching any repo):
 
 ```text
-Install MetaFS and initialize it in this repository by following https://metafs.metask.ai/README.md:
-run `curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto`, verify `~/.local/bin/metafs --version`, and run `metafs sys init` here.
+Install MetaFS on this machine by following https://metafs.metask.ai/README.md:
+run `curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto` and verify `~/.local/bin/metafs --version`.
+Do not run `metafs sys init` yet — wait until I ask to use MetaFS inside a specific Git repository.
 ```
+
+Start a fresh session (or reload plugins) so the installed plugin/skill activates; once active, it guides the agent on when to run `metafs sys init` inside a target Git repo.
 
 Or run directly in your terminal (Cloudflare R2 CDN, zero `jq`/sudo/Zig/git-clone, mandatory SHA-256 verification):
 
 ```sh
+# 1. Machine-level install (once, from any directory)
 curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
+
+# 2. Per-project usage (later, inside a specific Git repository)
+cd /path/to/your-git-repo
 metafs sys init && metafs create agent-1
 metafs exec agent-1 --git-shim=readonly -- <your-build-or-test-cmd>
 metafs export agent-1 --branch metafs/agent-1 -m "feat: winner"

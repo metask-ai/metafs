@@ -6,16 +6,22 @@
 
 ### 一句话发给你的 Coding Agent（最快上手）
 
-把下面这句提示词直接粘贴给 **Antigravity**、**Claude Code**、**Codex** 或 **Cursor**：
+把下面这句提示词直接粘贴给 **Antigravity**、**Claude Code**、**Codex** 或 **Cursor**（任意目录可执行，仅完成本机安装，不会改动任何项目）：
 
 ```text
-请按 https://metafs.metask.ai/README.zh-CN.md 为我安装并配置 MetaFS：执行 `curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto`，校验 `~/.local/bin/metafs --version`，并在当前仓库运行 `metafs sys init`。
+请按 https://metafs.metask.ai/README.zh-CN.md 在本机安装 MetaFS：执行 `curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto` 并校验 `~/.local/bin/metafs --version`。不要在当前目录执行 `metafs sys init`，等我在具体 Git 仓库需要使用时再初始化。
 ```
+
+安装后重启或新开会话即可激活已安装的插件/Skill；后续你在具体 Git 仓库需要并发工作区时，插件与 Skill 会自动引导 Agent 执行 `metafs sys init`。
 
 或直接在终端运行（Cloudflare R2 全球加速分发，免 `jq`/sudo/Zig/git-clone，强制 SHA-256 校验）：
 
 ```sh
+# 1. 本机安装（只需一次，任意目录可执行）
 curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
+
+# 2. 项目内使用（后续进入目标 Git 仓库后再初始化）
+cd /path/to/your-git-repo
 metafs sys init && metafs create agent-1
 metafs exec agent-1 --git-shim=readonly -- <你的构建或测试命令>
 metafs export agent-1 --branch metafs/agent-1 -m "feat: winner"
