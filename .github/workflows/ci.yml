@@ -30,7 +30,7 @@ jobs:
         run: ./scripts/check_tla_trace.sh
 
   test-macos:
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7

@@ -70,7 +70,7 @@ jobs:
 
   release:
     needs: [tla-model-check, test-linux, linux-reflink-smoke]
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
