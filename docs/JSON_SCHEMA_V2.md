@@ -1,8 +1,8 @@
-# MetaFS JSON Schema v2 (Frozen — `v1.0.0` / `CLI v2`)
+# MetaFS JSON Schema v2 (Frozen — `CLI v2` / `v1.1.1`)
 
 `schema_version` is frozen at `2`. All `--json` responses emit **exact single-line JSON** to `stdout` matching either the success envelope or the error envelope below (exception: non-`--dry-run` `metafs exec` streams child stdout/stderr and preserves the child exit code `0–255` directly).
 
-> **Scope note (`v1.1.0`)**: Hard cut to `CLI v2` — zero `v1` aliases, zero `DEPRECATED` shims, zero `METAFS_DISABLE_V1_ALIASES`. While a full standalone CLI MCP Server covering all 26 commands remains deferred, `plugins/metafs/` ships an Antigravity stdio MCP wrapper (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio` + 3 app-only Studio tools) over `CLI v2 --json`. Two-plane local storage (`<repo>/.metafs/` + `~/.metafs/resources.db`), project `state.db` `PRAGMA user_version = 5`, flexible `.metafs.json` `"slots"`, and `sys resources ls`/`release` are strictly additive under `schema_version = 2`. For historical `v0.3.0` (`schema_version = 1`), see [`JSON_SCHEMA_V1.md`](JSON_SCHEMA_V1.md).
+> **Scope note (`v1.1.1`)**: Hard cut to `CLI v2` — zero `v1` aliases, zero `DEPRECATED` shims, zero `METAFS_DISABLE_V1_ALIASES`. While a full standalone CLI MCP Server covering all 26 commands remains deferred, `plugins/metafs/` ships an Antigravity stdio MCP wrapper (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio` + 3 app-only Studio tools) over `CLI v2 --json`. Two-plane local storage (`<repo>/.metafs/` + `~/.metafs/resources.db`), project `state.db` `PRAGMA user_version = 5`, flexible `.metafs.json` `"slots"`, and `sys resources ls`/`release` are strictly additive under `schema_version = 2`. For historical `v0.3.0` (`schema_version = 1`), see [`JSON_SCHEMA_V1.md`](JSON_SCHEMA_V1.md).
 
 ## Envelopes
 
@@ -59,7 +59,7 @@
 | Read-only commands (`ls`, `show`, `diff`, `refs`, `leases`, `ops`, `env`, `status`, `version`) | `null` | `false` | `null` |
 | Any error response | `op_id` if an op was created, else `null` | request value | `null` |
 
-Canonical `command` values match the v2 verb (including `"sys init"`, `"sys doctor"`, `"sys gc"`, `"sys pool init"`, `"sys warm"`, `"sys lease revoke"`, and `"version"` for `--version --json`).
+Canonical `command` values match the v2 verb (including `"sys init"`, `"sys doctor"`, `"sys gc"`, `"sys pool init"`, `"sys warm"`, `"sys lease revoke"`, `"sys resources ls"`, `"sys resources release"`, and `"version"` for `--version --json`).
 
 ### Dispatcher Fallback Guarantee
 
@@ -99,7 +99,7 @@ type Effects = {
   >;
   runtime_paths: string[]; // absolute paths touched (work/, ephemeral/, runtime/, index, ro-gitdir/)
   degradations: Array<{
-    code: string;         // e.g. "BORN_DIRTY", "COPY_FALLBACK", "RO_GITDIR_STALE", "RO_GITDIR_UNAVAILABLE"
+    code: string;         // e.g. "BORN_DIRTY", "COPY_FALLBACK", "RO_GITDIR_STALE", "RO_GITDIR_UNAVAILABLE", "LOCAL_RESOURCE_POOL_FALLBACK", "CURSOR_CLEANUP_FAILED", "CURSOR_NEXT_CLEANUP_FAILED"
     message: string;
   }>;
 };
@@ -170,9 +170,9 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 | Exit | Category | Error Codes |
 | --- | --- | --- |
 | `0` | `ok` | Command succeeded |
-| `1` | `general_error` | `INTERNAL_ERROR`, `INTERNAL_INVARIANT_VIOLATION`, `ENV_REQUIRED`, `DB_OPEN_FAILED`, `DB_QUERY_FAILED`, `DB_INSERT_FAILED`, `DB_TX_FAILED`, `DB_COMMIT_FAILED`, `LOCK_FAILED`, `JOURNAL_FAILED`, `CLONE_FAILED`, `MKDIR_FAILED`, `REMOVE_FAILED`, `REALPATH_FAILED`, `PATH_FAILED`, `FS_PROBE_FAILED`, `CONFIG_READ_FAILED`, `POLICY_LOAD_FAILED`, `BINDINGS_FAILED`, `BINDINGS_MATERIALIZE_FAILED`, `IMAGE_CREATE_FAILED`, `IMAGE_PUBLISH_FAILED`, `TRUNCATE_FAILED`, `MKFS_FAILED`, `OOM` |
+| `1` | `general_error` | `INTERNAL_ERROR`, `INTERNAL_INVARIANT_VIOLATION`, `ENV_REQUIRED`, `BARRIER_FAILED`, `DB_OPEN_FAILED`, `DB_QUERY_FAILED`, `DB_INSERT_FAILED`, `DB_TX_FAILED`, `DB_COMMIT_FAILED`, `LOCK_FAILED`, `JOURNAL_FAILED`, `CLONE_FAILED`, `MKDIR_FAILED`, `REMOVE_FAILED`, `REALPATH_FAILED`, `PATH_FAILED`, `FS_PROBE_FAILED`, `CONFIG_READ_FAILED`, `POLICY_LOAD_FAILED`, `BINDINGS_FAILED`, `BINDINGS_MATERIALIZE_FAILED`, `IMAGE_CREATE_FAILED`, `IMAGE_PUBLISH_FAILED`, `TRUNCATE_FAILED`, `MKFS_FAILED`, `OOM` |
 | `2` | `usage_or_config` | `INVALID_ARGUMENT`, `CLI_V1_REMOVED`, `FORCE_FLAG_REMOVED`, `INVALID_NAME`, `INVALID_CONFIG`, `INVALID_SELECTOR`, `INVALID_REF`, `INVALID_PATH`, `SEEDS_FLAG_REQUIRED`, `MUTUALLY_EXCLUSIVE_FLAGS`, `ACK_UNSAFE_REQUIRED`, `FORK_ONTO_BASE_FORBIDDEN`, `POOL_LINUX_ONLY`, `UNTRUSTED_PARENT_DIR`, `UNKNOWN_ADAPTER`, `SYMLINK_ESCAPE` |
-| `3` | `state_conflict` | `TARGET_NOT_FOUND`, `SEED_SOURCE_DELETED`, `SNAPSHOT_NOT_FOUND`, `PIN_NOT_FOUND`, `NAME_CONFLICT`, `REPO_NOT_INITIALIZED`, `INVALID_STATE`, `DIRTY_WORKTREE`, `SOURCE_DIRTY`, `BORN_DIRTY`, `UNEXPORTED_CHANGES`, `ACTIVE_LEASE`, `NESTED_POOLED_EXEC`, `NODE_BUSY`, `LEASE_NOT_FOUND`, `UNSUPPORTED_LEGACY_SCHEMA`, `UNSUPPORTED_FUTURE_SCHEMA`, `MISSING_BASE`, `MISSING_INDEX`, `POOL_IMAGE_EXISTS`, `POOL_DIR_NOT_EMPTY`, `POOL_IMAGE_TAMPERED` |
+| `3` | `state_conflict` | `TARGET_NOT_FOUND`, `SEED_SOURCE_DELETED`, `SNAPSHOT_NOT_FOUND`, `PIN_NOT_FOUND`, `NAME_CONFLICT`, `REPO_NOT_INITIALIZED`, `INVALID_STATE`, `DIRTY_WORKTREE`, `SOURCE_DIRTY`, `BORN_DIRTY`, `UNEXPORTED_CHANGES`, `ACTIVE_LEASE`, `NESTED_POOLED_EXEC`, `NODE_BUSY`, `LEASE_NOT_FOUND`, `SLOT_RESOURCE_EXHAUSTED`, `UNSUPPORTED_LEGACY_SCHEMA`, `UNSUPPORTED_FUTURE_SCHEMA`, `MISSING_BASE`, `MISSING_INDEX`, `POOL_IMAGE_EXISTS`, `POOL_DIR_NOT_EMPTY`, `POOL_IMAGE_TAMPERED` |
 | `4` | `git_conflict` | `NOT_A_GIT_REPO`, `NO_HOST_HEAD`, `NESTED_GIT_UNSUPPORTED`, `SUBMODULE_GITLINK_UNSUPPORTED`, `CANNOT_OVERWRITE_HOST_HEAD`, `CHECKED_OUT_BRANCH_CONFLICT`, `SYMBOLIC_REF_FORBIDDEN`, `DIRTY_HOST_ONTO_REQUIRED`, `REF_NOT_FAST_FORWARD`, `REF_CAS_CONFLICT`, `INVALID_EXPORT_NAMESPACE`, `AMBIGUOUS_SHA`, `OBJECT_PRUNED`, `CACHE_TRAILER_MISMATCH` *(diagnostic)*, `DUPLICATE_SEQ_CONFLICT`, `GIT_FAILED` |
 | `5` | `env_missing` | `EXDEV_CROSS_FS`, `DISK_SPACE_LOW`, `CACHE_TOOL_MISSING`, `MKFS_TOOL_MISSING`, `MOUNT_PERMISSION_REQUIRED` |
 | `6` | `slot_timeout` | `SLOT_TIMEOUT` |
@@ -206,6 +206,7 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 | `DISK_SPACE_LOW` | `5` | `false` | Free volume space on `ws_root` below `min_free_disk_mb` |
 | `MOUNT_PERMISSION_REQUIRED` | `5` | `false` | Pool image formatted, but `mount -o loop` failed due to missing `CAP_SYS_ADMIN`/root or loop device support |
 | `REALPATH_FAILED` | `1` | `false` | Canonical path resolution (`realpath`) failed for repository root, `git_dir`, or `ws_root` |
+| `BARRIER_FAILED` | `1` | `false` | `sys init` failed to install the two-layer `.git` barrier under `<repo>/.metafs/` or update `.git/info/exclude` |
 | `FS_PROBE_FAILED` | `1` | `false` | Filesystem capability or same-FS probe failed |
 | `JOURNAL_FAILED` | `1` | `true`/`false` | Failed to insert or finalize an `op_journal` entry |
 | `INTERNAL_INVARIANT_VIOLATION` | `1` | `false` | Fail-closed runtime verification check rejected an illegal `op_journal` step/status transition or malformed op payload |
@@ -214,7 +215,7 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 | `CACHE_TRAILER_MISMATCH` | `4` | `false` | Diagnostic: commit claiming `MetaFS-Node == node_id` has missing/malformed `MetaFS-Seq` or `MetaFS-Kind` trailer (foreign `MetaFS-Node` and non-MetaFS commits never trigger this) |
 | `DUPLICATE_SEQ_CONFLICT` | `4` | `false` | Two distinct commit SHAs claim the same `(MetaFS-Node, MetaFS-Seq)` during cache rebuild |
 
-*(Degradation codes emitted in `effects.degradations[]`: `BORN_DIRTY`, `COPY_FALLBACK`, `RO_GITDIR_STALE`, `RO_GITDIR_UNAVAILABLE`, `LOCAL_RESOURCE_POOL_FALLBACK`. When `--git-shim=readonly` cannot resolve a valid `ro-gitdir`, `env`/`exec` fail closed with `INTERNAL_ERROR` and inside the shim subprocess with exit `126` — never falling back to host `repo.git_dir_path`.)*
+*(Degradation codes emitted in `effects.degradations[]`: `BORN_DIRTY`, `COPY_FALLBACK`, `RO_GITDIR_STALE`, `RO_GITDIR_UNAVAILABLE`, `LOCAL_RESOURCE_POOL_FALLBACK`, `CURSOR_CLEANUP_FAILED`, `CURSOR_NEXT_CLEANUP_FAILED`. When `--git-shim=readonly` cannot resolve a valid `ro-gitdir`, `env`/`exec` fail closed with `INTERNAL_ERROR` and inside the shim subprocess with exit `126` — never falling back to host `repo.git_dir_path`.)*
 
 ---
 
@@ -224,7 +225,7 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 
 #### `version` (`metafs --version --json`)
 Read-only (`op_id: null`, `effects: null`).
-- `version`: `string` (`"1.0.0"`)
+- `version`: `string` (`"1.1.1"`)
 - `git_commit`: `string` (12-char short SHA or `"unknown"`)
 - `zig_version`: `string`
 - `sqlite_version`: `string`
@@ -435,7 +436,7 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 ### D. 8 `sys` Operations Commands
 
 #### 19. `sys init` (`metafs sys init [--ws-root <path>] [--adapters csv] [--exclude pat] [--allow-cross-fs-copy] [--dry-run] --json`)
-`command: "sys init"`. `repos` table stores no `common_git_dir_path` column.
+`command: "sys init"`. Defaults to single-layout project-local `<repo>/.metafs/` (`--ws-root` is an optional external escape hatch, e.g. for Linux loopback CoW pools). `repos` table stores no `common_git_dir_path` column.
 - `repo_id`: `string`
 - `host_root_path`: `string`
 - `git_dir_path`: `string`

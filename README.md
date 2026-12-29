@@ -2,7 +2,7 @@
 
 **The `git worktree` replacement built for parallel AI coding agents: native CoW sub-second real directories, zero FUSE, zero host repo pollution, zero cold-build penalty.**
 
-[简体中文](README.zh-CN.md) · `v1.1.0` (`CLI v2` / `JSON_SCHEMA_V2`) · macOS APFS & Linux `btrfs`/`xfs` (`ext4`/`overlay` preview) · MIT License
+[简体中文](README.zh-CN.md) · `v1.1.1` (`CLI v2` / `JSON_SCHEMA_V2`) · macOS APFS & Linux `btrfs`/`xfs` (`ext4`/`overlay` preview) · MIT License
 
 ```sh
 metafs sys init --adapters cpp,rust,zig
@@ -123,7 +123,7 @@ MetaFS ships **26 operational CLI commands** (`8` mutating, `7` read-only, `3` s
 
 ### Comparison vs Alternatives
 
-| Capability | **MetaFS `v1.1.0`** | `git worktree` | Manual `cp -cR` (APFS) | FUSE / Virtual Layered FS |
+| Capability | **MetaFS `v1.1.1`** | `git worktree` | Manual `cp -cR` (APFS) | FUSE / Virtual Layered FS |
 | --- | --- | --- | --- | --- |
 | `10k`-file workspace create | **398.18 / 421.73 ms** (med/P95) | Full checkout + index rebuild | Fast clone, manual Git wiring | Fast mount, VFS tax |
 | Host repo isolation | **Untouched** (`refs/metafs/*`, `ro-gitdir`) | Shared worktree/lock metadata | Easy to corrupt shared `.git` | Upper/lower layer drift risk |
@@ -161,14 +161,14 @@ Provenance: macOS rows ran on **Apple M5** (10 CPUs, `32 GiB` RAM, macOS `27.2.1
 
 ### AI Agent & Harness Integration
 
-- **Antigravity Plugin** ([`plugins/metafs/README.md`](plugins/metafs/README.md)): Install via `./scripts/install_plugin.sh` (`--skip-build` reuses an existing binary; test with `node plugins/metafs/scripts/test_plugin.mjs`). Exposes **3 eager model-visible MCP tools** (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio`), **3 app-only Studio tools** (`app_studio_state`, `app_studio_diff`, `app_studio_action`), and the interactive `ui://metafs/studio.html` MCP App pane. `SessionStart` injects workspace/repo context; `PreToolUse` blocks `git worktree add` / `swarm` `share` or `branch` inside MetaFS repos and enforces the Path-Jail on subagents.
+- **Antigravity Plugin** ([`plugins/metafs/README.md`](plugins/metafs/README.md)): Install via `./scripts/install_plugin.sh` (`--skip-build` reuses an existing binary; test with `node plugins/metafs/scripts/test_plugin.mjs`). Exposes **3 eager model-visible MCP tools** (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio`), **3 app-only Studio tools** (`app_studio_state`, `app_studio_diff`, `app_studio_action`), and the interactive `ui://metafs/studio.html` MCP App pane. `SessionStart` injects workspace/repo context; `PreToolUse` blocks `git worktree add` / `swarm` `share` or `branch` inside MetaFS repos and applies the path-remapping guardrail on subagents.
 - **External CLIs (Claude Code, Codex, Aider, headless `agy`)**: Wrap the agent directly with `metafs exec <ws> --no-slot --git-shim=readonly -- <agent>`. `--no-slot` keeps the outer agent session from holding a build slot so inner leaf builds can acquire pooled `Lease` slots; `--git-shim=readonly` lets read-only `git` commands work without `.git` in `work/`.
 
-| Isolation Mode | How to Launch | Enforcement | Best For |
+| Workflow Mode | How to Launch | Guardrail Behavior *(not an OS kernel sandbox)* | Best For |
 | --- | --- | --- | --- |
-| **Hard Path-Jail** *(recommended in Antigravity)* | `invoke_subagent(TypeName: "self", Workspace: "inherit")` with `worker_brief` | `PreToolUse` hook remaps host paths, blocks host `.git` & `.metafs/**`, locks writes to `work_path`, wraps shell in `metafs exec` | Parallel subagents inside Antigravity |
-| **Hard OS Isolation** | `metafs exec <ws> --no-slot --git-shim=readonly -- <agent>` | Real `work/` cwd + scrubbed `GIT_*` + detached `ro-gitdir` + outer `--no-slot` | External headless CLIs (`claude`, `codex`, `agy`) |
-| **Cooperative `/swarm`** | `swarm(action: "add", name, workspace: "inherit", brief: worker_brief)` | Brief-enforced only (check `metafs_overview` `host_dirty_count` before landing) | Multi-agent `/swarm` coordination |
+| **Path-Remapping Guardrail** *(recommended in Antigravity)* | `invoke_subagent(TypeName: "self", Workspace: "inherit")` with `worker_brief` | `PreToolUse` hook auto-remaps host paths to `work_path`, blocks host `.git` & `.metafs/**`, guards write-root/symlinks, and wraps shell in `metafs exec` | Parallel subagents inside Antigravity |
+| **Scoped Process Env + Read-Only Git Shim** | `metafs exec <ws> --no-slot --git-shim=readonly -- <agent>` | Sets `cwd = work_path`, scrubs `GIT_*`, attaches detached `ro-gitdir` (mutating `git` exits `126`), keeps outer `--no-slot` | External headless CLIs (`claude`, `codex`, `agy`) |
+| **Cooperative `/swarm`** | `swarm(action: "add", name, workspace: "inherit", brief: worker_brief)` | Brief-guided file edits + `metafs exec` for shell (verify `metafs_overview` `host_dirty_count` before landing) | Multi-agent `/swarm` coordination |
 
 ---
 
@@ -176,17 +176,16 @@ Provenance: macOS rows ran on **Apple M5** (10 CPUs, `32 GiB` RAM, macOS `27.2.1
 
 ### Formal Verification
 
-**`7/7` TLA+ specs, `0` errors, 100% top-level action coverage, deadlock-free** (reproduced by `./scripts/check_tla.sh`, pinned `tla2tools.jar v1.8.0`). See [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) for full matrices and red-phase counterexamples.
+**`6/6` active TLA+ specs, `0` errors, 100% top-level action coverage, deadlock-free** (`./scripts/check_tla.sh`, pinned `tla2tools.jar v1.8.0`), plus **Layer 3 ground-truth SQLite delta trace validation** (`MetaFSResourceLedgerTrace.tla`, `./scripts/check_tla_trace.sh`, `12/12` actions & `3/3` Red-Phase mutation rejections). See [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) for full matrices and counterexamples.
 
 | Spec | States Gen. | Distinct | Actions | Invariants | Key Property Verified |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `MetaFSNodeLifecycleV2.tla` | `5,577,299` | `825,702` | `71/71` | `14/14` | Tombstone-free lifecycle, atomic reachability on external `restore`, `deleted_workspaces` audit *(caught 2 real races)* |
 | `MetaFSGitStorage.tla` | `6,162` | `3,201` | `45/45` | `8/8` | Two-layer `files` ref backend & loose-object fanout under concurrent `git pack-refs` / `git gc` |
-| `MetaFSPreToolJail.tla` | `17,301` | `540` | `34/34` | `10/10` | `PreToolUse` Path-Jail: coordinator unjailed, fail-closed deletion, symlink/write-root & `.metafs/**` blocking |
-| `MetaFSResourceLedger.tla` | `689` | `217` | `20/20` | `7/7` | Crash-safe `.metafs/state.db` ↔ `~/.metafs/resources.db` protocol, zero leaks, zero project metadata in host DB |
+| `MetaFSPreToolJail.tla` | `17,301` | `540` | `34/34` | `10/10` | `PreToolUse` path-remapping guardrail: coordinator unaffected, fail-closed deletion, symlink/write-root & `.metafs/**` blocking |
+| `MetaFSResourceLedger.tla` | `689` | `217` | `20/20` | `7/7` | Crash-safe `.metafs/state.db` ↔ `~/.metafs/resources.db` protocol, zero leaks, zero project metadata in host DB (+ Layer 3 trace replay) |
 | `MetaFSBuildSlots.tla` | `387,081` | `58,284` | `48/48` | `8/8` | Lock hierarchy, pooled cap, `unpooled` mutation block, PID-reuse guard, live warm-staging GC safety |
 | `MetaFSGitWorktree.tla` | `5,182,501` | `831,396` | `46/46` | `7/7` | Host/linked worktree branch protection, merge/rebase/bisect guards, GC reachability |
-| `MetaFSNodeLifecycle.tla` *(legacy `v0.3.0`)* | `660,199` | `148,822` | `63/63` | `15/15` | Superseded 5-state tombstone model retained for regression coverage |
 
 *Finite model checking verifies protocol logic — it does not prove OS kernel syscall implementations (`clonefileat`, `FICLONE`, `setpgid`).*
 
@@ -200,7 +199,7 @@ Provenance: macOS rows ran on **Apple M5** (10 CPUs, `32 GiB` RAM, macOS `27.2.1
 
 ### Honest Boundaries
 
-- **Path-Jail & `ro-gitdir` are guardrails, not OS kernel sandboxes:** Antigravity `PreToolUse` mediates harness tool calls (dynamic scripts inside `sh` are not AST-checked, and user-level hooks fail open on process crash/timeout). Within the same UID, real `git` and host `GIT_DIR` remain reachable if deliberately bypassed; pre-configured `.gitattributes` clean/smudge filters stay outside shim scope.
+- **Workspace guardrails (`PreToolUse` & `ro-gitdir`), NOT an OS security sandbox:** MetaFS is a CoW workspace manager (`git worktree`++) for trusted collaborating agents — not a Landlock/Seatbelt/container sandbox. `PreToolUse` auto-remaps host paths and catches common tool-call slips (dynamic scripts inside `sh` are not AST-checked, user hooks fail open on crash/timeout, and `/swarm` workers do not execute plugin `PreToolUse` hooks). Within the same UID, real `git` and host files remain reachable if deliberately bypassed; pre-configured `.gitattributes` clean/smudge filters stay outside shim scope. Always verify host cleanliness via `metafs_overview` / `git status` before landing, and run untrusted code in a container or VM.
 - **Non-interactive batch `exec`/`try` only:** no interactive TTY job control. On `SIGINT`/`SIGTERM`, `try` waits for child PGID exit before restoring; `SIGKILL` leaves `pre_snap` intact for manual `metafs restore`.
 - **Local single-machine scope:** not a cloud or cross-machine workspace sync engine.
 - **Logical allocation & disk floor, not hard OS quotas:** `slot`/port allocation guarantees uniqueness and advisory loopback probing — not kernel port reservation. `min_free_disk_mb` (default `512`) is a pre-flight `statfs` check on `create`/`fork`, not a live disk quota.
@@ -214,8 +213,8 @@ Provenance: macOS rows ran on **Apple M5** (10 CPUs, `32 GiB` RAM, macOS `27.2.1
 - [docs/RFC_LOCAL_STORAGE_AND_SLOTS.md](docs/RFC_LOCAL_STORAGE_AND_SLOTS.md) — Project-local `<repo>/.metafs/`, pure host resource ledger, two-layer `.git` barrier, and flexible `slots`
 - [docs/RFC_V2_DOMAIN_MODEL.md](docs/RFC_V2_DOMAIN_MODEL.md) — 5-object domain model, lock ordering, `ro-gitdir`, and storage/migration internals
 - [docs/JSON_SCHEMA_V2.md](docs/JSON_SCHEMA_V2.md) — `JSON_SCHEMA_V2` envelopes, `effects`, exit codes, and CLI reference
-- [plugins/metafs/README.md](plugins/metafs/README.md) — Antigravity plugin, `metafs_studio` MCP App UI, Path-Jail, and hooks
+- [plugins/metafs/README.md](plugins/metafs/README.md) — Antigravity plugin, `metafs_studio` MCP App UI, path-remapping guardrail, and hooks
 - [skills/metafs/SKILL.md](skills/metafs/SKILL.md) — AI agent runtime contract and error-recovery guide
-- [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) — `7/7` TLA+ verification matrix and red-phase counterexamples
+- [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) — `6/6` active TLA+ verification matrix, Layer 3 trace validation, and red-phase counterexamples
 - [DESIGN.md](DESIGN.md) · [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) · [LICENSE](LICENSE)
 - [docs/JSON_SCHEMA_V1.md](docs/JSON_SCHEMA_V1.md) — *Historical / archived `v0.3.0` (`schema_version = 1`) reference*

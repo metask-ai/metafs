@@ -14,20 +14,20 @@ Use this runbook whenever you coordinate parallel coding agents or isolated risk
 - **Global build concurrency control (`Lease`)**: `metafs exec <ws> -- <cmd>` throttles parallel heavy builds automatically instead of OOM-thrashing the host.
 - **Zero `.git/worktrees/` or host branch pollution**: O(1) `snap`, `restore`, `diff`, `export`, and `rm`.
 
-## Isolation Modes (Honest Enforcement Matrix)
+## Isolation Modes (Anti-Footgun Guardrails — Not an OS Security Sandbox)
 
-Choose the isolation mode that matches your runner and threat model:
+MetaFS is a CoW workspace manager (`git worktree`++), **not** an OS kernel security sandbox. Choose the workflow mode that matches your runner, and always verify `metafs_overview` (`host_dirty_count`) / `git status` before landing changes (use a container or VM if running untrusted code):
 
-1. **Hard Path-Jail (Primary / Recommended) — `invoke_subagent(TypeName: "self", Workspace: "inherit")`**
-   - Call `metafs_prepare_worker(..., mode: "subagent")` (default). Line 1 of `worker_brief` carries `[metafs-jail v1 ...]`.
-   - `PreToolUse` activates only when the subagent's transcript begins with a `SYSTEM` / `SYSTEM_MESSAGE` birth `[Message]` carrying `[metafs-jail v1 ...]` (never jailing the Coordinator).
-   - Harness-enforced even for `flash` models: remaps host paths to `work_path`, allows read-only access to own `runtime/<node_id>/`, hard-denies host `.git` and all other `<host>/.metafs/**` internals (`state.db*`, `locks/`, `nodes/<other>`, `nodes/.git`, `.metafs/.git`, `warm/`, `ephemeral/`) as well as `~/.metafs/{state,resources}.db*`, blocks nested spawns and destructive `metafs` subcommands, and wraps shell commands in `metafs exec <ws> --git-shim=<readonly|off> -- sh -c '...'`.
-   - Threat-model note: harness-layer mediation, not an OS kernel sandbox.
-2. **Hard OS Isolation — External CLI (`agy` / `claude` / `codex`)**
-   - `metafs exec <ws> --no-slot --git-shim=readonly -- agy|claude -p "<task>"` enforces OS-level `cwd = work_path`, `METAFS_NODE_ID`, `METAFS_BINDINGS_FILE`, `METAFS_SLOT_*`, and read-only `ro-gitdir`.
+1. **Path-Remapping Guardrail (Primary / Recommended) — `invoke_subagent(TypeName: "self", Workspace: "inherit")`**
+   - Call `metafs_prepare_worker(..., mode: "subagent")` (default). Line 1 of `worker_brief` carries the `[metafs-jail v1 ...]` wire marker.
+   - `PreToolUse` activates only when the subagent's transcript begins with a `SYSTEM` / `SYSTEM_MESSAGE` birth `[Message]` carrying `[metafs-jail v1 ...]` (never affecting the Coordinator).
+   - Ergonomic path-remapping & anti-footgun guardrail: auto-remaps host paths to `work_path`, allows read-only access to own `runtime/<node_id>/`, blocks host `.git` and other `<host>/.metafs/**` internals (`state.db*`, `locks/`, `nodes/<other>`, `nodes/.git`, `.metafs/.git`, `warm/`, `ephemeral/`) as well as `~/.metafs/{state,resources}.db*`, blocks nested spawns and destructive `metafs` subcommands, and wraps shell commands in `metafs exec <ws> --git-shim=<readonly|off> -- sh -c '...'`.
+   - Honest boundary: harness-layer guardrail against accidental path slips, **not** an OS kernel sandbox (dynamic scripts inside `sh` can still reach host paths in the same UID).
+2. **Scoped Process Env + Read-Only Git Shim — External CLI (`agy` / `claude` / `codex`)**
+   - `metafs exec <ws> --no-slot --git-shim=readonly -- agy|claude -p "<task>"` launches the agent with `cwd = work_path`, scrubbed `GIT_*`, `METAFS_NODE_ID`, `METAFS_BINDINGS_FILE`, `METAFS_SLOT_*`, and detached read-only `ro-gitdir` (guardrail against accidental `git` mutations, not a kernel sandbox).
 3. **Cooperative `/swarm` — `swarm(action: "add", workspace: "inherit")`**
    - Call `metafs_prepare_worker(..., mode: "swarm")`. Antigravity `/swarm` workers do **not** execute plugin `PreToolUse` hooks or mount plugin MCP/`rules/`.
-   - The **shell layer** stays hard-isolated via `metafs exec`; the **file layer** is brief-enforced and must be post-checked with `metafs_overview` (`host_dirty_count`) before landing.
+   - File edits are brief-guided and shell commands run through `metafs exec`; always verify `metafs_overview` (`host_dirty_count`) before landing.
 
 ## 1. Coordinator Loop (`invoke_subagent`-First)
 
@@ -46,7 +46,7 @@ Keep write commands minimal (`create`, `exec`, `snap`, `export`, `rm`, `restore`
   - `owner_scope`: exact file/module ownership
   - `done_criteria`: exact verification commands & acceptance criteria
   - `git_shim`: `"readonly"` (default; supports read-only `git` in build tools while failing closed with exit `126` on mutating `git`) or `"off"`
-- `metafs_prepare_worker` runs `metafs create` and returns `work_path`, `bindings`, `recommended_subagent_call`, `recommended_swarm_call`, and the jail-marked `worker_brief`.
+- `metafs_prepare_worker` runs `metafs create` and returns `work_path`, `bindings`, `recommended_subagent_call`, `recommended_swarm_call`, and the guardrail-marked `worker_brief`.
 - Read-only investigators and verifiers do **not** need a new workspace — spawn them with `Workspace: "inherit"` pointed at the host or target worker's `work_path`.
 
 ### Step 2: Fan Out Workers with `Workspace: "inherit"`
@@ -77,7 +77,7 @@ Keep write commands minimal (`create`, `exec`, `snap`, `export`, `rm`, `restore`
 
 ## 2. External Headless CLI Agents (`claude` / `codex` / `agy`)
 
-When launching an external CLI agent subprocess, run it **inside** `metafs exec --no-slot` for OS-process-level `cwd = work_path`, `METAFS_NODE_ID`, `METAFS_BINDINGS_FILE`, `METAFS_SLOT_*`, and read-only `ro-gitdir` enforcement:
+When launching an external CLI agent subprocess, run it **inside** `metafs exec --no-slot` to set `cwd = work_path`, `METAFS_NODE_ID`, `METAFS_BINDINGS_FILE`, `METAFS_SLOT_*`, and the read-only `ro-gitdir` guardrail:
 
 ```bash
 metafs create feat-a --from host --json

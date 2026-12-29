@@ -69,7 +69,7 @@ Read-only aggregated status for a repository. Runs `metafs ls [--deleted]`, `met
 
 ### `metafs_prepare_worker`
 
-Runs `metafs create <name> --from <from> --json` and returns `work_path`, `bindings`, `effects`, `recommended_subagent_call` (`{ TypeName: "self", Workspace: "inherit" }`), `recommended_swarm_call` (`{ action: "add", name, workspace: "inherit" }`), and a self-contained `worker_brief` whose line 1 carries the `[metafs-jail v1 ws=... node=... shim=... host=... work=...]` marker used by `PreToolUse` Path-Jail.
+Runs `metafs create <name> --from <from> --json` and returns `work_path`, `bindings`, `effects`, `recommended_subagent_call` (`{ TypeName: "self", Workspace: "inherit" }`), `recommended_swarm_call` (`{ action: "add", name, workspace: "inherit" }`), and a self-contained `worker_brief` whose line 1 carries the `[metafs-jail v1 ws=... node=... shim=... host=... work=...]` wire marker used by the `PreToolUse` path-remapping guardrail.
 
 | Argument | Required | Description |
 | --- | --- | --- |
@@ -80,6 +80,7 @@ Runs `metafs create <name> --from <from> --json` and returns `work_path`, `bindi
 | `from` | No | Source tree or snapshot (default: `"host"`). |
 | `seeds` | No | Explicit `--seeds` (`host`, `<ws>`, or `none`), required for pin/SHA sources. |
 | `git_shim` | No | `"readonly"` (default) or `"off"`, embedded in the generated `worker_brief`. |
+| `mode` | No | `"subagent"` (default) or `"swarm"`, sets the handoff format in `worker_brief`. |
 | `no_snap_source` | No | Pass `--no-snap-source` to reject dirty source workspaces. |
 | `require_clean` | No | Pass `--require-clean` to fail if the source changes during clone. |
 | `dry_run` | No | Pass `--dry-run` to preview isomorphic `effects` without mutating state. |
@@ -111,15 +112,15 @@ Both hooks time out after `5s` and stay non-intrusive on non-MetaFS repositories
 - **In an initialized host repo**: injects workspace summary, `active_leases`, `blocking_ops` (warning to run `metafs sys doctor --repair` when `> 0`), and the no-worktree `/swarm` rule.
 - **Outside / uninitialized repos**: emits `{}`.
 
-### Isolation Modes Comparison
+### Isolation Modes Comparison (Anti-Footgun Guardrails, Not an OS Sandbox)
 
-| Mode | Invocation | Enforcement | File Layer | Shell Layer | Notes / Trade-offs |
+| Mode | Invocation | Mechanism | File Layer | Shell Layer | Notes / Trade-offs |
 | --- | --- | --- | --- | --- | --- |
-| **Hard Path-Jail** (recommended inside Antigravity) | `invoke_subagent(TypeName: "self", Workspace: "inherit")` with `worker_brief` | Harness-enforced `PreToolUse` + `overwrite` | Strict write allowlist = symlink-resolved `work_path` (including dangling symlinks & post-remap re-verification); remaps host paths; denies host `.git`, sibling nodes, and `state.db*` | Wraps non-`metafs` commands in `metafs exec <ws> --git-shim=<readonly\|off> -- sh -c`; denies host / `~` / `$HOME` / `$METAFS_HOME` / plugin-dir refs, `--git-shim=off` downgrades, wrappers, nested `metafs exec`, and forbidden/cross-ws `metafs` | Activates only before the first `USER`/`MODEL` turn boundary when a `SYSTEM` / `SYSTEM_MESSAGE` `[Message] ... sender=... content=[metafs-jail v1 ...]` line is delivered (monotonic cache; never jails the Coordinator; fails closed if `work_path` is deleted or marker is malformed). Also denies nested `invoke_subagent`, `define_subagent`, `run_workflow`, `swarm`, `*metafs*` MCP, `agy-fast` `run_checks`, and `apply_edits` inline `verify`. Modeled in [`specs/tla/MetaFSPreToolJail.tla`](../../specs/tla/MetaFSPreToolJail.tla). |
-| **Hard OS Isolation** | `metafs exec <ws> --no-slot --git-shim=readonly -- agy` (or `claude`) | OS process boundary (`cwd`, env, `ro-gitdir`) | OS `cwd = work_path` + read-only gitdir | `METAFS_NODE_ID`, `METAFS_BINDINGS_FILE`, and read-only git shim (mutating `git` exits `126`) | Strongest boundary for external headless CLIs; pass `--no-slot` on the outer agent session so inner builds can acquire pooled `Lease` slots. |
-| **Soft / Cooperative `/swarm`** | `swarm(action: "add", name, workspace: "inherit", brief: worker_brief)` | Cooperative brief + `metafs_overview` post-check | Brief-enforced only — `/swarm` workers do **not** execute plugin `PreToolUse` hooks | Hard-isolated when commands run through `metafs exec <ws>` | Use when `/swarm`'s shared message board is needed; always check `metafs_overview` (`host_dirty_count`) before landing. |
+| **Path-Remapping Guardrail** *(recommended inside Antigravity)* | `invoke_subagent(TypeName: "self", Workspace: "inherit")` with `worker_brief` | Harness-layer `PreToolUse` + `overwrite` | Remaps host paths to `work_path`; guards write-root & symlinks (incl. dangling symlinks & post-remap re-verification); blocks host `.git`, sibling nodes, and `state.db*` | Wraps non-`metafs` commands in `metafs exec <ws> --git-shim=<readonly\|off> -- sh -c`; blocks host / `~` / `$HOME` / `$METAFS_HOME` / plugin-dir refs, `--git-shim=off` downgrades, wrappers, nested `metafs exec`, and forbidden/cross-ws `metafs` | Activates only before the first `USER`/`MODEL` turn boundary when a `SYSTEM` / `SYSTEM_MESSAGE` `[Message] ... sender=... content=[metafs-jail v1 ...]` line is delivered (monotonic cache; never affects the Coordinator; fails closed if `work_path` is deleted or marker is malformed). Also blocks nested `invoke_subagent`, `define_subagent`, `run_workflow`, `swarm`, `*metafs*` MCP, `agy-fast` `run_checks`, and `apply_edits` inline `verify`. Modeled in [`specs/tla/MetaFSPreToolJail.tla`](../../specs/tla/MetaFSPreToolJail.tla). |
+| **Scoped Process Env + Read-Only Git Shim** | `metafs exec <ws> --no-slot --git-shim=readonly -- agy` (or `claude`) | Process `cwd`, env scrubbing, detached `ro-gitdir` | Sets `cwd = work_path` + detached read-only gitdir | `METAFS_NODE_ID`, `METAFS_BINDINGS_FILE`, `METAFS_SLOT_*`, and read-only git shim (mutating `git` exits `126`) | Recommended for external headless CLIs; pass `--no-slot` on the outer agent session so inner builds can acquire pooled `Lease` slots. Guardrail against accidental mutations, not a kernel sandbox. |
+| **Cooperative `/swarm`** | `swarm(action: "add", name, workspace: "inherit", brief: worker_brief)` | Cooperative brief + `metafs_overview` post-check | Brief-guided only — `/swarm` workers do **not** execute plugin `PreToolUse` hooks | Scoped via `metafs exec <ws>` when workers follow brief | Use when `/swarm`'s shared message board is needed; always check `metafs_overview` (`host_dirty_count`) before landing. |
 
-> **Honest Threat-Model Boundary:** `PreToolUse` Path-Jail is **harness-layer enforcement** against LLM path mistakes, symlink/dangling-symlink escapes, `agy-fast` shell bypasses, recursive unjailed spawns, and forbidden `metafs` mutations. It is **not** an OS kernel sandbox: arbitrary scripts executing inside `sh` (for example, dynamically concatenating host paths in `python3`) are not constrained by regex/AST checks, and user-level `PreToolUse` hooks in Antigravity fail open if the hook process itself crashes or times out (internal errors inside `evaluateJailToolCall` fail closed with `{"decision":"deny"}`). Keep `metafs_overview` (`host_dirty_count`) in your pre-land check, and use OS-level isolation (`metafs exec ... -- agy|claude`) when stronger containment is needed.
+> **Honest Boundary (Not a Security Sandbox):** Both `PreToolUse` path-remapping and `metafs exec --git-shim=readonly` are **ergonomic anti-footgun guardrails** for trusted collaborating agents — **not** OS kernel sandboxes (no Landlock/Seatbelt/container containment). Dynamic scripts inside `sh` (e.g., constructing host paths in `python3`) are not AST-checked, user-level `PreToolUse` hooks fail open on hook crash/timeout (internal errors inside `evaluateJailToolCall` fail closed with `{"decision":"deny"}`), and processes in the same UID can still reach host files if deliberately bypassed. Keep `metafs_overview` (`host_dirty_count`) / `git status` in your pre-land check, and run untrusted code inside a container or VM.
 
 ### `PreToolUse` (`metafs-no-worktree`)
 
@@ -142,5 +143,5 @@ node plugins/metafs/scripts/test_plugin.mjs
 # or point at a freshly built binary:
 METAFS_BIN=./zig-out/bin/metafs node plugins/metafs/scripts/test_plugin.mjs
 # when running from inside a MetaFS workspace:
-metafs exec <ws> --git-shim=off -- env METAFS_BIN=/Users/david/.local/bin/metafs node plugins/metafs/scripts/test_plugin.mjs
+metafs exec <ws> --git-shim=off -- env METAFS_BIN="$HOME/.local/bin/metafs" node plugins/metafs/scripts/test_plugin.mjs
 ```

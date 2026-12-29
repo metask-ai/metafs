@@ -1,6 +1,6 @@
 # MetaFS v2 Domain Model RFC (`v1.0.0` / `CLI v2` / `JSON_SCHEMA_V2`)
 
-> **状态**：**Frozen / Approved for Stage 2**（全部 6 项架构合同与 5 项人工决策已签字冻结）  
+> **状态**：**Frozen / Implemented in `v1.0.0`**（全部 6 项架构合同与 5 项人工决策已签字冻结；`v1.1.0+` 在本规范之上由 [`RFC_LOCAL_STORAGE_AND_SLOTS.md`](RFC_LOCAL_STORAGE_AND_SLOTS.md) 增量扩展项目本地 `<repo>/.metafs/` 双平面存储、`PRAGMA user_version = 5`、声明式 `slots` 与 `sys resources`，`v1.1.1` 移除 `v3 -> v4` 旧库自动迁移）  
 > **基线版本**：MetaFS `v0.3.0`（Zig `0.16.0`、内嵌 SQLite3 `PRAGMA user_version = 3`、`schema_version = 1`）  
 > **目标版本**：MetaFS `v1.0.0`（`CLI v2`、`PRAGMA user_version = 4`、`JSON_SCHEMA_V2`、`schema_version = 2`）  
 > **核心哲学红线**：**不惧怕暴露底层本质，不做掩盖性封装；对象极简且完备，原语严格正交，风险与副作用全部显式可控。**

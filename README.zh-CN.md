@@ -2,7 +2,7 @@
 
 **专为多 AI Coding Agent 打造的 `git worktree` 替代品：原生 CoW 秒级真实目录，零 FUSE、零宿主污染、零冷构建惩罚。**
 
-[English](README.md) · `v1.1.0`（`CLI v2` / `JSON_SCHEMA_V2`）· macOS APFS 与 Linux `btrfs`/`xfs`（`ext4`/`overlay` 预览）· MIT 许可证
+[English](README.md) · `v1.1.1`（`CLI v2` / `JSON_SCHEMA_V2`）· macOS APFS 与 Linux `btrfs`/`xfs`（`ext4`/`overlay` 预览）· MIT 许可证
 
 ```sh
 metafs sys init --adapters cpp,rust,zig
@@ -123,7 +123,7 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 
 ### 与替代方案对比
 
-| 能力 | **MetaFS `v1.1.0`** | `git worktree` | 手动 `cp -cR`（APFS） | FUSE / 虚拟分层文件系统 |
+| 能力 | **MetaFS `v1.1.1`** | `git worktree` | 手动 `cp -cR`（APFS） | FUSE / 虚拟分层文件系统 |
 | --- | --- | --- | --- | --- |
 | `10k` 文件工作区创建 | **398.18 / 421.73 ms**（中位/P95） | 全量 checkout + 重建索引 | 克隆快，Git 接线靠手写 | 挂载快，带 VFS 税 |
 | 宿主仓库隔离 | **零污染**（`refs/metafs/*`、`ro-gitdir`） | 共享 worktree 与锁元数据 | 容易写坏共享 `.git` | 上下层状态易漂移 |
@@ -161,14 +161,14 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 
 ### AI Agent 与 Harness 集成
 
-- **Antigravity 插件**（[`plugins/metafs/README.md`](plugins/metafs/README.md)）：运行 `./scripts/install_plugin.sh` 安装（加 `--skip-build` 复用已有二进制；运行 `node plugins/metafs/scripts/test_plugin.mjs` 自检）。提供 **3 个模型直连的 MCP 工具**（`metafs_overview`、`metafs_prepare_worker`、`metafs_studio`）、**3 个仅限应用调用的 Studio 工具**（`app_studio_state`、`app_studio_diff`、`app_studio_action`）以及交互式 MCP App 面板 `ui://metafs/studio.html`。`SessionStart` 注入工作区/仓库上下文；`PreToolUse` 在 MetaFS 仓库内拦截 `git worktree add` 与 `swarm` 的 `share`/`branch`，并对子 Agent 强制执行 Path-Jail。
+- **Antigravity 插件**（[`plugins/metafs/README.md`](plugins/metafs/README.md)）：运行 `./scripts/install_plugin.sh` 安装（加 `--skip-build` 复用已有二进制；运行 `node plugins/metafs/scripts/test_plugin.mjs` 自检）。提供 **3 个模型直连的 MCP 工具**（`metafs_overview`、`metafs_prepare_worker`、`metafs_studio`）、**3 个仅限应用调用的 Studio 工具**（`app_studio_state`、`app_studio_diff`、`app_studio_action`）以及交互式 MCP App 面板 `ui://metafs/studio.html`。`SessionStart` 注入工作区/仓库上下文；`PreToolUse` 在 MetaFS 仓库内拦截 `git worktree add` 与 `swarm` 的 `share`/`branch`，并对子 Agent 启用路径自动纠偏护栏。
 - **外部 CLI（Claude Code、Codex、Aider、无头 `agy`）**：直接用 `metafs exec <ws> --no-slot --git-shim=readonly -- <agent>` 包裹 Agent。`--no-slot` 避免外层 Agent 会话占用构建槽位，让内层叶子构建正常获取池化 `Lease`；`--git-shim=readonly` 让无 `.git` 的 `work/` 仍能执行只读 `git` 命令。
 
-| 隔离模式 | 启动方式 | 强制手段 | 适用场景 |
+| 协作模式 | 启动方式 | 护栏行为*（防误操作，非 OS 内核沙箱）* | 适用场景 |
 | --- | --- | --- | --- |
-| **硬 Path-Jail** *（Antigravity 内推荐）* | 携带 `worker_brief` 调用 `invoke_subagent(TypeName: "self", Workspace: "inherit")` | `PreToolUse` 钩子重写宿主路径、拦截宿主 `.git` 与 `.metafs/**`、将写入锁定在 `work_path`，并将 shell 包裹进 `metafs exec` | Antigravity 内并发子 Agent |
-| **硬 OS 隔离** | `metafs exec <ws> --no-slot --git-shim=readonly -- <agent>` | 真实 `work/` 工作目录 + 清洗 `GIT_*` + 游离 `ro-gitdir` + 外层 `--no-slot` | 外部无头 CLI（`claude`、`codex`、`agy`） |
-| **协作式 `/swarm`** | `swarm(action: "add", name, workspace: "inherit", brief: worker_brief)` | 仅靠 brief 约定（合入前需检查 `metafs_overview` 的 `host_dirty_count`） | 多 Agent `/swarm` 协作 |
+| **路径自动纠偏护栏** *（Antigravity 内推荐）* | 携带 `worker_brief` 调用 `invoke_subagent(TypeName: "self", Workspace: "inherit")` | `PreToolUse` 钩子自动将宿主路径重定向到 `work_path`、拦截宿主 `.git` 与 `.metafs/**`、守卫写根目录/软链，并将 shell 包裹进 `metafs exec` | Antigravity 内并发子 Agent |
+| **独立进程环境 + 只读 Git 代理** | `metafs exec <ws> --no-slot --git-shim=readonly -- <agent>` | 设定 `cwd = work_path`、清洗 `GIT_*`、挂载游离 `ro-gitdir`（写类 `git` 退出 `126`），外层 `--no-slot` 不占构建槽 | 外部无头 CLI（`claude`、`codex`、`agy`） |
+| **协作式 `/swarm`** | `swarm(action: "add", name, workspace: "inherit", brief: worker_brief)` | 文件修改靠 brief 引导、shell 走 `metafs exec`（合入前以 `metafs_overview` 的 `host_dirty_count` 核验为准） | 多 Agent `/swarm` 协作 |
 
 ---
 
@@ -176,17 +176,16 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 
 ### 形式化验证
 
-**`7/7` 个 TLA+ 规范、`0` 错误、100% 顶层动作覆盖、无死锁**（可通过 `./scripts/check_tla.sh` 复现，锁定 `tla2tools.jar v1.8.0`）。完整矩阵与红阶段反例见 [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md)。
+**`6/6` 个活跃 TLA+ 规范、`0` 错误、100% 顶层动作覆盖、无死锁**（`./scripts/check_tla.sh`，锁定 `tla2tools.jar v1.8.0`），配合 **Layer 3 真实 SQLite 增量 Trace 验证**（`MetaFSResourceLedgerTrace.tla`，`./scripts/check_tla_trace.sh`，`12/12` 动作 + `3/3` 红阶段变异拦截）。完整矩阵与反例见 [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md)。
 
 | 规范文件 | 生成状态 | 去重状态 | 动作覆盖 | 不变量 | 验证的核心性质 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `MetaFSNodeLifecycleV2.tla` | `5,577,299` | `825,702` | `71/71` | `14/14` | 无墓碑生命周期、外部 `restore` 原子可达性、`deleted_workspaces` 审计*（捕获 2 个真实竞态）* |
 | `MetaFSGitStorage.tla` | `6,162` | `3,201` | `45/45` | `8/8` | 并发 `git pack-refs` / `git gc` 下的双层 `files` ref 后端与松散对象扇出安全性 |
-| `MetaFSPreToolJail.tla` | `17,301` | `540` | `34/34` | `10/10` | `PreToolUse` Path-Jail：Coordinator 免 jail、删除 fail-closed、严格写根目录/软链校验与 `.metafs/**` 拦截 |
-| `MetaFSResourceLedger.tla` | `689` | `217` | `20/20` | `7/7` | 崩溃安全的 `.metafs/state.db` ↔ `~/.metafs/resources.db` 协议：零泄漏、宿主库零项目元数据 |
+| `MetaFSPreToolJail.tla` | `17,301` | `540` | `34/34` | `10/10` | `PreToolUse` 路径纠偏护栏：Coordinator 不受影响、删除 fail-closed、写根目录/软链与 `.metafs/**` 拦截 |
+| `MetaFSResourceLedger.tla` | `689` | `217` | `20/20` | `7/7` | 崩溃安全的 `.metafs/state.db` ↔ `~/.metafs/resources.db` 协议：零泄漏、宿主库零项目元数据（含 Layer 3 Trace 回放） |
 | `MetaFSBuildSlots.tla` | `387,081` | `58,284` | `48/48` | `8/8` | 锁顺序层级、池化上限、`unpooled` 写操作拦截、PID 复用防护、存活 warm 暂存区 GC 安全 |
 | `MetaFSGitWorktree.tla` | `5,182,501` | `831,396` | `46/46` | `7/7` | 宿主/关联 worktree 分支保护、merge/rebase/bisect 守卫、GC 可达性 |
-| `MetaFSNodeLifecycle.tla` *（旧版 `v0.3.0`）* | `660,199` | `148,822` | `63/63` | `15/15` | 已淘汰的 5 状态墓碑模型，仅作历史回归保留 |
 
 *有限状态模型检测只验证协议逻辑，不证明内核系统调用实现（`clonefileat`、`FICLONE`、`setpgid`）。*
 
@@ -200,7 +199,7 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 
 ### 诚实边界
 
-- **Path-Jail 与 `ro-gitdir` 只是护栏，不是 OS 内核沙盒：** Antigravity `PreToolUse` 只拦截 harness 工具调用（不会对 `sh` 内动态脚本做 AST 检查；用户级钩子在进程崩溃或超时时会 fail-open）。同一 UID 下若蓄意绕过，仍可触达真实 `git` 与宿主 `GIT_DIR`；预先配置的 `.gitattributes` clean/smudge 过滤器也不在 shim 约束范围内。
+- **工作区防误操作护栏（`PreToolUse` 与 `ro-gitdir`），而非 OS 安全沙箱：** MetaFS 是面向可信协作 Agent 的 CoW 工作区管理器（`git worktree`++），不是 Landlock / Seatbelt / 容器沙箱。`PreToolUse` 负责路径自动纠偏与拦截常见工具误操作（不会对 `sh` 内动态脚本做 AST 检查；用户级钩子崩溃或超时会 fail-open；`/swarm` worker 不执行插件 `PreToolUse` 钩子）。同一 UID 下若蓄意绕过，仍可触达真实 `git` 与宿主文件；预先配置的 `.gitattributes` clean/smudge 过滤器也不在 shim 约束范围内。合入前仍以 `metafs_overview` / `git status` 核验为准，运行不可信代码请使用容器或虚拟机。
 - **仅支持非交互式批处理 `exec`/`try`：** 无交互式 TTY 作业控制。收到 `SIGINT`/`SIGTERM` 时，`try` 会等子进程 PGID 退出后再恢复；`SIGKILL` 会保留 `pre_snap`，供手动执行 `metafs restore`。
 - **仅面向本机单机：** 不是云端或跨机器工作区同步引擎。
 - **逻辑分配与磁盘水位预检，而非硬性 OS 配额：** `slot`/端口分配只保证逻辑唯一性与建议性回环探测，不做内核级端口预留。`min_free_disk_mb`（默认 `512`）只是 `create`/`fork` 前的 `statfs` 预检，不是实时磁盘配额。
@@ -214,8 +213,8 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 - [docs/RFC_LOCAL_STORAGE_AND_SLOTS.md](docs/RFC_LOCAL_STORAGE_AND_SLOTS.md) — 项目级 `<repo>/.metafs/`、纯宿主资源账本、两层 `.git` 屏障与灵活 `slots`
 - [docs/RFC_V2_DOMAIN_MODEL.md](docs/RFC_V2_DOMAIN_MODEL.md) — 五对象领域模型、锁顺序、`ro-gitdir` 与存储/迁移内部设计
 - [docs/JSON_SCHEMA_V2.md](docs/JSON_SCHEMA_V2.md) — `JSON_SCHEMA_V2` 输出信封、`effects`、退出码与 CLI 参考
-- [plugins/metafs/README.md](plugins/metafs/README.md) — Antigravity 插件、`metafs_studio` MCP App UI、Path-Jail 与钩子
+- [plugins/metafs/README.md](plugins/metafs/README.md) — Antigravity 插件、`metafs_studio` MCP App UI、路径纠偏护栏与钩子
 - [skills/metafs/SKILL.md](skills/metafs/SKILL.md) — AI Agent 运行时契约与错误恢复指南
-- [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) — `7/7` 个 TLA+ 验证矩阵与红阶段反例
+- [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) — `6/6` 活跃 TLA+ 验证矩阵、Layer 3 Trace 验证与红阶段反例
 - [DESIGN.md](DESIGN.md) · [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) · [LICENSE](LICENSE)
 - [docs/JSON_SCHEMA_V1.md](docs/JSON_SCHEMA_V1.md) — *历史归档 `v0.3.0`（`schema_version = 1`）参考文档*

@@ -1,10 +1,10 @@
 # RFC: Project-Local Storage (`<repo>/.metafs/`), Pure Host Resource Ledger, and Flexible `key:value` Slots
 
-- **Status**: Implemented (`v1.1.0` — Zig core/store/cli & Antigravity plugin landed; `7/7` TLA+ passing)
-- **Target**: `v1.1.0` (builds on [`RFC_V2_DOMAIN_MODEL.md`](RFC_V2_DOMAIN_MODEL.md) and [`JSON_SCHEMA_V2.md`](JSON_SCHEMA_V2.md))
-- **Formal Models**: [`specs/tla/MetaFSResourceLedger.tla`](../specs/tla/MetaFSResourceLedger.tla), [`specs/tla/MetaFSPreToolJail.tla`](../specs/tla/MetaFSPreToolJail.tla)
+- **Status**: Implemented (`v1.1.0+` — Zig core/store/cli & Antigravity plugin landed; `6/6` active TLA+ specs + Layer 3 delta trace validation passing)
+- **Target**: `v1.1.0+` (builds on [`RFC_V2_DOMAIN_MODEL.md`](RFC_V2_DOMAIN_MODEL.md) and [`JSON_SCHEMA_V2.md`](JSON_SCHEMA_V2.md))
+- **Formal Models**: [`specs/tla/MetaFSResourceLedger.tla`](../specs/tla/MetaFSResourceLedger.tla), [`specs/tla/MetaFSResourceLedgerTrace.tla`](../specs/tla/MetaFSResourceLedgerTrace.tla), [`specs/tla/MetaFSPreToolJail.tla`](../specs/tla/MetaFSPreToolJail.tla)
 
-This RFC freezes five architectural contracts ratified to support agent harnesses/sandboxes whose write-root is restricted to `<repo>`, make repositories safely relocatable via `mv`, eliminate cross-project port/resource collisions without leaking project metadata into `~/.metafs/`, generalize workspace `slots` into declarative `key:value` resource bindings, and keep the `PreToolUse` Path-Jail sound when `work_path` lives inside `host_root`.
+This RFC freezes five architectural contracts ratified to support agent harnesses whose write-root is restricted to `<repo>`, make repositories safely relocatable via `mv`, eliminate cross-project port/resource collisions without leaking project metadata into `~/.metafs/`, generalize workspace `slots` into declarative `key:value` resource bindings, and keep the `PreToolUse` path-remapping guardrail sound when `work_path` lives inside `host_root`.
 
 ---
 
@@ -109,7 +109,7 @@ Formally verified in [`specs/tla/MetaFSResourceLedger.tla`](../specs/tla/MetaFSR
 
 ---
 
-## 5. `PreToolUse` Path-Jail Rules for `work_inside_host`
+## 5. `PreToolUse` Path-Remapping Guardrail Rules for `work_inside_host`
 
 Because `work_path = <repo>/.metafs/nodes/<id>/work` now lies **inside** `host_root`, path evaluation must enforce strict prefix precedence (modeled in [`specs/tla/MetaFSPreToolJail.tla`](../specs/tla/MetaFSPreToolJail.tla) with toggle `BlockHostMetafsInternal`):
 
@@ -120,4 +120,4 @@ Because `work_path = <repo>/.metafs/nodes/<id>/work` now lies **inside** `host_r
 5. Remaining `host_root` paths -> remap to `work_path` + post-remap symlink re-verification (unchanged from `v1.0.0`).
 6. External paths outside `host_root` -> **DENY** write, read-only checked against `~/.metafs/resources.db*` and `~/.metafs/state.db*`.
 
-*(Honest threat-model boundary remains unchanged: harness-layer mediation against LLM mistakes, tool/MCP/CLI escapes, and symlink traversal — not an OS kernel sandbox.)*
+*(Honest boundary remains unchanged: ergonomic harness-layer path-remapping and anti-footgun guardrail for trusted collaborating agents — not an OS kernel sandbox; run untrusted code in a container or VM.)*

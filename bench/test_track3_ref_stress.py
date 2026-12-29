@@ -12,7 +12,7 @@ continuously runs `git pack-refs --all && git gc` on the host repo (pass
 Also verifies:
 - `ctrl-50` (50 linear snaps) stays at exact `{base, head}` refs (zero stray refs).
 - Zero stray `cursor-next` refs after quiet completion.
-- `PRAGMA user_version == 4` and zero legacy v1 tables (`clone_nodes`, `checkpoints`, `node_git_refs`).
+- `PRAGMA user_version == 5` and zero legacy v1 tables (`clone_nodes`, `checkpoints`, `node_git_refs`).
 - `sys doctor --rebuild-cache` rebuilds `snapshot_cache` cleanly from Git SoT.
 - `git fsck --strict --full` exits 0 with zero lost objects.
 - Surviving nodes, forks, external-restore targets, and pins read back exact contents.
