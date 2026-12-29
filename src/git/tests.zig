@@ -4548,3 +4548,97 @@ test "index_fast adversarial binary parser fuzz never panics or leaks on 256 cor
     }
 }
 
+test "collectIgnoredNestedGitPaths handles direct clones, pure containers, mixed dirs, deep worktrees, and ignores unignored worktrees" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_abs = try Dir.realPathFileAlloc(tmp.dir, io, ".", gpa);
+    defer gpa.free(root_abs);
+    const git_dir = try Dir.path.join(gpa, &.{ root_abs, ".git" });
+    defer gpa.free(git_dir);
+
+    {
+        var r = try git.runGitInCwd(gpa, io, root_abs, &.{ "init", "-b", "main" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "README.md", .data = "init\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "ignored_sub/\n.claude/worktrees/\nscratch/\ndeep_ign/\n" });
+    {
+        var r1 = try git.runGitInCwd(gpa, io, root_abs, &.{ "add", "README.md", ".gitignore" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, io, root_abs, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "init",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    // 1. Direct ignored subrepo.
+    try tmp.dir.createDirPath(io, "ignored_sub/.git");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ignored_sub/.git/HEAD", .data = "ref: refs/heads/main\n" });
+
+    // 2. Pure worktree container with .DS_Store collapses to `.claude/worktrees`.
+    try tmp.dir.createDirPath(io, ".claude/worktrees/wt1/.git");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/worktrees/wt1/.git/HEAD", .data = "ref: refs/heads/a\n" });
+    try tmp.dir.createDirPath(io, ".claude/worktrees/wt2/.git");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/worktrees/wt2/.git/HEAD", .data = "ref: refs/heads/b\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/worktrees/.DS_Store", .data = "" });
+
+    // 3. Mixed ignored dir keeps sibling file and only emits `scratch/clone`.
+    try tmp.dir.createDirPath(io, "scratch/clone/.git");
+    try tmp.dir.writeFile(io, .{ .sub_path = "scratch/keep.txt", .data = "keep\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "scratch/clone/.git/HEAD", .data = "ref: refs/heads/main\n" });
+
+    // 4. Deep registered linked worktree under ignored dir.
+    try tmp.dir.createDirPath(io, "deep_ign/a/b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "deep_ign/note.txt", .data = "note\n" });
+    {
+        var r = try git.runGitInCwd(gpa, io, root_abs, &.{ "worktree", "add", "deep_ign/a/b/wt", "-b", "tmp-deep-wt" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    defer {
+        if (git.runGitInCwd(gpa, io, root_abs, &.{ "worktree", "remove", "--force", "deep_ign/a/b/wt" }, false)) |rv| {
+            var mut_rv = rv;
+            mut_rv.deinit(gpa);
+        } else |_| {}
+    }
+
+    // 5. Unignored linked worktree MUST NOT be emitted when ignored_dirs does not cover it.
+    {
+        var r = try git.runGitInCwd(gpa, io, root_abs, &.{ "worktree", "add", "unignored_wt", "-b", "tmp-unign-wt" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    defer {
+        if (git.runGitInCwd(gpa, io, root_abs, &.{ "worktree", "remove", "--force", "unignored_wt" }, false)) |rv| {
+            var mut_rv = rv;
+            mut_rv.deinit(gpa);
+        } else |_| {}
+    }
+
+    const ignored_dirs = [_][]const u8{ "ignored_sub", ".claude/worktrees", "scratch", "deep_ign" };
+    const found = try git.collectIgnoredNestedGitPaths(gpa, io, root_abs, git_dir, &ignored_dirs, null);
+    defer git.freeStringSlice(gpa, found);
+
+    const has = struct {
+        fn check(list: []const []u8, want: []const u8) bool {
+            for (list) |it| {
+                if (std.mem.eql(u8, it, want)) return true;
+            }
+            return false;
+        }
+    }.check;
+
+    try std.testing.expectEqual(@as(usize, 4), found.len);
+    try std.testing.expect(has(found, "ignored_sub"));
+    try std.testing.expect(has(found, ".claude/worktrees"));
+    try std.testing.expect(has(found, "scratch/clone"));
+    try std.testing.expect(has(found, "deep_ign/a/b/wt"));
+    try std.testing.expect(!has(found, "scratch"));
+    try std.testing.expect(!has(found, "unignored_wt"));
+}
+

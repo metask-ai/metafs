@@ -1014,3 +1014,222 @@ pub fn detectNestedGitDirs(
 ) ![][]u8 {
     return detectNestedGitDirsFiltered(allocator, io, work_tree, null, null, &.{});
 }
+
+fn isEqualOrInsidePrefix(path: []const u8, prefix: []const u8) bool {
+    if (prefix.len == 0) return false;
+    return std.mem.eql(u8, path, prefix) or
+        (path.len > prefix.len and
+            std.mem.startsWith(u8, path, prefix) and
+            path[prefix.len] == '/');
+}
+
+fn isSafeIgnoredDirRel(norm: []const u8) bool {
+    if (norm.len == 0 or norm[0] == '/') return false;
+    if (isEqualOrInsidePrefix(norm, ".git") or isEqualOrInsidePrefix(norm, ".metafs")) return false;
+    var it = std.mem.splitScalar(u8, norm, '/');
+    while (it.next()) |comp| {
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return false;
+    }
+    return true;
+}
+
+fn trimTrailingSlashes(p: []const u8) []const u8 {
+    var end = p.len;
+    while (end > 1 and p[end - 1] == '/') : (end -= 1) {}
+    return p[0..end];
+}
+
+fn appendUniqueOwned(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList([]u8),
+    val: []const u8,
+) !void {
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, val)) return;
+    }
+    const copy = try allocator.dupe(u8, val);
+    errdefer allocator.free(copy);
+    try list.append(allocator, copy);
+}
+
+fn isCoveredByAny(path: []const u8, list: []const []u8) bool {
+    for (list) |prefix| {
+        if (isEqualOrInsidePrefix(path, prefix)) return true;
+    }
+    return false;
+}
+
+/// Collects repo-relative nested `.git` / linked-worktree paths strictly under `ignored_dirs`
+/// without deep-walking build caches (`.zig-cache/`, `target/`, etc.):
+///   - Signal 1: `git worktree list --porcelain` (catches arbitrary-depth registered worktrees).
+///   - Signal 2: shallow depth <= 2 `stat` probe on each ignored dir (catches ignored clones and
+///     pruned worktree remnants; collapses a pure container dir such as `.claude/worktrees` when
+///     every non-`.DS_Store` direct child is a nested `.git` dir).
+/// Unignored nested `.git` entries are intentionally NOT included so callers still fail closed
+/// with `NESTED_GIT_UNSUPPORTED`.
+pub fn collectIgnoredNestedGitPaths(
+    allocator: std.mem.Allocator,
+    io: Io,
+    tree_root: []const u8,
+    git_dir: []const u8,
+    ignored_dirs: []const []const u8,
+    base_environ: ?*const std.process.Environ.Map,
+) ![][]u8 {
+    if (ignored_dirs.len == 0) return try allocator.alloc([]u8, 0);
+
+    var norm_ignored: std.ArrayList([]const u8) = .empty;
+    defer norm_ignored.deinit(allocator);
+    for (ignored_dirs) |raw| {
+        const norm = runner.normalizeRelPath(raw);
+        if (!isSafeIgnoredDirRel(norm)) continue;
+        try norm_ignored.append(allocator, norm);
+    }
+    if (norm_ignored.items.len == 0) return try allocator.alloc([]u8, 0);
+
+    const canon_root_owned = Dir.cwd().realPathFileAlloc(io, tree_root, allocator) catch null;
+    defer if (canon_root_owned) |p| allocator.free(p);
+    const canon_root = trimTrailingSlashes(canon_root_owned orelse tree_root);
+
+    // Signal 1: arbitrary-depth registered linked worktrees falling inside `ignored_dirs`.
+    var registered_wt_paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (registered_wt_paths.items) |p| allocator.free(p);
+        registered_wt_paths.deinit(allocator);
+    }
+    if (runner.runBareGit(allocator, io, git_dir, &.{ "worktree", "list", "--porcelain" }, true, base_environ)) |wt_res_val| {
+        var wt_res = wt_res_val;
+        defer wt_res.deinit(allocator);
+        if (wt_res.exit_code == 0) {
+            var lines = std.mem.splitScalar(u8, wt_res.stdout, '\n');
+            while (lines.next()) |raw_line| {
+                const line = std.mem.trimEnd(u8, raw_line, "\r");
+                if (!std.mem.startsWith(u8, line, "worktree ")) continue;
+                const raw_wt = line["worktree ".len..];
+                if (raw_wt.len == 0) continue;
+
+                const wt_canon_owned = Dir.cwd().realPathFileAlloc(io, raw_wt, allocator) catch null;
+                defer if (wt_canon_owned) |p| allocator.free(p);
+                const wt_canon = trimTrailingSlashes(wt_canon_owned orelse raw_wt);
+                if (std.mem.eql(u8, wt_canon, canon_root)) continue;
+
+                const rel_raw: ?[]const u8 = if (std.mem.eql(u8, canon_root, "/"))
+                    if (wt_canon.len > 1 and wt_canon[0] == '/') wt_canon[1..] else null
+                else if (wt_canon.len > canon_root.len and
+                    std.mem.startsWith(u8, wt_canon, canon_root) and
+                    wt_canon[canon_root.len] == '/')
+                    wt_canon[canon_root.len + 1 ..]
+                else
+                    null;
+
+                const rel = runner.normalizeRelPath(rel_raw orelse continue);
+                if (!isSafeIgnoredDirRel(rel)) continue;
+                for (norm_ignored.items) |ign_d| {
+                    if (isEqualOrInsidePrefix(rel, ign_d)) {
+                        try appendUniqueOwned(allocator, &registered_wt_paths, rel);
+                        break;
+                    }
+                }
+            }
+        }
+    } else |_| {}
+
+    var emitted: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (emitted.items) |p| allocator.free(p);
+        emitted.deinit(allocator);
+    }
+
+    // Signal 2: shallow depth <= 2 stat probe on each ignored directory.
+    var root_dir = Dir.cwd().openDir(io, tree_root, .{ .iterate = false, .follow_symlinks = false }) catch {
+        for (registered_wt_paths.items) |wt| {
+            if (!isCoveredByAny(wt, emitted.items)) {
+                try appendUniqueOwned(allocator, &emitted, wt);
+            }
+        }
+        return emitted.toOwnedSlice(allocator);
+    };
+    defer root_dir.close(io);
+
+    for (norm_ignored.items) |d| {
+        if (isCoveredByAny(d, emitted.items)) continue;
+        const dst = root_dir.statFile(io, d, .{ .follow_symlinks = false }) catch continue;
+        if (dst.kind != .directory) continue;
+
+        var sub = root_dir.openDir(io, d, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+        defer sub.close(io);
+
+        // Depth 0: direct ignored repository (`<ignored_dir>/.git`).
+        if (sub.statFile(io, ".git", .{ .follow_symlinks = false })) |_| {
+            try appendUniqueOwned(allocator, &emitted, d);
+            continue;
+        } else |_| {}
+
+        // Depth 1: inspect direct children only (never recurse into grandchildren).
+        var child_git_paths: std.ArrayList([]u8) = .empty;
+        defer {
+            for (child_git_paths.items) |p| allocator.free(p);
+            child_git_paths.deinit(allocator);
+        }
+        var has_non_git_entry = false;
+
+        var it = sub.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (std.mem.eql(u8, entry.name, ".DS_Store")) continue;
+            const is_dir = switch (entry.kind) {
+                .directory => true,
+                .unknown => blk: {
+                    const cst = sub.statFile(io, entry.name, .{ .follow_symlinks = false }) catch break :blk false;
+                    break :blk cst.kind == .directory;
+                },
+                else => false,
+            };
+            if (!is_dir) {
+                has_non_git_entry = true;
+                continue;
+            }
+
+            const child_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ d, entry.name });
+            defer allocator.free(child_rel);
+
+            var has_dot_git = false;
+            if (sub.openDir(io, entry.name, .{ .iterate = false, .follow_symlinks = false })) |child_dir_val| {
+                var child_dir = child_dir_val;
+                defer child_dir.close(io);
+                if (child_dir.statFile(io, ".git", .{ .follow_symlinks = false })) |_| {
+                    has_dot_git = true;
+                } else |_| {}
+            } else |_| {}
+
+            var is_exact_reg_wt = false;
+            for (registered_wt_paths.items) |wt| {
+                if (std.mem.eql(u8, wt, child_rel)) {
+                    is_exact_reg_wt = true;
+                    break;
+                }
+            }
+
+            if (has_dot_git or is_exact_reg_wt) {
+                try appendUniqueOwned(allocator, &child_git_paths, child_rel);
+            } else {
+                has_non_git_entry = true;
+            }
+        }
+
+        if (child_git_paths.items.len > 0 and !has_non_git_entry) {
+            try appendUniqueOwned(allocator, &emitted, d);
+        } else {
+            for (child_git_paths.items) |cg| {
+                try appendUniqueOwned(allocator, &emitted, cg);
+            }
+        }
+    }
+
+    // Include any deeper registered linked worktree not already covered by emitted paths.
+    for (registered_wt_paths.items) |wt| {
+        if (!isCoveredByAny(wt, emitted.items)) {
+            try appendUniqueOwned(allocator, &emitted, wt);
+        }
+    }
+
+    return emitted.toOwnedSlice(allocator);
+}

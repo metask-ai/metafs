@@ -583,6 +583,7 @@ test "E2E Lifecycle 2: 3-level lineage, O(1) tombstone-free rm, pin/unpin, seeds
     }
     defer gpa.free(a_id);
     defer gpa.free(path_a);
+    try std.testing.expect(!h.fileExists(path_a, "ignored_sub"));
 
     try h.writeFile(path_a, "src.txt", "from-A\n");
     var a_c1_sha: []u8 = undefined;
@@ -1091,5 +1092,171 @@ test "E2E Lifecycle 2: 3-level lineage, O(1) tombstone-free rm, pin/unpin, seeds
         .pin_create_or_overwrite,
         .unpin_delete,
     });
+}
+
+test "E2E Lifecycle 4: ignored nested .git and linked worktrees never clone into work/ or seeds" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    const git_dir = try Dir.path.join(gpa, &.{ h.repo_root, ".git" });
+    defer gpa.free(git_dir);
+
+    // Put `.claude/worktrees/` in info/exclude (matching real Claude Code repos) and `scratch/` in .gitignore.
+    const exclude_path = try Dir.path.join(gpa, &.{ git_dir, "info", "exclude" });
+    defer gpa.free(exclude_path);
+    const old_excl = Dir.cwd().readFileAlloc(h.io, exclude_path, gpa, .limited(64 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(old_excl);
+    const new_excl = try std.fmt.allocPrint(gpa, "{s}\n.claude/worktrees/\n", .{old_excl});
+    defer gpa.free(new_excl);
+    try Dir.cwd().writeFile(h.io, .{ .sub_path = exclude_path, .data = new_excl });
+
+    try h.writeFile(h.repo_root, ".gitignore", "scratch/\n.zig-cache/\nzig-out/\n");
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", ".gitignore" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "ignore scratch",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    // Real linked worktree under `.claude/worktrees/old-wt` + mixed ignored dir `scratch/`.
+    {
+        var r = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "worktree", "add", ".claude/worktrees/old-wt", "-b", "tmp-old-wt" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    defer {
+        if (git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "worktree", "remove", "--force", ".claude/worktrees/old-wt" }, false)) |rv| {
+            var mrv = rv;
+            mrv.deinit(gpa);
+        } else |_| {}
+        if (git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "branch", "-D", "tmp-old-wt" }, false)) |rb| {
+            var mrb = rb;
+            mrb.deinit(gpa);
+        } else |_| {}
+    }
+    try h.writeFile(h.repo_root, ".claude/worktrees/old-wt/wt_only.txt", "old worktree file\n");
+    try h.writeFile(h.repo_root, "scratch/keep.txt", "legit ignored seed\n");
+    try h.writeFile(h.repo_root, "scratch/nested_clone/.git/HEAD", "ref: refs/heads/main\n");
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // 1. Live host create excludes `.claude/worktrees` and `scratch/nested_clone` while keeping `scratch/keep.txt`.
+    var ws_no_wt_id: []u8 = undefined;
+    var ws_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "ws-no-wt", "--from", "host", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        ws_no_wt_id = try gpa.dupe(u8, d.get("node_id").?.string);
+        ws_work = try gpa.dupe(u8, d.get("work_path").?.string);
+    }
+    defer gpa.free(ws_no_wt_id);
+    defer gpa.free(ws_work);
+    try std.testing.expect(!h.fileExists(ws_work, ".claude/worktrees"));
+    try std.testing.expect(h.fileExists(ws_work, "scratch/keep.txt"));
+    try std.testing.expect(!h.fileExists(ws_work, "scratch/nested_clone"));
+    {
+        const nested = try git.detectNestedGitDirs(gpa, h.io, ws_work);
+        defer git.freeNestedGitDirs(gpa, nested);
+        try std.testing.expectEqual(@as(usize, 0), nested.len);
+    }
+
+    // 2. Snapshot create with `--seeds host` also excludes nested `.git`/worktrees and preserves `scratch/keep.txt`.
+    var snap_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "ws-snap-seed", "--from", "ws-no-wt@base", "--seeds", "host", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        snap_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(snap_work);
+    try std.testing.expect(!h.fileExists(snap_work, ".claude/worktrees"));
+    try std.testing.expect(h.fileExists(snap_work, "scratch/keep.txt"));
+    try std.testing.expect(!h.fileExists(snap_work, "scratch/nested_clone"));
+    {
+        const nested = try git.detectNestedGitDirs(gpa, h.io, snap_work);
+        defer git.freeNestedGitDirs(gpa, nested);
+        try std.testing.expectEqual(@as(usize, 0), nested.len);
+    }
+
+    // 3. `--copy-build-cache` never copies excluded `.claude/worktrees`.
+    var cc_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "ws-copy-cache", "--from", "host", "--copy-build-cache", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        cc_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(cc_work);
+    try std.testing.expect(!h.fileExists(cc_work, ".claude/worktrees"));
+    {
+        const nested = try git.detectNestedGitDirs(gpa, h.io, cc_work);
+        defer git.freeNestedGitDirs(gpa, nested);
+        try std.testing.expectEqual(@as(usize, 0), nested.len);
+    }
+
+    // 4. Legacy workspace `--seeds ws-no-wt` whose node_seed_entries recorded `.claude/worktrees`
+    //    must still exclude nested `.git`/worktrees while preserving `scratch/keep.txt`.
+    try h.writeFile(ws_work, ".claude/worktrees/legacy-wt/.git/HEAD", "ref: refs/heads/legacy\n");
+    try h.writeFile(ws_work, "scratch/nested_clone/.git/HEAD", "ref: refs/heads/legacy-clone\n");
+    {
+        const db_plain = try h.projectDbPath(gpa);
+        defer gpa.free(db_plain);
+        const db_z = try gpa.dupeZ(u8, db_plain);
+        defer gpa.free(db_z);
+        var db = try store.Db.openFile(db_z);
+        defer db.close();
+        var ins = try db.prepare(
+            "INSERT OR REPLACE INTO node_seed_entries (node_id, rel_path, origin, entry_kind, size_bytes, mtime_ns, mode, sha256) VALUES (?, '.claude/worktrees', 'host_ignored', 'dir', NULL, 0, 16877, NULL);",
+        );
+        defer ins.deinit();
+        try ins.bindText(1, ws_no_wt_id);
+        try ins.execDone();
+    }
+    var ws_seed_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "ws-ws-seed", "--from", "ws-no-wt@base", "--seeds", "ws-no-wt", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ws_seed_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(ws_seed_work);
+    try std.testing.expect(!h.fileExists(ws_seed_work, ".claude/worktrees"));
+    try std.testing.expect(h.fileExists(ws_seed_work, "scratch/keep.txt"));
+    try std.testing.expect(!h.fileExists(ws_seed_work, "scratch/nested_clone"));
+    {
+        const nested = try git.detectNestedGitDirs(gpa, h.io, ws_seed_work);
+        defer git.freeNestedGitDirs(gpa, nested);
+        try std.testing.expectEqual(@as(usize, 0), nested.len);
+    }
+
+    for ([_][:0]const u8{ "ws-no-wt", "ws-snap-seed", "ws-copy-cache", "ws-ws-seed" }) |nm| {
+        const r = try h.runCli(&.{ "metafs", "rm", nm, "--discard-unexported", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
 }
 

@@ -85,6 +85,7 @@ pub const listIgnoredDirs = base.listIgnoredDirs;
 pub const SkipDirFn = base.SkipDirFn;
 pub const detectNestedGitDirs = base.detectNestedGitDirs;
 pub const detectNestedGitDirsFiltered = base.detectNestedGitDirsFiltered;
+pub const collectIgnoredNestedGitPaths = base.collectIgnoredNestedGitPaths;
 pub const freeNestedGitDirs = base.freeNestedGitDirs;
 
 // Seed discovery

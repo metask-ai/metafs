@@ -187,6 +187,53 @@ const ResolvedSeedSpec = union(enum) {
     }
 };
 
+fn subPolicyForPrefix(
+    allocator: std.mem.Allocator,
+    parent: *const core.CompiledPolicy,
+    prefix: []const u8,
+) ![]core.PolicyRule {
+    const norm_prefix = git.runner.normalizeRelPath(prefix);
+    if (norm_prefix.len == 0) {
+        return try allocator.dupe(core.PolicyRule, parent.rules);
+    }
+    var out: std.ArrayList(core.PolicyRule) = .empty;
+    errdefer out.deinit(allocator);
+    for (parent.rules) |r| {
+        const norm_pat = git.runner.normalizeRelPath(r.rel_pattern);
+        if (std.mem.startsWith(u8, norm_pat, "**/")) {
+            try out.append(allocator, r);
+        } else if (norm_pat.len > norm_prefix.len + 1 and
+            std.mem.startsWith(u8, norm_pat, norm_prefix) and
+            norm_pat[norm_prefix.len] == '/')
+        {
+            var sub_rule = r;
+            sub_rule.rel_pattern = norm_pat[norm_prefix.len + 1 ..];
+            try out.append(allocator, sub_rule);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn collectWsNestedGitExcludes(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    work_path: []const u8,
+    index_path: []const u8,
+    environ_map: *const std.process.Environ.Map,
+    out: *std.ArrayList([]u8),
+) void {
+    const ws_ign = listWorkspaceIgnoredDirs(allocator, io, git_dir, work_path, index_path, environ_map) catch return;
+    defer git.freeStringSlice(allocator, ws_ign);
+    if (ws_ign.len == 0) return;
+    const auto_excl = git.collectIgnoredNestedGitPaths(allocator, io, work_path, git_dir, ws_ign, environ_map) catch return;
+    defer git.freeStringSlice(allocator, auto_excl);
+    for (auto_excl) |p| {
+        const dup = allocator.dupe(u8, p) catch continue;
+        out.append(allocator, dup) catch allocator.free(dup);
+    }
+}
+
 fn copySeedsFromLiveTree(
     allocator: std.mem.Allocator,
     io: Io,
@@ -205,6 +252,9 @@ fn copySeedsFromLiveTree(
 
     for (src_seeds) |ps| {
         if (git.isBuiltinReservedSeedPath(git.runner.normalizeRelPath(ps.rel_path))) {
+            continue;
+        }
+        if (cow.policy.isExcluded(ps.rel_path, compiled)) {
             continue;
         }
         if (!validateSafeRelPath(ps.rel_path)) {
@@ -232,7 +282,10 @@ fn copySeedsFromLiveTree(
             .file => cow.cloneFilePreserveMtime(src_item, dst_item),
             .sym_link => copySymlinkNoFollow(allocator, io, src_item, dst_item),
             .directory => blk: {
-                const seed_report = backend.cloneTree(allocator, src_item, dst_item, compiled) catch |e| break :blk e;
+                const sub_rules = subPolicyForPrefix(allocator, compiled, ps.rel_path) catch |e| break :blk e;
+                defer allocator.free(sub_rules);
+                const sub_compiled: core.CompiledPolicy = .{ .rules = sub_rules };
+                const seed_report = backend.cloneTree(allocator, src_item, dst_item, &sub_compiled) catch |e| break :blk e;
                 if (seed_report.backend == .copy_fallback) {
                     actual_backend_used.* = .copy_fallback;
                 }
@@ -255,6 +308,43 @@ fn copySeedsFromLiveTree(
             .sha256 = ps.sha256,
         });
     }
+}
+
+fn copySeedsFromWorkspace(
+    allocator: std.mem.Allocator,
+    io: Io,
+    backend: cow.CowBackend,
+    base_rules: []const core.PolicyRule,
+    git_dir: []const u8,
+    seed_ws: *const store.WorkspaceRecord,
+    dst_work_path: []const u8,
+    src_seeds: []const store.SeedEntryRecord,
+    environ_map: *const std.process.Environ.Map,
+    actual_backend_used: *core.BackendUsed,
+    seed_records_out: *std.ArrayList(store.SeedEntryInput),
+    warnings: *std.ArrayList([]u8),
+) !void {
+    var ws_nested_excl: std.ArrayList([]u8) = .empty;
+    defer {
+        for (ws_nested_excl.items) |p| allocator.free(p);
+        ws_nested_excl.deinit(allocator);
+    }
+    collectWsNestedGitExcludes(allocator, io, git_dir, seed_ws.work_path, seed_ws.index_path, environ_map, &ws_nested_excl);
+
+    var seed_rules: std.ArrayList(core.PolicyRule) = .empty;
+    defer seed_rules.deinit(allocator);
+    try seed_rules.appendSlice(allocator, base_rules);
+    for (ws_nested_excl.items) |p| {
+        try seed_rules.append(allocator, .{
+            .rel_pattern = p,
+            .policy = .excluded_git,
+            .source_rule = "builtin:nested_git",
+            .placement = .in_work_tree,
+            .seed_mode = .empty,
+        });
+    }
+    const seed_compiled: core.CompiledPolicy = .{ .rules = seed_rules.items };
+    try copySeedsFromLiveTree(allocator, io, backend, &seed_compiled, seed_ws.work_path, dst_work_path, src_seeds, seed_ws.name, actual_backend_used, seed_records_out, warnings);
 }
 
 fn copyBuildCacheDirs(
@@ -409,7 +499,10 @@ fn copyHostIgnoredSeeds(
             .file => cow.cloneFilePreserveMtime(si, di),
             .symlink => copySymlinkNoFollow(allocator, io, si, di),
             .dir => blk: {
-                const seed_report = clone_backend.cloneTree(allocator, si, di, compiled) catch |ce| break :blk ce;
+                const sub_rules = subPolicyForPrefix(allocator, compiled, e.rel_path) catch |ce| break :blk ce;
+                defer allocator.free(sub_rules);
+                const sub_compiled: core.CompiledPolicy = .{ .rules = sub_rules };
+                const seed_report = clone_backend.cloneTree(allocator, si, di, &sub_compiled) catch |ce| break :blk ce;
                 if (seed_report.backend == .copy_fallback) {
                     actual_backend_used.* = .copy_fallback;
                 }
@@ -660,6 +753,7 @@ fn checkSourceNestedGit(
     probe_src: []const u8,
     src_ws_opt: *const ?store.WorkspaceRecord,
     policy: *const LoadedPolicy,
+    src_nested_git_excludes: *std.ArrayList([]u8),
 ) ?core.ExitCode {
     // Pre-clone nested `.git` check for live tree sources.
     if (origin_kind_internal != .snapshot) {
@@ -689,6 +783,15 @@ fn checkSourceNestedGit(
             const msg = formatNestedGitHint(a, nested_git) catch null;
             defer if (msg) |m| a.free(m);
             return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "NESTED_GIT_UNSUPPORTED", msg orelse "nested .git directory detected inside workspace", false, "remove or pass --exclude <dir> for nested .git directories");
+        }
+        if (skip_exact.items.len > 0) {
+            if (git.collectIgnoredNestedGitPaths(a, env.io, probe_src, ctx.repo.git_dir_path, skip_exact.items, env.environ_map)) |auto_excl| {
+                defer git.freeStringSlice(a, auto_excl);
+                for (auto_excl) |p| {
+                    const dup = a.dupe(u8, p) catch continue;
+                    src_nested_git_excludes.append(a, dup) catch a.free(dup);
+                }
+            } else |_| {}
         }
     }
 
@@ -981,6 +1084,9 @@ const CreateMaterializeState = struct {
     base_ref: []const u8,
     clone_backend: cow.CowBackend,
     compiled: *const core.CompiledPolicy,
+    host_compiled: *const core.CompiledPolicy,
+    src_seed_excludes: []const []const u8,
+    host_seed_excludes: []const []const u8,
     policy: *const LoadedPolicy,
     seed_spec: *ResolvedSeedSpec,
     pre_host_head_sha: ?[40]u8,
@@ -1120,12 +1226,12 @@ fn materializeFromHostTree(m: *CreateMaterializeState) ?core.ExitCode {
 
     switch (m.seed_spec.*) {
         .none => {
-            removeClonedIgnoredEntries(a, env.io, ctx.repo.git_dir_path, work_path, index_path, policy.ephemeral_patterns, env.environ_map, canon_ws_root, new_node_id, m.create_warnings) catch {
+            removeClonedIgnoredEntries(a, env.io, ctx.repo.git_dir_path, work_path, index_path, m.src_seed_excludes, env.environ_map, canon_ws_root, new_node_id, m.create_warnings) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to strip ignored seeds for --seeds none", false, "");
             };
         },
         .host => {
-            const entries = git.scanIgnoredSeeds(a, env.io, g_env, policy.seed_include, policy.ephemeral_patterns) catch {
+            const entries = git.scanIgnoredSeeds(a, env.io, g_env, policy.seed_include, m.src_seed_excludes) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to scan ignored seed entries", false, "");
             };
             m.host_seeds_opt.* = entries;
@@ -1134,14 +1240,14 @@ fn materializeFromHostTree(m: *CreateMaterializeState) ?core.ExitCode {
             m.seed_inputs_owned.appendSlice(a, converted) catch return .general_error;
         },
         .workspace => |*seed_ws| {
-            removeClonedIgnoredEntries(a, env.io, ctx.repo.git_dir_path, work_path, index_path, policy.ephemeral_patterns, env.environ_map, canon_ws_root, new_node_id, m.create_warnings) catch {
+            removeClonedIgnoredEntries(a, env.io, ctx.repo.git_dir_path, work_path, index_path, m.src_seed_excludes, env.environ_map, canon_ws_root, new_node_id, m.create_warnings) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to strip host ignored seeds before copying --seeds workspace", false, "");
             };
             const srows = store.listSeedEntries(a, &ctx.db, seed_ws.node_id) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list seed entries from seed workspace", false, "");
             };
             m.src_seeds_opt.* = srows;
-            copySeedsFromLiveTree(a, env.io, clone_backend, m.compiled, seed_ws.work_path, work_path, srows, seed_ws.name, m.actual_backend_used, m.seed_inputs_owned, m.create_warnings) catch {};
+            copySeedsFromWorkspace(a, env.io, clone_backend, policy.rules, ctx.repo.git_dir_path, seed_ws, work_path, srows, env.environ_map, m.actual_backend_used, m.seed_inputs_owned, m.create_warnings) catch {};
         },
     }
     return null;
@@ -1211,15 +1317,15 @@ fn materializeFromWsTree(m: *CreateMaterializeState) ?core.ExitCode {
 
     switch (m.seed_spec.*) {
         .none => {
-            removeClonedIgnoredEntries(a, env.io, ctx.repo.git_dir_path, work_path, index_path, policy.ephemeral_patterns, env.environ_map, canon_ws_root, new_node_id, m.create_warnings) catch {
+            removeClonedIgnoredEntries(a, env.io, ctx.repo.git_dir_path, work_path, index_path, m.src_seed_excludes, env.environ_map, canon_ws_root, new_node_id, m.create_warnings) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to strip inherited ignored seeds for --seeds none", false, "");
             };
         },
         .host => {
-            removeClonedIgnoredEntries(a, env.io, ctx.repo.git_dir_path, work_path, index_path, policy.ephemeral_patterns, env.environ_map, canon_ws_root, new_node_id, m.create_warnings) catch {
+            removeClonedIgnoredEntries(a, env.io, ctx.repo.git_dir_path, work_path, index_path, m.src_seed_excludes, env.environ_map, canon_ws_root, new_node_id, m.create_warnings) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to strip inherited ignored seeds before copying host seeds", false, "");
             };
-            copyHostIgnoredSeeds(a, env.io, clone_backend, m.compiled, ctx.repo.host_root_path, ctx.repo.git_dir_path, work_path, policy.seed_include, policy.ephemeral_patterns, env.environ_map, m.actual_backend_used, m.seed_inputs_owned, m.host_seeds_opt, m.create_warnings) catch {
+            copyHostIgnoredSeeds(a, env.io, clone_backend, m.host_compiled, ctx.repo.host_root_path, ctx.repo.git_dir_path, work_path, policy.seed_include, m.host_seed_excludes, env.environ_map, m.actual_backend_used, m.seed_inputs_owned, m.host_seeds_opt, m.create_warnings) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to copy host ignored seeds", false, "");
             };
         },
@@ -1231,6 +1337,7 @@ fn materializeFromWsTree(m: *CreateMaterializeState) ?core.ExitCode {
                 };
                 m.src_seeds_opt.* = srows;
                 for (srows) |ps| {
+                    if (cow.policy.isExcluded(ps.rel_path, m.compiled)) continue;
                     m.seed_inputs_owned.append(a, .{
                         .rel_path = ps.rel_path,
                         .origin = .parent_inherited,
@@ -1271,14 +1378,14 @@ fn materializeFromWsTree(m: *CreateMaterializeState) ?core.ExitCode {
                 }) {
                     return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "seed source workspace has a pending or needs_doctor operation", true, "run `metafs sys doctor --repair` first");
                 }
-                removeClonedIgnoredEntries(a, env.io, ctx.repo.git_dir_path, work_path, index_path, policy.ephemeral_patterns, env.environ_map, canon_ws_root, new_node_id, m.create_warnings) catch {
+                removeClonedIgnoredEntries(a, env.io, ctx.repo.git_dir_path, work_path, index_path, m.src_seed_excludes, env.environ_map, canon_ws_root, new_node_id, m.create_warnings) catch {
                     return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to strip inherited ignored seeds before copying --seeds workspace", false, "");
                 };
                 const srows = store.listSeedEntries(a, &ctx.db, seed_ws.node_id) catch {
                     return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list seed workspace entries", false, "");
                 };
                 m.src_seeds_opt.* = srows;
-                copySeedsFromLiveTree(a, env.io, clone_backend, m.compiled, seed_ws.work_path, work_path, srows, seed_ws.name, m.actual_backend_used, m.seed_inputs_owned, m.create_warnings) catch {};
+                copySeedsFromWorkspace(a, env.io, clone_backend, policy.rules, ctx.repo.git_dir_path, seed_ws, work_path, srows, env.environ_map, m.actual_backend_used, m.seed_inputs_owned, m.create_warnings) catch {};
             }
         },
     }
@@ -1313,14 +1420,14 @@ fn materializeFromSnapshot(m: *CreateMaterializeState) ?core.ExitCode {
     switch (m.seed_spec.*) {
         .none => {},
         .host => {
-            copyHostIgnoredSeeds(a, env.io, clone_backend, m.compiled, ctx.repo.host_root_path, ctx.repo.git_dir_path, work_path, policy.seed_include, policy.ephemeral_patterns, env.environ_map, m.actual_backend_used, m.seed_inputs_owned, m.host_seeds_opt, m.create_warnings) catch {
+            copyHostIgnoredSeeds(a, env.io, clone_backend, m.host_compiled, ctx.repo.host_root_path, ctx.repo.git_dir_path, work_path, policy.seed_include, m.host_seed_excludes, env.environ_map, m.actual_backend_used, m.seed_inputs_owned, m.host_seeds_opt, m.create_warnings) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to scan host ignored seeds", false, "");
             };
         },
         .workspace => |*sw| {
             const srows = store.listSeedEntries(a, &ctx.db, sw.node_id) catch return .general_error;
             m.src_seeds_opt.* = srows;
-            copySeedsFromLiveTree(a, env.io, clone_backend, m.compiled, sw.work_path, work_path, srows, sw.name, m.actual_backend_used, m.seed_inputs_owned, m.create_warnings) catch {};
+            copySeedsFromWorkspace(a, env.io, clone_backend, policy.rules, ctx.repo.git_dir_path, sw, work_path, srows, env.environ_map, m.actual_backend_used, m.seed_inputs_owned, m.create_warnings) catch {};
         },
     }
     return null;
@@ -1533,7 +1640,31 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     if (checkMinFreeDiskSpace(env, t_cmd, canon_ws_root, cfg_val.min_free_disk_mb)) |code| return code;
 
     // Pre-clone nested `.git` check for live tree sources.
-    if (checkSourceNestedGit(a, env, &ctx, t_cmd, origin_kind_internal, probe_src, &src_ws_opt, &policy)) |code| return code;
+    var src_nested_git_excludes: std.ArrayList([]u8) = .empty;
+    defer {
+        for (src_nested_git_excludes.items) |p| a.free(p);
+        src_nested_git_excludes.deinit(a);
+    }
+    if (checkSourceNestedGit(a, env, &ctx, t_cmd, origin_kind_internal, probe_src, &src_ws_opt, &policy, &src_nested_git_excludes)) |code| return code;
+    var host_nested_git_excludes: std.ArrayList([]u8) = .empty;
+    defer {
+        for (host_nested_git_excludes.items) |p| a.free(p);
+        host_nested_git_excludes.deinit(a);
+    }
+    if (seed_spec == .host and origin_kind_internal != .host_tree) {
+        if (git.listIgnoredDirs(a, env.io, ctx.repo.host_root_path, ctx.repo.git_dir_path, env.environ_map)) |h_ign| {
+            defer git.freeStringSlice(a, h_ign);
+            if (h_ign.len > 0) {
+                if (git.collectIgnoredNestedGitPaths(a, env.io, ctx.repo.host_root_path, ctx.repo.git_dir_path, h_ign, env.environ_map)) |auto_excl| {
+                    defer git.freeStringSlice(a, auto_excl);
+                    for (auto_excl) |p| {
+                        const dup = a.dupe(u8, p) catch continue;
+                        host_nested_git_excludes.append(a, dup) catch a.free(dup);
+                    }
+                } else |_| {}
+            }
+        } else |_| {}
+    }
 
     var effects: core.EffectsBuilder = .empty;
     defer effects.deinit(a);
@@ -1974,7 +2105,50 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         copied_build_dirs.deinit(a);
     }
 
-    const compiled: core.CompiledPolicy = .{ .rules = policy.rules };
+    var clone_rules: std.ArrayList(core.PolicyRule) = .empty;
+    defer clone_rules.deinit(a);
+    clone_rules.appendSlice(a, policy.rules) catch return .general_error;
+    for (src_nested_git_excludes.items) |p| {
+        clone_rules.append(a, .{
+            .rel_pattern = p,
+            .policy = .excluded_git,
+            .source_rule = "builtin:nested_git",
+            .placement = .in_work_tree,
+            .seed_mode = .empty,
+        }) catch return .general_error;
+    }
+    const compiled: core.CompiledPolicy = .{ .rules = clone_rules.items };
+
+    var src_seed_excludes: std.ArrayList([]const u8) = .empty;
+    defer src_seed_excludes.deinit(a);
+    src_seed_excludes.appendSlice(a, policy.ephemeral_patterns) catch return .general_error;
+    for (src_nested_git_excludes.items) |p| src_seed_excludes.append(a, p) catch return .general_error;
+
+    var host_clone_rules: std.ArrayList(core.PolicyRule) = .empty;
+    defer host_clone_rules.deinit(a);
+    var host_seed_excludes_buf: std.ArrayList([]const u8) = .empty;
+    defer host_seed_excludes_buf.deinit(a);
+    var host_compiled_val: core.CompiledPolicy = compiled;
+    const host_compiled_ptr: *const core.CompiledPolicy = if (origin_kind_internal == .host_tree) &compiled else blk: {
+        host_clone_rules.appendSlice(a, policy.rules) catch return .general_error;
+        for (host_nested_git_excludes.items) |p| {
+            host_clone_rules.append(a, .{
+                .rel_pattern = p,
+                .policy = .excluded_git,
+                .source_rule = "builtin:nested_git",
+                .placement = .in_work_tree,
+                .seed_mode = .empty,
+            }) catch return .general_error;
+        }
+        host_compiled_val = .{ .rules = host_clone_rules.items };
+        break :blk &host_compiled_val;
+    };
+    const host_seed_excludes_slice: []const []const u8 = if (origin_kind_internal == .host_tree) src_seed_excludes.items else blk: {
+        host_seed_excludes_buf.appendSlice(a, policy.ephemeral_patterns) catch return .general_error;
+        for (host_nested_git_excludes.items) |p| host_seed_excludes_buf.append(a, p) catch return .general_error;
+        break :blk host_seed_excludes_buf.items;
+    };
+
     var mat_state: CreateMaterializeState = .{
         .a = a,
         .env = env,
@@ -1989,6 +2163,9 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         .base_ref = base_ref,
         .clone_backend = clone_backend,
         .compiled = &compiled,
+        .host_compiled = host_compiled_ptr,
+        .src_seed_excludes = src_seed_excludes.items,
+        .host_seed_excludes = host_seed_excludes_slice,
         .policy = &policy,
         .seed_spec = &seed_spec,
         .pre_host_head_sha = pre_host_head_sha,
