@@ -38,6 +38,7 @@ jobs:
           zig build test --summary all
           zig build -Doptimize=ReleaseSafe
           python3 bench/test_track3_ref_stress.py --bin zig-out/bin/metafs
+          METAFS_BIN="$PWD/zig-out/bin/metafs" node plugins/metafs/scripts/test_plugin.mjs
 
   linux-reflink-smoke:
     runs-on: ubuntu-latest
@@ -79,7 +80,10 @@ jobs:
         with:
           version: 0.16.0
       - name: Run test suite
-        run: zig build test --summary all
+        run: |
+          zig build test --summary all
+          zig build -Doptimize=ReleaseSafe
+          METAFS_BIN="$PWD/zig-out/bin/metafs" node plugins/metafs/scripts/test_plugin.mjs
       - name: Build release archives
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then

@@ -52,6 +52,28 @@ if [[ ! -f "$REPO_ROOT/plugins/metafs/dist/studio.html" ]]; then
   exit 1
 fi
 
+# Verify version sync across Zig, plugin manifest, MCP server, and Studio UI.
+ZON_VER="$(sed -nE 's/^[[:space:]]*\.version = "([^"]+)",/\1/p' "$REPO_ROOT/build.zig.zon")"
+PLUGIN_VER="$(sed -nE 's/^[[:space:]]*"version": "([^"]+)",/\1/p' "$REPO_ROOT/plugins/metafs/plugin.json" | head -n1)"
+MCP_VER="$(sed -nE 's/^[[:space:]]*version: "([^"]+)",/\1/p' "$REPO_ROOT/plugins/metafs/scripts/mcp-server.mjs" | head -n1)"
+UI_VER="$(sed -nE 's/^[[:space:]]*"version": "([^"]+)",/\1/p' "$REPO_ROOT/plugins/metafs/studio-ui/package.json" | head -n1)"
+for pair in "build.zig.zon:$ZON_VER" "plugins/metafs/plugin.json:$PLUGIN_VER" "plugins/metafs/scripts/mcp-server.mjs:$MCP_VER" "plugins/metafs/studio-ui/package.json:$UI_VER"; do
+  file="${pair%%:*}"
+  got="${pair#*:}"
+  if [[ "$got" != "$VERSION" ]]; then
+    echo "error: version mismatch in $file (expected '$VERSION', got '${got:-<empty>}')" >&2
+    exit 1
+  fi
+done
+
+# Verify single-source parity between standalone skills/metafs/SKILL.md and plugin metafs-workspace/SKILL.md.
+diff -u \
+  <(sed '2s/^name: metafs$/name: metafs-workspace/' "$REPO_ROOT/skills/metafs/SKILL.md") \
+  "$REPO_ROOT/plugins/metafs/skills/metafs-workspace/SKILL.md" >/dev/null || {
+  echo "error: plugins/metafs/skills/metafs-workspace/SKILL.md drifted from skills/metafs/SKILL.md" >&2
+  exit 1
+}
+
 for target in "${TARGETS[@]}"; do
   stage_dir="$DIST_DIR/stage-$target"
   prefix_dir="$DIST_DIR/prefix-$target"

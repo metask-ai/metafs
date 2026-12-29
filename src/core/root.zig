@@ -61,7 +61,7 @@ pub const Degradation = effects.Degradation;
 pub const Effects = effects.Effects;
 pub const EffectsBuilder = effects.EffectsBuilder;
 
-pub const app_version: []const u8 = "1.1.0";
+pub const app_version: []const u8 = "1.1.1";
 pub const git_commit: []const u8 = build_options.git_commit;
 pub const schema_version: u32 = 2;
 
@@ -124,7 +124,7 @@ pub const CowCapability = enum {
     }
 };
 
-/// Actual backend recorded for a `clone_nodes` row (includes `host_direct` for `host_root`).
+/// Actual backend recorded for a `workspaces` row (includes `host_direct` for host representations).
 pub const BackendUsed = enum {
     host_direct,
     apfs_clonefile,
@@ -411,7 +411,7 @@ test "parseConfig allocates all string slices independently of input buffer (no 
 }
 
 test "4-state NodeState transitions, v2 domain enums, and version constants" {
-    try std.testing.expectEqualStrings("1.1.0", app_version);
+    try std.testing.expectEqualStrings("1.1.1", app_version);
     try std.testing.expectEqual(@as(u32, 2), schema_version);
 
     const all_states = std.meta.tags(NodeState);

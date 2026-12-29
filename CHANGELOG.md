@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.1.1 (2026-12-29)
+
+Reliability hardening, 3-layer runtime verification, modular CLI/E2E architecture, CI acceleration, honest guardrail positioning, and pre-release API/documentation alignment (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2` unchanged).
+
+### Added
+- **3-layer Runtime Verification (`src/core/rv.zig`, `src/store/ledger_trace.zig`)**: compiled-in `OpStep`/`OpStatus` DFA, per-step strongly typed `op_journal` payloads, fail-closed `INTERNAL_INVARIANT_VIOLATION` exits, zero-cost-in-release `core.rv.Probe` (`sometimes`) assertions across 27 critical protocol branches, and **Layer 3 ground-truth SQLite delta trace validation** (`specs/tla/MetaFSResourceLedgerTrace.tla`, `./scripts/check_tla_trace.sh`, `12/12` actions + `3/3` Red-Phase rejections).
+- **Differential & binary fuzzing for `index_fast` (`src/git/tests.zig`)**: 30-step PRNG differential fuzz vs `git write-tree`, deterministic `racy-git` verification, 256-case adversarial binary index parser fuzz, and 64-bit Linux ABI comptime guard (`src/cow/linux.zig`).
+- **Release hygiene gates (`scripts/build_release.sh`, `.github/workflows/release.yml`)**: automated cross-manifest version sync checks (`src/core/root.zig`, `build.zig.zon`, `plugins/metafs/plugin.json`, `mcp-server.mjs`, `studio-ui/package.json`), standalone vs. plugin `SKILL.md` parity verification, and `test_plugin.mjs` gating on both Linux and macOS release jobs.
+
+### Changed
+- **Honest guardrail positioning**: clearly positioned MetaFS as a CoW workspace manager and build-slot orchestrator (`git worktree`++) — **not** an OS kernel security sandbox — replacing `"Hard Path-Jail"` / `"Hard OS Isolation"` overclaims with accurate `"Path-Remapping Guardrail"` / `"Scoped Process Env + Read-Only Git Shim"` descriptions across READMEs, `SECURITY.md`, plugin rules/docs/skills, MCP tool metadata, RFCs, and `COVERAGE_MATRIX.md`.
+- **Modularized CLI & parallel E2E suites**: split the 7,565-line `src/cli/commands.zig` into a thin facade + 7 domain modules (`cmd_ctx`, `cmd_fs`, `cmd_sys`, `cmd_snap_restore`, `cmd_create`, `cmd_export_rm`, `cmd_query`); refactored monolithic E2E into 4 native multi-core parallel suites (`suite_core`, `suite_safety`, `suite_runtime`, `suite_synthesis`) plus opt-in `zig build test-toolchains`; split dual `linux-musl` `ReleaseSafe` builds into a parallel CI matrix job (`test-linux` down to ~1 min).
+- **Dropped legacy pre-`v1.0` migration & v1 TLA+ baggage**: removed unused `v3 -> v4` / `v4 -> v5` SQLite migrations, `clone_nodes` sentinel view, dead `formatMigratedPinRef`/`renameRefCreateThenDelete` helpers, and superseded `specs/tla/MetaFSNodeLifecycle.tla` (`6/6` active TLA+ specs + Layer 3 trace validation).
+- **Aligned all docs & API schemas**: synced `docs/JSON_SCHEMA_V2.md` (`BARRIER_FAILED`, `SLOT_RESOURCE_EXHAUSTED`, `CURSOR_*CLEANUP_FAILED`, `sys resources`), `SECURITY.md`, `CONTRIBUTING.md`, `specs/tla/COVERAGE_MATRIX.md`, and `bench/test_track3_ref_stress.py`; scrubbed a leaked local path in `plugins/metafs/README.md`.
+
+### Fixed
+- **macOS `tmutil` 11 s stall & `racy-git` CI flake**: replaced `tmutil addexclusion` subprocesses with native `setxattr` (`src/cow/`), bounded ref-lock retries, and pinned per-worktree `mtime` in the `racy-git` test.
+- **`index_fast` empty untracked directory fallback cliff**: moved empty-dir handling post-`check-ignore` (`allNonIgnoredAreEmptyDirs` in `src/git/checkpoint.zig`) so ignored directories incur zero extra syscalls and Tier 1 stays hot.
+- **Systems invariants & concurrency hygiene**: fixed non-atomic `env_cached_ptr` race in `src/store/ledger_trace.zig` (single atomic `usize` word), fixed tautological PGID assert in `src/cli/exec_env.zig`, added `validateSingleComponentName` on `*At` primitives in `src/cow/posix_fs.zig`, and fixed 4 exit-code/error-code mismatches (`CONFIG_READ_FAILED` in `src/cli/exec_env.zig`, `REMOVE_FAILED` in `src/cli/cmd_sys.zig`).
+
 ## v1.1.0 (2026-12-28)
 
 ### Added
