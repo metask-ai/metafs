@@ -11,7 +11,8 @@ description: CoW workspace manager built on Git. Use instead of git worktree whe
 - **Host repo**: owns the Git object store and stores all MetaFS state locally under `<repo>/.metafs/`. MetaFS never modifies the host working tree, index, or `HEAD`.
 - **Workspace**: a mutable native CoW directory at `<repo>/.metafs/nodes/<id>/work` (no `.git` inside `work/`), tracking `base` and `cursor` snapshots plus lifecycle-bound runtime bindings (`ports`, `dirs`, `env`, `METAFS_SLOT_*`, all freed on `rm`).
 - **Snapshot & Root**: a `Snapshot` is an immutable Git commit of **tracked files only** (gitignored seeds/local files survive `restore`; build/runtime outputs are ephemeral; external `shared` paths are never deleted by `rm`). A snapshot survives `git gc` iff reachable from a `Root` (`refs/metafs/nodes/<id>/*` or a `pin`).
-- **Export & Remove**: `export` writes a workspace's net diff as one clean commit onto a host Git branch; `rm` deletes the workspace, its runtime bindings, and its node roots while leaving pinned snapshots intact.
+- **Export**: writes a workspace's net diff as one clean commit onto a host branch without touching the host working tree, index, or `HEAD` (works on detached HEAD too). Live `export <ws>` anchors at `public_base_sha`, so sibling workspaces merge/cherry-pick cleanly onto `main`. Exporting an immutable/pinned snapshot defaults to `--onto head` (full tree); pass `--onto base` for delta only.
+- **Remove**: `rm <ws>` deletes the workspace, its runtime bindings, and its node roots while leaving pinned snapshots intact (pass `--discard-unexported` to drop unexported work).
 - **Lease & Op**: `Lease` throttles parallel builds inside `exec` (PGID-tracked); `Op` journals multi-step mutations so `sys doctor --repair` recovers crashes.
 
 ## Primitives & Addressing
@@ -20,7 +21,7 @@ Always pass `--json` for structured output (`op_id`, `effects`, `error.hint`, `w
 
 - **Addressing**: live tree `host | <ws> | id:<node_id>` · immutable snapshot `<tree>@base|cursor|tip|ckpt-N | host@<rev> | pin:<name> | <sha>` · diff range `<a>..<b>`.
 - **Setup**: `metafs sys init --json` (once per repo; optional `--adapters cpp,rust,zig`).
-- **Lifecycle**: `create <ws> --from <tree|snapshot>` · `exec <ws> [--no-slot] --git-shim=readonly -- <cmd>` · `snap <ws> -m "<msg>"` · `restore <ws> <snapshot> --snap-first|--discard-changes` · `export <ws|snapshot> --branch <name> -m "<msg>"` · `rm <ws> [--discard-unexported]` · `pin <snapshot> <name>` / `unpin <name>`.
+- **Lifecycle**: `create <ws> --from <tree|snapshot> [--seeds host|none|<ws>]` (`--seeds` **required** for `pin:<name>` or `<sha>`) · `exec <ws> [--jobs N] [--no-slot] --git-shim=readonly -- <cmd>` · `snap <ws> -m "<msg>"` · `restore <ws> <snapshot> --snap-first|--discard-changes` · `export <ws|snapshot> --branch metafs/<name> -m "<msg>"` · `rm <ws> [--discard-unexported]` · `pin <snapshot> <name>` / `unpin <name>`.
 - **Observe & repair**: `ls --json` · `status <ws> --json` · `diff <a>..<b> [--stat]` · `refs --json` · `leases --json` · `ops --json` · `sys doctor --repair --json` · `sys gc --json`.
 - **Per-workspace isolated resources (optional `.metafs.json`)**: when parallel workspaces would collide on ports, test DBs, or accounts, declare `"slots"` in `.metafs.json` (`kind: "port"` allocates a unique port in `20000–29999`, `"pool"` assigns one item from `values`, `"template"` interpolates `${slots.<key>}`; `scope: "host"` is machine-wide, `"project"` is repo-local). MetaFS assigns distinct values on `create`, injects them as `METAFS_SLOT_<KEY>` inside `exec` (and `$METAFS_BINDINGS_FILE`), and releases them on `rm`:
   `{"slots":{"api_port":{"kind":"port","scope":"host"},"db":{"kind":"pool","scope":"project","values":["pg-a","pg-b"]},"url":{"kind":"template","value":"http://127.0.0.1:${slots.api_port}"}}}`
@@ -51,9 +52,14 @@ metafs status fix-a --json                       # inspect assigned ports, slots
 PORT="$METAFS_SLOT_API_PORT" ./run-tests.sh      # override defaults via env/CLI, never edit tracked files
 ```
 
+## Parallel Subagents & Directory Awareness
+
+- **Coordinator (Claude `Agent`, Codex `spawn_agent`, Swarm/Teamwork)**: never pass `isolation: "worktree"`, never use `EnterWorktree` or `git worktree add`. Provision one MetaFS workspace per writing subagent first (`metafs create <ws> --from <base> --json`), then brief each subagent with its exact `work_path` (`<repo>/.metafs/nodes/<id>/work`), workspace name `<ws>`, and boundary contract: read/edit **only inside `work_path`** (never `<host_root>` or sibling workspaces), run builds/tests via `metafs exec <ws> --git-shim=readonly -- <cmd>` (using `METAFS_SLOT_*`), and finish with `metafs snap <ws> -m "<msg>" --json` (let Coordinator diff, export, merge all winners, and `rm`).
+- **Subagent / Worker inside `work/`**: stay strictly inside your assigned `work_path`. `metafs` auto-discovers the host repo directly from `work/`, so a subagent can run `status`, `diff`, `snap`, leaf pooled `exec`, and fork temporary child workspaces (`metafs create <child> --from <my-ws>`) for parallel sub-experiments before adopting the winning code back into its own `work_path` and removing its child workspaces. (Never run `metafs restore` or `metafs rm` on the workspace currently hosting your active `metafs exec` session — `ACTIVE_LEASE` protects live processes.)
+
 ## Rules
 
 - **No `.git` in `work/`**: never run `git init` inside `work/` (raw `git` exits `128`; mutating `git` under `--git-shim=readonly` exits `126`).
 - **Isolation boundary**: never read or modify `<repo>/.metafs/` internals or `~/.metafs/{state,resources}.db*` (only `$METAFS_BINDINGS_FILE`, mode `0444`, is readable).
 - **Runtime overrides**: allocated `bindings` / `METAFS_SLOT_*` outrank repo defaults; override via CLI flags or env vars (bind `127.0.0.1`), never commit allocated ports or runtime paths into tracked files.
-- **Exec pooling**: use `--no-slot` for outer long-lived shells, agents, and dev servers; keep default pooled `exec` for leaf builds/tests; never nest pooled `exec` when `METAFS_LEASE_MODE=pooled`, and never bypass `SLOT_TIMEOUT` with `--no-slot` or kill unknown host processes (`lsof | kill -9`).
+- **Exec pooling**: default pooled `exec` claims all global build slots (serializing concurrent `exec` calls to prevent OOM). Pass `--jobs <N>` (e.g. `--jobs 1` for parallel tests) to run pooled `exec` calls concurrently, or `--no-slot` for outer long-lived shells, agents, and dev servers; never nest pooled `exec` when `METAFS_LEASE_MODE=pooled`, and never bypass `SLOT_TIMEOUT` with `--no-slot` or kill unknown host processes (`lsof | kill -9`).

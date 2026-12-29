@@ -11,6 +11,17 @@
         ]
       }
     ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/.local/share/metafs/plugin/scripts/claude-hook.mjs\" subagent-start",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "^(Bash|shell|exec_command|local_shell|Edit|Write|MultiEdit)$",

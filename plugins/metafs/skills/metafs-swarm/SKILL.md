@@ -36,7 +36,7 @@ Keep write commands minimal (`create`, `exec`, `snap`, `export`, `rm`, `restore`
 ### Step 0: Check State
 - Ensure `git` is installed and the target directory is a Git repository with at least one commit (run `git init` and make an initial commit first if needed).
 - Call `metafs_overview` (or `metafs ls --json`).
-- If the repo is not initialized yet, run `metafs sys init --json` once.
+- If the repo is not initialized yet, run `metafs sys init --json` once. (Declare dynamic `slots` in `.metafs.json`; there is no `metafs slot` subcommand.)
 - If `ops` shows any `needs_doctor` item, run `metafs sys doctor --repair --json` before spawning workers.
 
 ### Step 1: Provision Worker Workspaces (NEVER `workspace: "share"` / `"branch"`)
@@ -54,27 +54,11 @@ Keep write commands minimal (`create`, `exec`, `snap`, `export`, `rm`, `restore`
 - **Recommended (`invoke_subagent`)**: launch parallel workers with `invoke_subagent(TypeName: "self", Workspace: "inherit", Role: "<role>", Prompt: <worker_brief>)` (keep line 1 `[metafs-jail v1 ...]` untouched so `PreToolUse` activates). Wait for automatic completion notifications; do not poll.
 - **Secondary (`/swarm`)**: call `swarm(action: "add", name: "<name>", workspace: "inherit", brief: <worker_brief>)` with `mode: "swarm"`.
 - Because `workspace` is `"inherit"`, Antigravity creates **zero `git worktree`s**.
-- Each worker edits inside `<work_path>`, inspects ports/slots via `metafs status <name> --json`, runs builds/tests through `metafs exec <name> --git-shim=readonly -- <cmd>`, and finishes with `metafs snap <name> -m "<summary>" --json`.
+- Each worker follows skill `metafs-workspace` inside `<work_path>` (never touches host files or `.git`, runs builds via `metafs exec`, finishes with `metafs snap`).
 
 ### Step 3: Verify, Land, and Clean Up
 1. Call `metafs_overview` — check `host_dirty_count` to confirm no worker touched the host working tree.
-2. Inspect each worker's exact changes:
-   ```bash
-   metafs diff <name>@base..<name> --stat --json
-   metafs diff <name>@base..<name>
-   ```
-3. Export a clean single commit onto a branch in host `.git` (never touches host working tree / index / `HEAD`):
-   ```bash
-   metafs export <name> --branch metafs/<name> -m "<commit message>" --json
-   ```
-   *(If exporting from a forked workspace or overwriting an existing staging branch, pass `--onto head|base` or `--overwrite-ref` explicitly.)*
-4. Integrate onto your active branch (e.g. `git cherry-pick metafs/<name>` or `git merge --ff-only metafs/<name>`), then clean up:
-   ```bash
-   metafs rm <name> --json
-   git branch -D metafs/<name>
-   ```
-   - To retain a snapshot after deleting the workspace, pin it first: `metafs pin <name>@cursor <pin-name>`.
-   - To discard unexported experimental work intentionally: `metafs rm <name> --discard-unexported --json`.
+2. Diff (`metafs diff <name>@base..<name> --stat --json`), export (`metafs export <name> --branch metafs/<name> -m "<msg>" --json`), integrate onto your branch (`git cherry-pick` / `git merge`), then remove (`metafs rm <name> --json` + `git branch -D metafs/<name>`). See `metafs-workspace` for snapshot/`--onto`/pin rules.
 
 ## 2. External Headless CLI Agents (`claude` / `codex` / `agy`)
 

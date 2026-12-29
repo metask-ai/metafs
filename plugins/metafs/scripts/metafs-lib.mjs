@@ -46,6 +46,28 @@ export function resolveMetafsBin() {
   return null;
 }
 
+function isMetafsBarrierDir(dir) {
+  const candidates = [dir];
+  const realRes = resolveRealPathFollowingDangling(dir);
+  if (realRes.ok && realRes.real !== dir) candidates.push(realRes.real);
+  for (const cand of candidates) {
+    const base = path.basename(cand);
+    if (base === ".metafs") return true;
+    if (base === "nodes" && path.basename(path.dirname(cand)) === ".metafs") return true;
+  }
+  const dotGit = path.join(dir, ".git");
+  try {
+    const st = fs.lstatSync(dotGit);
+    if (st.isFile() && st.size <= 4096) {
+      const content = fs.readFileSync(dotGit, "utf8");
+      if (/metafs[- ]barrier/i.test(content)) return true;
+    }
+  } catch {
+    // ignore unreadable or missing .git
+  }
+  return false;
+}
+
 export function findGitRoot(startDir) {
   if (!startDir) return null;
   let cur;
@@ -57,7 +79,7 @@ export function findGitRoot(startDir) {
     return null;
   }
   while (true) {
-    if (fs.existsSync(path.join(cur, ".git"))) return cur;
+    if (fs.existsSync(path.join(cur, ".git")) && !isMetafsBarrierDir(cur)) return cur;
     const parent = path.dirname(cur);
     if (parent === cur) return null;
     cur = parent;
@@ -154,11 +176,16 @@ export function extractRefsAndPins(refsData) {
   return { refs, pins };
 }
 
-export function isMetaFsRepoSync(startDir) {
+export function isMetaFsRepoSync(startDir, opts = {}) {
   const gitRoot = findGitRoot(startDir);
   if (!gitRoot) return { initialized: false, gitRoot: null, bin: null, lsRes: null };
+  const dbPath = path.join(gitRoot, ".metafs", "state.db");
+  if (!fs.existsSync(dbPath)) return { initialized: false, gitRoot, bin: null, lsRes: null };
   const bin = resolveMetafsBin();
   if (!bin) return { initialized: false, gitRoot, bin: null, lsRes: null };
+  if (opts.fast === true) {
+    return { initialized: true, gitRoot, bin, lsRes: null };
+  }
   const lsRes = runMetafsJsonSync(["ls"], gitRoot, 2500);
   return {
     initialized: Boolean(lsRes.ok && lsRes.json?.ok === true),

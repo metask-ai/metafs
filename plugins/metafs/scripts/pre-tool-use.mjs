@@ -83,7 +83,7 @@ function main() {
 
   const workspacePaths = Array.isArray(input.workspacePaths) ? input.workspacePaths : [];
   const targetDir = input.cwd || workspacePaths[0];
-  const probe = isMetaFsRepoSync(targetDir);
+  const probe = isMetaFsRepoSync(targetDir, { fast: true });
 
   if (probe.initialized) {
     appendDebugLog({

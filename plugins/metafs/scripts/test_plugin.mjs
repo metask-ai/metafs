@@ -229,6 +229,18 @@ async function main() {
     const ccSs = runClaudeHook("session-start", { cwd: repoDir, hook_event_name: "SessionStart" });
     assert.equal(ccSs.hookSpecificOutput?.hookEventName, "SessionStart");
     assert.match(ccSs.hookSpecificOutput?.additionalContext || "", /Repo initialized/);
+    const ccSub = runClaudeHook("subagent-start", { cwd: repoDir, hook_event_name: "SubagentStart" });
+    assert.equal(ccSub.hookSpecificOutput?.hookEventName, "SubagentStart");
+    assert.match(ccSub.hookSpecificOutput?.additionalContext || "", /work_path/);
+    const ccSubUninit = runClaudeHook("subagent-start", { cwd: tmpRoot, hook_event_name: "SubagentStart" });
+    assert.deepEqual(ccSubUninit, {}, "SubagentStart must return {} on uninitialized repo");
+    const ccWsSub = runClaudeHook(
+      "subagent-start",
+      { cwd: repoDir, hook_event_name: "SubagentStart" },
+      { METAFS_NODE_ID: "ws_fake123", METAFS_SLOT: "1", METAFS_NAMESPACE: "ws_1" }
+    );
+    assert.match(ccWsSub.hookSpecificOutput?.additionalContext || "", /ws_fake123/);
+    assert.match(ccWsSub.hookSpecificOutput?.additionalContext || "", /metafs create <child>/);
     const ccWsSs = runClaudeHook(
       "session-start",
       { cwd: repoDir },
@@ -271,6 +283,7 @@ async function main() {
       fs.mkdirSync(wsRuntime, { recursive: true });
       fs.mkdirSync(fakeMetafsHome, { recursive: true });
       fs.writeFileSync(path.join(realRepo, ".metafs", "nodes", ".git"), "gitdir: /invalid/metafs-barrier\n");
+      fs.writeFileSync(path.join(realRepo, ".metafs", "state.db"), "");
       fs.writeFileSync(path.join(wsRuntime, "bindings.json"), "{\"slot\":0}\n");
       fs.symlinkSync(realRepo, symRepo);
       const wsEnv = {
@@ -285,6 +298,8 @@ async function main() {
         ["symlink runtime bindings.json", path.join(symRepo, ".metafs", "runtime", wsNode, "bindings.json")],
         ["real .metafs/locks/store.lock", path.join(realRepo, ".metafs", "locks", "store.lock")],
         ["METAFS_HOME resources.db", path.join(fakeMetafsHome, "resources.db")],
+        ["host repo src/app.js", path.join(realRepo, "src", "app.js")],
+        ["symlink host repo src/app.js", path.join(symRepo, "src", "app.js")],
       ]) {
         const res = runClaudeHook(
           "pre-tool-use",
@@ -299,10 +314,131 @@ async function main() {
         wsEnv
       );
       assert.deepEqual(allowOwnWork, {}, "claude-hook must allow Write inside own work/");
+
+      // Native subagent without METAFS_NODE_ID operating inside work/: full write-root + git init enforcement.
+      const nativeEnv = { METAFS_HOME: fakeMetafsHome };
+      for (const [label, target] of [
+        ["native work/ -> host src/app.js", path.join(realRepo, "src", "app.js")],
+        ["native work/ -> sibling work/app.js", path.join(realRepo, ".metafs", "nodes", "ws_other", "work", "app.js")],
+        ["native work/ -> state.db", path.join(realRepo, ".metafs", "state.db")],
+      ]) {
+        const res = runClaudeHook(
+          "pre-tool-use",
+          { cwd: wsWork, tool_name: "Write", tool_input: { file_path: target } },
+          nativeEnv
+        );
+        assert.equal(res.hookSpecificOutput?.permissionDecision, "deny", `claude-hook native work/ Write must deny: ${label}`);
+      }
+      const nativeWorkGitInit = runClaudeHook(
+        "pre-tool-use",
+        { cwd: wsWork, tool_name: "Bash", tool_input: { command: "git init" } },
+        nativeEnv
+      );
+      assert.equal(nativeWorkGitInit.hookSpecificOutput?.permissionDecision, "deny", "claude-hook native work/ must deny git init");
+      const nativeWorkAllow = runClaudeHook(
+        "pre-tool-use",
+        { cwd: wsWork, tool_name: "Write", tool_input: { file_path: path.join(wsWork, "app.js") } },
+        nativeEnv
+      );
+      assert.deepEqual(nativeWorkAllow, {}, "claude-hook native work/ must allow own work/ write");
+
+      // Coordinator / native subagent without METAFS_NODE_ID at initialized host repo root.
+      for (const [label, target] of [
+        ["host -> .metafs/state.db", path.join(repoDir, ".metafs", "state.db")],
+        ["host -> .metafs/runtime/ws_1/bindings.json", path.join(repoDir, ".metafs", "runtime", "ws_1", "bindings.json")],
+        ["host -> .metafs/nodes/.git", path.join(repoDir, ".metafs", "nodes", ".git")],
+        ["host -> METAFS_HOME resources.db", path.join(testEnv.METAFS_HOME, "resources.db")],
+      ]) {
+        const res = runClaudeHook(
+          "pre-tool-use",
+          { cwd: repoDir, tool_name: "Write", tool_input: { file_path: target } }
+        );
+        assert.equal(res.hookSpecificOutput?.permissionDecision, "deny", `claude-hook host Write must deny: ${label}`);
+      }
+      const hostWorkGitInit = runClaudeHook(
+        "pre-tool-use",
+        { cwd: repoDir, tool_name: "Bash", tool_input: { command: "git -C .metafs/nodes/ws_1/work init" } }
+      );
+      assert.equal(hostWorkGitInit.hookSpecificOutput?.permissionDecision, "deny", "claude-hook host must deny git -C .../work init");
+      const hostCdWorkGitInit = runClaudeHook(
+        "pre-tool-use",
+        { cwd: repoDir, tool_name: "Bash", tool_input: { command: "cd .metafs/nodes/ws_1/work && git init" } }
+      );
+      assert.equal(hostCdWorkGitInit.hookSpecificOutput?.permissionDecision, "deny", "claude-hook host must deny cd .../work && git init");
+      const hostAllowSrc = runClaudeHook(
+        "pre-tool-use",
+        { cwd: repoDir, tool_name: "Write", tool_input: { file_path: path.join(repoDir, "src", "app.js") } }
+      );
+      assert.deepEqual(hostAllowSrc, {}, "claude-hook host must allow host repo src/app.js");
+      const hostAllowNodeWork = runClaudeHook(
+        "pre-tool-use",
+        { cwd: repoDir, tool_name: "Write", tool_input: { file_path: path.join(repoDir, ".metafs", "nodes", "ws_1", "work", "app.js") } }
+      );
+      assert.deepEqual(hostAllowNodeWork, {}, "claude-hook host must allow .metafs/nodes/<id>/work/app.js");
+
+      // Inferred SubagentStart & SessionStart from inside work/ without METAFS_NODE_ID (bypasses Layer-1/2 .git barriers).
+      const inferredSub = runClaudeHook(
+        "subagent-start",
+        { cwd: wsWork, hook_event_name: "SubagentStart" },
+        nativeEnv
+      );
+      assert.equal(inferredSub.hookSpecificOutput?.hookEventName, "SubagentStart");
+      assert.match(inferredSub.hookSpecificOutput?.additionalContext || "", /ws_cc_guard/);
+      assert.match(inferredSub.hookSpecificOutput?.additionalContext || "", /inferred from cwd/);
+      const ssProbeDir = path.join(repoDir, ".metafs", "nodes", "ws_ss_probe", "work");
+      fs.mkdirSync(ssProbeDir, { recursive: true });
+      try {
+        const ssInWork = runClaudeHook("session-start", { cwd: ssProbeDir, hook_event_name: "SessionStart" });
+        assert.equal(ssInWork.hookSpecificOutput?.hookEventName, "SessionStart");
+        assert.match(ssInWork.hookSpecificOutput?.additionalContext || "", /Repo initialized/);
+      } finally {
+        fs.rmSync(path.join(repoDir, ".metafs", "nodes", "ws_ss_probe"), { recursive: true, force: true });
+      }
+
+      // Workspace mode (both METAFS_NODE_ID set and inferred) blocks worktree escapes & write_file.Path.
+      for (const [modeLabel, envSet] of [
+        ["env METAFS_NODE_ID", wsEnv],
+        ["inferred cwd", nativeEnv],
+      ]) {
+        for (const [caseLabel, payload] of [
+          ["EnterWorktree", { cwd: wsWork, tool_name: "EnterWorktree", tool_input: {} }],
+          ["Agent worktree", { cwd: wsWork, tool_name: "Agent", tool_input: { isolation: "worktree" } }],
+          ["Bash git -C worktree add", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `git -C ${realRepo} worktree add /tmp/wt HEAD` } }],
+          ["write_file Path host", { cwd: wsWork, tool_name: "write_file", tool_input: { Path: path.join(realRepo, "src", "host.js") } }],
+        ]) {
+          const res = runClaudeHook("pre-tool-use", payload, envSet);
+          assert.equal(res.hookSpecificOutput?.permissionDecision, "deny", `claude-hook ${modeLabel} must deny ${caseLabel}`);
+        }
+      }
+
+      // External --ws-root via METAFS_WORK_DIR allows own external work/ while blocking host repo writes.
+      const extWork = path.join(ccGuardTmp, "ext-ws", "ws_ext", "work");
+      const extRt = path.join(realRepo, ".metafs", "runtime", "ws_ext");
+      fs.mkdirSync(extWork, { recursive: true });
+      fs.mkdirSync(extRt, { recursive: true });
+      fs.writeFileSync(path.join(extRt, "bindings.json"), "{\"slot\":1}\n");
+      const extEnv = {
+        METAFS_NODE_ID: "ws_ext",
+        METAFS_WORK_DIR: extWork,
+        METAFS_HOME: fakeMetafsHome,
+        METAFS_BINDINGS_FILE: path.join(extRt, "bindings.json"),
+      };
+      const extAllow = runClaudeHook(
+        "pre-tool-use",
+        { cwd: extWork, tool_name: "Write", tool_input: { file_path: path.join(extWork, "app.js") } },
+        extEnv
+      );
+      assert.deepEqual(extAllow, {}, "claude-hook must allow Write inside external METAFS_WORK_DIR");
+      const extDenyHost = runClaudeHook(
+        "pre-tool-use",
+        { cwd: extWork, tool_name: "Write", tool_input: { file_path: path.join(realRepo, "src", "app.js") } },
+        extEnv
+      );
+      assert.equal(extDenyHost.hookSpecificOutput?.permissionDecision, "deny", "claude-hook must deny host Write from external METAFS_WORK_DIR");
     } finally {
       fs.rmSync(ccGuardTmp, { recursive: true, force: true });
     }
-    console.log(`PASS 3/8: SessionStart & PreToolUse across AGY (${preCases.length}/${preCases.length}) and Claude/Codex (15/15)`);
+    console.log(`PASS 3/8: SessionStart & PreToolUse across AGY (${preCases.length}/${preCases.length}) and Claude/Codex (37/37)`);
 
     // 5. Test MCP server over real stdio JSON-RPC pipe (Phase 1 + Phase 2).
     const client = new McpClient(testEnv);
