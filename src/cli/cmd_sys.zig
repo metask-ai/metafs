@@ -462,7 +462,7 @@ pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
     var warm_caches_purged: usize = 0;
     if (args.purge_warm_cache) {
         warm_caches_purged = purgeWarmCaches(a, env.io, ctx.resDb(), ctx.repo_store, ctx.res_locks_dir, env.dry_run, &gc_warnings) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "GIT_FAILED", "failed to purge warm build caches", false, "");
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REMOVE_FAILED", "failed to purge warm build caches", false, "");
         };
         if (warm_caches_purged > 0) effects.addFacet(a, .ephemeral) catch {};
     }

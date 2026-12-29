@@ -3211,7 +3211,7 @@ test "v2: resolveCommonGitDir handles normal repo, linked worktree, --relative-p
     try std.testing.expectEqualStrings(expected_common_z, resolved_slash);
 }
 
-test "v2: refs formatters, pinRefCas, unpinRefCas, deleteNodeRefsAtomic, renameRefCreateThenDelete, and reachability" {
+test "v2: refs formatters, pinRefCas, unpinRefCas, deleteNodeRefsAtomic, and reachability" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3234,8 +3234,6 @@ test "v2: refs formatters, pinRefCas, unpinRefCas, deleteNodeRefsAtomic, renameR
         defer gpa.free(r_cnext);
         const r_pin = try git.refs.formatUserPinRef(gpa, "rel/v1");
         defer gpa.free(r_pin);
-        const r_mig = try git.refs.formatMigratedPinRef(gpa, "ws_old", 4);
-        defer gpa.free(r_mig);
 
         try std.testing.expectEqualStrings("refs/metafs/nodes/ws_01/base", r_base);
         try std.testing.expectEqualStrings("refs/metafs/nodes/ws_01/head", r_head);
@@ -3243,7 +3241,6 @@ test "v2: refs formatters, pinRefCas, unpinRefCas, deleteNodeRefsAtomic, renameR
         try std.testing.expectEqualStrings("refs/metafs/nodes/ws_01/cursor", r_cur);
         try std.testing.expectEqualStrings("refs/metafs/nodes/ws_01/cursor-next", r_cnext);
         try std.testing.expectEqualStrings("refs/metafs/pins/rel/v1", r_pin);
-        try std.testing.expectEqualStrings("refs/metafs/pins/migrated-ws_old-ckpt-4", r_mig);
     }
 
     // listMetafsRefs rejects prefixes outside refs/metafs/
@@ -3275,8 +3272,7 @@ test "v2: refs formatters, pinRefCas, unpinRefCas, deleteNodeRefsAtomic, renameR
     defer git.refs.freeRefEntries(gpa, empty_deleted);
     try std.testing.expectEqual(@as(usize, 0), empty_deleted.len);
 
-    // Populate node refs + old pin-2 ref for renameRefCreateThenDelete
-    const old_pin_ref = "refs/metafs/nodes/ws_a/pin-2";
+    // Populate all 5 node ref types on ws_a plus one ref on ws_b
     const new_br_ref = try git.refs.formatBranchRef(gpa, "ws_a", 2);
     defer gpa.free(new_br_ref);
     const base_a = try git.refs.formatBaseRef(gpa, "ws_a");
@@ -3290,20 +3286,12 @@ test "v2: refs formatters, pinRefCas, unpinRefCas, deleteNodeRefsAtomic, renameR
     const base_b = try git.refs.formatBaseRef(gpa, "ws_b");
     defer gpa.free(base_b);
 
-    try git.updateRefCas(gpa, io, repo.git_dir, old_pin_ref, orphan_sha, git.zero_sha, null);
+    try git.updateRefCas(gpa, io, repo.git_dir, new_br_ref, orphan_sha, git.zero_sha, null);
     try git.updateRefCas(gpa, io, repo.git_dir, base_a, head_sha, git.zero_sha, null);
     try git.updateRefCas(gpa, io, repo.git_dir, head_a, orphan_sha, git.zero_sha, null);
     try git.updateRefCas(gpa, io, repo.git_dir, cur_a, head_sha, git.zero_sha, null);
     try git.updateRefCas(gpa, io, repo.git_dir, cnext_a, orphan_sha, git.zero_sha, null);
     try git.updateRefCas(gpa, io, repo.git_dir, base_b, head_sha, git.zero_sha, null);
-
-    // renameRefCreateThenDelete creates new ref then deletes old ref (and is idempotent on retry)
-    try git.refs.renameRefCreateThenDelete(gpa, io, repo.git_dir, old_pin_ref, new_br_ref, orphan_sha, null);
-    try std.testing.expect((try git.refs.readRefIfExists(gpa, io, repo.git_dir, old_pin_ref, null)) == null);
-    try std.testing.expectEqual(orphan_sha, (try git.refs.readRefIfExists(gpa, io, repo.git_dir, new_br_ref, null)).?);
-    try git.refs.renameRefCreateThenDelete(gpa, io, repo.git_dir, old_pin_ref, new_br_ref, orphan_sha, null);
-    // Conflicting destination fails with CasMismatch
-    try std.testing.expectError(error.CasMismatch, git.refs.renameRefCreateThenDelete(gpa, io, repo.git_dir, old_pin_ref, new_br_ref, head_sha, null));
 
     // deleteNodeRefsAtomic deletes all 5 refs of ws_a without touching ws_b or user pin
     const deleted = try git.refs.deleteNodeRefsAtomic(gpa, io, repo.git_dir, "ws_a", null);

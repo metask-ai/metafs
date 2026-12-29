@@ -1,4 +1,4 @@
-//! Zero-allocation CLI v2 argument parser for MetaFS v1.0.0 (`JSON_SCHEMA_V2`).
+//! Zero-allocation CLI v2 argument parser for MetaFS (`JSON_SCHEMA_V2`).
 //! Hard cut: zero v1 command or flag aliases; removed forms return `CLI_V1_REMOVED`
 //! or `FORCE_FLAG_REMOVED` with exact v2 replacement hints.
 

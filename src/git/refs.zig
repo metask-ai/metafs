@@ -114,14 +114,6 @@ pub fn formatUserPinRef(
     return std.fmt.allocPrint(allocator, "refs/metafs/pins/{s}", .{pin_name});
 }
 
-pub fn formatMigratedPinRef(
-    allocator: std.mem.Allocator,
-    old_node_id: []const u8,
-    seq: u64,
-) std.mem.Allocator.Error![]u8 {
-    return std.fmt.allocPrint(allocator, "refs/metafs/pins/migrated-{s}-ckpt-{d}", .{ old_node_id, seq });
-}
-
 // ---------------------------------------------------------------------------
 // Ref listing / CAS helpers
 // ---------------------------------------------------------------------------
@@ -433,42 +425,6 @@ pub fn deleteNodeRefsAtomic(
     }
 
     return error.CasMismatch;
-}
-
-/// Crash-safe ref rename for `v3 -> v4` migration (`pin-<seq> -> branch/<seq>`):
-/// creates `new_ref` via CAS `zero_sha -> sha` (idempotent if already equal to `sha`),
-/// then deletes `old_ref` via CAS `sha` (idempotent if already absent).
-pub fn renameRefCreateThenDelete(
-    allocator: std.mem.Allocator,
-    io: Io,
-    git_dir: []const u8,
-    old_ref: []const u8,
-    new_ref: []const u8,
-    sha: [40]u8,
-    base_environ: ?*const std.process.Environ.Map,
-) !void {
-    try runner.validateRefArg(old_ref);
-    try runner.validateRefArg(new_ref);
-    if (runner.isZeroSha(sha)) return error.InvalidSha;
-
-    // Step 1: create destination first.
-    runner.updateRefCas(allocator, io, git_dir, new_ref, sha, runner.zero_sha, base_environ) catch |err| switch (err) {
-        error.CasMismatch => {
-            const existing = (try readRefIfExists(allocator, io, git_dir, new_ref, base_environ)) orelse return error.CasMismatch;
-            if (!std.mem.eql(u8, &existing, &sha)) return error.CasMismatch;
-        },
-        else => return err,
-    };
-
-    // Step 2: delete source only if it still equals `sha` (or is already gone on retry).
-    if (std.mem.eql(u8, old_ref, new_ref)) return;
-    runner.deleteRefCas(allocator, io, git_dir, old_ref, sha, base_environ) catch |err| switch (err) {
-        error.CasMismatch => {
-            const existing = try readRefIfExists(allocator, io, git_dir, old_ref, base_environ);
-            if (existing != null) return error.CasMismatch;
-        },
-        else => return err,
-    };
 }
 
 /// Verifies `sha` exists as a commit, its root tree exists, its commit ancestry DAG is readable,
