@@ -38,16 +38,34 @@ pub const EventKind = enum {
 pub var test_trace_path: if (builtin.is_test) ?[]const u8 else void =
     if (builtin.is_test) null else {};
 
+// Non-test one-time atomic cache so disabled checks compile down to a single atomic load
+// (0 = uninitialized, 1 = disabled, 2 = enabled).
+var env_cache_state: std.atomic.Value(u8) = .init(0);
+var env_cached_ptr: ?[*:0]const u8 = null;
+
 pub fn activeTracePath() ?[]const u8 {
     if (comptime builtin.is_test) {
         if (test_trace_path) |p| {
             if (p.len > 0) return p;
         }
+        const raw = std.c.getenv("METAFS_LEDGER_TRACE") orelse return null;
+        const s = std.mem.span(raw);
+        if (s.len == 0) return null;
+        return s;
     }
-    const raw = std.c.getenv("METAFS_LEDGER_TRACE") orelse return null;
-    const s = std.mem.span(raw);
-    if (s.len == 0) return null;
-    return s;
+    const st = env_cache_state.load(.acquire);
+    if (st == 1) return null;
+    if (st == 2) return std.mem.span(env_cached_ptr.?);
+    if (std.c.getenv("METAFS_LEDGER_TRACE")) |raw| {
+        const s = std.mem.span(raw);
+        if (s.len > 0) {
+            env_cached_ptr = raw;
+            env_cache_state.store(2, .release);
+            return s;
+        }
+    }
+    env_cache_state.store(1, .release);
+    return null;
 }
 
 pub inline fn isEnabled() bool {

@@ -397,6 +397,7 @@ pub fn prepareReadonlyEnv(
     }
     const canon_ro_git_dir = realPathOwned(allocator, io, ro_git_dir) catch return error.MissingRoGitDir;
     errdefer allocator.free(canon_ro_git_dir);
+    try core.rv.require(Dir.path.isAbsolute(canon_ro_git_dir), "git_shim_ro_gitdir_abs");
 
     const shim_dir = try ensureReadonlyGitShim(allocator, io, metafs_home);
     errdefer allocator.free(shim_dir);
@@ -1074,6 +1075,7 @@ pub fn runExec(
         }
     }
 
+    std.debug.assert(argv_ptrs[0] != null);
     const rc = std.c.execve(real_git_z.ptr, argv_ptrs.ptr, envp_ptrs.ptr);
     const err_name = @tagName(std.c.errno(rc));
     stderr.print("metafs git-shim (readonly): failed to exec '{s}': {s}\n", .{ real_git, err_name }) catch {};

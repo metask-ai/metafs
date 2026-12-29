@@ -107,7 +107,7 @@ pub fn currentWorkTreeSha(
                     defer if (cands.len > 0) allocator.free(cands);
                     var ci = try runner.checkIgnoreBatch(allocator, io, env, cands);
                     defer ci.deinit(allocator);
-                    if (ci.all_ignored) {
+                    if (allNonIgnoredAreEmptyDirs(io, env.work_tree, scan.untracked, &ci)) {
                         return std.fmt.bytesToHex(rts, .lower);
                     }
                 }
@@ -233,6 +233,41 @@ fn diffTreeCountThread(ctx: *DiffTreeCtx) void {
     ctx.files_changed = count;
 }
 
+fn isWorkTreeSubDirEmpty(io: Io, work_tree: []const u8, rel_path: []const u8) bool {
+    var root = Io.Dir.cwd().openDir(io, work_tree, .{ .follow_symlinks = false }) catch return false;
+    defer root.close(io);
+    var sub = root.openDir(io, rel_path, .{ .iterate = true, .follow_symlinks = false }) catch return false;
+    defer sub.close(io);
+    var it = sub.iterate();
+    while (it.next(io) catch return false) |entry| {
+        if (!std.mem.eql(u8, entry.name, ".") and !std.mem.eql(u8, entry.name, "..")) return false;
+    }
+    return true;
+}
+
+/// Post-`check-ignore` filter: returns true iff every non-ignored untracked candidate is
+/// a genuinely empty directory (zero syscalls paid on `.gitignore`-excluded directories).
+fn allNonIgnoredAreEmptyDirs(
+    io: Io,
+    work_tree: []const u8,
+    untracked: []const index_fast.UntrackedCandidate,
+    ci: *const runner.CheckIgnoreBatchResult,
+) bool {
+    if (ci.all_ignored) return true;
+    for (ci.non_ignored) |ni| {
+        var is_dir = false;
+        for (untracked) |u| {
+            if (std.mem.eql(u8, u.rel_path, ni)) {
+                is_dir = u.is_dir;
+                break;
+            }
+        }
+        if (!is_dir) return false;
+        if (!isWorkTreeSubDirEmpty(io, work_tree, ni)) return false;
+    }
+    return true;
+}
+
 fn buildIgnoreCandidates(
     allocator: std.mem.Allocator,
     untracked: []const index_fast.UntrackedCandidate,
@@ -306,7 +341,7 @@ pub fn isWorkTreeCleanAgainst(
                         defer if (cands.len > 0) allocator.free(cands);
                         var ci = try runner.checkIgnoreBatch(allocator, io, env, cands);
                         defer ci.deinit(allocator);
-                        if (!ci.all_ignored) {
+                        if (!allNonIgnoredAreEmptyDirs(io, env.work_tree, scan.untracked, &ci)) {
                             var only_dirs = true;
                             for (ci.non_ignored) |ni| {
                                 var matched_dir = false;
@@ -322,7 +357,7 @@ pub fn isWorkTreeCleanAgainst(
                                 }
                             }
                             if (!only_dirs) return false;
-                            // Only non-ignored directory candidates remain; fall through to `git ls-files --no-empty-directory`.
+                            // Non-empty non-ignored directory candidates remain; fall through to `git ls-files --no-empty-directory`.
                             break :fast_clean;
                         }
                     }
@@ -640,7 +675,7 @@ fn diffWorkspaceIndexFast(
     if (scan.dirty.len == 0) {
         var ci = runner.checkIgnoreBatch(allocator, io, env, cands) catch return null;
         defer ci.deinit(allocator);
-        if (!ci.all_ignored) return null;
+        if (!allNonIgnoredAreEmptyDirs(io, env.work_tree, scan.untracked, &ci)) return null;
         return .{ .summary = .{}, .patch = try allocator.dupe(u8, ""), .tier = .index_fast_clean };
     }
 
@@ -681,7 +716,7 @@ fn diffWorkspaceIndexFast(
             }
             if (ci_ctx.err != null) return null;
             const ci_res = ci_ctx.result orelse return null;
-            if (!ci_res.all_ignored) return null;
+            if (!allNonIgnoredAreEmptyDirs(io, env.work_tree, scan.untracked, &ci_res)) return null;
         }
 
         if (diff_res.exit_code != 0) return error.GitFailed;
@@ -740,7 +775,7 @@ fn diffWorkspaceIndexFast(
         }
         if (ci_ctx.err != null) return null;
         const ci_res = ci_ctx.result orelse return null;
-        if (!ci_res.all_ignored) return null;
+        if (!allNonIgnoredAreEmptyDirs(io, env.work_tree, scan.untracked, &ci_res)) return null;
     }
 
     if (num_ctx.err) |e| return e;
@@ -1354,7 +1389,7 @@ fn createCheckpointAtRefOnce(
                     if (runner.checkIgnoreBatch(allocator, io, env, cands)) |ci_val| {
                         var ci = ci_val;
                         defer ci.deinit(allocator);
-                        all_ignored = ci.all_ignored;
+                        all_ignored = allNonIgnoredAreEmptyDirs(io, env.work_tree, scan.untracked, &ci);
                     } else |_| {
                         ci_ok = false;
                     }
@@ -1425,7 +1460,7 @@ fn createCheckpointAtRefOnce(
                     }
 
                     const all_untracked_ignored = (cands.len == 0) or
-                        (!ci_failed and ci_result != null and ci_result.?.all_ignored);
+                        (!ci_failed and ci_result != null and allNonIgnoredAreEmptyDirs(io, env.work_tree, scan.untracked, &ci_result.?));
 
                     if (all_untracked_ignored and ho_ctx.err == null) {
                         if (ho_ctx.result) |ho_res| {
@@ -1482,6 +1517,7 @@ fn createCheckpointAtRefOnce(
                         }
                         for (ci_res.non_ignored) |p| {
                             if (dir_set.contains(p)) {
+                                if (isWorkTreeSubDirEmpty(io, env.work_tree, p)) continue;
                                 tier2_ok = false;
                                 break;
                             }

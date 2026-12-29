@@ -4369,14 +4369,24 @@ test "index_fast racy-git same-second same-size edit matches git write-tree" {
     try ensureValidTreeCache(gpa, io, env_fast);
     try ensureValidTreeCache(gpa, io, env_oracle);
 
-    // Pin both files' mtime to the exact index mtime while replacing with same-size bytes.
-    const idx_st = try Dir.cwd().statFile(io, env_fast.index_file, .{ .follow_symlinks = false });
-    const racy_ts = Io.Timestamp.fromNanoseconds(idx_st.mtime.toNanoseconds());
-    for ([_][]const u8{ repo.ws_path, ws_oracle }) |wroot| {
-        const p = try Dir.path.join(gpa, &.{ wroot, "root.txt" });
+    // True textbook racy-git test: for EACH paired worktree, overwrite `root.txt` with
+    // exact same length ("aaaa\n" -> "bbbb\n") and pin BOTH `root.txt` AND that worktree's
+    // own `index_file` to `root.txt`'s original indexed mtime so `file.size == entry.size`,
+    // `file.mtime == entry.mtime`, and `entry.mtime_sec >= index_mtime_sec` deterministically.
+    for ([_]struct { root: []const u8, idx: []const u8 }{
+        .{ .root = repo.ws_path, .idx = env_fast.index_file },
+        .{ .root = ws_oracle, .idx = env_oracle.index_file },
+    }) |pair| {
+        const p = try Dir.path.join(gpa, &.{ pair.root, "root.txt" });
         defer gpa.free(p);
+        const orig_st = try Dir.cwd().statFile(io, p, .{ .follow_symlinks = false });
+        const racy_ts = Io.Timestamp.fromNanoseconds(orig_st.mtime.toNanoseconds());
         try Dir.cwd().writeFile(io, .{ .sub_path = p, .data = "bbbb\n" });
         try Dir.cwd().setTimestamps(io, p, .{
+            .access_timestamp = .unchanged,
+            .modify_timestamp = .{ .new = racy_ts },
+        });
+        try Dir.cwd().setTimestamps(io, pair.idx, .{
             .access_timestamp = .unchanged,
             .modify_timestamp = .{ .new = racy_ts },
         });
@@ -4392,6 +4402,7 @@ test "index_fast racy-git same-second same-size edit matches git write-tree" {
     var slow_res = try git.checkpoint.createCheckpointSlow(gpa, io, env_oracle, "ws_racy_slow", 1, &b_slow.base_commit_sha, "racy-edit");
     defer slow_res.deinit(gpa);
 
+    try std.testing.expectEqual(git.CheckpointTier.tier1_inplace, fast_res.tier);
     try std.testing.expect(!fast_res.unchanged);
     try std.testing.expect(!slow_res.unchanged);
     try std.testing.expectEqualStrings(&slow_res.tree_sha, &fast_res.tree_sha);

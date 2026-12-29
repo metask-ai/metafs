@@ -204,7 +204,22 @@ pub fn openDirPathNoFollow(path: []const u8) CowError!Fd {
     }
 }
 
+/// Enforces that FD-anchored `*At` operations receive strictly a single relative path
+/// component (non-empty, not `.` or `..`, zero `/`).
+fn validateSingleComponentName(name_z: [*:0]const u8) CowError!void {
+    const name = std.mem.span(name_z);
+    if (name.len == 0 or
+        std.mem.eql(u8, name, ".") or
+        std.mem.eql(u8, name, "..") or
+        std.mem.indexOfScalar(u8, name, '/') != null)
+    {
+        return CowError.SymlinkEscape;
+    }
+}
+
 pub fn openDirNoFollow(parent_fd: Fd, name_z: [*:0]const u8) CowError!Fd {
+    try validateSingleComponentName(name_z);
+    std.debug.assert(parent_fd >= 0);
     if (is_linux) {
         const flags: std.os.linux.O = .{
             .ACCMODE = .RDONLY,
@@ -230,6 +245,8 @@ pub fn openDirNoFollow(parent_fd: Fd, name_z: [*:0]const u8) CowError!Fd {
 }
 
 pub fn openFileReadNoFollow(parent_fd: Fd, name_z: [*:0]const u8) CowError!Fd {
+    try validateSingleComponentName(name_z);
+    std.debug.assert(parent_fd >= 0);
     if (is_linux) {
         const flags: std.os.linux.O = .{
             .ACCMODE = .RDONLY,
@@ -253,6 +270,8 @@ pub fn openFileReadNoFollow(parent_fd: Fd, name_z: [*:0]const u8) CowError!Fd {
 }
 
 pub fn createFileExclNoFollow(parent_fd: Fd, name_z: [*:0]const u8, mode: u32) CowError!Fd {
+    try validateSingleComponentName(name_z);
+    std.debug.assert(parent_fd >= 0);
     // Strip setuid/setgid bits matching APFS clonefile(2) hygiene.
     const safe_mode: u32 = mode & 0o1777;
     if (is_linux) {
@@ -445,6 +464,8 @@ pub fn existsAtNoFollow(dir_fd: Fd, name_z: [*:0]const u8) CowError!bool {
 }
 
 pub fn mkdirAt(parent_fd: Fd, name_z: [*:0]const u8, mode: u32) CowError!void {
+    try validateSingleComponentName(name_z);
+    std.debug.assert(parent_fd >= 0);
     const safe_mode: u32 = mode & 0o1777;
     if (is_linux) {
         const rc = std.os.linux.mkdirat(parent_fd, name_z, safe_mode);
@@ -468,6 +489,8 @@ pub fn renameAt(old_dir_fd: Fd, old_name_z: [*:0]const u8, new_dir_fd: Fd, new_n
 }
 
 pub fn unlinkAt(dir_fd: Fd, name_z: [*:0]const u8, is_dir: bool) CowError!void {
+    try validateSingleComponentName(name_z);
+    std.debug.assert(dir_fd >= 0);
     if (is_linux) {
         const flags: u32 = if (is_dir) std.os.linux.AT.REMOVEDIR else 0;
         const rc = std.os.linux.unlinkat(dir_fd, name_z, flags);
@@ -481,6 +504,8 @@ pub fn unlinkAt(dir_fd: Fd, name_z: [*:0]const u8, is_dir: bool) CowError!void {
 }
 
 pub fn symLinkAt(target_z: [*:0]const u8, dst_dir_fd: Fd, name_z: [*:0]const u8) CowError!void {
+    try validateSingleComponentName(name_z);
+    std.debug.assert(dst_dir_fd >= 0);
     if (is_linux) {
         const rc = std.os.linux.symlinkat(target_z, dst_dir_fd, name_z);
         const err = std.os.linux.errno(rc);

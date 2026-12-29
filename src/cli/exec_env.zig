@@ -206,6 +206,7 @@ fn spawnWithLaunchBarrier(
     opts: BarrierSpawnOptions,
 ) BarrierSpawnError!BarrierSpawnResult {
     if (opts.argv.len == 0 or opts.argv[0].len == 0) return error.InvalidArgument;
+    core.rv.require(opts.cwd.len > 0, "exec_barrier_cwd_non_empty") catch return error.InvalidArgument;
 
     const exe_z = try resolveExecutablePath(allocator, io, opts.argv[0], opts.cwd, opts.env_map);
     defer allocator.free(exe_z);
@@ -309,6 +310,7 @@ fn spawnWithLaunchBarrier(
         return error.SetpgidFailed;
     }
 
+    std.debug.assert(pid > 0);
     const pgid: i64 = @intCast(pid);
     if (opts.bind_cb) |cb| {
         const pgid_start_ms = store.getProcessStartTimeMs(pgid) orelse 0;
@@ -338,6 +340,7 @@ fn spawnWithLaunchBarrier(
     }
     defer if (opts.install_signals) {
         active_child_pgid.store(0, .release);
+        std.debug.assert(active_child_pgid.load(.acquire) == 0);
         std.posix.sigaction(std.posix.SIG.INT, &prev_int, null);
         std.posix.sigaction(std.posix.SIG.TERM, &prev_term, null);
     };

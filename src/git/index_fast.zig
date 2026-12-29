@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const core = @import("core");
 const runner = @import("runner.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -845,16 +846,6 @@ fn checkFileDirty(
     return .modified_regular;
 }
 
-fn isSubDirEmpty(io: Io, parent_dir: Dir, name: []const u8) bool {
-    var sub = parent_dir.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch return false;
-    defer sub.close(io);
-    var it = sub.iterate();
-    while (it.next(io) catch return false) |entry| {
-        if (!std.mem.eql(u8, entry.name, ".") and !std.mem.eql(u8, entry.name, "..")) return false;
-    }
-    return true;
-}
-
 fn processDirEntry(
     allocator: std.mem.Allocator,
     io: Io,
@@ -888,10 +879,6 @@ fn processDirEntry(
         if (isProperPrefixOfAnyExclude(rel, shared.env.ephemeral_excludes)) {
             allocator.free(rel);
             out.needs_fallback = true;
-            return;
-        }
-        if (isSubDirEmpty(io, dir, meta.name)) {
-            allocator.free(rel);
             return;
         }
         try out.untracked.append(allocator, .{ .rel_path = rel, .is_dir = true });
@@ -1710,6 +1697,7 @@ fn applyInPlaceRegularPatchFallible(
 ) !PatchResult {
     if (!isTier1Eligible(env, parsed, dirty)) return error.NotEligible;
     if (pre_stats.len != dirty.len or new_blob_shas.len != dirty.len) return error.NotEligible;
+    try core.rv.require(parsed.bytes.len >= 32, "index_fast_min_size");
 
     // Map dir rel_path -> index in `parsed.tracked_dirs`.
     var dir_idx_map: std.StringHashMapUnmanaged(usize) = .empty;
@@ -1897,6 +1885,12 @@ fn applyInPlaceRegularPatchFallible(
             }
         };
         std.mem.sortUnstable(TreeItem, items.items, {}, SortCtx.lessThan);
+        for (1..items.items.len) |k| {
+            try core.rv.require(
+                baseNameCompare(items.items[k - 1].name, items.items[k - 1].is_dir, items.items[k].name, items.items[k].is_dir) == .lt,
+                "index_fast_tree_sort_order",
+            );
+        }
 
         payload.clearRetainingCapacity();
         for (items.items) |it| {
@@ -1929,6 +1923,7 @@ fn applyInPlaceRegularPatchFallible(
     var trailer: [20]u8 = undefined;
     Sha1.hash(parsed.bytes[0..body_end], &trailer, .{});
     @memcpy(parsed.bytes[body_end..parsed.bytes.len], &trailer);
+    std.debug.assert(verifyTrailer(parsed));
 
     // Stage patched index at `<index_file>.lock`; caller commits via rename AFTER ref CAS succeeds.
     const lock_path = try std.fmt.allocPrint(allocator, "{s}.lock", .{env.index_file});

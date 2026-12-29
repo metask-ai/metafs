@@ -52,14 +52,27 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
-      - name: Build, test, and cross-compile Linux musl targets
+      - name: Build and test (Linux native)
         run: |
+          zig build
           zig build test --summary all
-          zig build -Doptimize=ReleaseSafe
           python3 bench/test_track3_ref_stress.py --bin zig-out/bin/metafs
           METAFS_BIN="$PWD/zig-out/bin/metafs" node plugins/metafs/scripts/test_plugin.mjs
-          zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
-          zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
+
+  cross-compile-musl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-linux-musl, aarch64-linux-musl]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Cross-compile ${{ matrix.target }} (ReleaseSafe)
+        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
 
   linux-reflink-smoke:
     runs-on: ubuntu-latest
