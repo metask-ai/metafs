@@ -1,0 +1,644 @@
+//! CLI v2 system maintenance handlers: `sys init`, `sys gc`, `sys resources ls`, and `sys resources release`.
+
+const std = @import("std");
+const core = @import("core");
+const store = @import("store");
+const cow = @import("cow");
+const git = @import("git");
+const adapter = @import("adapter");
+const args_mod = @import("args.zig");
+const json_mod = @import("json.zig");
+const exec_env = @import("exec_env.zig");
+const barrier = @import("barrier.zig");
+
+const Io = std.Io;
+const Dir = Io.Dir;
+const cmd_ctx = @import("cmd_ctx.zig");
+const cmd_fs = @import("cmd_fs.zig");
+
+const ExecEnv = cmd_ctx.ExecEnv;
+const currentPid = cmd_ctx.currentPid;
+const emitOpenHomeDbError = cmd_ctx.emitOpenHomeDbError;
+const freeOwnedStrs = cmd_ctx.freeOwnedStrs;
+const fsTypeFromProbe = cmd_ctx.fsTypeFromProbe;
+const nowMs = cmd_ctx.nowMs;
+const openHostResourceLedger = cmd_ctx.openHostResourceLedger;
+const openProjectStoreAndDb = cmd_ctx.openProjectStoreAndDb;
+const openRepoContextOrErr = cmd_ctx.openRepoContextOrErr;
+const realPathOwned = cmd_ctx.realPathOwned;
+const isPathSameOrInside = cmd_fs.isPathSameOrInside;
+const resolveProposedPathCanonical = cmd_fs.resolveProposedPathCanonical;
+
+const InitData = struct {
+    repo_id: []const u8,
+    host_root_path: []const u8,
+    git_dir_path: []const u8,
+    ws_root_path: []const u8,
+    fs_type: []const u8,
+    cow_capability: []const u8,
+    default_adapters: []const []const u8,
+    default_excludes: []const []const u8,
+    already_initialized: bool,
+};
+
+pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "sys init";
+
+    var info = git.discoverRepoWithEnv(a, env.io, env.cwd, env.environ_map) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "NOT_A_GIT_REPO", "current directory is not inside a git repository", false, "run inside a git working tree");
+    };
+    defer info.deinit(a);
+
+    const host_root = realPathOwned(a, env.io, info.host_root) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve host repo path", false, "");
+    };
+    defer a.free(host_root);
+
+    const git_dir = realPathOwned(a, env.io, info.git_dir) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve git dir path", false, "");
+    };
+    defer a.free(git_dir);
+
+    const raw_repo_store = store.projectStoreDir(a, host_root) catch return .general_error;
+    defer a.free(raw_repo_store);
+    const common_git_dir = git.resolveCommonGitDir(a, env.io, git_dir, env.environ_map) catch (a.dupe(u8, git_dir) catch return .general_error);
+    defer a.free(common_git_dir);
+
+    if (args.ws_root) |ws| {
+        const pre_ws_root = resolveProposedPathCanonical(a, env.io, env.cwd, ws) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "failed to resolve --ws-root path", false, "check --ws-root path");
+        };
+        defer a.free(pre_ws_root);
+        if (isPathSameOrInside(pre_ws_root, host_root) and !isPathSameOrInside(pre_ws_root, raw_repo_store)) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path");
+        }
+    }
+
+    var p = openProjectStoreAndDb(a, env.io, raw_repo_store) catch |err| {
+        return emitOpenHomeDbError(env, t_cmd, err);
+    };
+    defer {
+        p.db.close();
+        a.free(p.db_path);
+        a.free(p.locks);
+        a.free(p.repo_store);
+    }
+
+    var effects: core.EffectsBuilder = .empty;
+    defer effects.deinit(a);
+    var owned_strs: std.ArrayList([]u8) = .empty;
+    defer freeOwnedStrs(a, &owned_strs);
+
+    if (store.getPrimaryRepo(a, &p.db) catch null) |existing_val| {
+        var existing = existing_val;
+        defer existing.deinit(a);
+        const resolved_ws_root = store.resolveProjectPath(a, p.repo_store, existing.ws_root_path) catch return .general_error;
+        defer a.free(resolved_ws_root);
+        if (!env.dry_run) {
+            barrier.ensureLocalMetafsBarrierAndHygiene(a, env.io, common_git_dir, p.repo_store, resolved_ws_root) catch {};
+        }
+        const stored_adapters = exec_env.decodeDefaultAdaptersJson(a, existing.default_adapters_json) catch return .general_error;
+        defer adapter.deinitAdapterIds(a, stored_adapters);
+        const stored_excludes = exec_env.decodeStringListJson(a, existing.default_excludes_json) catch return .general_error;
+        defer adapter.deinitAdapterIds(a, stored_excludes);
+        const data: InitData = .{
+            .repo_id = existing.repo_id,
+            .host_root_path = host_root,
+            .git_dir_path = git_dir,
+            .ws_root_path = resolved_ws_root,
+            .fs_type = existing.fs_type.dbName(),
+            .cow_capability = existing.cow_capability.dbName(),
+            .default_adapters = stored_adapters,
+            .default_excludes = stored_excludes,
+            .already_initialized = true,
+        };
+        if (env.json) {
+            return json_mod.emitSuccess(env.stdout, true, t_cmd, null, env.dry_run, data, effects.build(), &.{});
+        }
+        env.stdout.print("already initialized: repo_id={s} ws_root={s} backend={s}\n", .{
+            data.repo_id, data.ws_root_path, data.cow_capability,
+        }) catch return .general_error;
+        return .ok;
+    }
+
+    var parsed_cfg = exec_env.loadMetafsConfig(a, env.io, host_root, null) catch |err| switch (err) {
+        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json configuration", false, "fix syntax or unknown fields in .metafs.json"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CONFIG_READ_FAILED", "failed to read .metafs.json", false, ""),
+    };
+    defer if (parsed_cfg) |*pc| pc.deinit();
+    const cfg_enabled: ?[]const []const u8 = if (parsed_cfg) |pc| pc.value.adapters.enabled else null;
+
+    var cli_adapters_owned: ?[][]u8 = null;
+    defer if (cli_adapters_owned) |list| adapter.deinitAdapterIds(a, list);
+    const cli_adapters_opt: ?[]const []const u8 = if (args.adapters_csv) |csv| blk: {
+        const parsed = exec_env.parseAdaptersCsv(a, csv) catch return .general_error;
+        cli_adapters_owned = parsed;
+        break :blk parsed;
+    } else null;
+
+    const resolved_adapters = adapter.resolveAdapters(a, env.io, host_root, cfg_enabled, cli_adapters_opt) catch |err| switch (err) {
+        error.UnknownAdapter => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNKNOWN_ADAPTER", "unknown adapter id in --adapters or .metafs.json", false, "supported adapters: cpp, rust, zig"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to resolve adapters", false, ""),
+    };
+    defer adapter.deinitAdapterIds(a, resolved_adapters);
+
+    const adapters_json = exec_env.encodeAdaptersJson(a, resolved_adapters) catch return .general_error;
+    defer a.free(adapters_json);
+    const excludes_json = exec_env.encodeStringListJson(a, args.excludes.slice()) catch return .general_error;
+    defer a.free(excludes_json);
+
+    // Random stable repo_id (decoupled from absolute host_root_path for `mv <repo>`!).
+    const repo_id_owned = store.generateId(a, "repo", env.io) catch return .general_error;
+    defer a.free(repo_id_owned);
+
+    const raw_ws_root = if (args.ws_root) |ws|
+        a.dupe(u8, ws) catch return .general_error
+    else
+        store.projectNodesDir(a, p.repo_store) catch return .general_error;
+    defer a.free(raw_ws_root);
+
+    const proposed_ws_root = resolveProposedPathCanonical(a, env.io, env.cwd, raw_ws_root) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "failed to resolve --ws-root path", false, "check --ws-root path");
+    };
+    defer a.free(proposed_ws_root);
+    if (isPathSameOrInside(proposed_ws_root, host_root) and !isPathSameOrInside(proposed_ws_root, p.repo_store)) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path");
+    }
+
+    const backend = cow.nativeBackend();
+    const probe_target = if (env.dry_run) blk: {
+        var cur: []const u8 = proposed_ws_root;
+        while (true) {
+            if (Dir.cwd().statFile(env.io, cur, .{ .follow_symlinks = true })) |_| break :blk cur else |_| {}
+            cur = Dir.path.dirname(cur) orelse break :blk "/";
+        }
+    } else blk: {
+        Dir.cwd().createDirPath(env.io, raw_ws_root) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create ws_root directory", false, "check permissions or --ws-root path");
+        };
+        break :blk raw_ws_root;
+    };
+
+    const ws_root = if (env.dry_run)
+        a.dupe(u8, proposed_ws_root) catch return .general_error
+    else
+        realPathOwned(a, env.io, raw_ws_root) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve ws_root path", false, "");
+        };
+    defer a.free(ws_root);
+    if (isPathSameOrInside(ws_root, host_root) and !isPathSameOrInside(ws_root, p.repo_store)) {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path");
+    }
+
+    const stored_ws_root = store.toRelProjectPath(a, p.repo_store, ws_root) catch return .general_error;
+    defer a.free(stored_ws_root);
+
+    const probe = backend.probeSameFs(host_root, probe_target) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "FS_PROBE_FAILED", "failed to probe filesystem capabilities", false, "");
+    };
+    var cross_fs_copy = false;
+    if (!probe.same_fs) {
+        if (!args.allow_cross_fs_copy) {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "ws_root and repository are on different filesystems", false, "omit --ws-root to use <repo>/.metafs/nodes, or pass --allow-cross-fs-copy to opt into full copy fallback");
+        }
+        cross_fs_copy = true;
+    }
+
+    const effective_cow_cap: core.CowCapability = if (cross_fs_copy) .copy_fallback else probe.cow_capability;
+    const fs_type = fsTypeFromProbe(probe);
+
+    var hl_init = openHostResourceLedger(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path) catch null;
+    defer if (hl_init) |*hli| {
+        if (hli.res_db_opt) |*rdb| rdb.close();
+        a.free(hli.res_db_path);
+        a.free(hli.res_locks_dir);
+        a.free(hli.host_home);
+    };
+
+    var warnings: std.ArrayList([]const u8) = .empty;
+    defer warnings.deinit(a);
+    if (cross_fs_copy) {
+        warnings.append(a, "cross-fs copy fallback enabled: ws_root is on a different volume than repository; workspaces will use full copy instead of CoW") catch {};
+        effects.addDegradation(a, .{ .code = "COPY_FALLBACK", .message = "cross-fs copy fallback enabled" }) catch {};
+    } else if (effective_cow_cap == .copy_fallback) {
+        warnings.append(a, "copy_fallback active: filesystem does not support native block-level CoW") catch {};
+        effects.addDegradation(a, .{ .code = "COPY_FALLBACK", .message = "filesystem lacks native block-level CoW" }) catch {};
+    }
+    if (hl_init == null or hl_init.?.fallback_local) {
+        warnings.append(a, "host resource ledger unavailable; using project-local <repo>/.metafs/state.db fallback (LOCAL_RESOURCE_POOL_FALLBACK)") catch {};
+        effects.addDegradation(a, .{ .code = "LOCAL_RESOURCE_POOL_FALLBACK", .message = "using project-local resource pool fallback" }) catch {};
+    }
+    warnings.append(a, "note: tools that ignore .git/info/exclude (vitest/jest default excludes, broad tsconfig.json include, docker build without .dockerignore, Linux IDE inotify watchers) should explicitly ignore .metafs/") catch {};
+    effects.addFacet(a, .runtime) catch {};
+    effects.addRuntimePath(a, ws_root) catch {};
+
+    var op_id_owned: ?[]u8 = null;
+    defer if (op_id_owned) |o| a.free(o);
+
+    if (!env.dry_run) {
+        barrier.ensureLocalMetafsBarrierAndHygiene(a, env.io, common_git_dir, p.repo_store, ws_root) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "BARRIER_FAILED", "failed to install two-layer Git barrier under <repo>/.metafs/", false, "check permissions on repository and .git/info/exclude");
+        };
+        const now = nowMs(env.io);
+        const oid = store.generateId(a, "op", env.io) catch return .general_error;
+        op_id_owned = oid;
+
+        p.db.beginImmediate() catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to start database transaction", true, "retry");
+        };
+        errdefer p.db.rollback();
+
+        store.insertRepo(&p.db, .{
+            .repo_id = repo_id_owned,
+            .host_root_path = host_root,
+            .git_dir_path = git_dir,
+            .ws_root_path = stored_ws_root,
+            .fs_type = fs_type,
+            .cow_capability = effective_cow_cap,
+            .default_adapters_json = adapters_json,
+            .default_excludes_json = excludes_json,
+            .created_at_ms = now,
+            .updated_at_ms = now,
+        }) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert repo record", false, "");
+        };
+        store.beginOp(&p.db, oid, repo_id_owned, null, .init, .register_repo, "{}", currentPid(), now) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record init op", true, "retry");
+        };
+        store.finishOp(&p.db, oid, .committed, null, now) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to finalize init op", true, "retry");
+        };
+        p.db.commit() catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit init transaction", true, "retry");
+        };
+    }
+
+    const data: InitData = .{
+        .repo_id = repo_id_owned,
+        .host_root_path = host_root,
+        .git_dir_path = git_dir,
+        .ws_root_path = ws_root,
+        .fs_type = fs_type.dbName(),
+        .cow_capability = effective_cow_cap.dbName(),
+        .default_adapters = resolved_adapters,
+        .default_excludes = args.excludes.slice(),
+        .already_initialized = false,
+    };
+    if (env.json) {
+        return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id_owned, env.dry_run, data, effects.build(), warnings.items);
+    }
+    env.stdout.print("{s}repo_id={s} ws_root={s} fs={s} cow={s} adapters={s}\n", .{
+        if (env.dry_run) "dry-run sys init: " else "initialized: ",
+        data.repo_id,
+        data.ws_root_path,
+        data.fs_type,
+        data.cow_capability,
+        adapters_json,
+    }) catch return .general_error;
+    for (warnings.items) |w| {
+        env.stderr.print("warning: {s}\n", .{w}) catch {};
+    }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Internal shared snap primitive (used by `snap`, `create`, `restore`, `try`)
+// ---------------------------------------------------------------------------
+
+const default_op_retention_ms: i64 = 30 * 24 * 60 * 60 * 1000;
+const orphan_root_tmp_min_age_ms: i64 = 3_600_000;
+
+fn scanAndCleanTempDirs(
+    allocator: std.mem.Allocator,
+    io: Io,
+    canon_ws_root: []const u8,
+    locks_dir: []const u8,
+    now_ms: i64,
+    dry_run: bool,
+) usize {
+    var removed: usize = 0;
+    var root_dir = Dir.cwd().openDir(io, canon_ws_root, .{ .iterate = true, .follow_symlinks = false }) catch return 0;
+    defer root_dir.close(io);
+
+    var root_it = root_dir.iterate();
+    while (root_it.next(io) catch null) |entry| {
+        if (std.mem.startsWith(u8, entry.name, ".work.tmp.")) {
+            const st = root_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            const mtime_ms = st.mtime.toMilliseconds();
+            // Skip unknown/future mtimes or staging dirs younger than 1 hour.
+            if (mtime_ms > now_ms or (now_ms -| mtime_ms) < orphan_root_tmp_min_age_ms) continue;
+            if (!dry_run) cow.removeSubtree(canon_ws_root, entry.name) catch continue;
+            removed += 1;
+            continue;
+        }
+        if (entry.kind != .directory) continue;
+        var sub_dir = root_dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+        defer sub_dir.close(io);
+        var node_lock_opt: ?store.NodeLock = null;
+        defer if (node_lock_opt) |*l| l.release();
+        var sub_it = sub_dir.iterate();
+        while (sub_it.next(io) catch null) |sub_entry| {
+            if (!std.mem.startsWith(u8, sub_entry.name, ".work.tmp.")) continue;
+            if (node_lock_opt == null) {
+                const locked = (store.NodeLock.tryAcquire(io, locks_dir, entry.name) catch break) orelse break;
+                node_lock_opt = locked;
+            }
+            const rel = std.fmt.allocPrint(allocator, "{s}/{s}", .{ entry.name, sub_entry.name }) catch continue;
+            defer allocator.free(rel);
+            if (!dry_run) cow.removeSubtree(canon_ws_root, rel) catch continue;
+            removed += 1;
+        }
+    }
+    return removed;
+}
+
+fn purgeWarmCaches(
+    allocator: std.mem.Allocator,
+    io: Io,
+    db: *store.Db,
+    repo_store: []const u8,
+    locks_dir: []const u8,
+    dry_run: bool,
+    warnings: *std.ArrayList([]u8),
+) !usize {
+    const warm_root = try Dir.path.join(allocator, &.{ repo_store, "warm", "rust-warm-target" });
+    defer allocator.free(warm_root);
+
+    var warm_dir = Dir.cwd().openDir(io, warm_root, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    defer warm_dir.close(io);
+
+    const canon_warm_root = try realPathOwned(allocator, io, warm_root);
+    defer allocator.free(canon_warm_root);
+
+    var slock = try store.BuildSlotsLock.acquire(io, locks_dir);
+    defer slock.release();
+
+    var has_active_lease = false;
+    {
+        try db.beginImmediate();
+        var tx_done = false;
+        defer if (!tx_done) db.rollback();
+        _ = store.reclaimDeadBuildSlots(allocator, db) catch {};
+        const leases = try store.listActiveBuildSlots(allocator, db);
+        defer store.freeRecords(store.BuildSlotLeaseRecord, allocator, leases);
+        has_active_lease = leases.len > 0;
+        try db.commit();
+        tx_done = true;
+    }
+
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+    var it = warm_dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        if (has_active_lease and (std.mem.startsWith(u8, entry.name, ".tmp-") or std.mem.startsWith(u8, entry.name, ".old-"))) {
+            const msg = std.fmt.allocPrint(allocator, "skipped warm cache staging entry '{s}' while build lease is active", .{entry.name}) catch continue;
+            warnings.append(allocator, msg) catch allocator.free(msg);
+            continue;
+        }
+        const dup = try allocator.dupe(u8, entry.name);
+        errdefer allocator.free(dup);
+        try names.append(allocator, dup);
+    }
+
+    var purged: usize = 0;
+    for (names.items) |name| {
+        if (!dry_run) {
+            cow.removeSubtree(canon_warm_root, name) catch |err| {
+                const msg = std.fmt.allocPrint(allocator, "failed to purge warm cache entry '{s}': {s}", .{ name, @errorName(err) }) catch continue;
+                warnings.append(allocator, msg) catch allocator.free(msg);
+                continue;
+            };
+        }
+        purged += 1;
+    }
+    return purged;
+}
+
+pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "sys gc";
+    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+        .ok => |c| c,
+        .exit_code => |code| return code,
+    };
+    defer ctx.deinit(a);
+
+    var gc_warnings: std.ArrayList([]u8) = .empty;
+    defer {
+        for (gc_warnings.items) |w| a.free(w);
+        gc_warnings.deinit(a);
+    }
+    var effects: core.EffectsBuilder = .empty;
+    defer effects.deinit(a);
+
+    const now_gc = nowMs(env.io);
+    var tmp_removed: usize = 0;
+    if (realPathOwned(a, env.io, ctx.repo.ws_root_path)) |canon_ws| {
+        defer a.free(canon_ws);
+        tmp_removed = scanAndCleanTempDirs(a, env.io, canon_ws, ctx.locks_dir, now_gc, env.dry_run);
+    } else |_| {}
+
+    const cutoff_ms = now_gc - default_op_retention_ms;
+    var old_ops_pruned: u64 = 0;
+    var op_id_owned: ?[]u8 = null;
+    defer if (op_id_owned) |o| a.free(o);
+    if (!env.dry_run) {
+        const oid = store.generateId(a, "op", env.io) catch return .general_error;
+        op_id_owned = oid;
+        const now = nowMs(env.io);
+        store.beginOp(&ctx.db, oid, ctx.repo.repo_id, null, .gc, .hygiene, "{}", currentPid(), now) catch {};
+        old_ops_pruned = store.purgeOldFinishedOps(&ctx.db, cutoff_ms) catch 0;
+        store.finishOp(&ctx.db, oid, .committed, null, nowMs(env.io)) catch {};
+    }
+
+    var warm_caches_purged: usize = 0;
+    if (args.purge_warm_cache) {
+        warm_caches_purged = purgeWarmCaches(a, env.io, ctx.resDb(), ctx.repo_store, ctx.res_locks_dir, env.dry_run, &gc_warnings) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "GIT_FAILED", "failed to purge warm build caches", false, "");
+        };
+        if (warm_caches_purged > 0) effects.addFacet(a, .ephemeral) catch {};
+    }
+    if (tmp_removed > 0) effects.addFacet(a, .runtime) catch {};
+
+    if (env.json) {
+        return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id_owned, env.dry_run, .{
+            .purge_warm_cache = args.purge_warm_cache,
+            .orphan_temp_dirs_removed = tmp_removed,
+            .stale_lock_files_removed = @as(usize, 0),
+            .old_ops_pruned = old_ops_pruned,
+            .warm_caches_purged = warm_caches_purged,
+        }, effects.build(), gc_warnings.items);
+    }
+    env.stdout.print("sys gc (dry_run={}): tmp_removed={d} old_ops_pruned={d} warm_caches_purged={d}\n", .{
+        env.dry_run, tmp_removed, old_ops_pruned, warm_caches_purged,
+    }) catch return .general_error;
+    for (gc_warnings.items) |w| {
+        env.stderr.print("warning: {s}\n", .{w}) catch {};
+    }
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Commands: sys resources ls / release (pure host resource ledger)
+// ---------------------------------------------------------------------------
+
+pub fn cmdSysResourcesLs(env: ExecEnv) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "sys resources ls";
+
+    const host_home = store.resolveMetafsHome(a, env.environ_map) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "could not resolve METAFS_HOME or HOME", false, "set METAFS_HOME or HOME");
+    };
+    defer a.free(host_home);
+    const rdb_plain = store.hostResourcesDbPath(a, host_home) catch return .general_error;
+    defer a.free(rdb_plain);
+
+    const exists = blk: {
+        _ = Dir.cwd().statFile(env.io, rdb_plain, .{ .follow_symlinks = true }) catch |err| switch (err) {
+            error.FileNotFound => break :blk false,
+            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to stat resources.db", false, ""),
+        };
+        break :blk true;
+    };
+
+    const AllocJson = struct {
+        pool_name: []const u8,
+        item_key: []const u8,
+        value_json: []const u8,
+        owner_token: []const u8,
+        allocated_at_ms: i64,
+    };
+
+    if (!exists) {
+        if (env.json) {
+            return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
+                .allocations = &[_]AllocJson{},
+            }, &.{});
+        }
+        env.stdout.writeAll("(no host resource allocations)\n") catch return .general_error;
+        return .ok;
+    }
+
+    const rdb_path = a.dupeZ(u8, rdb_plain) catch return .general_error;
+    defer a.free(rdb_path);
+    var rdb = store.Db.openFileReadOnly(rdb_path) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open resources.db read-only", false, "");
+    };
+    defer rdb.close();
+
+    const rows = store.listHostAllocations(a, &rdb) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
+    };
+    defer store.freeRecords(store.HostAllocationRecord, a, rows);
+
+    const items = a.alloc(AllocJson, rows.len) catch return .general_error;
+    defer a.free(items);
+    for (rows, 0..) |r, idx| {
+        items[idx] = .{
+            .pool_name = r.pool_name,
+            .item_key = r.item_key,
+            .value_json = r.value_json,
+            .owner_token = r.owner_token,
+            .allocated_at_ms = r.allocated_at_ms,
+        };
+    }
+
+    if (env.json) {
+        return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
+            .allocations = items,
+        }, &.{});
+    }
+    if (items.len == 0) {
+        env.stdout.writeAll("(no host resource allocations)\n") catch return .general_error;
+        return .ok;
+    }
+    for (items) |it| {
+        env.stdout.print("{s}\t{s}\t{s}\towner={s}\n", .{ it.pool_name, it.item_key, it.value_json, it.owner_token }) catch return .general_error;
+    }
+    return .ok;
+}
+
+pub fn cmdSysResourcesRelease(env: ExecEnv, args: args_mod.ResourcesReleaseArgs) core.ExitCode {
+    const a = env.allocator;
+    const t_cmd = "sys resources release";
+
+    const host_home = store.resolveMetafsHome(a, env.environ_map) catch {
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_PATH", "could not resolve METAFS_HOME or HOME", false, "set METAFS_HOME or HOME");
+    };
+    defer a.free(host_home);
+    const locks = store.hostResourcesLocksDir(a, host_home) catch return .general_error;
+    defer a.free(locks);
+    Dir.cwd().createDirPath(env.io, locks) catch {
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "MKDIR_FAILED", "failed to create host locks dir", false, "");
+    };
+    const rdb_plain = store.hostResourcesDbPath(a, host_home) catch return .general_error;
+    defer a.free(rdb_plain);
+    const rdb_path = a.dupeZ(u8, rdb_plain) catch return .general_error;
+    defer a.free(rdb_path);
+
+    var rdb = store.Db.openFile(rdb_path) catch {
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_OPEN_FAILED", "failed to open resources.db", false, "");
+    };
+    defer rdb.close();
+    rdb.initHostResourcesSchema() catch {
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_OPEN_FAILED", "failed to initialize resources.db schema", false, "");
+    };
+
+    var effects: core.EffectsBuilder = .empty;
+    defer effects.deinit(a);
+
+    if (env.dry_run) {
+        const rows = store.listHostAllocations(a, &rdb) catch return .general_error;
+        defer store.freeRecords(store.HostAllocationRecord, a, rows);
+        var count: u64 = 0;
+        for (rows) |r| {
+            if (std.mem.eql(u8, r.owner_token, args.owner_token)) count += 1;
+        }
+        effects.addFacet(a, .runtime) catch {};
+        if (env.json) {
+            return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
+                .owner_token = args.owner_token,
+                .released_count = count,
+            }, effects.build(), &.{});
+        }
+        env.stdout.print("dry-run release owner={s} count={d}\n", .{ args.owner_token, count }) catch return .general_error;
+        return .ok;
+    }
+
+    var hlock = store.HostResourceLock.acquire(env.io, locks) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire host resource lock", true, "retry");
+    };
+    defer hlock.release();
+
+    rdb.beginImmediate() catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin release tx", true, "retry");
+    };
+    var committed = false;
+    defer if (!committed) rdb.rollback();
+
+    const released = store.releaseAllHostAllocations(&rdb, args.owner_token) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to release host allocations", false, "");
+    };
+    rdb.commit() catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit release tx", true, "retry");
+    };
+    committed = true;
+
+    effects.addFacet(a, .runtime) catch {};
+    if (env.json) {
+        return json_mod.emitSuccess(env.stdout, true, t_cmd, null, false, .{
+            .owner_token = args.owner_token,
+            .released_count = released,
+        }, effects.build(), &.{});
+    }
+    env.stdout.print("released owner={s} count={d}\n", .{ args.owner_token, released }) catch return .general_error;
+    return .ok;
+}
