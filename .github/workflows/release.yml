@@ -97,8 +97,6 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.sync_static_only }}
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 60
-    env:
-      ZIG_GLOBAL_CACHE_DIR: ${{ runner.tool_cache }}/metafs-zig-cache-0.16.0
     steps:
       - uses: actions/checkout@v7
         with:
@@ -107,11 +105,14 @@ jobs:
         with:
           version: 0.16.0
           use-cache: false
-      - name: Guard persistent Zig global cache size
+      - name: Configure and guard persistent Zig global cache
         run: |
-          if [ -d "$ZIG_GLOBAL_CACHE_DIR" ] && [ "$(du -sm "$ZIG_GLOBAL_CACHE_DIR" | awk '{print $1}')" -gt 2048 ]; then
-            rm -rf "$ZIG_GLOBAL_CACHE_DIR"
+          CACHE_DIR="$RUNNER_TOOL_CACHE/metafs-zig-cache-0.16.0"
+          if [ -d "$CACHE_DIR" ] && [ "$(du -sm "$CACHE_DIR" | awk '{print $1}')" -gt 2048 ]; then
+            rm -rf "$CACHE_DIR"
           fi
+          mkdir -p "$CACHE_DIR"
+          echo "ZIG_GLOBAL_CACHE_DIR=$CACHE_DIR" >> "$GITHUB_ENV"
       - name: Run test suite
         run: |
           sh -n install.sh
