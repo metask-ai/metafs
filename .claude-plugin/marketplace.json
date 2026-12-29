@@ -1,0 +1,19 @@
+{
+  "name": "metafs",
+  "owner": {
+    "name": "MetaFS",
+    "url": "https://metafs.metask.ai"
+  },
+  "metadata": {
+    "description": "Official MetaFS plugin marketplace for Claude Code"
+  },
+  "plugins": [
+    {
+      "name": "metafs",
+      "source": "./plugins/metafs",
+      "description": "Sub-second CoW workspaces replacing git worktree for parallel AI coding agents, with SessionStart/PreToolUse anti-worktree hooks, MCP tools, and runtime skills.",
+      "version": "1.1.1",
+      "category": "development"
+    }
+  ]
+}

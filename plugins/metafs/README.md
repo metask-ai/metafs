@@ -1,31 +1,49 @@
-# MetaFS Antigravity Plugin
+# MetaFS Unified Agent Plugin (Antigravity · Claude Code · Codex)
 
-Replaces cold `git worktree` / `swarm(workspace: "share"|"branch")` checkouts in Antigravity with sub-second MetaFS CoW workspaces, dynamic `Binding` port/dir isolation, pooled `Lease` build slots, and host-clean branch export.
+One shared plugin bundle (`scripts/mcp-server.mjs`, `scripts/metafs-lib.mjs`, `scripts/claude-hook.mjs`, and `skills/`) with native manifests for **Antigravity**, **Claude Code**, and **Codex**. Replaces cold `git worktree` / `EnterWorktree` / `swarm(workspace: "share"|"branch")` checkouts with sub-second MetaFS CoW workspaces, dynamic `Binding` port/slot isolation, pooled `Lease` build slots, and host-clean branch export.
 
 ## Bundle Contents
 
-- **MCP server (`core`, stdio JSON-RPC):** [`scripts/mcp-server.mjs`](scripts/mcp-server.mjs) exposing 3 model-visible tools (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio`, all `eager: true` in [`mcp_config.json`](mcp_config.json)), 3 app-only tools (`app_studio_state`, `app_studio_diff`, `app_studio_action`), and the MCP App resource `ui://metafs/studio.html`.
-- **MetaFS Studio UI:** pre-built single-file bundle [`dist/studio.html`](dist/studio.html) (`text/html;profile=mcp-app`, zero external `<script>`/`<link>` tags). Source lives in `studio-ui/` for rebuilding only and is excluded from the installed plugin bundle.
-- **Hooks:** [`hooks.json`](hooks.json) wiring `SessionStart` (`scripts/session-start.mjs`) and `PreToolUse` (`scripts/pre-tool-use.mjs`).
-- **Skills & rules:** `skills/metafs-swarm/SKILL.md` (coordinator runbook), `skills/metafs-workspace/SKILL.md` (exact copy of `skills/metafs/SKILL.md` with `name: metafs-workspace`), and [`rules/AGENTS.md`](rules/AGENTS.md).
+- **Shared MCP server (`stdio` JSON-RPC):** [`scripts/mcp-server.mjs`](scripts/mcp-server.mjs) exposing 3 model-visible tools (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio`), 3 app-only Studio tools (`app_studio_state`, `app_studio_diff`, `app_studio_action`), and `ui://metafs/studio.html`.
+- **Antigravity manifests:** [`plugin.json`](plugin.json), [`mcp_config.json`](mcp_config.json) (all 3 tools `eager: true`), [`hooks.json`](hooks.json) (`scripts/session-start.mjs` + `scripts/pre-tool-use.mjs`), [`rules/AGENTS.md`](rules/AGENTS.md), and pre-built single-file Studio UI [`dist/studio.html`](dist/studio.html).
+- **Claude Code manifests:** [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json) (inline `mcpServers` via `${CLAUDE_PLUGIN_ROOT}`), [`hooks/hooks.json`](hooks/hooks.json) (`scripts/claude-hook.mjs` for `SessionStart` + `PreToolUse` blocking `EnterWorktree`, `Agent(isolation:"worktree")`, `Bash` `git worktree add`, and workspace `git init`/`.metafs` writes), and repo-root [`.claude-plugin/marketplace.json`](../../.claude-plugin/marketplace.json).
+- **Codex manifests:** [`.codex-plugin/plugin.json`](.codex-plugin/plugin.json), [`.codex-plugin/mcp.json`](.codex-plugin/mcp.json), repo-root [`.agents/plugins/marketplace.json`](../../.agents/plugins/marketplace.json), and opt-in project-local [`templates/codex-hooks.json`](templates/codex-hooks.json) (needed while Codex CLI `plugin_hooks` remains `removed`).
+- **Shared skills:** `skills/metafs-swarm/SKILL.md` (coordinator runbook) and `skills/metafs-workspace/SKILL.md` (exact copy of `skills/metafs/SKILL.md` with `name: metafs-workspace`).
 
 ## Prerequisites
 
 - Node.js (for the stdio MCP server and hook scripts).
 - MetaFS binary (`metafs`) resolved from `METAFS_BIN`, `PATH`, `~/.local/bin/metafs`, `$PLUGIN_DATA/bin/metafs`, `/usr/local/bin/metafs`, or `/opt/homebrew/bin/metafs`.
-- Zig `0.16.0` if building from source during install (skip with `--skip-build`).
+- Zig `0.16.0` only if building from source via `./scripts/install_plugin.sh` (skip with `--skip-build`, or use the Cloudflare R2 prebuilt installer below).
 
 ## Install
 
-From the repository root:
+### Fast Path (Cloudflare R2 Prebuilt — Zero Clone, Zero Zig)
 
 ```sh
-# Build ReleaseSafe metafs -> ~/.local/bin/metafs and install plugin -> ~/.gemini/config/plugins/metafs
-./scripts/install_plugin.sh
-
-# Reuse an existing metafs binary without rebuilding
-./scripts/install_plugin.sh --skip-build
+# Installs ~/.local/bin/metafs + standalone skill + auto-detects Antigravity / Claude Code / Codex
+curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
 ```
+
+### Per-Harness Native Commands
+
+- **Claude Code** (one-step from marketplace, Claude Code `2.1.275+`):
+  ```text
+  /plugin install metafs --marketplace metask-ai/metafs
+  ```
+  Or per-session with zero global install: `claude --plugin-dir ~/.local/share/metafs/plugin`
+- **Codex**:
+  ```sh
+  codex plugin marketplace add ~/.local/share/metafs/marketplace
+  codex plugin add metafs@metafs
+  # Optional: add project-local <repo>/.codex/hooks.json (zero global ~/.codex/hooks.json edit)
+  curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --init-codex-hooks .
+  ```
+- **Antigravity (from source repo)**:
+  ```sh
+  ./scripts/install_plugin.sh          # builds ReleaseSafe metafs + installs ~/.gemini/config/plugins/metafs
+  ./scripts/install_plugin.sh --skip-build
+  ```
 
 Environment overrides: `METAFS_BIN_DIR` (default `~/.local/bin`), `METAFS_PLUGIN_DIR` (default `~/.gemini/config/plugins/metafs`), and `METAFS_STUDIO_HTML` (optional runtime override for the Studio HTML path). The installer verifies parity between `skills/metafs/SKILL.md` and `plugins/metafs/skills/metafs-workspace/SKILL.md`, keeps `dist/studio.html`, and omits `studio-ui` and `scripts/test_plugin.mjs` from the installed bundle.
 

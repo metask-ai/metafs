@@ -1,0 +1,27 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/.local/share/metafs/plugin/scripts/claude-hook.mjs\" session-start",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|shell|exec_command|local_shell|Edit|Write|MultiEdit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/.local/share/metafs/plugin/scripts/claude-hook.mjs\" pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

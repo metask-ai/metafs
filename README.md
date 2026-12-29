@@ -4,10 +4,21 @@
 
 [简体中文](README.zh-CN.md) · `v1.1.1` (`CLI v2` / `JSON_SCHEMA_V2`) · macOS APFS & Linux `btrfs`/`xfs` (`ext4`/`overlay` preview) · MIT License
 
+### Give This Prompt to Your Coding Agent (Fastest Start)
+
+Paste this single prompt into **Antigravity**, **Claude Code**, **Codex**, or **Cursor**:
+
+```text
+Install MetaFS and initialize it in this repository by following https://metafs.metask.ai/README.md:
+run `curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto`, verify `~/.local/bin/metafs --version`, and run `metafs sys init` here.
+```
+
+Or run directly in your terminal (Cloudflare R2 CDN, zero `jq`/sudo/Zig/git-clone, mandatory SHA-256 verification):
+
 ```sh
-metafs sys init --adapters cpp,rust,zig
-metafs create agent-1
-metafs exec agent-1 -- cmake --build build
+curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
+metafs sys init && metafs create agent-1
+metafs exec agent-1 --git-shim=readonly -- <your-build-or-test-cmd>
 metafs export agent-1 --branch metafs/agent-1 -m "feat: winner"
 metafs rm agent-1
 ```
@@ -38,18 +49,22 @@ Running 5–10 AI coding agents concurrently on a compiled monorepo breaks `git 
 ### Install
 
 ```sh
-# One-line installer (macOS arm64 & Linux x86_64/arm64; no jq/sudo, SHA-256 verified, installs to ~/.local/bin)
-curl -fsSL https://raw.githubusercontent.com/metask-ai/metafs/main/install.sh | sh
+# Recommended: binary + skill + auto-detect Antigravity / Claude Code / Codex plugins (Cloudflare R2 CDN, SHA-256 verified)
+curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
+
+# Minimal: CLI binary only -> ~/.local/bin/metafs (no plugins or skills)
+curl -fsSL https://metafs.metask.ai/install.sh | sh
+
+# Explicit harness flags & clean uninstall
+curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --with-skill --with-antigravity --with-claude --with-codex
+curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --uninstall
 
 # Or build from source (requires exact Zig 0.16.0)
 git clone https://github.com/metask-ai/metafs.git && cd metafs
 zig build -Doptimize=ReleaseSafe && ./zig-out/bin/metafs --version --json
-
-# Optional: Antigravity plugin (builds & installs ~/.local/bin/metafs + plugin; pass --skip-build to reuse binary)
-./scripts/install_plugin.sh
 ```
 
-Prebuilt release tarballs (`aarch64-macos`, `x86_64-linux-musl`, `aarch64-linux-musl` + `SHA256SUMS.txt`) are also published on GitHub Releases (`shasum -a 256 -c SHA256SUMS.txt`).
+Prebuilt release tarballs (`aarch64-macos`, `x86_64-linux-musl`, `aarch64-linux-musl` + `SHA256SUMS.txt` + offline plugin bundle) are served from Cloudflare R2 at `https://metafs.metask.ai` (and mirrored on GitHub Releases; override via `METAFS_BASE_URL`). Verify anytime with `shasum -a 256 -c SHA256SUMS.txt`.
 
 ### 5-Step Core Workflow
 
@@ -118,7 +133,7 @@ MetaFS ships **26 operational CLI commands** (`8` mutating, `7` read-only, `3` s
 ```
 
 - **Zero host pollution, two-layer `.git` barrier.** Host `git clean -fdx` skips `.metafs/`, raw `git` inside `work/` exits `128` without walking up to host `.git`, and `--git-shim=readonly` uses detached `ro-gitdir/` (`0444` `HEAD` + `commondir`) with a strict read-only allowlist (missing/corrupt `ro-gitdir/` fails closed with exit `126`).
-- **Sandbox fallback.** If `~/.metafs/` is unwritable or `METAFS_HOST_RESOURCES=local` is set, MetaFS falls back to project-local resource tables in `<repo>/.metafs/state.db` and emits a `LOCAL_RESOURCE_POOL_FALLBACK` warning.
+- **Zero global project pollution.** 100% of project state (`state.db`, `nodes/`, `work/`, `runtime/`, `warm/`, `cache/`, `shims/`) lives inside `<repo>/.metafs/`. `sys init`, read-only queries (`ls`/`show`/`diff`/`refs`/`ops`/`status`), and `--dry-run` create **zero** files under `~/.metafs/`. On live `create`/`exec`, `~/.metafs/resources.db` stores only opaque `owner_token`s (zero repo paths or metadata) for cross-project port (`20000–29999`) and build-slot coordination; set `METAFS_HOST_RESOURCES=local` (or if `~/.metafs/` is unwritable) to keep live runs strictly inside `<repo>/.metafs/state.db` with zero `~/.metafs/` directory at all (emits `LOCAL_RESOURCE_POOL_FALLBACK`).
 - **Anti-stale `restore` & durable `Lease`.** `restore` uses 4-class diff-only rollback (preserving seeds and build artifacts unless cleaned), bumps restored source mtimes above artifact mtimes, and clamps future-dated artifacts. `exec` and `try` run inside process-group `Lease` slots with dynamic memory-bounded concurrency (`mem_per_job_mb = 900` default) and reject nested pooled `exec`.
 
 ### Comparison vs Alternatives
@@ -159,14 +174,24 @@ Provenance: macOS rows ran on **Apple M5** (10 CPUs, `32 GiB` RAM, macOS `27.2.1
 | **Zig** | Shared `ZIG_GLOBAL_CACHE_DIR` + CoW `.zig-cache` | `3.93×` Debug / `1.61×` ReleaseSafe vs empty cache | Zig `0.16.0` `.zig-cache` embeds absolute paths, causing partial rebuilds across workspaces |
 | **JS / Python / Other** | Generic CoW + policy excludes (`--exclude`, `.metafs.json`) | Full CoW isolation, snapshots, branching, and restore work out of the box | **No dedicated language adapter or benchmark yet** |
 
-### AI Agent & Harness Integration
+### AI Agent & Harness Integration (Reliability Tiers)
 
-- **Antigravity Plugin** ([`plugins/metafs/README.md`](plugins/metafs/README.md)): Install via `./scripts/install_plugin.sh` (`--skip-build` reuses an existing binary; test with `node plugins/metafs/scripts/test_plugin.mjs`). Exposes **3 eager model-visible MCP tools** (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio`), **3 app-only Studio tools** (`app_studio_state`, `app_studio_diff`, `app_studio_action`), and the interactive `ui://metafs/studio.html` MCP App pane. `SessionStart` injects workspace/repo context; `PreToolUse` blocks `git worktree add` / `swarm` `share` or `branch` inside MetaFS repos and applies the path-remapping guardrail on subagents.
-- **External CLIs (Claude Code, Codex, Aider, headless `agy`)**: Wrap the agent directly with `metafs exec <ws> --no-slot --git-shim=readonly -- <agent>`. `--no-slot` keeps the outer agent session from holding a build slot so inner leaf builds can acquire pooled `Lease` slots; `--git-shim=readonly` lets read-only `git` commands work without `.git` in `work/`.
+Not every integration mechanism is equally reliable. **Prefer a native Plugin (deterministic hooks + MCP) whenever your harness supports it**, because standalone Skills rely on probabilistic LLM triggering and require the user to remind the agent:
+
+| Tier | Harness / Mechanism | Install (`--auto` detects automatically) | Deterministic Enforcement | Honest Caveat |
+| --- | --- | --- | --- | --- |
+| **Tier 1 (Strongest)** | **Antigravity Plugin** (`plugins/metafs/`) | `install.sh --auto` (or `--with-antigravity`) | `SessionStart` + `PreToolUse` (path-remapping guardrail + anti-worktree) + MCP (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio` Studio UI) + `rules/AGENTS.md` + Skills | `/swarm` workers do not run `PreToolUse` hooks; verify `metafs_overview` before landing |
+| **Tier 1 (Strongest)** | **Claude Code Plugin** (`.claude-plugin/`) | `install.sh --auto` (or `/plugin install metafs --marketplace metask-ai/metafs`) | `SessionStart` + `PreToolUse` (blocks `EnterWorktree`, `Agent(isolation:"worktree")`, `Bash` `git worktree add`, and workspace `git init`/`.metafs` writes) + MCP + Skills | Guardrail against accidental worktree/host writes, not an OS kernel sandbox |
+| **Tier 1 / 1.5** | **Codex Plugin** (`.codex-plugin/`) | `install.sh --auto` (or `codex plugin marketplace add` + `codex plugin add metafs@metafs`) | Native MCP (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio`) + Skills; optional project-local `.codex/hooks.json` via `install.sh --init-codex-hooks <repo>` | Codex CLI `0.179.0` currently has `plugin_hooks = removed`, so plugin-bundled hooks do not auto-run yet; opt into project-local `.codex/hooks.json` (zero global `~/.codex/hooks.json` edit) and trust via `/hooks` |
+| **Tier 2 (Manual / Fallback)** | **Standalone Skill** (`~/.agents/skills/metafs/SKILL.md`) | `install.sh --with-skill` | Agent reads `SKILL.md` when triggered (Cursor, OpenCode, Aider, etc.) | **Skill triggering is probabilistic** — explicitly ask the agent to use MetaFS or add a 1-line note in your repo's `AGENTS.md` / `CLAUDE.md` |
+
+- **External Headless CLIs (`claude`, `codex`, `agy`, Aider)**: Wrap the agent with `metafs exec <ws> --no-slot --git-shim=readonly -- <agent>`. `--no-slot` keeps the outer agent session from holding a build slot so inner leaf builds can acquire pooled `Lease` slots; `--git-shim=readonly` lets read-only `git` commands work without `.git` in `work/`.
+- See [`plugins/metafs/README.md`](plugins/metafs/README.md) for the complete 3-harness plugin guide, MCP schemas, Studio UI, and hook verification.
 
 | Workflow Mode | How to Launch | Guardrail Behavior *(not an OS kernel sandbox)* | Best For |
 | --- | --- | --- | --- |
 | **Path-Remapping Guardrail** *(recommended in Antigravity)* | `invoke_subagent(TypeName: "self", Workspace: "inherit")` with `worker_brief` | `PreToolUse` hook auto-remaps host paths to `work_path`, blocks host `.git` & `.metafs/**`, guards write-root/symlinks, and wraps shell in `metafs exec` | Parallel subagents inside Antigravity |
+| **Native Plugin Hooks + MCP** *(Claude Code & Codex)* | Installed via `install.sh --auto` (plus optional `--init-codex-hooks .` for Codex) | `SessionStart` injects live workspace state; `PreToolUse` blocks `EnterWorktree` / `Agent(isolation:"worktree")` / `git worktree add` and workspace `git init` | Parallel coding sessions in Claude Code & Codex |
 | **Scoped Process Env + Read-Only Git Shim** | `metafs exec <ws> --no-slot --git-shim=readonly -- <agent>` | Sets `cwd = work_path`, scrubs `GIT_*`, attaches detached `ro-gitdir` (mutating `git` exits `126`), keeps outer `--no-slot` | External headless CLIs (`claude`, `codex`, `agy`) |
 | **Cooperative `/swarm`** | `swarm(action: "add", name, workspace: "inherit", brief: worker_brief)` | Brief-guided file edits + `metafs exec` for shell (verify `metafs_overview` `host_dirty_count` before landing) | Multi-agent `/swarm` coordination |
 

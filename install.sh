@@ -1,19 +1,43 @@
 #!/bin/sh
-# MetaFS one-line installer (POSIX sh, no jq or sudo required).
+# MetaFS one-line installer (POSIX sh, no jq/sudo/Zig/git-clone required).
+#
+# Default CDN: Cloudflare R2 (https://metafs.metask.ai) with mandatory SHA-256 verification.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/metask-ai/metafs/main/install.sh | sh
+#   curl -fsSL https://metafs.metask.ai/install.sh | sh
+#   curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
+#   curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --uninstall
+#
+# Flags:
+#   --auto                    Install binary + standalone skill + auto-detect Antigravity/Claude/Codex plugins
+#   --all                     Install binary + skill + Antigravity/Claude/Codex plugins
+#   --with-skill              Install standalone SKILL.md to ~/.agents/skills/metafs/SKILL.md
+#   --with-antigravity        Install Antigravity plugin to ~/.gemini/config/plugins/metafs
+#   --with-claude             Install Claude Code plugin via offline marketplace bundle
+#   --with-codex              Install Codex plugin via offline marketplace bundle
+#   --init-codex-hooks <dir>  Write project-local <dir>/.codex/hooks.json (zero global ~/.codex/hooks.json edit)
+#   --uninstall               Remove installed MetaFS binary, offline bundle, skill, and Antigravity plugin
+#   -h, --help                Show help
 #
 # Environment variables:
-#   METAFS_VERSION      Release version/tag to install (default: latest; accepts 1.0.0 or v1.0.0)
-#   METAFS_INSTALL_DIR  Target directory (default: $HOME/.local/bin)
-#   METAFS_REPO         GitHub repository (default: metask-ai/metafs)
-#   METAFS_BASE_URL     Releases base URL (default: https://github.com/$METAFS_REPO/releases)
+#   METAFS_VERSION        Release version/tag to install (default: latest; accepts 1.1.1 or v1.1.1)
+#   METAFS_INSTALL_DIR    Binary directory (default: $HOME/.local/bin)
+#   METAFS_SHARE_DIR      Offline plugin/marketplace dir (default: $HOME/.local/share/metafs)
+#   METAFS_BASE_URL       Download base URL (default: https://metafs.metask.ai)
+#   METAFS_REPO           Fallback GitHub repo when METAFS_BASE_URL points to GitHub (default: metask-ai/metafs)
 
 set -eu
 
 TMP_DIR=""
 STAGE_BIN=""
+
+WITH_AUTO=0
+WITH_SKILL=0
+WITH_ANTIGRAVITY=0
+WITH_CLAUDE=0
+WITH_CODEX=0
+DO_UNINSTALL=0
+INIT_CODEX_HOOKS_DIR=""
 
 cleanup() {
     if [ -n "$STAGE_BIN" ] && [ -e "$STAGE_BIN" ]; then
@@ -33,9 +57,66 @@ info() {
     printf '%s\n' "$*"
 }
 
+warn() {
+    printf 'warning: %s\n' "$*" >&2
+}
+
 die() {
     printf 'error: %s\n' "$*" >&2
     exit 1
+}
+
+usage() {
+    cat <<'EOF'
+MetaFS installer (Cloudflare R2 CDN, mandatory SHA-256 verification)
+
+Usage:
+  curl -fsSL https://metafs.metask.ai/install.sh | sh
+  curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
+
+Options:
+  --auto                    Install binary + skill + auto-detect Antigravity/Claude Code/Codex plugins
+  --all                     Install binary + skill + Antigravity, Claude Code, and Codex plugins
+  --with-skill              Install standalone SKILL.md (~/.agents/skills/metafs/SKILL.md)
+  --with-antigravity        Install Antigravity plugin (~/.gemini/config/plugins/metafs)
+  --with-claude             Install Claude Code plugin (offline marketplace -> claude plugin install)
+  --with-codex              Install Codex plugin (offline marketplace -> codex plugin add)
+  --init-codex-hooks <dir>  Install project-local <dir>/.codex/hooks.json (no global ~/.codex/hooks.json edit)
+  --uninstall               Remove MetaFS binary, skill, offline bundle, and Antigravity plugin
+  -h, --help                Show this help
+EOF
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --auto) WITH_AUTO=1 ;;
+            --all)
+                WITH_SKILL=1
+                WITH_ANTIGRAVITY=1
+                WITH_CLAUDE=1
+                WITH_CODEX=1
+                ;;
+            --with-skill) WITH_SKILL=1 ;;
+            --with-antigravity | --with-plugin) WITH_ANTIGRAVITY=1 ;;
+            --with-claude) WITH_CLAUDE=1 ;;
+            --with-codex) WITH_CODEX=1 ;;
+            --uninstall) DO_UNINSTALL=1 ;;
+            --init-codex-hooks)
+                shift
+                [ "$#" -gt 0 ] || die "--init-codex-hooks requires a repository directory argument."
+                INIT_CODEX_HOOKS_DIR="$1"
+                ;;
+            -h | --help)
+                usage
+                exit 0
+                ;;
+            *)
+                die "Unknown option: $1 (run with --help)"
+                ;;
+        esac
+        shift
+    done
 }
 
 require_cmd() {
@@ -135,12 +216,26 @@ download_file() {
     fi
 }
 
+is_github_releases_base() {
+    case "$1" in
+        *github.com/*/releases*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 resolve_version() {
     _raw_ver="${METAFS_VERSION:-}"
 
     if [ -z "$_raw_ver" ] || [ "$_raw_ver" = "latest" ]; then
         _raw_tag=""
-        if [ "$DOWNLOADER" = "curl" ]; then
+        if ! is_github_releases_base "$BASE_URL"; then
+            _ver_file="${TMP_DIR}/VERSION"
+            if download_file "${BASE_URL}/latest/VERSION" "$_ver_file" 2>/dev/null; then
+                _raw_tag="$(awk 'NF { gsub(/\r/, ""); print $1; exit }' "$_ver_file")"
+            fi
+        fi
+
+        if [ -z "$_raw_tag" ] && is_github_releases_base "$BASE_URL" && [ "$DOWNLOADER" = "curl" ]; then
             _effective_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "${BASE_URL}/latest" 2>/dev/null || :)"
             case "$_effective_url" in
                 */tag/*)
@@ -154,8 +249,12 @@ resolve_version() {
 
         if [ -z "$_raw_tag" ]; then
             _latest_sums="${TMP_DIR}/latest-sums.txt"
-            if ! download_file "${BASE_URL}/latest/download/SHA256SUMS.txt" "$_latest_sums"; then
-                die "Could not resolve latest release from ${BASE_URL}/latest. Set METAFS_VERSION explicitly."
+            _sums_latest_url="${BASE_URL}/latest/SHA256SUMS.txt"
+            if is_github_releases_base "$BASE_URL"; then
+                _sums_latest_url="${BASE_URL}/latest/download/SHA256SUMS.txt"
+            fi
+            if ! download_file "$_sums_latest_url" "$_latest_sums"; then
+                die "Could not resolve latest release from ${BASE_URL}. Set METAFS_VERSION explicitly."
             fi
             _detected_ver="$(awk -v tgt="$TARGET" '
                 NF >= 2 {
@@ -188,7 +287,7 @@ resolve_version() {
     VERSION="${_raw_ver#v}"
     case "$VERSION" in
         "" | .* | *..* | *[!0-9A-Za-z._+-]*)
-            die "Invalid METAFS_VERSION '${_raw_ver}'. Expected a version like '1.0.0' or 'v1.0.0'."
+            die "Invalid METAFS_VERSION '${_raw_ver}'. Expected a version like '1.1.1' or 'v1.1.1'."
             ;;
     esac
     TAG="v${VERSION}"
@@ -256,6 +355,151 @@ verify_sha256() {
     fi
 }
 
+install_skill_from_pkg() {
+    _pkg_dir="$1"
+    _src_skill="${_pkg_dir}/skills/metafs/SKILL.md"
+    if [ ! -f "$_src_skill" ]; then
+        warn "Bundle missing skills/metafs/SKILL.md; skipping standalone skill install."
+        return 0
+    fi
+    _skill_dst="${HOME}/.agents/skills/metafs"
+    mkdir -p "$_skill_dst"
+    cp "$_src_skill" "${_skill_dst}/SKILL.md"
+    info "Installed standalone skill: ${_skill_dst}/SKILL.md"
+}
+
+install_antigravity_from_pkg() {
+    _pkg_dir="$1"
+    _src_plugin="${_pkg_dir}/plugins/metafs"
+    if [ ! -d "$_src_plugin" ]; then
+        warn "Bundle missing plugins/metafs; skipping Antigravity plugin install."
+        return 0
+    fi
+    _plugin_dst="${METAFS_PLUGIN_DIR:-${HOME}/.gemini/config/plugins/metafs}"
+    mkdir -p "$(dirname "$_plugin_dst")"
+    _stage="$(dirname "$_plugin_dst")/.metafs.stage.$$"
+    rm -rf "$_stage"
+    cp -R "$_src_plugin" "$_stage"
+    rm -rf "$_plugin_dst"
+    mv "$_stage" "$_plugin_dst"
+    info "Installed Antigravity plugin: ${_plugin_dst}"
+}
+
+stage_offline_marketplace() {
+    _pkg_dir="$1"
+    _mp_dir="${SHARE_DIR}/marketplace"
+    mkdir -p "$SHARE_DIR"
+    _stage="${SHARE_DIR}/.marketplace.stage.$$"
+    rm -rf "$_stage"
+    mkdir -p "${_stage}/plugins"
+    cp -R "${_pkg_dir}/plugins/metafs" "${_stage}/plugins/metafs"
+    if [ -d "${_pkg_dir}/.claude-plugin" ]; then
+        cp -R "${_pkg_dir}/.claude-plugin" "${_stage}/.claude-plugin"
+    fi
+    if [ -d "${_pkg_dir}/.agents" ]; then
+        cp -R "${_pkg_dir}/.agents" "${_stage}/.agents"
+    fi
+    rm -rf "$_mp_dir"
+    mv "$_stage" "$_mp_dir"
+    # Stable symlink for project-local .codex/hooks.json template
+    rm -f "${SHARE_DIR}/plugin"
+    ln -s "${_mp_dir}/plugins/metafs" "${SHARE_DIR}/plugin"
+    printf '%s' "$_mp_dir"
+}
+
+install_claude_from_marketplace() {
+    _mp_dir="$1"
+    if command -v claude >/dev/null 2>&1; then
+        if claude plugin marketplace add "$_mp_dir" >/dev/null 2>&1 && \
+           claude plugin install metafs@metafs >/dev/null 2>&1; then
+            info "Installed Claude Code plugin: metafs@metafs (from ${_mp_dir})"
+            return 0
+        fi
+        warn "Claude CLI auto-install needed interactive confirmation; staged offline plugin at ${_mp_dir}/plugins/metafs"
+        info "  Run inside Claude Code: /plugin install metafs --marketplace ${_mp_dir}"
+        info "  Or per-session:         claude --plugin-dir ${_mp_dir}/plugins/metafs"
+    else
+        info "Staged Claude Code plugin at ${_mp_dir}/plugins/metafs (install via: claude --plugin-dir ${_mp_dir}/plugins/metafs)"
+    fi
+}
+
+install_codex_from_marketplace() {
+    _mp_dir="$1"
+    if command -v codex >/dev/null 2>&1; then
+        if codex plugin marketplace add "$_mp_dir" >/dev/null 2>&1 && \
+           codex plugin add metafs@metafs >/dev/null 2>&1; then
+            info "Installed Codex plugin: metafs@metafs (MCP + skills, from ${_mp_dir})"
+            info "  Optional project-local Codex hooks (SessionStart + PreToolUse, zero global ~/.codex edit):"
+            info "    curl -fsSL ${BASE_URL}/install.sh | sh -s -- --init-codex-hooks <repo-dir>"
+            return 0
+        fi
+        warn "Codex CLI auto-install did not complete; staged offline marketplace at ${_mp_dir}"
+        info "  Run manually: codex plugin marketplace add ${_mp_dir} && codex plugin add metafs@metafs"
+    else
+        info "Staged Codex plugin marketplace at ${_mp_dir}"
+    fi
+}
+
+write_project_codex_hooks() {
+    _repo_dir="$1"
+    [ -d "$_repo_dir" ] || die "Directory not found: ${_repo_dir}"
+    _hook_script="${SHARE_DIR}/plugin/scripts/claude-hook.mjs"
+    if [ ! -f "$_hook_script" ]; then
+        die "MetaFS plugin scripts not staged at ${_hook_script}. Run install.sh --auto (or --with-codex) first."
+    fi
+    _target_dir="${_repo_dir}/.codex"
+    _target_file="${_target_dir}/hooks.json"
+    if [ -f "$_target_file" ]; then
+        die "${_target_file} already exists (refusing to overwrite; merge manually using ${SHARE_DIR}/plugin/templates/codex-hooks.json)."
+    fi
+    mkdir -p "$_target_dir"
+    cat > "$_target_file" <<EOF
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${_hook_script}\" session-start",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|shell|exec_command|local_shell|Edit|Write|MultiEdit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${_hook_script}\" pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+EOF
+    info "Wrote project-local Codex hooks: ${_target_file} (review/trust with /hooks in Codex)"
+}
+
+do_uninstall() {
+    rm -f "${INSTALL_DIR}/metafs"
+    rm -rf "${SHARE_DIR}"
+    rm -rf "${HOME}/.agents/skills/metafs"
+    rm -rf "${METAFS_PLUGIN_DIR:-${HOME}/.gemini/config/plugins/metafs}"
+    info "Removed MetaFS binary (${INSTALL_DIR}/metafs), offline bundle (${SHARE_DIR}), standalone skill, and Antigravity plugin."
+    if command -v claude >/dev/null 2>&1; then
+        info "If installed in Claude Code, also run: claude plugin uninstall metafs@metafs"
+    fi
+    if command -v codex >/dev/null 2>&1; then
+        info "If installed in Codex, also run: codex plugin remove metafs@metafs"
+    fi
+    info "Note: Per-project <repo>/.metafs/ directories (and optional ~/.metafs/resources.db if created) are untouched; remove manually if no longer needed."
+}
+
 print_path_hint() {
     _dir="$1"
     case ":${PATH:-}:" in
@@ -289,8 +533,10 @@ print_path_hint() {
 }
 
 main() {
+    parse_args "$@"
+
     METAFS_REPO="${METAFS_REPO:-metask-ai/metafs}"
-    BASE_URL="${METAFS_BASE_URL:-https://github.com/${METAFS_REPO}/releases}"
+    BASE_URL="${METAFS_BASE_URL:-https://metafs.metask.ai}"
     BASE_URL="$(strip_trailing_slashes "$BASE_URL")"
 
     if [ -n "${METAFS_INSTALL_DIR:-}" ]; then
@@ -301,6 +547,24 @@ main() {
         die "HOME is unset; please set METAFS_INSTALL_DIR explicitly."
     fi
 
+    if [ -n "${METAFS_SHARE_DIR:-}" ]; then
+        SHARE_DIR="$METAFS_SHARE_DIR"
+    elif [ -n "${HOME:-}" ]; then
+        SHARE_DIR="${HOME}/.local/share/metafs"
+    else
+        die "HOME is unset; please set METAFS_SHARE_DIR explicitly."
+    fi
+
+    if [ "$DO_UNINSTALL" -eq 1 ]; then
+        do_uninstall
+        exit 0
+    fi
+
+    if [ -n "$INIT_CODEX_HOOKS_DIR" ]; then
+        write_project_codex_hooks "$INIT_CODEX_HOOKS_DIR"
+        exit 0
+    fi
+
     check_dependencies
     detect_target
 
@@ -309,13 +573,18 @@ main() {
 
     PKG_NAME="metafs-${VERSION}-${TARGET}"
     ARCHIVE_NAME="${PKG_NAME}.tar.gz"
-    SUMS_URL="${BASE_URL}/download/${TAG}/SHA256SUMS.txt"
-    ARCHIVE_URL="${BASE_URL}/download/${TAG}/${ARCHIVE_NAME}"
+    if is_github_releases_base "$BASE_URL"; then
+        SUMS_URL="${BASE_URL}/download/${TAG}/SHA256SUMS.txt"
+        ARCHIVE_URL="${BASE_URL}/download/${TAG}/${ARCHIVE_NAME}"
+    else
+        SUMS_URL="${BASE_URL}/${TAG}/SHA256SUMS.txt"
+        ARCHIVE_URL="${BASE_URL}/${TAG}/${ARCHIVE_NAME}"
+    fi
 
     SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
     ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE_NAME}"
 
-    info "Installing MetaFS ${TAG} (${TARGET})..."
+    info "Installing MetaFS ${TAG} (${TARGET}) from ${BASE_URL}..."
     info "Downloading ${SUMS_URL}"
     if ! download_file "$SUMS_URL" "$SUMS_PATH"; then
         die "Failed to download checksums from ${SUMS_URL}."
@@ -330,7 +599,8 @@ main() {
     info "SHA-256 verification passed."
 
     tar -xzf "$ARCHIVE_PATH" -C "$TMP_DIR"
-    EXTRACTED_BIN="${TMP_DIR}/${PKG_NAME}/metafs"
+    PKG_DIR="${TMP_DIR}/${PKG_NAME}"
+    EXTRACTED_BIN="${PKG_DIR}/metafs"
     if [ ! -f "$EXTRACTED_BIN" ]; then
         die "Archive did not contain expected binary at ${PKG_NAME}/metafs."
     fi
@@ -347,6 +617,35 @@ main() {
     INSTALLED_VERSION="$("${INSTALL_DIR}/metafs" --version)"
     info "Installed ${INSTALL_DIR}/metafs"
     info "Verified: ${INSTALLED_VERSION}"
+
+    if [ "$WITH_AUTO" -eq 1 ]; then
+        WITH_SKILL=1
+        if [ -d "${HOME}/.gemini" ]; then
+            WITH_ANTIGRAVITY=1
+        fi
+        if command -v claude >/dev/null 2>&1 || [ -d "${HOME}/.claude" ]; then
+            WITH_CLAUDE=1
+        fi
+        if command -v codex >/dev/null 2>&1 || [ -d "${HOME}/.codex" ]; then
+            WITH_CODEX=1
+        fi
+    fi
+
+    if [ "$WITH_SKILL" -eq 1 ]; then
+        install_skill_from_pkg "$PKG_DIR"
+    fi
+    if [ "$WITH_ANTIGRAVITY" -eq 1 ]; then
+        install_antigravity_from_pkg "$PKG_DIR"
+    fi
+    if [ "$WITH_CLAUDE" -eq 1 ] || [ "$WITH_CODEX" -eq 1 ]; then
+        MP_DIR="$(stage_offline_marketplace "$PKG_DIR")"
+        if [ "$WITH_CLAUDE" -eq 1 ]; then
+            install_claude_from_marketplace "$MP_DIR"
+        fi
+        if [ "$WITH_CODEX" -eq 1 ]; then
+            install_codex_from_marketplace "$MP_DIR"
+        fi
+    fi
 
     print_path_hint "$INSTALL_DIR"
 }

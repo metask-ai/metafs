@@ -1,0 +1,39 @@
+{
+  "name": "metafs",
+  "version": "1.1.1",
+  "description": "Replace slow cold git worktrees for parallel AI coding agents with sub-second CoW MetaFS workspaces, dynamic port/slot bindings, pooled build leases, and clean branch export.",
+  "author": {
+    "name": "MetaFS",
+    "url": "https://metafs.metask.ai"
+  },
+  "homepage": "https://metafs.metask.ai",
+  "repository": "https://github.com/metask-ai/metafs",
+  "license": "MIT",
+  "keywords": [
+    "metafs",
+    "git-worktree",
+    "cow",
+    "parallel-agents",
+    "workspaces"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.codex-plugin/mcp.json",
+  "interface": {
+    "displayName": "MetaFS",
+    "shortDescription": "Sub-second CoW workspaces replacing git worktree for parallel coding agents",
+    "longDescription": "Provision isolated project-local CoW workspaces (<repo>/.metafs/), dynamic port and KV slot bindings, pooled build leases, and atomic Git branch export without polluting your host repo.",
+    "developerName": "MetaFS",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://metafs.metask.ai",
+    "defaultPrompt": [
+      "Show MetaFS workspace overview, active leases, and host cleanliness",
+      "Prepare isolated MetaFS workspaces for parallel coding agents without git worktrees",
+      "Initialize MetaFS in this repository and explain the four-surface isolation workflow"
+    ],
+    "logo": "./assets/logo.svg"
+  }
+}

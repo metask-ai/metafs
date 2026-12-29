@@ -123,7 +123,20 @@ async function main() {
 
   JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "hooks.json"), "utf8"));
   JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "mcp_config.json"), "utf8"));
-  console.log("PASS 1/8: plugin bundle schema, rules hygiene, and skill parity");
+  // Validate Claude Code and Codex native manifests + repo-root marketplaces.
+  const claudeManifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, ".claude-plugin", "plugin.json"), "utf8"));
+  assert.equal(claudeManifest.name, "metafs");
+  assert.equal(claudeManifest.version, manifest.version);
+  JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "hooks", "hooks.json"), "utf8"));
+  const codexManifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, ".codex-plugin", "plugin.json"), "utf8"));
+  assert.equal(codexManifest.name, "metafs");
+  assert.equal(codexManifest.version, manifest.version);
+  JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, ".codex-plugin", "mcp.json"), "utf8"));
+  JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "templates", "codex-hooks.json"), "utf8"));
+  const claudeMp = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, ".claude-plugin", "marketplace.json"), "utf8"));
+  assert.equal(claudeMp.plugins?.[0]?.version, manifest.version);
+  JSON.parse(fs.readFileSync(path.join(REPO_ROOT, ".agents", "plugins", "marketplace.json"), "utf8"));
+  console.log("PASS 1/8: plugin bundle schema (AGY/Claude/Codex), rules hygiene, and skill parity");
 
   // 2. Setup isolated temp git repo + temp METAFS_HOME.
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "metafs-plugin-test-"));
@@ -200,7 +213,49 @@ async function main() {
         assert.ok(res.reason && res.reason.includes("MetaFS"), `Missing actionable deny reason on ${label}`);
       }
     }
-    console.log(`PASS 3/8: SessionStart (2 modes) and PreToolUse (${preCases.length}/${preCases.length} cases)`);
+
+    // Also verify shared Claude Code / Codex standard hook adapter (`claude-hook.mjs`).
+    const runClaudeHook = (mode, payload, extraEnv = {}) => {
+      const scriptPath = path.join(PLUGIN_DIR, "scripts", "claude-hook.mjs");
+      const stdout = execFileSync(process.execPath, [scriptPath, mode], {
+        cwd: PLUGIN_DIR,
+        input: JSON.stringify(payload),
+        encoding: "utf8",
+        env: cleanHostEnv({ ...testEnv, ...extraEnv }),
+        timeout: 5000,
+      });
+      return JSON.parse(stdout.trim());
+    };
+    const ccSs = runClaudeHook("session-start", { cwd: repoDir, hook_event_name: "SessionStart" });
+    assert.equal(ccSs.hookSpecificOutput?.hookEventName, "SessionStart");
+    assert.match(ccSs.hookSpecificOutput?.additionalContext || "", /Repo initialized/);
+    const ccWsSs = runClaudeHook(
+      "session-start",
+      { cwd: repoDir },
+      { METAFS_NODE_ID: "ws_fake123", METAFS_SLOT: "1", METAFS_NAMESPACE: "ws_1" }
+    );
+    assert.match(ccWsSs.hookSpecificOutput?.additionalContext || "", /ws_fake123/);
+    for (const [label, payload, expectDeny] of [
+      ["EnterWorktree deny", { cwd: repoDir, tool_name: "EnterWorktree", tool_input: {} }, true],
+      ["Agent worktree deny", { cwd: repoDir, tool_name: "Agent", tool_input: { isolation: "worktree" } }, true],
+      ["Bash git worktree add deny", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "git worktree add ../wt feat" } }, true],
+      ["Codex exec_command git worktree deny", { cwd: repoDir, tool_name: "exec_command", tool_input: { cmd: "git worktree add ../wt feat" } }, true],
+      ["Bash quoted echo allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: 'echo "git worktree add ../wt"' } }, false],
+    ]) {
+      const out = runClaudeHook("pre-tool-use", payload);
+      if (expectDeny) {
+        assert.equal(out.hookSpecificOutput?.permissionDecision, "deny", `claude-hook failed to deny: ${label}`);
+      } else {
+        assert.deepEqual(out, {}, `claude-hook falsely denied: ${label}`);
+      }
+    }
+    const ccWsGitInit = runClaudeHook(
+      "pre-tool-use",
+      { cwd: repoDir, tool_name: "Bash", tool_input: { command: "git init" } },
+      { METAFS_NODE_ID: "ws_fake123" }
+    );
+    assert.equal(ccWsGitInit.hookSpecificOutput?.permissionDecision, "deny", "claude-hook must deny git init inside workspace");
+    console.log(`PASS 3/8: SessionStart & PreToolUse across AGY (${preCases.length}/${preCases.length}) and Claude/Codex (8/8)`);
 
     // 5. Test MCP server over real stdio JSON-RPC pipe (Phase 1 + Phase 2).
     const client = new McpClient(testEnv);

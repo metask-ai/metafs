@@ -1,0 +1,28 @@
+{
+  "description": "MetaFS workspace context injection and anti-worktree guardrails for Claude Code",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/claude-hook.mjs\" session-start",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|EnterWorktree|Agent|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/claude-hook.mjs\" pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -4,10 +4,20 @@
 
 [English](README.md) · `v1.1.1`（`CLI v2` / `JSON_SCHEMA_V2`）· macOS APFS 与 Linux `btrfs`/`xfs`（`ext4`/`overlay` 预览）· MIT 许可证
 
+### 一句话发给你的 Coding Agent（最快上手）
+
+把下面这句提示词直接粘贴给 **Antigravity**、**Claude Code**、**Codex** 或 **Cursor**：
+
+```text
+请按 https://metafs.metask.ai/README.zh-CN.md 为我安装并配置 MetaFS：执行 `curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto`，校验 `~/.local/bin/metafs --version`，并在当前仓库运行 `metafs sys init`。
+```
+
+或直接在终端运行（Cloudflare R2 全球加速分发，免 `jq`/sudo/Zig/git-clone，强制 SHA-256 校验）：
+
 ```sh
-metafs sys init --adapters cpp,rust,zig
-metafs create agent-1
-metafs exec agent-1 -- cmake --build build
+curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
+metafs sys init && metafs create agent-1
+metafs exec agent-1 --git-shim=readonly -- <你的构建或测试命令>
 metafs export agent-1 --branch metafs/agent-1 -m "feat: winner"
 metafs rm agent-1
 ```
@@ -38,18 +48,22 @@ metafs rm agent-1
 ### 安装
 
 ```sh
-# 一键安装（macOS arm64 与 Linux x86_64/arm64；免 jq/sudo，强制 SHA-256 校验，装入 ~/.local/bin）
-curl -fsSL https://raw.githubusercontent.com/metask-ai/metafs/main/install.sh | sh
+# 推荐：一键安装二进制 + Skill + 自动探测安装 Antigravity / Claude Code / Codex 插件（Cloudflare R2 分发，SHA-256 校验）
+curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
+
+# 极简：仅安装 CLI 二进制 -> ~/.local/bin/metafs
+curl -fsSL https://metafs.metask.ai/install.sh | sh
+
+# 按需指定宿主与一键干净卸载
+curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --with-skill --with-antigravity --with-claude --with-codex
+curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --uninstall
 
 # 或从源码构建（要求严格匹配 Zig 0.16.0）
 git clone https://github.com/metask-ai/metafs.git && cd metafs
 zig build -Doptimize=ReleaseSafe && ./zig-out/bin/metafs --version --json
-
-# 可选：Antigravity 插件（构建并安装 ~/.local/bin/metafs 与插件；加 --skip-build 复用已有二进制）
-./scripts/install_plugin.sh
 ```
 
-GitHub Releases 同时发布预编译归档包（`aarch64-macos`、`x86_64-linux-musl`、`aarch64-linux-musl` 与 `SHA256SUMS.txt`，可用 `shasum -a 256 -c SHA256SUMS.txt` 校验）。
+预编译归档包（`aarch64-macos`、`x86_64-linux-musl`、`aarch64-linux-musl` + `SHA256SUMS.txt` + 离线三端插件包）默认托管于 Cloudflare R2 `https://metafs.metask.ai`（同时镜像至 GitHub Releases，可通过 `METAFS_BASE_URL` 覆盖，随时用 `shasum -a 256 -c SHA256SUMS.txt` 校验）。
 
 ### 5 步核心工作流
 
@@ -118,7 +132,7 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 ```
 
 - **宿主零污染，两层 `.git` 屏障。** 宿主执行 `git clean -fdx` 会跳过 `.metafs/`；`work/` 内直接执行原生 `git` 会以退出码 `128` 中止，不会向上追溯宿主 `.git`；`--git-shim=readonly` 基于游离 `ro-gitdir/`（`0444` `HEAD` + `commondir`）执行严格只读白名单（`ro-gitdir/` 缺失或损坏时以退出码 `126` fail-closed）。
-- **沙盒回退。** 当 `~/.metafs/` 不可写或设置了 `METAFS_HOST_RESOURCES=local` 时，MetaFS 回退到 `<repo>/.metafs/state.db` 内的项目级资源表，并发出 `LOCAL_RESOURCE_POOL_FALLBACK` 告警。
+- **无全局项目污染。** 100% 的项目状态（`state.db`、`nodes/`、`work/`、`runtime/`、`warm/`、`cache/`、`shims/`）留在 `<repo>/.metafs/` 内。`sys init`、所有只读查询（`ls`/`show`/`diff`/`refs`/`ops`/`status`）和 `--dry-run` **不会**在 `~/.metafs/` 创建任何文件。仅在真实创建/运行工作区时，`~/.metafs/resources.db` 按需记录纯不透明 `owner_token`（零仓库路径/元数据）以防跨项目端口（`20000–29999`）和构建槽冲突；设置 `METAFS_HOST_RESOURCES=local`（或 `~/.metafs/` 不可写时）连运行期也彻底留在 `<repo>/.metafs/state.db`，全局零目录（并发出 `LOCAL_RESOURCE_POOL_FALLBACK` 告警）。
 - **防陈旧 `restore` 与持久化 `Lease`。** `restore` 采用四类差异回滚（除非显式清理，否则保留 seed 与构建产物），将恢复源码的 mtime 抬升到产物之上，并钳制超前时间戳产物。`exec` 与 `try` 运行在进程组 `Lease` 槽位内，按动态内存预算限制并发（默认 `mem_per_job_mb = 900`），并拒绝嵌套池化 `exec`。
 
 ### 与替代方案对比
@@ -159,14 +173,24 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 | **Zig** | 共享 `ZIG_GLOBAL_CACHE_DIR` + CoW `.zig-cache` | 较空缓存：Debug `3.93×` / ReleaseSafe `1.61×` | Zig `0.16.0` `.zig-cache` 内嵌绝对路径，跨工作区会触发部分重编 |
 | **JS / Python / 其他** | 通用 CoW + 排除策略（`--exclude`、`.metafs.json`） | CoW 隔离、快照、分支与恢复开箱即用 | **尚无专用语言适配器与基准数据** |
 
-### AI Agent 与 Harness 集成
+### AI Agent 与三大宿主集成（可靠性分级）
 
-- **Antigravity 插件**（[`plugins/metafs/README.md`](plugins/metafs/README.md)）：运行 `./scripts/install_plugin.sh` 安装（加 `--skip-build` 复用已有二进制；运行 `node plugins/metafs/scripts/test_plugin.mjs` 自检）。提供 **3 个模型直连的 MCP 工具**（`metafs_overview`、`metafs_prepare_worker`、`metafs_studio`）、**3 个仅限应用调用的 Studio 工具**（`app_studio_state`、`app_studio_diff`、`app_studio_action`）以及交互式 MCP App 面板 `ui://metafs/studio.html`。`SessionStart` 注入工作区/仓库上下文；`PreToolUse` 在 MetaFS 仓库内拦截 `git worktree add` 与 `swarm` 的 `share`/`branch`，并对子 Agent 启用路径自动纠偏护栏。
-- **外部 CLI（Claude Code、Codex、Aider、无头 `agy`）**：直接用 `metafs exec <ws> --no-slot --git-shim=readonly -- <agent>` 包裹 Agent。`--no-slot` 避免外层 Agent 会话占用构建槽位，让内层叶子构建正常获取池化 `Lease`；`--git-shim=readonly` 让无 `.git` 的 `work/` 仍能执行只读 `git` 命令。
+不同接入机制的触发确定性差异巨大：**只要宿主支持 Plugin，优先使用原生 Plugin（确定性 Hook + MCP）**；纯 Skill 属于 LLM 概率触发，无法保证每次必走 MetaFS，需要用户在提示词或项目规则里显式要求：
+
+| 等级 | 宿主 / 机制 | 安装方式（`--auto` 自动探测） | 确定性保障 | 诚实限制 |
+| --- | --- | --- | --- | --- |
+| **Tier 1（最强）** | **Antigravity 插件**（`plugins/metafs/`） | `install.sh --auto`（或 `--with-antigravity`） | `SessionStart` + `PreToolUse`（路径自动纠偏 + 反 worktree）+ MCP（`metafs_overview`、`metafs_prepare_worker`、`metafs_studio` Studio UI）+ `rules/AGENTS.md` + Skills | `/swarm` worker 不执行插件 `PreToolUse`；合入前仍用 `metafs_overview` 核验 |
+| **Tier 1（最强）** | **Claude Code 插件**（`.claude-plugin/`） | `install.sh --auto`（或 `/plugin install metafs --marketplace metask-ai/metafs`） | `SessionStart` + `PreToolUse`（硬拦截 `EnterWorktree`、`Agent(isolation:"worktree")`、`Bash` `git worktree add` 与工作区内 `git init`/`.metafs` 写入）+ MCP + Skills | 属于防误操作护栏，不是 OS 内核沙箱 |
+| **Tier 1 / 1.5** | **Codex 插件**（`.codex-plugin/`） | `install.sh --auto`（或 `codex plugin marketplace add` + `codex plugin add metafs@metafs`） | 原生 MCP（`metafs_overview`、`metafs_prepare_worker`、`metafs_studio`）+ Skills；可选通过 `install.sh --init-codex-hooks <repo>` 启用项目级 `.codex/hooks.json` | Codex CLI `0.179.0` 当前 `plugin_hooks = removed`，插件自带 hooks 暂不自动执行；如需确定性拦截可启用项目级 `.codex/hooks.json`（不污染全局 `~/.codex/hooks.json`）并在 `/hooks` 中信任 |
+| **Tier 2（兜底）** | **独立 Skill**（`~/.agents/skills/metafs/SKILL.md`） | `install.sh --with-skill` | Cursor、OpenCode、Aider 等通用 Agent 按描述命中加载 | **触发不稳定（概率命中）** — 需用户在提示词明确要求使用 MetaFS，或在项目 `AGENTS.md` / `CLAUDE.md` 中加一行约定 |
+
+- **外部无头 CLI（`claude`、`codex`、`agy`、Aider）**：直接用 `metafs exec <ws> --no-slot --git-shim=readonly -- <agent>` 包裹。`--no-slot` 避免外层 Agent 会话占用构建槽位，让内层叶子构建正常获取池化 `Lease`；`--git-shim=readonly` 让无 `.git` 的 `work/` 仍能执行只读 `git` 命令。
+- 三端插件配置、MCP 工具协议、Studio UI 与验证详情见 [`plugins/metafs/README.md`](plugins/metafs/README.md)。
 
 | 协作模式 | 启动方式 | 护栏行为*（防误操作，非 OS 内核沙箱）* | 适用场景 |
 | --- | --- | --- | --- |
 | **路径自动纠偏护栏** *（Antigravity 内推荐）* | 携带 `worker_brief` 调用 `invoke_subagent(TypeName: "self", Workspace: "inherit")` | `PreToolUse` 钩子自动将宿主路径重定向到 `work_path`、拦截宿主 `.git` 与 `.metafs/**`、守卫写根目录/软链，并将 shell 包裹进 `metafs exec` | Antigravity 内并发子 Agent |
+| **原生 Plugin Hook + MCP** *（Claude Code & Codex）* | 通过 `install.sh --auto` 安装（Codex 可选 `--init-codex-hooks .`） | `SessionStart` 注入实时工作区状态；`PreToolUse` 拦截 `EnterWorktree` / `Agent(isolation:"worktree")` / `git worktree add` 与工作区内 `git init` | Claude Code 与 Codex 并发开发 |
 | **独立进程环境 + 只读 Git 代理** | `metafs exec <ws> --no-slot --git-shim=readonly -- <agent>` | 设定 `cwd = work_path`、清洗 `GIT_*`、挂载游离 `ro-gitdir`（写类 `git` 退出 `126`），外层 `--no-slot` 不占构建槽 | 外部无头 CLI（`claude`、`codex`、`agy`） |
 | **协作式 `/swarm`** | `swarm(action: "add", name, workspace: "inherit", brief: worker_brief)` | 文件修改靠 brief 引导、shell 走 `metafs exec`（合入前以 `metafs_overview` 的 `host_dirty_count` 核验为准） | 多 Agent `/swarm` 协作 |
 

@@ -1,0 +1,27 @@
+{
+  "name": "metafs",
+  "version": "1.1.1",
+  "description": "Replace slow cold git worktrees for parallel AI coding agents with sub-second CoW MetaFS workspaces, dynamic port/slot bindings, pooled build leases, and clean branch export.",
+  "author": {
+    "name": "MetaFS",
+    "url": "https://metafs.metask.ai"
+  },
+  "homepage": "https://metafs.metask.ai",
+  "repository": "https://github.com/metask-ai/metafs",
+  "license": "MIT",
+  "keywords": [
+    "metafs",
+    "git-worktree",
+    "cow",
+    "parallel-agents",
+    "workspaces",
+    "mcp"
+  ],
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": {
+    "metafs": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/mcp-server.mjs"]
+    }
+  }
+}

@@ -52,12 +52,22 @@ if [[ ! -f "$REPO_ROOT/plugins/metafs/dist/studio.html" ]]; then
   exit 1
 fi
 
-# Verify version sync across Zig, plugin manifest, MCP server, and Studio UI.
+# Verify version sync across Zig, all plugin manifests, MCP server, and Studio UI.
 ZON_VER="$(sed -nE 's/^[[:space:]]*\.version = "([^"]+)",/\1/p' "$REPO_ROOT/build.zig.zon")"
 PLUGIN_VER="$(sed -nE 's/^[[:space:]]*"version": "([^"]+)",/\1/p' "$REPO_ROOT/plugins/metafs/plugin.json" | head -n1)"
+CLAUDE_PLUGIN_VER="$(sed -nE 's/^[[:space:]]*"version": "([^"]+)",/\1/p' "$REPO_ROOT/plugins/metafs/.claude-plugin/plugin.json" | head -n1)"
+CLAUDE_MP_VER="$(sed -nE 's/^[[:space:]]*"version": "([^"]+)",/\1/p' "$REPO_ROOT/.claude-plugin/marketplace.json" | head -n1)"
+CODEX_PLUGIN_VER="$(sed -nE 's/^[[:space:]]*"version": "([^"]+)",/\1/p' "$REPO_ROOT/plugins/metafs/.codex-plugin/plugin.json" | head -n1)"
 MCP_VER="$(sed -nE 's/^[[:space:]]*version: "([^"]+)",/\1/p' "$REPO_ROOT/plugins/metafs/scripts/mcp-server.mjs" | head -n1)"
 UI_VER="$(sed -nE 's/^[[:space:]]*"version": "([^"]+)",/\1/p' "$REPO_ROOT/plugins/metafs/studio-ui/package.json" | head -n1)"
-for pair in "build.zig.zon:$ZON_VER" "plugins/metafs/plugin.json:$PLUGIN_VER" "plugins/metafs/scripts/mcp-server.mjs:$MCP_VER" "plugins/metafs/studio-ui/package.json:$UI_VER"; do
+for pair in \
+  "build.zig.zon:$ZON_VER" \
+  "plugins/metafs/plugin.json:$PLUGIN_VER" \
+  "plugins/metafs/.claude-plugin/plugin.json:$CLAUDE_PLUGIN_VER" \
+  ".claude-plugin/marketplace.json:$CLAUDE_MP_VER" \
+  "plugins/metafs/.codex-plugin/plugin.json:$CODEX_PLUGIN_VER" \
+  "plugins/metafs/scripts/mcp-server.mjs:$MCP_VER" \
+  "plugins/metafs/studio-ui/package.json:$UI_VER"; do
   file="${pair%%:*}"
   got="${pair#*:}"
   if [[ "$got" != "$VERSION" ]]; then
@@ -96,6 +106,8 @@ for target in "${TARGETS[@]}"; do
   cp "$REPO_ROOT/docs/RFC_V2_DOMAIN_MODEL.md" "$stage_dir/$pkg_name/docs/RFC_V2_DOMAIN_MODEL.md"
   cp "$REPO_ROOT/docs/RFC_LOCAL_STORAGE_AND_SLOTS.md" "$stage_dir/$pkg_name/docs/RFC_LOCAL_STORAGE_AND_SLOTS.md"
   cp "$REPO_ROOT/skills/metafs/SKILL.md" "$stage_dir/$pkg_name/skills/metafs/SKILL.md"
+  cp -R "$REPO_ROOT/.claude-plugin" "$stage_dir/$pkg_name/.claude-plugin"
+  cp -R "$REPO_ROOT/.agents" "$stage_dir/$pkg_name/.agents"
   for entry in "$REPO_ROOT/plugins/metafs"/* "$REPO_ROOT/plugins/metafs"/.*; do
     base="$(basename "$entry")"
     case "$base" in
@@ -112,6 +124,7 @@ done
 
 (
   cd "$DIST_DIR"
+  printf '%s\n' "${VERSION}" > VERSION
   shasum -a 256 metafs-"${VERSION}"-*.tar.gz > SHA256SUMS.txt
   shasum -a 256 -c SHA256SUMS.txt
 )
