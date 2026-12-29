@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.1.4 (2026-12-29)
+
+Reliability, hook-guardrail, agent-ergonomics, and skill-evaluation release following three rounds of line-by-line review (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2` unchanged).
+
+### Added
+- **O(1) snapshot inheritance trailers (`src/git/refs.zig`, `src/git/checkpoint.zig`, `src/cli/cmd_snap_restore.zig`, `src/cli/cmd_create.zig`, `docs/RFC_V2_DOMAIN_MODEL.md`)**: `snap` now writes optional `MetaFS-Public-Base` and `MetaFS-Host-Dirty` commit trailers so `pin:` / `<sha>` recovery resolves inheritance in O(1) without history walks.
+- **Value-aware per-command `--help` & `help <topic>` (`src/cli/args.zig`, `src/cli/root.zig`)**: consolidated CLI usage into one `args.zig` table and implemented value-aware `--help` / `-h` parsing (supporting `--json`, rejecting unknown `sys` subcommands, and treating `-m -h` / `-m --help` as literal messages).
+- **`SubagentStart` hooks for Claude Code & Codex (`plugins/metafs/hooks/hooks.json`, `plugins/metafs/templates/codex-hooks.json`, `plugins/metafs/scripts/claude-hook.mjs`)**: injects workspace boundary guidance at subagent startup (including cwd-inferred `work/` sessions without `METAFS_NODE_ID`).
+- **Chinese Agent/Harness Skill Evaluation Bench (`bench/skill_eval/`)**: local-only (excluded from release tarballs and CI) deterministic bench with 17 scenarios (`H0`–`H12`, `O1`–`O3`), transparent `metafs`/`git` PATH shims, Hard-Veto oracles, paired concurrent DB-slot isolation checks, and 17 adversarial/unit self-tests.
+
+### Fixed
+- **`work/` host auto-discovery & `sys init --ws-root` canonicalization (`src/cli/cmd_ctx.zig`, `src/cli/cmd_sys.zig`)**: validated the Layer-2 barrier content before auto-discovering host repos from `work/`, and unified `sys init --ws-root` resolution on canonicalized `cwd_canon` without creating `.metafs/` on rejected paths.
+- **Pinned dirty-host snapshot export semantics (`src/cli/cmd_export_rm.zig`, `src/cli/e2e/git_safety_test.zig`)**: added `resolveDirtySnapshotBaseSha` (with cycle detection and `FORK_ONTO_BASE_FORBIDDEN` rejection for forked dirty snapshots) so `export pin:<dirty> --onto base` anchors at the owning synthetic dirty base, and fixed `includes_host_dirty` on both dry-run and live snapshot exports.
+- **Unborn `.base` dirty classification & default `port_pool.base` alignment (`src/cli/cmd_create.zig`, `src/cli/e2e/bindings_slots_test.zig`)**: marked unborn `.base` commits dirty and aligned default `port_pool.base` with `~/.metafs/resources.json` `port_range.min`.
+- **Plugin barrier bypass & workspace-mode guardrails (`plugins/metafs/scripts/metafs-lib.mjs`, `plugins/metafs/scripts/claude-hook.mjs`, `plugins/metafs/scripts/pre-tool-use.mjs`, `plugins/metafs/scripts/test_plugin.mjs`)**: skipped MetaFS Layer-1/2 `.git` barriers in `findGitRoot`, added `extractWriteTargetPath` (`write_file.Path`) and `METAFS_WORK_DIR` support, hoisted worktree denials into workspace mode, and expanded Claude/Codex hook tests to `37/37`.
+
+### Changed
+- **Refined agent skill guidance & fast-mode hook probes (`skills/metafs/SKILL.md`, `plugins/metafs/skills/metafs-workspace/SKILL.md`, `plugins/metafs/skills/metafs-swarm/SKILL.md`)**: documented `--jobs <N>`, default pooled `exec` serialization, required `--seeds` for `pin:`/`<sha>`, and subagent directory awareness; switched `PreToolUse` / `SubagentStart` repo probes to zero-subprocess `isMetaFsRepoSync(..., { fast: true })`.
+
 ## v1.1.3 (2026-12-29)
 
 Engineering hygiene release fixing Claude Code plugin upgrades in `install.sh`, enabling selective TLA+ verification, and accelerating CI/Release pipelines.

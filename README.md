@@ -2,7 +2,7 @@
 
 **The `git worktree` replacement built for parallel AI coding agents: native CoW sub-second real directories, zero FUSE, zero host repo pollution, zero cold-build penalty.**
 
-[简体中文](README.zh-CN.md) · `v1.1.3` (`CLI v2` / `JSON_SCHEMA_V2`) · macOS APFS & Linux `btrfs`/`xfs` (`ext4`/`overlay` preview) · MIT License
+[简体中文](README.zh-CN.md) · `v1.1.4` (`CLI v2` / `JSON_SCHEMA_V2`) · macOS APFS & Linux `btrfs`/`xfs` (`ext4`/`overlay` preview) · MIT License
 
 ### Give This Prompt to Your Coding Agent (Fastest Start)
 
@@ -143,7 +143,7 @@ MetaFS ships **26 operational CLI commands** (`8` mutating, `7` read-only, `3` s
 
 ### Comparison vs Alternatives
 
-| Capability | **MetaFS `v1.1.3`** | `git worktree` | Manual `cp -cR` (APFS) | FUSE / Virtual Layered FS |
+| Capability | **MetaFS `v1.1.4`** | `git worktree` | Manual `cp -cR` (APFS) | FUSE / Virtual Layered FS |
 | --- | --- | --- | --- | --- |
 | `10k`-file workspace create | **398.18 / 421.73 ms** (med/P95) | Full checkout + index rebuild | Fast clone, manual Git wiring | Fast mount, VFS tax |
 | Host repo isolation | **Untouched** (`refs/metafs/*`, `ro-gitdir`) | Shared worktree/lock metadata | Easy to corrupt shared `.git` | Upper/lower layer drift risk |

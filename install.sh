@@ -20,7 +20,7 @@
 #   -h, --help                Show help
 #
 # Environment variables:
-#   METAFS_VERSION        Release version/tag to install (default: latest; accepts 1.1.3 or v1.1.3)
+#   METAFS_VERSION        Release version/tag to install (default: latest; accepts 1.1.4 or v1.1.4)
 #   METAFS_INSTALL_DIR    Binary directory (default: $HOME/.local/bin)
 #   METAFS_SHARE_DIR      Offline plugin/marketplace dir (default: $HOME/.local/share/metafs)
 #   METAFS_BASE_URL       Download base URL (default: https://metafs.metask.ai)
@@ -287,7 +287,7 @@ resolve_version() {
     VERSION="${_raw_ver#v}"
     case "$VERSION" in
         "" | .* | *..* | *[!0-9A-Za-z._+-]*)
-            die "Invalid METAFS_VERSION '${_raw_ver}'. Expected a version like '1.1.3' or 'v1.1.3'."
+            die "Invalid METAFS_VERSION '${_raw_ver}'. Expected a version like '1.1.4' or 'v1.1.4'."
             ;;
     esac
     TAG="v${VERSION}"
