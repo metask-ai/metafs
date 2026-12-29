@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.1.3 (2026-12-29)
+
+Engineering hygiene release fixing Claude Code plugin upgrades in `install.sh`, enabling selective TLA+ verification, and accelerating CI/Release pipelines.
+
+### Fixed
+- **Claude Code plugin upgrade in `install.sh` (`install.sh`, `plugins/metafs/scripts/test_plugin.mjs`)**: run `claude plugin marketplace update metafs` and `claude plugin update metafs@metafs` in `install_claude_from_marketplace()` so upgrades refresh `~/.claude/plugins/installed_plugins.json` and plugin cache directories instead of silently leaving older cached versions behind; added `PASS 9/9` POSIX syntax and isolated `file://` auto-install/upgrade/uninstall contract test.
+
+### Changed
+- **Selective TLA+ runner (`scripts/check_tla.sh`)**: accept optional spec names on CLI (zero args still runs all 6 specs; unknown spec exits `2`).
+- **Faster CI & parallel Release pipelines (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: split `tla-core-and-trace` (always-on) from `tla-lifecycle-v2` (gated on `specs/tla/`, `scripts/check_tla.sh`, and `ci.yml` changes); switched self-hosted macOS runner to `use-cache: false` with a persistent local `$RUNNER_TOOL_CACHE/metafs-zig-cache-0.16.0` (2 GiB cap via `$GITHUB_ENV`); gave Linux jobs distinct Zig `cache-key` values to stop matrix cache collisions; started `build-macos` in parallel from `t=0` uploading `release-dist` to a fast `ubuntu-latest` `publish` job; dropped redundant Linux `ReleaseSafe` build; and added `sync_static_only` dispatch for rapid static R2 updates.
+
 ## v1.1.2 (2026-12-29)
 
 Fixes 3 real bugs caught during live end-to-end verification across Antigravity (`1.6.5`), Claude Code (`2.1.354`), and Codex (`0.179.0`), and switches macOS CI/release runners to self-hosted `AppledeMac-Studio`.
