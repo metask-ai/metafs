@@ -1,6 +1,6 @@
 .{
     .name = .metafs,
-    .version = "1.1.4",
+    .version = "1.1.5",
     .fingerprint = 0x3993f61ece7967f, // Changing this has security and trust implications.
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},

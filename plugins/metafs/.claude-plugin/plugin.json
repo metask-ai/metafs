@@ -1,6 +1,6 @@
 {
   "name": "metafs",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "description": "Replace slow cold git worktrees for parallel AI coding agents with sub-second CoW MetaFS workspaces, dynamic port/slot bindings, pooled build leases, and clean branch export.",
   "author": {
     "name": "MetaFS",

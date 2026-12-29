@@ -12,7 +12,7 @@
       "name": "metafs",
       "source": "./plugins/metafs",
       "description": "Sub-second CoW workspaces replacing git worktree for parallel AI coding agents, with SessionStart/PreToolUse anti-worktree hooks, MCP tools, and runtime skills.",
-      "version": "1.1.4",
+      "version": "1.1.5",
       "category": "development"
     }
   ]

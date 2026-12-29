@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.1.5 (2026-12-29)
+
+Production hardening release fixing 5 issues uncovered during live parallel AGY `/swarm` runs (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2` unchanged).
+
+### Added
+- **Multi-call `zig` PATH shim (`src/cli/zig_shim.zig`, `src/cli/exec_env.zig`, `src/main.zig`, `src/cli/e2e/exec_lease_test.zig`)**: prepend `<repo_store>/shims/zig/zig` symlink when the `zig` adapter is active and real `zig` exists on `PATH`, injecting `-j<METAFS_BUILD_JOBS>` into nested `sh -c 'zig build ...'` invocations without colliding with `git_shim` or failing when `METAFS_ZIG_SHIM_REAL` is stripped.
+
+### Fixed
+- **Default pooled build-slot fair-share cap & DRY `computeGrantedJobs` (`src/store/slots.zig`, `src/store/root.zig`, `src/cli/exec_env.zig`)**: cap default pooled grants (when `--jobs` is omitted and `max_jobs_per_ws == 0`) at `max(1, global_max / 2)` so parallel workspaces share build slots instead of one worker starving all siblings; explicit `--jobs <N>` still overrides up to `global_max`; unified `acquireBuildSlot`, `cmdEnv`, and `exec --dry-run` on `computeGrantedJobs`.
+- **Actionable `SLOT_TIMEOUT` diagnostics (`src/cli/exec_env.zig`, `src/cli/e2e/exec_lease_test.zig`)**: report live `used/global_max jobs held across N active pooled lease(s)` and replace the misleading `"retry or pass --no-slot"` hint with guidance to inspect `metafs leases --json`, share slots with `--jobs <N>`, or reserve `--no-slot` for lightweight non-build commands.
+- **Auto-exclude gitignored nested `.git` & linked worktrees (`src/git/base.zig`, `src/git/root.zig`, `src/git/tests.zig`, `src/cli/cmd_create.zig`, `src/cli/e2e/lifecycle_test.zig`)**: detect gitignored nested `.git` directories and registered linked worktrees (e.g. `.claude/worktrees/`) via `git worktree list --porcelain` + shallow `depth <= 2` probes, collapsing pure containers while preserving mixed sibling files and excluding them consistently from `cloneTree`, `scanIgnoredSeeds`, `copyHostIgnoredSeeds`, `removeClonedIgnoredEntries`, and `copySeedsFromWorkspace` / `materializeFromWsTree` (unignored nested `.git` remains fail-closed with `NESTED_GIT_UNSUPPORTED`).
+- **Light read-only `PreToolUse` `--no-slot` routing & skill doc sync (`plugins/metafs/scripts/metafs-lib.mjs`, `plugins/metafs/scripts/test_plugin.mjs`, `skills/metafs/SKILL.md`, `plugins/metafs/skills/metafs-workspace/SKILL.md`, `plugins/metafs/skills/metafs-swarm/SKILL.md`)**: route pure read-only shell commands (`rg`, `ls`, `cat`, `git status/log/diff` under `readonly` shim, `find` without mutating flags, `sed -n`, bare `env`, etc. — rejecting command substitution `$()` / backticks and redirects) to `--no-slot` while keeping builds/tests/mutations pooled, and sync exec pooling docs.
+
 ## v1.1.4 (2026-12-29)
 
 Reliability, hook-guardrail, agent-ergonomics, and skill-evaluation release following three rounds of line-by-line review (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2` unchanged).
