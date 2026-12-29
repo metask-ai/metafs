@@ -1135,8 +1135,57 @@ async function main() {
         }
         const lowerCmdRes = runAdv({ name: "run_command", args: { command: "echo hi" } });
         assert.equal(lowerCmdRes.decision, "allow");
-        assert.ok(lowerCmdRes.overwrite?.command?.startsWith(`metafs exec ${advWs} --git-shim=readonly -- sh -c`));
+        assert.ok(lowerCmdRes.overwrite?.command?.startsWith(`metafs exec ${advWs} --no-slot --git-shim=readonly -- sh -c`));
         assert.equal(lowerCmdRes.overwrite?.CommandLine, undefined, "must overwrite matching `command` key, not CommandLine");
+
+        // Lightweight read-only commands route to --no-slot; builds, writes, and git under shim=off stay pooled.
+        for (const [label, cmd] of [
+          ["rg piped to head", "rg -n foo src/ | head -n 20"],
+          ["ls && git status", "ls -la && git status --short"],
+          ["git log", "git log -n 5 --oneline"],
+          ["find read-only", "find src -name '*.zig'"],
+          ["sed -n slice", "sed -n '1,20p' a.zig"],
+          ["bare env", "env"],
+          ["single-quoted literal $(", "rg '$(foo)' src/"],
+        ]) {
+          const roRes = runAdv({ name: "run_command", args: { CommandLine: cmd } });
+          assert.equal(roRes.decision, "allow", `expected allow for ro cmd: ${label}`);
+          assert.ok(
+            roRes.overwrite?.CommandLine?.startsWith(`metafs exec ${advWs} --no-slot --git-shim=readonly -- sh -c`),
+            `expected --no-slot for ro cmd ${label}: ${JSON.stringify(roRes)}`
+          );
+        }
+        for (const [label, cmd] of [
+          ["zig build test", "zig build test"],
+          ["cargo test", "cargo test"],
+          ["rg && zig build", "rg foo && zig build"],
+          ["echo redirect", "echo hi > out.txt"],
+          ["find -delete", "find . -delete"],
+          ["sed -i", "sed -i '' 's/a/b/' a.txt"],
+          ["double-quoted command subst", 'echo "$(zig build)"'],
+          ["double-quoted backtick subst", "echo \"`zig build`\""],
+          ["env -S exec", 'env -S "zig build"'],
+          ["env -C exec", "env -C /tmp zig build"],
+        ]) {
+          const pooledRes = runAdv({ name: "run_command", args: { CommandLine: cmd } });
+          assert.equal(pooledRes.decision, "allow", `expected allow for pooled cmd: ${label}`);
+          assert.ok(
+            pooledRes.overwrite?.CommandLine?.startsWith(`metafs exec ${advWs} --git-shim=readonly -- sh -c`),
+            `expected pooled exec (no --no-slot) for ${label}: ${JSON.stringify(pooledRes)}`
+          );
+        }
+        const { evaluateJailToolCall } = await import("./metafs-lib.mjs");
+        const shimOffGitRes = evaluateJailToolCall(
+          "run_command",
+          { CommandLine: "git status" },
+          { ws: advWs, node: "ws_adv01", host: advHost, work: advWork, shim: "off" },
+          advHost
+        );
+        assert.equal(shimOffGitRes.decision, "allow");
+        assert.ok(
+          shimOffGitRes.overwrite?.CommandLine?.startsWith(`metafs exec ${advWs} --git-shim=off -- sh -c`),
+          `git under shim=off must stay pooled: ${JSON.stringify(shimOffGitRes)}`
+        );
 
         // Regression: cross-repo caller cwd must prefix `cd '<hostReal>' &&` on both wrapped and allowed metafs commands.
         const otherCallerDir = path.join(advTmpDir, "other-parent-repo");
@@ -1155,7 +1204,7 @@ async function main() {
         assert.equal(crossWrapRes.decision, "allow");
         assert.equal(
           crossWrapRes.overwrite?.CommandLine,
-          `cd '${advHostReal}' && metafs exec ${advWs} --git-shim=readonly -- sh -c 'echo cross'`
+          `cd '${advHostReal}' && metafs exec ${advWs} --no-slot --git-shim=readonly -- sh -c 'echo cross'`
         );
         const crossSnapRes = runHook(
           "pre-tool-use.mjs",
@@ -1256,10 +1305,10 @@ async function main() {
           ]) {
             assert.equal(runWih({ name: "run_command", args: { CommandLine: cmd } }).decision, "deny", `wih shell must deny ${label}`);
           }
-          // Normal relative shell command wraps cleanly in `metafs exec`.
+          // Normal relative shell command wraps cleanly in `metafs exec` (--no-slot for pure echo).
           const okShell = runWih({ name: "run_command", args: { CommandLine: "echo ok" } });
           assert.equal(okShell.decision, "allow");
-          assert.ok(okShell.overwrite?.CommandLine?.startsWith("metafs exec wih-ws --git-shim=readonly -- sh -c"));
+          assert.ok(okShell.overwrite?.CommandLine?.startsWith("metafs exec wih-ws --no-slot --git-shim=readonly -- sh -c"));
 
           // Verify slots KV rendering in buildWorkerBrief.
           const { buildWorkerBrief } = await import("./metafs-lib.mjs");

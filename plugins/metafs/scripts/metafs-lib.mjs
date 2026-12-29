@@ -335,9 +335,10 @@ export function buildWorkerBrief({
     `- **Your workspace root**: \`${workPath}\``,
     `- **Host repo redline**: NEVER read, search, edit, write, or run mutating commands against \`${hostRoot}\` or \`${hostRoot}/.metafs/\` internals (except your own \`bindings_file\`). Every file path passed to \`read_file\` / \`edit_file\` / \`write_file\` MUST start with \`${workPath}/\`.`,
     `- **No nested \`.git\`**: \`${workPath}\` intentionally has no \`.git\` directory; never run \`git init\`.`,
-    `- **Shell execution**: Run all builds, tests, and tools inside MetaFS via:`,
-    `  \`${metafsBin} exec ${name} ${shimFlag} -- <cmd...>\``,
-    `  (Use \`--no-slot\` ONLY for long-lived shells/dev servers; keep default pooled \`exec\` for leaf builds/tests. Under \`--git-shim=readonly\`, mutating \`git\` commands exit 126.)`,
+    `- **File & search tools**: Use built-in read/search/edit tools directly on \`${workPath}/\` (no \`metafs exec\` needed).`,
+    `- **Shell execution**:`,
+    `  - Compiled builds & heavy test suites (pooled — throttles parallel builds): \`${metafsBin} exec ${name} ${shimFlag} -- <build-or-test-cmd...>\` (pass \`--jobs <N>\` to share slots concurrently).`,
+    `  - Lightweight read-only shell commands (\`rg\`, \`ls\`, \`head\`, \`git log/status/diff\`), short scripts, outer shells, and dev servers: \`${metafsBin} exec ${name} --no-slot ${shimFlag} -- <cmd...>\` (avoids queueing behind active builds; under \`--git-shim=readonly\`, mutating \`git\` exits 126; never bypass \`SLOT_TIMEOUT\` on heavy builds with \`--no-slot\`).`,
     `- **Inspect state instead of guessing**: Run \`${metafsBin} status ${name} --json\` (or read \`$METAFS_BINDINGS_FILE\`) to verify ports, slots, and dirty files — never run \`lsof | xargs kill -9\`.`,
     ...bindingLines,
     "- Override any hardcoded repo ports/DB schemas via CLI flags or env vars from bindings/`METAFS_SLOT_*`; never write allocated ports/slots into tracked files.",
@@ -1335,6 +1336,169 @@ function inspectMetafsInvocation(segment, jail, depth = 0) {
   return inspectTokens(tokens, jail, depth);
 }
 
+const LIGHTWEIGHT_READONLY_CMDS = new Set([
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "ls",
+  "ll",
+  "la",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "stat",
+  "file",
+  "diff",
+  "cmp",
+  "pwd",
+  "printenv",
+  "which",
+  "type",
+  "dirname",
+  "basename",
+  "realpath",
+  "readlink",
+  "tree",
+  "tr",
+  "cut",
+  "sort",
+  "uniq",
+  "nl",
+  "fd",
+  "echo",
+  "printf",
+  "true",
+  "false",
+]);
+
+const FIND_MUTATING_FLAGS = new Set([
+  "-exec",
+  "-execdir",
+  "-ok",
+  "-okdir",
+  "-delete",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+  "-fls",
+]);
+
+function splitReadonlySegments(rawCmd) {
+  const segments = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < rawCmd.length; i += 1) {
+    const ch = rawCmd[i];
+    if (quote) {
+      cur += ch;
+      if (quote === '"') {
+        if (ch === "\\" && i + 1 < rawCmd.length) {
+          i += 1;
+          cur += rawCmd[i];
+          continue;
+        }
+        if (ch === "`" || (ch === "$" && rawCmd[i + 1] === "(")) {
+          return null;
+        }
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < rawCmd.length) {
+      cur += ch;
+      i += 1;
+      cur += rawCmd[i];
+      continue;
+    }
+    if (ch === ">" || ch === "<" || ch === "`" || ch === "\n" || ch === "\r" || ch === "(" || ch === ")") {
+      return null;
+    }
+    if (ch === "$" && rawCmd[i + 1] === "(") {
+      return null;
+    }
+    if (ch === "&") {
+      if (rawCmd[i + 1] === "&") {
+        segments.push(cur);
+        cur = "";
+        i += 1;
+        continue;
+      }
+      return null;
+    }
+    if (ch === "|") {
+      segments.push(cur);
+      cur = "";
+      if (rawCmd[i + 1] === "|") i += 1;
+      continue;
+    }
+    if (ch === ";") {
+      segments.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (quote) return null;
+  segments.push(cur);
+  const nonEmpty = segments.map((s) => s.trim()).filter((s) => s.length > 0);
+  return nonEmpty.length > 0 ? nonEmpty : null;
+}
+
+function isLightweightReadonlyShellCmd(rawCmd, jail) {
+  const segments = splitReadonlySegments(rawCmd);
+  if (!segments) return false;
+  for (const seg of segments) {
+    const tokens = tokenizeSimple(seg);
+    if (!tokens || tokens.length === 0) return false;
+    const idx = peelCommandWrappers(tokens);
+    if (idx >= tokens.length) {
+      if (path.basename(tokens[tokens.length - 1]) === "env") continue;
+      return false;
+    }
+    if (getShellCommandArg(tokens, idx) !== null) return false;
+    const base = path.basename(tokens[idx]);
+    const cmdArgs = tokens.slice(idx + 1);
+    if (LIGHTWEIGHT_READONLY_CMDS.has(base)) continue;
+    if (base === "env") {
+      if (cmdArgs.length > 0) return false;
+      continue;
+    }
+    if (base === "git") {
+      if (jail.shim !== "readonly") return false;
+      continue;
+    }
+    if (base === "find") {
+      if (cmdArgs.some((t) => FIND_MUTATING_FLAGS.has(t))) return false;
+      continue;
+    }
+    if (base === "sed") {
+      let hasQuiet = false;
+      let hasInPlace = false;
+      for (const tok of cmdArgs) {
+        if (tok === "--") break;
+        if (tok === "-n" || tok === "--quiet" || tok === "--silent" || /^-[A-Za-z]*n[A-Za-z]*$/.test(tok)) {
+          hasQuiet = true;
+        }
+        if (tok === "-i" || tok.startsWith("-i") || tok === "--in-place" || tok.startsWith("--in-place=") || /^-[A-Za-z]*i/.test(tok)) {
+          hasInPlace = true;
+          break;
+        }
+      }
+      if (!hasQuiet || hasInPlace) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 function checkChainedMetafs(rawCmd, jail, depth = 0) {
   if (depth > 3) {
     return { deny: "MetaFS jail: nested command depth exceeded (fail-closed)." };
@@ -1593,10 +1757,11 @@ export function evaluateJailToolCall(toolName, args, jail, callerCwd = "") {
       return { decision: "deny", reason: chainedCheck.deny };
     }
 
+    const noSlotFlag = isLightweightReadonlyShellCmd(rawCmd, jail) ? " --no-slot" : "";
     return {
       decision: "allow",
       overwrite: {
-        [cmdKey]: `${cdPrefix}metafs exec ${jail.ws} --git-shim=${jail.shim} -- sh -c ${shellSingleQuote(rawCmd)}`,
+        [cmdKey]: `${cdPrefix}metafs exec ${jail.ws}${noSlotFlag} --git-shim=${jail.shim} -- sh -c ${shellSingleQuote(rawCmd)}`,
       },
     };
   }

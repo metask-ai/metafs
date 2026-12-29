@@ -54,7 +54,7 @@ Keep write commands minimal (`create`, `exec`, `snap`, `export`, `rm`, `restore`
 - **Recommended (`invoke_subagent`)**: launch parallel workers with `invoke_subagent(TypeName: "self", Workspace: "inherit", Role: "<role>", Prompt: <worker_brief>)` (keep line 1 `[metafs-jail v1 ...]` untouched so `PreToolUse` activates). Wait for automatic completion notifications; do not poll.
 - **Secondary (`/swarm`)**: call `swarm(action: "add", name: "<name>", workspace: "inherit", brief: <worker_brief>)` with `mode: "swarm"`.
 - Because `workspace` is `"inherit"`, Antigravity creates **zero `git worktree`s**.
-- Each worker follows skill `metafs-workspace` inside `<work_path>` (never touches host files or `.git`, runs builds via `metafs exec`, finishes with `metafs snap`).
+- Each worker follows skill `metafs-workspace` inside `<work_path>` (never touches host files or `.git`, uses direct `work_path` file/search tools or `metafs exec --no-slot --git-shim=readonly` for lightweight read-only `rg`/`ls`/`git log` commands, reserves pooled `metafs exec` for compiled builds and heavy test suites, and finishes with `metafs snap`).
 
 ### Step 3: Verify, Land, and Clean Up
 1. Call `metafs_overview` — check `host_dirty_count` to confirm no worker touched the host working tree.
