@@ -572,13 +572,37 @@ function getJailCachePath(conversationId) {
   return path.join(cacheDir, `${safeConvId}.json`);
 }
 
+function pruneStaleJailCache(cacheDir) {
+  try {
+    const entries = fs.readdirSync(cacheDir);
+    if (entries.length <= 32) return;
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const name of entries) {
+      if (!name.endsWith(".json") && !name.endsWith(".tmp")) continue;
+      const full = path.join(cacheDir, name);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile() && st.mtimeMs < cutoff) {
+          fs.unlinkSync(full);
+        }
+      } catch {
+        // ignore races
+      }
+    }
+  } catch {
+    // best effort only
+  }
+}
+
 function writeJailCache(cachePath, record) {
   if (!cachePath) return;
   try {
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    const cacheDir = path.dirname(cachePath);
+    fs.mkdirSync(cacheDir, { recursive: true });
     const tmpPath = `${cachePath}.${process.pid}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(record), "utf8");
     fs.renameSync(tmpPath, cachePath);
+    pruneStaleJailCache(cacheDir);
   } catch {
     // best effort only
   }

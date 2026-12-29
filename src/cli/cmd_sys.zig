@@ -208,7 +208,7 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     const effective_cow_cap: core.CowCapability = if (cross_fs_copy) .copy_fallback else probe.cow_capability;
     const fs_type = fsTypeFromProbe(probe);
 
-    var hl_init = openHostResourceLedger(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path) catch null;
+    var hl_init = openHostResourceLedger(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path, false) catch null;
     defer if (hl_init) |*hli| {
         if (hli.res_db_opt) |*rdb| rdb.close();
         a.free(hli.res_db_path);

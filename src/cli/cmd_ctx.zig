@@ -270,6 +270,31 @@ pub const HostLedgerOpen = struct {
     fallback_local: bool,
 };
 
+fn isHostLedgerWriteCmd(cmd: []const u8) bool {
+    return std.mem.eql(u8, cmd, "create") or
+        std.mem.eql(u8, cmd, "fork") or
+        std.mem.eql(u8, cmd, "rm") or
+        std.mem.eql(u8, cmd, "exec") or
+        std.mem.eql(u8, cmd, "try") or
+        std.mem.eql(u8, cmd, "sys warm") or
+        std.mem.eql(u8, cmd, "sys doctor") or
+        std.mem.eql(u8, cmd, "sys gc");
+}
+
+fn canCreatePathWithoutMutating(io: Io, raw_path: []const u8) bool {
+    var cur: []const u8 = raw_path;
+    while (true) {
+        if (Dir.cwd().statFile(io, cur, .{ .follow_symlinks = true })) |st| {
+            if (st.kind != .directory) return false;
+            Dir.cwd().access(io, cur, .{ .write = true }) catch return false;
+            return true;
+        } else |_| {}
+        const parent = Dir.path.dirname(cur) orelse return false;
+        if (std.mem.eql(u8, parent, cur)) return false;
+        cur = parent;
+    }
+}
+
 pub fn openHostResourceLedger(
     allocator: std.mem.Allocator,
     io: Io,
@@ -277,6 +302,7 @@ pub fn openHostResourceLedger(
     repo_store: []const u8,
     repo_locks_dir: []const u8,
     repo_db_path: [:0]const u8,
+    create_if_missing: bool,
 ) !HostLedgerOpen {
     const mode = environ_map.get("METAFS_HOST_RESOURCES") orelse "";
     if (std.mem.eql(u8, mode, "local")) {
@@ -299,6 +325,33 @@ pub fn openHostResourceLedger(
         };
     };
     defer allocator.free(raw_home);
+
+    if (!create_if_missing) {
+        const existing_rdb = store.hostResourcesDbPath(allocator, raw_home) catch null;
+        defer if (existing_rdb) |p| allocator.free(p);
+        const rdb_exists = if (existing_rdb) |p| blk: {
+            _ = Dir.cwd().statFile(io, p, .{ .follow_symlinks = true }) catch break :blk false;
+            break :blk true;
+        } else false;
+        if (!rdb_exists) {
+            if (canCreatePathWithoutMutating(io, raw_home)) {
+                return .{
+                    .host_home = try allocator.dupe(u8, raw_home),
+                    .res_locks_dir = try allocator.dupe(u8, repo_locks_dir),
+                    .res_db_path = try allocator.dupeZ(u8, repo_db_path),
+                    .res_db_opt = null,
+                    .fallback_local = false,
+                };
+            }
+            return .{
+                .host_home = try allocator.dupe(u8, repo_store),
+                .res_locks_dir = try allocator.dupe(u8, repo_locks_dir),
+                .res_db_path = try allocator.dupeZ(u8, repo_db_path),
+                .res_db_opt = null,
+                .fallback_local = true,
+            };
+        }
+    }
 
     const ok_res: ?HostLedgerOpen = blk: {
         Dir.cwd().createDirPath(io, raw_home) catch break :blk null;
@@ -563,7 +616,8 @@ pub fn openRepoContextOrErr(env: ExecEnv, cmd: []const u8) RepoCtxResult {
     a.free(repo.ws_root_path);
     repo.ws_root_path = resolved_ws_root;
 
-    const hl = openHostResourceLedger(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path) catch {
+    const create_host_ledger = !env.dry_run and isHostLedgerWriteCmd(cmd);
+    const hl = openHostResourceLedger(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path, create_host_ledger) catch {
         return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_OPEN_FAILED", "failed to open host resource ledger", false, "") };
     };
 
