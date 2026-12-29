@@ -529,15 +529,33 @@ pub fn cmdSysResourcesLs(env: ExecEnv) core.ExitCode {
 
     const rdb_path = a.dupeZ(u8, rdb_plain) catch return .general_error;
     defer a.free(rdb_path);
-    var rdb = store.Db.openFileReadOnly(rdb_path) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open resources.db read-only", false, "");
-    };
-    defer rdb.close();
+    const imm_warn_msg = "host resource ledger opened immutable read-only (sandbox/read-only METAFS_HOME); uncheckpointed WAL entries may not be visible";
+    var immutable_warning: bool = false;
+    var rdb_opt: ?store.Db = store.Db.openFileReadOnly(rdb_path) catch null;
+    defer if (rdb_opt) |*r| r.close();
+    if (rdb_opt == null) {
+        rdb_opt = store.Db.openFileReadOnlyImmutable(a, rdb_plain) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open resources.db read-only", false, "");
+        };
+        immutable_warning = true;
+    }
 
-    const rows = store.listHostAllocations(a, &rdb) catch {
+    const rows = store.listHostAllocations(a, &rdb_opt.?) catch blk: {
+        if (!immutable_warning) {
+            rdb_opt.?.close();
+            rdb_opt = null;
+            rdb_opt = store.Db.openFileReadOnlyImmutable(a, rdb_plain) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
+            };
+            immutable_warning = true;
+            break :blk store.listHostAllocations(a, &rdb_opt.?) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
+            };
+        }
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
     };
     defer store.freeRecords(store.HostAllocationRecord, a, rows);
+    const warn_slice: []const []const u8 = if (immutable_warning) &.{imm_warn_msg} else &.{};
 
     const items = a.alloc(AllocJson, rows.len) catch return .general_error;
     defer a.free(items);
@@ -554,7 +572,10 @@ pub fn cmdSysResourcesLs(env: ExecEnv) core.ExitCode {
     if (env.json) {
         return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
             .allocations = items,
-        }, &.{});
+        }, warn_slice);
+    }
+    if (immutable_warning) {
+        env.stderr.print("warning: {s}\n", .{imm_warn_msg}) catch return .general_error;
     }
     if (items.len == 0) {
         env.stdout.writeAll("(no host resource allocations)\n") catch return .general_error;

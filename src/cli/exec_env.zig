@@ -1630,17 +1630,26 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
 
     var host_db_opt: ?store.Db = null;
     defer if (host_db_opt) |*hdb| hdb.close();
+    var host_db_plain: ?[]u8 = null;
+    defer if (host_db_plain) |p| a.free(p);
+    var immutable_warning: bool = false;
     if (!force_local) {
         if (store.resolveMetafsHome(a, env.environ_map) catch null) |metafs_home| {
             defer a.free(metafs_home);
             if (store.hostResourcesDbPath(a, metafs_home) catch null) |db_plain| {
-                defer a.free(db_plain);
                 if (Dir.cwd().statFile(env.io, db_plain, .{ .follow_symlinks = true }) catch null) |_| {
+                    host_db_plain = db_plain;
                     const db_path = a.dupeZ(u8, db_plain) catch return .general_error;
                     defer a.free(db_path);
-                    host_db_opt = store.Db.openFileReadOnly(db_path) catch {
-                        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open METAFS_HOME/resources.db read-only", false, "");
-                    };
+                    host_db_opt = store.Db.openFileReadOnly(db_path) catch null;
+                    if (host_db_opt == null) {
+                        host_db_opt = store.Db.openFileReadOnlyImmutable(a, db_plain) catch {
+                            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open METAFS_HOME/resources.db read-only", false, "");
+                        };
+                        immutable_warning = true;
+                    }
+                } else {
+                    a.free(db_plain);
                 }
             }
         }
@@ -1652,6 +1661,8 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         &local_db_opt.?
     else
         null;
+
+    const imm_warn_msg = "host resource ledger opened immutable read-only (sandbox/read-only METAFS_HOME); uncheckpointed WAL entries may not be visible";
 
     if (query_db_opt == null) {
         if (env.json) {
@@ -1665,10 +1676,23 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         return .ok;
     }
 
-    const rows = store.listActiveBuildSlotsReadOnly(a, query_db_opt.?) catch {
+    const rows = store.listActiveBuildSlotsReadOnly(a, query_db_opt.?) catch blk: {
+        if (host_db_opt != null and !immutable_warning and host_db_plain != null) {
+            host_db_opt.?.close();
+            host_db_opt = null;
+            host_db_opt = store.Db.openFileReadOnlyImmutable(a, host_db_plain.?) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
+            };
+            immutable_warning = true;
+            break :blk store.listActiveBuildSlotsReadOnly(a, &host_db_opt.?) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
+            };
+        }
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
     };
     defer store.freeRecords(store.BuildSlotLeaseRecord, a, rows);
+
+    const warn_slice: []const []const u8 = if (immutable_warning) &.{imm_warn_msg} else &.{};
 
     var items: std.ArrayList(LeaseJson) = .empty;
     defer items.deinit(a);
@@ -1696,7 +1720,10 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
             .global_max_jobs = global_max_jobs,
             .used_pooled_jobs = used_pooled_jobs,
             .leases = items.items,
-        }, &.{});
+        }, warn_slice);
+    }
+    if (immutable_warning) {
+        env.stderr.print("warning: {s}\n", .{imm_warn_msg}) catch return .general_error;
     }
     if (items.items.len == 0) {
         env.stdout.writeAll("(no active or zombie leases)\n") catch return .general_error;

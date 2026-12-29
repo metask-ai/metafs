@@ -401,7 +401,7 @@ function isInside(p, dir) {
   return r.startsWith(d.endsWith(path.sep) ? d : d + path.sep);
 }
 
-function resolveRealPathFollowingDangling(rawPath, maxHops = 40) {
+export function resolveRealPathFollowingDangling(rawPath, maxHops = 40) {
   if (typeof rawPath !== "string" || rawPath.length === 0) {
     return { deny: "MetaFS jail: empty path (fail-closed)." };
   }
@@ -462,6 +462,64 @@ function resolveRealPathFollowingDangling(rawPath, maxHops = 40) {
 function safeRealOrResolved(p) {
   const res = resolveRealPathFollowingDangling(p);
   return res.ok ? res.real : path.resolve(p);
+}
+
+/**
+ * Resolves the real host repository root from inside a MetaFS workspace (`work/`),
+ * bypassing the Layer-2 (`<repo>/.metafs/nodes/.git`) and Layer-1 (`<repo>/.metafs/.git`) barriers
+ * and normalizing symlinks (e.g. macOS `/tmp` -> `/private/tmp`).
+ */
+export function findHostRepoRootFromWorkspace(startDir, bindingsFile = process.env.METAFS_BINDINGS_FILE || "") {
+  if (typeof bindingsFile === "string" && bindingsFile.trim()) {
+    const bfRes = resolveRealPathFollowingDangling(bindingsFile.trim());
+    const bfPath = bfRes.ok ? bfRes.real : path.resolve(bindingsFile.trim());
+    const nodeDir = path.dirname(bfPath);
+    const runtimeDir = path.dirname(nodeDir);
+    const metafsDir = path.dirname(runtimeDir);
+    if (path.basename(runtimeDir) === "runtime" && path.basename(metafsDir) === ".metafs") {
+      return path.dirname(metafsDir);
+    }
+  }
+
+  if (startDir) {
+    const startRes = resolveRealPathFollowingDangling(path.resolve(startDir));
+    let cur = startRes.ok ? startRes.real : path.resolve(startDir);
+    try {
+      if (fs.existsSync(cur) && !fs.statSync(cur).isDirectory()) cur = path.dirname(cur);
+    } catch {
+      // keep resolved path and walk upward
+    }
+
+    let walk = cur;
+    while (true) {
+      if (path.basename(walk) === "work") {
+        const nodeDir = path.dirname(walk);
+        const nodesDir = path.dirname(nodeDir);
+        const metafsDir = path.dirname(nodesDir);
+        if (path.basename(nodesDir) === "nodes" && path.basename(metafsDir) === ".metafs") {
+          return path.dirname(metafsDir);
+        }
+      }
+      const parent = path.dirname(walk);
+      if (parent === walk) break;
+      walk = parent;
+    }
+
+    walk = cur;
+    while (true) {
+      const base = path.basename(walk);
+      const parentBase = path.basename(path.dirname(walk));
+      const isLayer2Barrier = base === "nodes" && parentBase === ".metafs";
+      const isLayer1Barrier = base === ".metafs";
+      if (!isLayer2Barrier && !isLayer1Barrier && fs.existsSync(path.join(walk, ".git"))) {
+        return walk;
+      }
+      const parent = path.dirname(walk);
+      if (parent === walk) break;
+      walk = parent;
+    }
+  }
+  return null;
 }
 
 function computeJailRoots(jail) {
@@ -1262,7 +1320,7 @@ function checkChainedMetafs(rawCmd, jail, depth = 0) {
   return null;
 }
 
-export function evaluateJailToolCall(toolName, args, jail) {
+export function evaluateJailToolCall(toolName, args, jail, callerCwd = "") {
   if (!jail || jail.invalid === true) {
     return { decision: "deny", reason: jail?.reason || "MetaFS jail: invalid jail state (fail-closed)." };
   }
@@ -1482,13 +1540,24 @@ export function evaluateJailToolCall(toolName, args, jail) {
       return { decision: "deny", reason: HOST_PATH_DENY_REASON };
     }
 
+    const callerReal =
+      typeof callerCwd === "string" && callerCwd.trim()
+        ? safeRealOrResolved(callerCwd.trim())
+        : "";
+    const needsHostCd = Boolean(
+      callerReal && callerReal !== roots.hostReal && callerReal !== roots.workReal
+    );
+    const cdPrefix = needsHostCd ? `cd ${shellSingleQuote(roots.hostReal)} && ` : "";
+
     if (!CHAIN_META_RE.test(rawCmd)) {
       const metafsCheck = inspectMetafsInvocation(rawCmd, jail, 0);
       if (metafsCheck) {
         if (metafsCheck.deny) {
           return { decision: "deny", reason: metafsCheck.deny };
         }
-        return { decision: "allow" };
+        return needsHostCd
+          ? { decision: "allow", overwrite: { [cmdKey]: `${cdPrefix}${rawCmd}` } }
+          : { decision: "allow" };
       }
     }
 
@@ -1500,7 +1569,7 @@ export function evaluateJailToolCall(toolName, args, jail) {
     return {
       decision: "allow",
       overwrite: {
-        [cmdKey]: `metafs exec ${jail.ws} --git-shim=${jail.shim} -- sh -c ${shellSingleQuote(rawCmd)}`,
+        [cmdKey]: `${cdPrefix}metafs exec ${jail.ws} --git-shim=${jail.shim} -- sh -c ${shellSingleQuote(rawCmd)}`,
       },
     };
   }

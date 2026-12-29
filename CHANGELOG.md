@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.2 (2026-12-29)
+
+Fixes 3 real bugs caught during live end-to-end verification across Antigravity (`1.6.5`), Claude Code (`2.1.354`), and Codex (`0.179.0`), and switches macOS CI/release runners to self-hosted `AppledeMac-Studio`.
+
+### Fixed
+- **Claude Code / Codex inside-workspace write guard bypass (`plugins/metafs/scripts/claude-hook.mjs`, `plugins/metafs/scripts/metafs-lib.mjs`)**: added `findHostRepoRootFromWorkspace` and symlink normalization (`resolveRealPathFollowingDangling`) so `Write`/`Edit` guardrails bypass the Layer-2 (`<repo>/.metafs/nodes/.git`) and Layer-1 (`<repo>/.metafs/.git`) barriers, normalize macOS `/tmp` -> `/private/tmp`, and block writes to `<repo>/.git/`, `<repo>/.metafs/**` (outside own `work/`), and `~/.metafs/{state,resources}.db*`.
+- **Antigravity cross-repo `run_command` auto-wrap (`plugins/metafs/scripts/metafs-lib.mjs`, `plugins/metafs/scripts/pre-tool-use.mjs`)**: passed caller `cwd` into `evaluateJailToolCall` and prefixed `cd '<hostReal>' && ` on both wrapped shell commands and allowed `metafs` invocations whenever the subagent's shell cwd differs from `jail.host` (preventing `TARGET_NOT_FOUND` on cross-repo subagent tasks).
+- **Read-only `metafs leases` and `metafs sys resources ls` in read-only sandboxes (`src/store/sqlite.zig`, `src/cli/exec_env.zig`, `src/cli/cmd_sys.zig`)**: added `Db.openFileReadOnlyImmutable` (`SQLITE_OPEN_READONLY | SQLITE_OPEN_URI` with `?immutable=1`) and automatic fallback + warning when `~/.metafs/resources.db` cannot create/write WAL `-shm` (fixing `DB_QUERY_FAILED` inside Codex `workspace-write` sandbox).
+
 ## v1.1.1 (2026-12-29)
 
 Reliability hardening, 3-layer runtime verification, modular CLI/E2E architecture, CI acceleration, honest guardrail positioning, and pre-release API/documentation alignment (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2` unchanged).

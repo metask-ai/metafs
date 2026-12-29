@@ -30,6 +30,7 @@ pub const SQLITE_NULL: c_int = 5;
 pub const SQLITE_OPEN_READONLY: c_int = 0x00000001;
 pub const SQLITE_OPEN_READWRITE: c_int = 0x00000002;
 pub const SQLITE_OPEN_CREATE: c_int = 0x00000004;
+pub const SQLITE_OPEN_URI: c_int = 0x00000040;
 pub const SQLITE_OPEN_MEMORY: c_int = 0x00000080;
 
 pub const SQLITE_STATIC: sqlite3_destructor_type = 0;
@@ -510,6 +511,45 @@ pub const Db = struct {
         db.exec("PRAGMA busy_timeout = 5000;") catch return error.PragmaInitFailed;
         const timeout = db.queryInt("PRAGMA busy_timeout;") catch return error.PragmaInitFailed;
         if (timeout != 5000) return error.PragmaInitFailed;
+        db.exec("PRAGMA query_only = ON;") catch return error.PragmaInitFailed;
+        const qo = db.queryInt("PRAGMA query_only;") catch return error.PragmaInitFailed;
+        if (qo != 1) return error.PragmaInitFailed;
+        return db;
+    }
+
+    /// Opens an existing file-backed SQLite connection read-only with `immutable=1`,
+    /// allowing reads in sandboxed / read-only directories where WAL `-shm` cannot be created or written.
+    /// Note: uncheckpointed WAL frames may not be visible when opened immutable.
+    pub fn openFileReadOnlyImmutable(allocator: std.mem.Allocator, path: []const u8) Error!Db {
+        var uri_buf: std.ArrayList(u8) = .empty;
+        defer uri_buf.deinit(allocator);
+        uri_buf.appendSlice(allocator, "file:") catch return error.OpenFailed;
+        for (path) |ch| {
+            switch (ch) {
+                '%' => uri_buf.appendSlice(allocator, "%25") catch return error.OpenFailed,
+                '?' => uri_buf.appendSlice(allocator, "%3F") catch return error.OpenFailed,
+                '#' => uri_buf.appendSlice(allocator, "%23") catch return error.OpenFailed,
+                ' ' => uri_buf.appendSlice(allocator, "%20") catch return error.OpenFailed,
+                else => uri_buf.append(allocator, ch) catch return error.OpenFailed,
+            }
+        }
+        uri_buf.appendSlice(allocator, "?immutable=1") catch return error.OpenFailed;
+        const uri_z = uri_buf.toOwnedSliceSentinel(allocator, 0) catch return error.OpenFailed;
+        defer allocator.free(uri_z);
+
+        var handle: ?*sqlite3 = null;
+        const rc = sqlite3_open_v2(
+            uri_z.ptr,
+            &handle,
+            SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+            null,
+        );
+        if (rc != SQLITE_OK or handle == null) {
+            if (handle) |h| _ = sqlite3_close_v2(h);
+            return error.OpenFailed;
+        }
+        var db: Db = .{ .handle = handle.? };
+        errdefer db.close();
         db.exec("PRAGMA query_only = ON;") catch return error.PragmaInitFailed;
         const qo = db.queryInt("PRAGMA query_only;") catch return error.PragmaInitFailed;
         if (qo != 1) return error.PragmaInitFailed;

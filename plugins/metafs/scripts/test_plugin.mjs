@@ -255,7 +255,54 @@ async function main() {
       { METAFS_NODE_ID: "ws_fake123" }
     );
     assert.equal(ccWsGitInit.hookSpecificOutput?.permissionDecision, "deny", "claude-hook must deny git init inside workspace");
-    console.log(`PASS 3/8: SessionStart & PreToolUse across AGY (${preCases.length}/${preCases.length}) and Claude/Codex (8/8)`);
+
+    // Regression: inside-workspace Write guard must bypass Layer-1/Layer-2 .git barriers and normalize symlinks (/tmp -> /private/tmp).
+    const ccGuardTmp = fs.mkdtempSync(path.join(os.tmpdir(), "metafs-cc-guard-"));
+    try {
+      const realRepo = path.join(ccGuardTmp, "real-repo");
+      const symRepo = path.join(ccGuardTmp, "sym-repo");
+      const wsNode = "ws_cc_guard";
+      const wsWork = path.join(realRepo, ".metafs", "nodes", wsNode, "work");
+      const wsRuntime = path.join(realRepo, ".metafs", "runtime", wsNode);
+      const fakeMetafsHome = path.join(ccGuardTmp, "home-metafs");
+      fs.mkdirSync(path.join(realRepo, ".git"), { recursive: true });
+      fs.mkdirSync(path.join(realRepo, ".metafs", ".git"), { recursive: true });
+      fs.mkdirSync(wsWork, { recursive: true });
+      fs.mkdirSync(wsRuntime, { recursive: true });
+      fs.mkdirSync(fakeMetafsHome, { recursive: true });
+      fs.writeFileSync(path.join(realRepo, ".metafs", "nodes", ".git"), "gitdir: /invalid/metafs-barrier\n");
+      fs.writeFileSync(path.join(wsRuntime, "bindings.json"), "{\"slot\":0}\n");
+      fs.symlinkSync(realRepo, symRepo);
+      const wsEnv = {
+        METAFS_NODE_ID: wsNode,
+        METAFS_HOME: fakeMetafsHome,
+        METAFS_BINDINGS_FILE: path.join(wsRuntime, "bindings.json"),
+      };
+      for (const [label, target] of [
+        ["symlink .metafs/probe.txt", path.join(symRepo, ".metafs", "probe.txt")],
+        ["symlink .metafs/state.db", path.join(symRepo, ".metafs", "state.db")],
+        ["symlink .git/probe.txt", path.join(symRepo, ".git", "probe.txt")],
+        ["symlink runtime bindings.json", path.join(symRepo, ".metafs", "runtime", wsNode, "bindings.json")],
+        ["real .metafs/locks/store.lock", path.join(realRepo, ".metafs", "locks", "store.lock")],
+        ["METAFS_HOME resources.db", path.join(fakeMetafsHome, "resources.db")],
+      ]) {
+        const res = runClaudeHook(
+          "pre-tool-use",
+          { cwd: wsWork, tool_name: "Write", tool_input: { file_path: target } },
+          wsEnv
+        );
+        assert.equal(res.hookSpecificOutput?.permissionDecision, "deny", `claude-hook Write must deny: ${label}`);
+      }
+      const allowOwnWork = runClaudeHook(
+        "pre-tool-use",
+        { cwd: wsWork, tool_name: "Write", tool_input: { file_path: path.join(symRepo, ".metafs", "nodes", wsNode, "work", "app.js") } },
+        wsEnv
+      );
+      assert.deepEqual(allowOwnWork, {}, "claude-hook must allow Write inside own work/");
+    } finally {
+      fs.rmSync(ccGuardTmp, { recursive: true, force: true });
+    }
+    console.log(`PASS 3/8: SessionStart & PreToolUse across AGY (${preCases.length}/${preCases.length}) and Claude/Codex (15/15)`);
 
     // 5. Test MCP server over real stdio JSON-RPC pipe (Phase 1 + Phase 2).
     const client = new McpClient(testEnv);
@@ -954,6 +1001,41 @@ async function main() {
         assert.equal(lowerCmdRes.decision, "allow");
         assert.ok(lowerCmdRes.overwrite?.command?.startsWith(`metafs exec ${advWs} --git-shim=readonly -- sh -c`));
         assert.equal(lowerCmdRes.overwrite?.CommandLine, undefined, "must overwrite matching `command` key, not CommandLine");
+
+        // Regression: cross-repo caller cwd must prefix `cd '<hostReal>' &&` on both wrapped and allowed metafs commands.
+        const otherCallerDir = path.join(advTmpDir, "other-parent-repo");
+        fs.mkdirSync(otherCallerDir, { recursive: true });
+        const advHostReal = fs.realpathSync(advHost);
+        const crossWrapRes = runHook(
+          "pre-tool-use.mjs",
+          {
+            cwd: otherCallerDir,
+            conversationId: "conv-adv-sub",
+            transcriptPath: advTranscript,
+            toolCall: { name: "run_command", args: { CommandLine: "echo cross" } },
+          },
+          advEnv
+        );
+        assert.equal(crossWrapRes.decision, "allow");
+        assert.equal(
+          crossWrapRes.overwrite?.CommandLine,
+          `cd '${advHostReal}' && metafs exec ${advWs} --git-shim=readonly -- sh -c 'echo cross'`
+        );
+        const crossSnapRes = runHook(
+          "pre-tool-use.mjs",
+          {
+            cwd: otherCallerDir,
+            conversationId: "conv-adv-sub",
+            transcriptPath: advTranscript,
+            toolCall: { name: "run_command", args: { CommandLine: `metafs snap ${advWs} -m ok --json` } },
+          },
+          advEnv
+        );
+        assert.equal(crossSnapRes.decision, "allow");
+        assert.equal(
+          crossSnapRes.overwrite?.CommandLine,
+          `cd '${advHostReal}' && metafs snap ${advWs} -m ok --json`
+        );
 
         // (10) work_inside_host `<host>/.metafs/**` hard-deny (BlockHostMetafsInternal), own runtime RO, resources.db deny, and slots rendering.
         const wihTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "metafs-wih-jail-"));

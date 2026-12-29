@@ -44,9 +44,11 @@ function main() {
 
   const jail = resolveConversationJail(input.conversationId, input.transcriptPath);
   if (jail) {
+    const workspacePaths = Array.isArray(input.workspacePaths) ? input.workspacePaths : [];
+    const callerCwd = input.cwd || workspacePaths[0] || "";
     let result;
     try {
-      result = evaluateJailToolCall(toolName, args, jail);
+      result = evaluateJailToolCall(toolName, args, jail, callerCwd);
     } catch {
       result = {
         decision: "deny",

@@ -1,9 +1,11 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   detectWorktreeIntercept,
-  findGitRoot,
+  findHostRepoRootFromWorkspace,
   isMetaFsRepoSync,
+  resolveRealPathFollowingDangling,
   runMetafsJsonSync,
 } from "./metafs-lib.mjs";
 
@@ -146,18 +148,51 @@ function handleWorkspacePreToolUse(toolName, toolInput, cwd) {
   if (FILE_WRITE_TOOLS.has(toolName)) {
     const rawPath = toolInput?.file_path || toolInput?.path || toolInput?.notebook_path || "";
     if (typeof rawPath !== "string" || !rawPath.trim()) return false;
-    const abs = path.resolve(cwd || process.cwd(), rawPath.trim());
-    const gitRoot = findGitRoot(cwd || process.cwd());
-    if (!gitRoot) return false;
-    const hostGit = path.join(gitRoot, ".git");
-    const hostMetafs = path.join(gitRoot, ".metafs");
-    const ownWork = nodeId ? path.join(hostMetafs, "nodes", nodeId, "work") : null;
+    const baseDir = cwd || process.cwd();
+    const lexicalAbs = path.resolve(baseDir, rawPath.trim());
+    const absRes = resolveRealPathFollowingDangling(lexicalAbs);
+    if (!absRes.ok) {
+      denyPreToolUse(absRes.deny || "MetaFS workspace guardrail: invalid target path (fail-closed).");
+      return true;
+    }
+    const absReal = absRes.real;
 
-    if (isInsideOrEqual(abs, hostGit)) {
+    const metafsHome = path.resolve(process.env.METAFS_HOME || path.join(os.homedir(), ".metafs"));
+    const metafsHomeRes = resolveRealPathFollowingDangling(metafsHome);
+    const metafsHomeReal = metafsHomeRes.ok ? metafsHomeRes.real : metafsHome;
+    if (isInsideOrEqual(lexicalAbs, metafsHome) || isInsideOrEqual(absReal, metafsHomeReal)) {
+      const base = path.basename(absReal);
+      if (
+        base === "state.db" ||
+        base.startsWith("state.db-") ||
+        base === "resources.db" ||
+        base.startsWith("resources.db-")
+      ) {
+        denyPreToolUse("MetaFS workspace guardrail: writing directly into MetaFS state/resources DB is blocked.");
+        return true;
+      }
+    }
+
+    const hostRoot = findHostRepoRootFromWorkspace(baseDir);
+    if (!hostRoot) return false;
+    const hostRealRes = resolveRealPathFollowingDangling(hostRoot);
+    const hostReal = hostRealRes.ok ? hostRealRes.real : path.resolve(hostRoot);
+    const hostGitLex = path.join(hostRoot, ".git");
+    const hostGitReal = path.join(hostReal, ".git");
+    const hostMetafsLex = path.join(hostRoot, ".metafs");
+    const hostMetafsReal = path.join(hostReal, ".metafs");
+    const ownWorkLex = nodeId ? path.join(hostMetafsLex, "nodes", nodeId, "work") : null;
+    const ownWorkReal = nodeId ? path.join(hostMetafsReal, "nodes", nodeId, "work") : null;
+
+    if (isInsideOrEqual(lexicalAbs, hostGitLex) || isInsideOrEqual(absReal, hostGitReal)) {
       denyPreToolUse("MetaFS workspace guardrail: writing directly into host `.git` is blocked.");
       return true;
     }
-    if (isInsideOrEqual(abs, hostMetafs) && (!ownWork || !isInsideOrEqual(abs, ownWork))) {
+    const inHostMetafs = isInsideOrEqual(lexicalAbs, hostMetafsLex) || isInsideOrEqual(absReal, hostMetafsReal);
+    const inOwnWork =
+      Boolean(ownWorkReal && isInsideOrEqual(absReal, ownWorkReal)) &&
+      (!isInsideOrEqual(lexicalAbs, hostMetafsLex) || Boolean(ownWorkLex && isInsideOrEqual(lexicalAbs, ownWorkLex)));
+    if (inHostMetafs && !inOwnWork) {
       denyPreToolUse("MetaFS workspace guardrail: writing into `<repo>/.metafs/` internals outside your own `work/` is blocked.");
       return true;
     }

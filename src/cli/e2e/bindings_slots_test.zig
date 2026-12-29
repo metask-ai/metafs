@@ -602,5 +602,54 @@ test "E2E Bindings & Slots 2: cross-project host port non-collision, resources.d
         try std.testing.expect(std.mem.indexOf(u8, r_cr.stdout, "LOCAL_RESOURCE_POOL_FALLBACK") != null);
         try std.testing.expect(!h.fileExists(ro_home, "resources.db"));
     }
+
+    // 3b. Read-only METAFS_HOME with an existing WAL resources.db falls back to immutable read-only for `leases` and `sys resources ls`.
+    if (@hasDecl(std.c, "chmod") and (!@hasDecl(std.c, "geteuid") or std.c.geteuid() != 0)) {
+        const ro_q_home = try Dir.path.join(gpa, &.{ base_dir, "ro_query_home" });
+        defer gpa.free(ro_q_home);
+        try Dir.cwd().createDirPath(h.io, ro_q_home);
+        const ro_q_rdb = try Dir.path.join(gpa, &.{ ro_q_home, "resources.db" });
+        defer gpa.free(ro_q_rdb);
+        const ro_q_rdb_z = try gpa.dupeZ(u8, ro_q_rdb);
+        defer gpa.free(ro_q_rdb_z);
+        {
+            var qdb = try store.Db.openFile(ro_q_rdb_z);
+            defer qdb.close();
+            try qdb.initHostResourcesSchema();
+            try qdb.exec("INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, allocated_at_ms) VALUES ('__ports__', '20099', '{\"port\":20099}', 'tok_ro_test', 100);");
+            try qdb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        const wal_p = try std.fmt.allocPrint(gpa, "{s}-wal", .{ro_q_rdb});
+        defer gpa.free(wal_p);
+        const shm_p = try std.fmt.allocPrint(gpa, "{s}-shm", .{ro_q_rdb});
+        defer gpa.free(shm_p);
+        Dir.cwd().deleteFile(h.io, wal_p) catch {};
+        Dir.cwd().deleteFile(h.io, shm_p) catch {};
+
+        const ro_q_z = try gpa.dupeZ(u8, ro_q_home);
+        defer gpa.free(ro_q_z);
+        _ = std.c.chmod(ro_q_z.ptr, 0o555);
+        defer _ = std.c.chmod(ro_q_z.ptr, 0o755);
+
+        var env = try h.env_map.clone(gpa);
+        defer env.deinit();
+        try env.put("METAFS_HOME", ro_q_home);
+        var r_leases = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &env, &.{ "leases", "--json" });
+        defer r_leases.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_leases.exit_code);
+        var lj = try parseJsonTree(gpa, r_leases.stdout);
+        defer lj.deinit();
+        try std.testing.expect(lj.value.object.get("ok").?.bool);
+        try std.testing.expect(std.mem.indexOf(u8, r_leases.stdout, "immutable read-only") != null);
+
+        var r_res = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &env, &.{ "sys", "resources", "ls", "--json" });
+        defer r_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_res.exit_code);
+        var rj = try parseJsonTree(gpa, r_res.stdout);
+        defer rj.deinit();
+        try std.testing.expect(rj.value.object.get("ok").?.bool);
+        try std.testing.expectEqual(@as(usize, 1), rj.value.object.get("data").?.object.get("allocations").?.array.items.len);
+        try std.testing.expect(std.mem.indexOf(u8, r_res.stdout, "immutable read-only") != null);
+    }
     _ = cli;
 }

@@ -234,7 +234,36 @@ test "sqlite compile options and v2 version constants" {
     try std.testing.expect(isLoadExtensionOmitted());
     try std.testing.expect(!isFts5Enabled());
     try std.testing.expectEqual(@as(u32, 2), core.schema_version);
-    try std.testing.expectEqualStrings("1.1.1", core.app_version);
+    try std.testing.expectEqualStrings("1.1.2", core.app_version);
+}
+
+test "Db.openFileReadOnlyImmutable reads WAL DB without creating -shm" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [128]u8 = undefined;
+    const db_path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/imm.db", .{&tmp.sub_path});
+    var shm_buf: [140]u8 = undefined;
+    const shm_path = try std.fmt.bufPrint(&shm_buf, "{s}-shm", .{db_path});
+    var wal_buf: [140]u8 = undefined;
+    const wal_path = try std.fmt.bufPrint(&wal_buf, "{s}-wal", .{db_path});
+
+    {
+        var db = try Db.openFile(db_path);
+        try db.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER); INSERT INTO kv VALUES ('a', 42);");
+        try db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        db.close();
+    }
+    std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
+    std.Io.Dir.cwd().deleteFile(std.testing.io, shm_path) catch {};
+
+    var rdb = try Db.openFileReadOnlyImmutable(gpa, db_path);
+    defer rdb.close();
+    try std.testing.expectEqual(@as(i64, 1), try rdb.queryInt("PRAGMA query_only;"));
+    try std.testing.expectEqual(@as(i64, 42), try rdb.queryInt("SELECT v FROM kv WHERE k = 'a';"));
+    const shm_stat = std.Io.Dir.cwd().statFile(std.testing.io, shm_path, .{});
+    try std.testing.expectError(error.FileNotFound, shm_stat);
 }
 
 test "Db.openFile enforces WAL, foreign_keys, and busy_timeout without initSchemaV2" {
