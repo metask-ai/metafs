@@ -39,9 +39,8 @@ pub var test_trace_path: if (builtin.is_test) ?[]const u8 else void =
     if (builtin.is_test) null else {};
 
 // Non-test one-time atomic cache so disabled checks compile down to a single atomic load
-// (0 = uninitialized, 1 = disabled, 2 = enabled).
-var env_cache_state: std.atomic.Value(u8) = .init(0);
-var env_cached_ptr: ?[*:0]const u8 = null;
+// (0 = uninitialized, 1 = disabled, otherwise non-null `[*:0]const u8` pointer address).
+var env_cached_word: std.atomic.Value(usize) = .init(0);
 
 pub fn activeTracePath() ?[]const u8 {
     if (comptime builtin.is_test) {
@@ -53,19 +52,16 @@ pub fn activeTracePath() ?[]const u8 {
         if (s.len == 0) return null;
         return s;
     }
-    const st = env_cache_state.load(.acquire);
-    if (st == 1) return null;
-    if (st == 2) return std.mem.span(env_cached_ptr.?);
-    if (std.c.getenv("METAFS_LEDGER_TRACE")) |raw| {
-        const s = std.mem.span(raw);
-        if (s.len > 0) {
-            env_cached_ptr = raw;
-            env_cache_state.store(2, .release);
-            return s;
-        }
-    }
-    env_cache_state.store(1, .release);
-    return null;
+    const w = env_cached_word.load(.acquire);
+    if (w == 1) return null;
+    if (w != 0) return std.mem.span(@as([*:0]const u8, @ptrFromInt(w)));
+    const next_w: usize = if (std.c.getenv("METAFS_LEDGER_TRACE")) |raw|
+        (if (std.mem.span(raw).len > 0) @intFromPtr(raw) else 1)
+    else
+        1;
+    env_cached_word.store(next_w, .release);
+    if (next_w == 1) return null;
+    return std.mem.span(@as([*:0]const u8, @ptrFromInt(next_w)));
 }
 
 pub inline fn isEnabled() bool {

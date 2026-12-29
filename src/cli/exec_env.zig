@@ -336,11 +336,11 @@ fn spawnWithLaunchBarrier(
         };
         std.posix.sigaction(std.posix.SIG.INT, &sa, &prev_int);
         std.posix.sigaction(std.posix.SIG.TERM, &sa, &prev_term);
+        std.debug.assert(active_child_pgid.load(.acquire) == 0);
         active_child_pgid.store(pid, .release);
     }
     defer if (opts.install_signals) {
         active_child_pgid.store(0, .release);
-        std.debug.assert(active_child_pgid.load(.acquire) == 0);
         std.posix.sigaction(std.posix.SIG.INT, &prev_int, null);
         std.posix.sigaction(std.posix.SIG.TERM, &prev_term, null);
     };
