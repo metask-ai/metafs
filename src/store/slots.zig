@@ -342,6 +342,37 @@ pub fn computeGlobalMaxJobs(res: HostResources, mem_per_job_mb: u32) u32 {
     return @max(@as(u32, 1), @min(cpu_budget, mem_jobs));
 }
 
+/// Default per-invocation cap for pooled builds when neither `--jobs` nor
+/// `build.max_jobs_per_ws` is explicitly specified: `max(1, global_max / 2)`.
+/// Leaves headroom for concurrent builds and lightweight pooled checks across repos.
+pub fn defaultPooledJobsCap(global_max: u32, max_jobs_per_ws: u32) u32 {
+    if (max_jobs_per_ws > 0) {
+        return @max(@as(u32, 1), @min(global_max, max_jobs_per_ws));
+    }
+    return @max(@as(u32, 1), global_max / 2);
+}
+
+/// Shared job-grant calculation used by both `acquireBuildSlot` and `exec --dry-run`.
+pub fn computeGrantedJobs(
+    lease_mode: LeaseMode,
+    global_max: u32,
+    free: u32,
+    requested_jobs: ?u32,
+    max_jobs_per_ws: u32,
+) u32 {
+    if (lease_mode == .unpooled) {
+        if (requested_jobs) |r| return @max(@as(u32, 1), r);
+        if (max_jobs_per_ws > 0) return @max(@as(u32, 1), @min(global_max, max_jobs_per_ws));
+        return @max(@as(u32, 1), global_max);
+    }
+    if (requested_jobs) |r| {
+        const cap: u32 = if (max_jobs_per_ws > 0) @min(free, max_jobs_per_ws) else free;
+        return @max(@as(u32, 1), @min(r, cap));
+    }
+    const default_cap = defaultPooledJobsCap(global_max, max_jobs_per_ws);
+    return @max(@as(u32, 1), @min(free, default_cap));
+}
+
 // ---------------------------------------------------------------------------
 // Slot lease CRUD & serialized acquisition
 // ---------------------------------------------------------------------------
@@ -516,12 +547,7 @@ pub fn acquireBuildSlot(
             const used: i64 = @max(@as(i64, 0), used_raw);
 
             if (req.lease_mode == .unpooled) {
-                const granted: u32 = if (req.requested_jobs) |r|
-                    @max(@as(u32, 1), r)
-                else if (req.max_jobs_per_ws > 0)
-                    @min(global_max, req.max_jobs_per_ws)
-                else
-                    global_max;
+                const granted = computeGrantedJobs(.unpooled, global_max, global_max, req.requested_jobs, req.max_jobs_per_ws);
                 const mem_budget_mb: u64 = @as(u64, granted) * @as(u64, req.mem_per_job_mb);
                 const now_ms: i64 = std.Io.Clock.real.now(io).toMilliseconds();
                 const pid_start_ms: i64 = my_start_opt orelse 0;
@@ -543,11 +569,7 @@ pub fn acquireBuildSlot(
 
             if (used < @as(i64, global_max)) {
                 const free: u32 = @intCast(@as(i64, global_max) - used);
-                const cap: u32 = if (req.max_jobs_per_ws > 0) @min(free, req.max_jobs_per_ws) else free;
-                const granted: u32 = if (req.requested_jobs) |r|
-                    @max(@as(u32, 1), @min(r, cap))
-                else
-                    @max(@as(u32, 1), cap);
+                const granted = computeGrantedJobs(.pooled, global_max, free, req.requested_jobs, req.max_jobs_per_ws);
                 const mem_budget_mb: u64 = @as(u64, granted) * @as(u64, req.mem_per_job_mb);
                 const now_ms: i64 = std.Io.Clock.real.now(io).toMilliseconds();
                 const pid_start_ms: i64 = my_start_opt orelse 0;
@@ -1380,4 +1402,80 @@ test "isLeaseRecordAlive stays alive when wrapper PID is alive even after child 
     try std.testing.expect(isLeaseRecordAlive(my_pid, my_start_ms, child_pid, child_start_ms));
     // Dead wrapper PID + dead child PGID allows reclamation.
     try std.testing.expect(!isLeaseRecordAlive(999_999, 1000, child_pid, child_start_ms));
+}
+
+test "defaultPooledJobsCap prevents single default exec from monopolizing global pool" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var locks_buf: [128]u8 = undefined;
+    const locks_path = try std.fmt.bufPrint(&locks_buf, ".zig-cache/tmp/{s}/locks", .{&tmp.sub_path});
+
+    var db = try Db.openMemory();
+    defer db.close();
+    try db.initSchemaV2();
+
+    // global_max=9, max_jobs_per_ws=0, omitted requested_jobs -> 4, 4, 1, then SlotTimeout.
+    try std.testing.expectEqual(@as(u32, 4), defaultPooledJobsCap(9, 0));
+    try std.testing.expectEqual(@as(u32, 6), defaultPooledJobsCap(9, 6));
+    try std.testing.expectEqual(@as(u32, 1), defaultPooledJobsCap(1, 0));
+
+    const a1 = try acquireBuildSlot(gpa, io, &db, locks_path, .{
+        .owner_token = "tok-def-1",
+        .global_max_jobs_override = 9,
+    });
+    defer releaseBuildSlot(io, &db, locks_path, a1.slot_id) catch {};
+    try std.testing.expectEqual(@as(u32, 4), a1.jobs_granted);
+
+    const a2 = try acquireBuildSlot(gpa, io, &db, locks_path, .{
+        .owner_token = "tok-def-2",
+        .global_max_jobs_override = 9,
+    });
+    defer releaseBuildSlot(io, &db, locks_path, a2.slot_id) catch {};
+    try std.testing.expectEqual(@as(u32, 4), a2.jobs_granted);
+
+    const a3 = try acquireBuildSlot(gpa, io, &db, locks_path, .{
+        .owner_token = "tok-def-3",
+        .global_max_jobs_override = 9,
+    });
+    defer releaseBuildSlot(io, &db, locks_path, a3.slot_id) catch {};
+    try std.testing.expectEqual(@as(u32, 1), a3.jobs_granted);
+
+    try std.testing.expectError(error.SlotTimeout, acquireBuildSlot(gpa, io, &db, locks_path, .{
+        .owner_token = "tok-def-4",
+        .timeout_ms = 30,
+        .global_max_jobs_override = 9,
+    }));
+
+    try releaseBuildSlot(io, &db, locks_path, a3.slot_id);
+    try releaseBuildSlot(io, &db, locks_path, a2.slot_id);
+    try releaseBuildSlot(io, &db, locks_path, a1.slot_id);
+
+    // Explicit requested_jobs=9 still claims full global_max when max_jobs_per_ws=0.
+    const explicit = try acquireBuildSlot(gpa, io, &db, locks_path, .{
+        .owner_token = "tok-explicit-9",
+        .requested_jobs = 9,
+        .global_max_jobs_override = 9,
+    });
+    try std.testing.expectEqual(@as(u32, 9), explicit.jobs_granted);
+    try releaseBuildSlot(io, &db, locks_path, explicit.slot_id);
+
+    // Explicit max_jobs_per_ws=6 overrides the global_max/2 default.
+    const capped = try acquireBuildSlot(gpa, io, &db, locks_path, .{
+        .owner_token = "tok-cap-6",
+        .max_jobs_per_ws = 6,
+        .global_max_jobs_override = 9,
+    });
+    try std.testing.expectEqual(@as(u32, 6), capped.jobs_granted);
+    try releaseBuildSlot(io, &db, locks_path, capped.slot_id);
+
+    // Degenerate global_max=1 still grants 1.
+    const single = try acquireBuildSlot(gpa, io, &db, locks_path, .{
+        .owner_token = "tok-single-1",
+        .global_max_jobs_override = 1,
+    });
+    try std.testing.expectEqual(@as(u32, 1), single.jobs_granted);
+    try releaseBuildSlot(io, &db, locks_path, single.slot_id);
 }

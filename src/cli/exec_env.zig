@@ -12,6 +12,7 @@ const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
 const commands = @import("commands.zig");
 const git_shim = @import("git_shim.zig");
+const zig_shim = @import("zig_shim.zig");
 const bindings_cli = @import("bindings.zig");
 
 const Io = std.Io;
@@ -682,18 +683,10 @@ fn buildExecArgv(
     if (cmd.len >= 2) {
         const base0 = Dir.path.basename(cmd[0]);
         if (std.mem.eql(u8, base0, "zig") and std.mem.eql(u8, cmd[1], "build")) {
-            should_inject = true;
-            for (cmd[2..]) |tok| {
-                if (std.mem.eql(u8, tok, "--")) break;
-                if (std.mem.eql(u8, tok, "-h") or
-                    std.mem.eql(u8, tok, "--help") or
-                    std.mem.eql(u8, tok, "-j") or
-                    std.mem.startsWith(u8, tok, "-j"))
-                {
-                    should_inject = false;
-                    break;
-                }
-            }
+            var rest: std.ArrayList([]const u8) = .empty;
+            defer rest.deinit(allocator);
+            for (cmd[2..]) |tok| try rest.append(allocator, tok);
+            should_inject = zig_shim.shouldInjectBuildJobs(rest.items);
         }
     }
 
@@ -711,6 +704,47 @@ fn buildExecArgv(
     out[2] = flag;
     for (cmd[2..], 0..) |c, i| out[3 + i] = c;
     return .{ .argv = out, .injected_flag = flag };
+}
+
+fn isAdapterEnabled(enabled: []const []const u8, target: []const u8) bool {
+    for (enabled) |id| {
+        if (std.mem.eql(u8, id, target)) return true;
+    }
+    return false;
+}
+
+fn emitSlotTimeoutError(
+    allocator: std.mem.Allocator,
+    env: commands.ExecEnv,
+    ctx: *commands.RepoCtx,
+    t_cmd: []const u8,
+    global_max: u32,
+) core.ExitCode {
+    var pooled_count: usize = 0;
+    var used_pooled_jobs: u64 = 0;
+    if (store.listActiveBuildSlots(allocator, ctx.resDb())) |rows| {
+        defer store.freeRecords(store.BuildSlotLeaseRecord, allocator, rows);
+        for (rows) |s| {
+            if (s.lease_mode == .pooled and
+                store.isLeaseRecordAlive(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms))
+            {
+                pooled_count += 1;
+                used_pooled_jobs += s.jobs_granted;
+            }
+        }
+    } else |_| {}
+
+    const hint = "run 'metafs leases --json' to inspect active/hung holders, retry with '--jobs <N>' to share slots, or use '--no-slot' only for lightweight non-build commands";
+    if (pooled_count > 0) {
+        const msg = std.fmt.allocPrint(
+            allocator,
+            "timed out waiting for global build slot ({d}/{d} jobs held across {d} active pooled lease(s))",
+            .{ used_pooled_jobs, global_max, pooled_count },
+        ) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "SLOT_TIMEOUT", "timed out waiting for global build slot", true, hint);
+        defer allocator.free(msg);
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "SLOT_TIMEOUT", msg, true, hint);
+    }
+    return json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "SLOT_TIMEOUT", "timed out waiting for global build slot", true, hint);
 }
 
 fn refreshRoGitDirForReadonlyShim(
@@ -808,7 +842,7 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
     defer a.free(eph_dir);
 
     const default_jobs = store.computeGlobalMaxJobs(store.probeHostResources(), eff.cfg.build.mem_per_job_mb);
-    const eff_jobs: u32 = args.jobs orelse if (eff.cfg.build.max_jobs_per_ws > 0) @min(default_jobs, eff.cfg.build.max_jobs_per_ws) else default_jobs;
+    const eff_jobs: u32 = args.jobs orelse store.defaultPooledJobsCap(default_jobs, eff.cfg.build.max_jobs_per_ws);
 
     const actx: adapter.AdapterContext = .{
         .repo_root = ctx.repo.host_root_path,
@@ -1059,8 +1093,7 @@ fn runExecCore(
     }
 
     const host_max_jobs = store.computeGlobalMaxJobs(store.probeHostResources(), eff.cfg.build.mem_per_job_mb);
-    const cap_jobs: u32 = if (eff.cfg.build.max_jobs_per_ws > 0) @min(host_max_jobs, eff.cfg.build.max_jobs_per_ws) else host_max_jobs;
-    var granted_jobs: u32 = jobs_opt orelse cap_jobs;
+    var granted_jobs: u32 = store.computeGrantedJobs(lease_mode, host_max_jobs, host_max_jobs, jobs_opt, eff.cfg.build.max_jobs_per_ws);
 
     const ws_token: []const u8 = ws.host_alloc_token orelse ws.node_id;
     var acquired_opt: ?store.AcquiredSlot = null;
@@ -1093,7 +1126,7 @@ fn runExecCore(
                 return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry or run `metafs sys doctor --repair`")) };
             },
             error.SlotTimeout => {
-                return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "SLOT_TIMEOUT", "timed out waiting for global build slot", true, "retry or pass --no-slot")) };
+                return .{ .err_exit = @intFromEnum(emitSlotTimeoutError(a, env, ctx, t_cmd, host_max_jobs)) };
             },
             else => {
                 return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to acquire build slot lease", true, "run `metafs sys doctor --repair`")) };
@@ -1149,6 +1182,37 @@ fn runExecCore(
         break :blk merged_base.items;
     } else plan.entries;
 
+    var zig_shim_plan_opt: ?zig_shim.ZigShimEnvPlan = null;
+    defer if (zig_shim_plan_opt) |*zp| zp.deinit(a);
+    var merged_with_zig: std.ArrayList(core.EnvEntry) = .empty;
+    defer merged_with_zig.deinit(a);
+    const exec_env_entries: []const core.EnvEntry = if (!dry_run_only and !builtin.is_test and isAdapterEnabled(eff.enabled, "zig")) blk: {
+        var current_path: []const u8 = env.environ_map.get("PATH") orelse "";
+        for (exec_base_entries) |entry| {
+            if (std.mem.eql(u8, entry.key, "PATH")) {
+                current_path = entry.value;
+                break;
+            }
+        }
+        const zp_opt = zig_shim.prepareEnv(a, env.io, ctx.repo_store, env.environ_map, current_path) catch null;
+        if (zp_opt) |zp| {
+            zig_shim_plan_opt = zp;
+            for (exec_base_entries) |entry| {
+                var overridden = false;
+                for (zp.entries) |ze| {
+                    if (std.mem.eql(u8, entry.key, ze.key)) {
+                        overridden = true;
+                        break;
+                    }
+                }
+                if (!overridden) merged_with_zig.append(a, entry) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+            }
+            merged_with_zig.appendSlice(a, zp.entries) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+            break :blk merged_with_zig.items;
+        }
+        break :blk exec_base_entries;
+    } else exec_base_entries;
+
     var rebound_opt: ?bindings_cli.ReboundFrozenBindings = null;
     defer if (rebound_opt) |*rb| rb.deinit(a);
     var binding_env_opt: ?bindings_cli.MergedBindingsEnv = null;
@@ -1166,14 +1230,14 @@ fn runExecCore(
         else
             bindings_cli.refreshBindingsForRelocatedRepo(a, env.io, ctx.repo_store, ws.node_id, frozen) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
         rebound_opt = rb;
-        const merged = bindings_cli.mergeBindingsEnv(a, exec_base_entries, &rebound_opt.?.frozen) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+        const merged = bindings_cli.mergeBindingsEnv(a, exec_env_entries, &rebound_opt.?.frozen) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
         binding_env_opt = merged;
         exec_warnings.appendSlice(a, binding_env_opt.?.warnings) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
         const probed = bindings_cli.probePorts(a, env.io, rebound_opt.?.frozen.ports) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
         binding_probes_opt = probed;
         exec_warnings.appendSlice(a, binding_probes_opt.?.warnings) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
         break :blk binding_env_opt.?.entries;
-    } else exec_base_entries;
+    } else exec_env_entries;
 
     if (dry_run_only) {
         if (std.mem.eql(u8, t_cmd, "exec")) {
@@ -1891,6 +1955,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         tx_done = true;
     }
 
+    const warm_global_max = store.computeGlobalMaxJobs(store.probeHostResources(), eff.cfg.build.mem_per_job_mb);
     const warm_owner_tok: []const u8 = ws.host_alloc_token orelse ws.node_id;
     const lease_mode: store.LeaseMode = if (args.no_slot) .unpooled else .pooled;
     const slot = store.acquireBuildSlot(a, env.io, ctx.resDb(), ctx.res_locks_dir, .{
@@ -1907,7 +1972,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     }) catch |err| switch (err) {
         error.NodeNotReady => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "workspace is no longer ready", false, ""),
         error.NodeBusy => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another op is pending on this workspace", true, "retry"),
-        error.SlotTimeout => return json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "SLOT_TIMEOUT", "timed out waiting for global build slot", true, "retry or pass --no-slot"),
+        error.SlotTimeout => return emitSlotTimeoutError(a, env, &ctx, t_cmd, warm_global_max),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to acquire build slot lease", true, "run `metafs sys doctor --repair`"),
     };
     var child_pgid: i64 = 0;

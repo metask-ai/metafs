@@ -16,6 +16,7 @@ pub const exec_env = @import("exec_env.zig");
 pub const doctor = @import("doctor.zig");
 pub const pool = @import("pool.zig");
 pub const git_shim = @import("git_shim.zig");
+pub const zig_shim = @import("zig_shim.zig");
 pub const bindings = @import("bindings.zig");
 
 pub const VersionData = struct {
@@ -388,6 +389,7 @@ test "v1 command emits CLI_V1_REMOVED with JSON v2 error envelope" {
 test {
     _ = pool;
     _ = git_shim;
+    _ = zig_shim;
     _ = bindings;
     _ = commands.cmd_create;
 }

@@ -264,8 +264,80 @@ test "E2E Exec & Lease 1: subprocess pooled/--no-slot leases, SIGKILL PGID survi
         try ins.bindText(3, ws_tok);
         try ins.execDone();
     }
-    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", "exec-ws", "--slot-wait-timeout", "0", "--json", "--", "true" }, .slot_timeout, "SLOT_TIMEOUT");
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "exec-ws", "--slot-wait-timeout", "0", "--json", "--", "true" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.slot_timeout, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const err_obj = j.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("SLOT_TIMEOUT", err_obj.get("code").?.string);
+        const msg = err_obj.get("message").?.string;
+        const hint = err_obj.get("hint").?.string;
+        try std.testing.expect(std.mem.indexOf(u8, msg, "active pooled lease") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hint, "metafs leases") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hint, "--jobs") != null);
+        try std.testing.expect(!std.mem.eql(u8, hint, "retry or pass --no-slot"));
+    }
     try rdb.exec("DELETE FROM build_slot_leases;");
+    // Subprocess E2E: multi-call zig_shim injects -j3 inside `sh -c`, preserves explicit -j1 & non-build args,
+    // coexists with git_shim=readonly in PATH, and degrades cleanly when `zig` is absent from PATH.
+    {
+        const fake_zig_dir = try Dir.path.join(gpa, &.{ base_dir, "fake-zig-bin" });
+        defer gpa.free(fake_zig_dir);
+        try Dir.cwd().createDirPath(h.io, fake_zig_dir);
+        const fake_zig_path = try Dir.path.join(gpa, &.{ fake_zig_dir, "zig" });
+        defer gpa.free(fake_zig_path);
+        {
+            var f = try Dir.cwd().createFile(h.io, fake_zig_path, .{ .truncate = true, .permissions = .fromMode(0o755) });
+            defer f.close(h.io);
+            try f.writeStreamingAll(h.io, "#!/bin/sh\nprintf 'ZIG:%s\\n' \"$*\"\n");
+        }
+        var shim_env = try h.env_map.clone(gpa);
+        defer shim_env.deinit();
+        const orig_path = h.env_map.get("PATH") orelse "/usr/bin:/bin";
+        const zig_path_env = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ fake_zig_dir, orig_path });
+        defer gpa.free(zig_path_env);
+        try shim_env.put("PATH", zig_path_env);
+
+        var r = try runMetafsSubproc(
+            gpa,
+            h.io,
+            test_bin,
+            h.repo_root,
+            &shim_env,
+            &.{ "exec", "exec-ws", "--jobs", "3", "--git-shim=readonly", "--", "sh", "-c", "zig build test:a && zig build -j1 test:b && zig version && git rev-parse HEAD && out=$(env -i PATH=\"$PATH\" zig version) && printf 'SCRUBBED:%s\\n' \"$out\"" },
+        );
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "ZIG:build -j3 test:a\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "ZIG:build -j1 test:b\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "ZIG:build -j3 -j1 test:b\n") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "ZIG:version\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "SCRUBBED:ZIG:version\n") != null);
+        var saw_sha = false;
+        var lines = std.mem.splitScalar(u8, r.stdout, '\n');
+        while (lines.next()) |line| {
+            if (core.isFullHexSha(line)) saw_sha = true;
+        }
+        try std.testing.expect(saw_sha);
+
+        const empty_zig_dir = try Dir.path.join(gpa, &.{ base_dir, "empty-zig-bin" });
+        defer gpa.free(empty_zig_dir);
+        try Dir.cwd().createDirPath(h.io, empty_zig_dir);
+        try shim_env.put("PATH", empty_zig_dir);
+        var r_no_zig = try runMetafsSubproc(
+            gpa,
+            h.io,
+            test_bin,
+            h.repo_root,
+            &shim_env,
+            &.{ "exec", "exec-ws", "--no-slot", "--", "/bin/sh", "-c", "exit 0" },
+        );
+        defer r_no_zig.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_no_zig.exit_code);
+    }
     const live_slot = try store.acquireBuildSlot(gpa, h.io, &rdb, rlocks_dir, .{
         .owner_token = ws_tok, .repo_db = &db, .repo_node_id = ws_id, .repo_locks_dir = locks_dir,
         .requested_jobs = 1, .global_max_jobs_override = 4, .lease_mode = .pooled,
