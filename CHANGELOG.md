@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.1.6 (2026-12-30)
+
+Zig warm-cache release adding clean-B0 Zig `sys warm`, `adapters.zig.warm_cache_cow` CoW seeding, and automatic Zig `0.16.0` `.zig-cache/h/*.txt` manifest relativization (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2` unchanged; `state.db` `user_version = 5` and `resources.db` `user_version = 1` unchanged).
+
+### Added
+- **Zig `sys warm` & `adapters.zig.warm_cache_cow` (`src/core/root.zig`, `src/adapter/zig_lang.zig`, `src/adapter/registry.zig`, `src/adapter/root.zig`, `src/cli/args.zig`, `src/cli/exec_env.zig`, `src/cli/cmd_create.zig`, `docs/JSON_SCHEMA_V2.md`)**: extended `sys warm` with `--adapter rust|zig`, `--optimize`, and `--step` (additive `adapter` field under `schema_version = 2`), added collision-free `computeZigWarmKeyV1`, opt-in `adapters.zig.warm_cache_cow` (`warm_step`/`warm_optimize`/`warm_target`) seeding `.zig-cache/` with `zig_warm_seeded` reported on `create`, and strict polyglot/cross-flag rejection.
+- **Zig `0.16.0` manifest relativization (`src/cli/exec_env.zig`)**: added `relativizeZigCacheManifests` to rewrite version-`"0"` `prefix=0` `<canon_build_work>/<rel>` entries in `.zig-cache/h/*.txt` to `<rel>` before deleting `build_work` (preserving exact line order and failing safe on unknown manifest versions), enabling cross-path cache hits for unmodified Zig targets while binding validation to each workspace's own files.
+- **Cross-path Zig+C & polyglot E2E coverage (`src/cli/e2e/toolchain_heavy_test.zig`, `src/cli/e2e/contracts_test.zig`, `src/cli/exec_env.zig`)**: verified zero new `o/` dirs across workspaces, `helper.o` reuse across `@import("msg.zig")` post-file edits, `git=false` isolation, polyglot `rust+zig` dispatch, and `relativizeZigCacheManifests` space-path/idempotency unit tests.
+
+### Fixed
+- **Warm-build isolation, DRY slot/staging lifecycle & LIFO defer order (`src/cli/exec_env.zig`)**: extracted `scrubGitEnvAndSetCeiling`, `verifyWarmReadyAndNoActiveLeases`, `WarmSlotGuard`, and `WarmStaging` shared by Rust and Zig `sys warm`; prevented warm builds from escaping into host `.git`; ensured `slot_guard.finalize` runs before deciding whether to remove staging `.tmp-*`.
+- **Partial `cloneTree` cleanup & JSON v2 error envelopes (`src/cli/cmd_create.zig`, `src/cli/exec_env.zig`)**: cleaned up partial `target/` or `.zig-cache/` directories with warnings on `cloneTree` failures during warm seeding, and routed post-build warm I/O failures through `emitErrorWithOp` so `--json` always emits a valid JSON v2 error envelope.
+- **`purgeWarmCaches` fast-path & `bindings_slots_test` flake (`src/cli/cmd_sys.zig`, `src/cli/e2e/bindings_slots_test.zig`)**: purged both `rust-warm-target` and `zig-warm-cache` while skipping `BuildSlotsLock` and `BEGIN IMMEDIATE` when neither bucket exists; fixed `u16` upper-bound port selection (`65535 - 100`).
+
 ## v1.1.5 (2026-12-29)
 
 Production hardening release fixing 5 issues uncovered during live parallel AGY `/swarm` runs (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2` unchanged).

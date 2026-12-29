@@ -1,6 +1,6 @@
 # Security Policy
 
-Applies to **MetaFS `v1.1.5`** (`CLI v2`, `JSON_SCHEMA_V2` / `schema_version = 2`, project `<repo>/.metafs/state.db` `PRAGMA user_version = 5`, host `~/.metafs/resources.db` `PRAGMA user_version = 1`). There are zero `v1` compatibility aliases or `--force` shims.
+Applies to **MetaFS `v1.1.6`** (`CLI v2`, `JSON_SCHEMA_V2` / `schema_version = 2`, project `<repo>/.metafs/state.db` `PRAGMA user_version = 5`, host `~/.metafs/resources.db` `PRAGMA user_version = 1`). There are zero `v1` compatibility aliases or `--force` shims.
 
 > **Positioning — Not an OS Security Sandbox**: MetaFS is a local CoW workspace manager and build-slot orchestrator (`git worktree`++) for trusted collaborating agents and developers. Neither `--git-shim=readonly` nor the Antigravity plugin `PreToolUse` path-remapping hook is an OS kernel sandbox (no Landlock/Seatbelt/container containment). If you execute untrusted or adversarial code, run the agent inside a container or VM.
 
