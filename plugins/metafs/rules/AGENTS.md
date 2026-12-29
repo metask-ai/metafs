@@ -1,6 +1,6 @@
 # MetaFS Workspace & Swarm Isolation Rules
 
-- On repos where `METAFS_NODE_ID` is unset and `SessionStart` reported no MetaFS initialization, stay silent and do not invoke MetaFS tools unless the user asks.
+- On uninitialized repos where `METAFS_NODE_ID` is unset and `SessionStart` reported no MetaFS init, stay silent for ordinary single-agent edits; when the user asks for MetaFS OR the task calls for `git worktree`, multiple parallel working directories, parallel coding agents, or `/swarm` inside a Git repo (with at least one commit), load `metafs-swarm` and initialize with `metafs sys init`.
 - If `METAFS_NODE_ID` is set, load skill `metafs-workspace` before starting servers, running builds, or editing files; never run `git init` in `work/`.
 - In a MetaFS-initialized repo (or when coordinating parallel coding agents / `/swarm`), load skill `metafs-swarm`.
 - **Never** run `git worktree add` or spawn workers with `workspace: "share"` / `"branch"` in a MetaFS repo: provision via `metafs_prepare_worker` (or `metafs create <name> --from host`) first, then use `workspace: "inherit"`.

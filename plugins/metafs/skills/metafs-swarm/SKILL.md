@@ -1,6 +1,6 @@
 ---
 name: metafs-swarm
-description: Coordinator runbook for replacing git worktree / swarm(workspace:"share") with sub-second MetaFS CoW workspaces (<repo>/.metafs/), lifecycle-bound KV slots, dynamic port/dir bindings, pooled build leases, and clean branch export in Antigravity invoke_subagent and /swarm workflows.
+description: Coordinator runbook for replacing git worktree, EnterWorktree, Agent(isolation:"worktree"), and swarm(workspace:"share"|"branch") with sub-second MetaFS CoW workspaces (<repo>/.metafs/), lifecycle-bound KV slots, dynamic port/dir bindings, pooled build leases, and clean branch export across Antigravity, Claude Code, and Codex.
 ---
 
 # MetaFS Parallel-Agent & Swarm Orchestration (`CLI v2`)
@@ -34,6 +34,7 @@ MetaFS is a CoW workspace manager (`git worktree`++), **not** an OS kernel secur
 Keep write commands minimal (`create`, `exec`, `snap`, `export`, `rm`, `restore`); rely on rich read-only observability (`metafs_overview`, `metafs status <ws> --json`, `metafs diff`, `metafs leases --json`, `metafs ops --json`) so agents never guess or run `lsof | xargs kill -9`.
 
 ### Step 0: Check State
+- Ensure `git` is installed and the target directory is a Git repository with at least one commit (run `git init` and make an initial commit first if needed).
 - Call `metafs_overview` (or `metafs ls --json`).
 - If the repo is not initialized yet, run `metafs sys init --json` once.
 - If `ops` shows any `needs_doctor` item, run `metafs sys doctor --repair --json` before spawning workers.
