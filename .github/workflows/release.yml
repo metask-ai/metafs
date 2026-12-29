@@ -4,28 +4,48 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      sync_static_only:
+        description: "Only verify and sync install.sh, README*.md, and SKILL.md to Cloudflare R2 (no binary release)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
-  tla-model-check:
+  tla-lifecycle-v2:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.sync_static_only }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: .cache/tla
+          key: tla2tools-v1.8.0-660e7b331afb
+      - name: Run MetaFSNodeLifecycleV2 TLC check and verify 100% action coverage
+        run: ./scripts/check_tla.sh MetaFSNodeLifecycleV2
+
+  tla-core-and-trace:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.sync_static_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
+          cache-key: release-tla-trace
       - uses: actions/cache@v6
         with:
           path: .cache/tla
           key: tla2tools-v1.8.0-660e7b331afb
-      - name: Run TLC model checker and verify 100% action coverage
-        run: ./scripts/check_tla.sh
+      - name: Run fast TLC specs and verify 100% action coverage
+        run: ./scripts/check_tla.sh MetaFSBuildSlots MetaFSGitWorktree MetaFSGitStorage MetaFSPreToolJail MetaFSResourceLedger
       - name: Run Layer 3 ledger delta trace validation
         run: ./scripts/check_tla_trace.sh
 
   test-linux:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.sync_static_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -33,20 +53,25 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
+          cache-key: release-test-linux
       - name: Run test suite (Linux)
         run: |
+          sh -n install.sh
+          bash --posix -n install.sh
+          zig build
           zig build test --summary all
-          zig build -Doptimize=ReleaseSafe
           python3 bench/test_track3_ref_stress.py --bin zig-out/bin/metafs
           METAFS_BIN="$PWD/zig-out/bin/metafs" node plugins/metafs/scripts/test_plugin.mjs
 
   linux-reflink-smoke:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.sync_static_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
+          cache-key: release-linux-reflink
       - name: Install btrfs/xfs and build tools
         run: |
           sudo apt-get update
@@ -68,10 +93,12 @@ jobs:
           path: /tmp/linux_reflink_results.json
           if-no-files-found: warn
 
-  release:
-    needs: [tla-model-check, test-linux, linux-reflink-smoke]
+  build-macos:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.sync_static_only }}
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 60
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ runner.tool_cache }}/metafs-zig-cache-0.16.0
     steps:
       - uses: actions/checkout@v7
         with:
@@ -79,8 +106,15 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
+          use-cache: false
+      - name: Guard persistent Zig global cache size
+        run: |
+          if [ -d "$ZIG_GLOBAL_CACHE_DIR" ] && [ "$(du -sm "$ZIG_GLOBAL_CACHE_DIR" | awk '{print $1}')" -gt 2048 ]; then
+            rm -rf "$ZIG_GLOBAL_CACHE_DIR"
+          fi
       - name: Run test suite
         run: |
+          sh -n install.sh
           zig build test --summary all
           zig build -Doptimize=ReleaseSafe
           METAFS_BIN="$PWD/zig-out/bin/metafs" node plugins/metafs/scripts/test_plugin.mjs
@@ -91,8 +125,31 @@ jobs:
           else
             ./scripts/build_release.sh
           fi
+      - name: Upload release archives artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dist
+          path: dist/
+          retention-days: 1
+
+  publish:
+    needs: [tla-lifecycle-v2, tla-core-and-trace, test-linux, linux-reflink-smoke, build-macos]
+    if: ${{ github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-dist
+          path: dist
+      - name: Verify checksums and tag match
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          VER="$(tr -d '\r\n' < dist/VERSION)"
+          test "v${VER}" = "${GITHUB_REF_NAME}"
       - name: Upload release assets to Cloudflare R2 (metafs.metask.ai)
-        if: github.ref_type == 'tag'
         env:
           CF_R2_ACCOUNT_ID: ${{ secrets.CF_R2_ACCOUNT_ID }}
           CF_R2_API_TOKEN: ${{ secrets.CF_R2_API_TOKEN }}
@@ -125,10 +182,49 @@ jobs:
           put_r2 "README.zh-CN.md" "README.zh-CN.md" "text/markdown; charset=utf-8"
           put_r2 "SKILL.md" "skills/metafs/SKILL.md" "text/markdown; charset=utf-8"
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/metafs-*.tar.gz
             dist/SHA256SUMS.txt
             dist/VERSION
+
+  sync-static:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_static_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify installer syntax and SKILL.md parity
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          bash --posix -n install.sh
+          diff -u \
+            <(sed '2s/^name: metafs$/name: metafs-workspace/' skills/metafs/SKILL.md) \
+            plugins/metafs/skills/metafs-workspace/SKILL.md
+      - name: Sync static assets to Cloudflare R2 (metafs.metask.ai)
+        env:
+          CF_R2_ACCOUNT_ID: ${{ secrets.CF_R2_ACCOUNT_ID }}
+          CF_R2_API_TOKEN: ${{ secrets.CF_R2_API_TOKEN }}
+          CF_R2_BUCKET: metafs-releases
+        run: |
+          set -euo pipefail
+          if [[ -z "${CF_R2_ACCOUNT_ID:-}" || -z "${CF_R2_API_TOKEN:-}" ]]; then
+            echo "ERROR: CF_R2_ACCOUNT_ID / CF_R2_API_TOKEN secrets are required for sync-static." >&2
+            exit 1
+          fi
+          put_r2() {
+            local key="$1"
+            local file="$2"
+            local ctype="$3"
+            curl -fsSL -X PUT \
+              -H "Authorization: Bearer ${CF_R2_API_TOKEN}" \
+              -H "Content-Type: ${ctype}" \
+              --data-binary "@${file}" \
+              "https://api.cloudflare.com/client/v4/accounts/${CF_R2_ACCOUNT_ID}/r2/buckets/${CF_R2_BUCKET}/objects/${key}" >/dev/null
+          }
+          put_r2 "install.sh" "install.sh" "text/plain; charset=utf-8"
+          put_r2 "README.md" "README.md" "text/markdown; charset=utf-8"
+          put_r2 "README.zh-CN.md" "README.zh-CN.md" "text/markdown; charset=utf-8"
+          put_r2 "SKILL.md" "skills/metafs/SKILL.md" "text/markdown; charset=utf-8"

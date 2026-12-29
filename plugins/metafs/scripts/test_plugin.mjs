@@ -1166,7 +1166,98 @@ async function main() {
     } finally {
       fs.rmSync(jailTmpDir, { recursive: true, force: true });
     }
-    console.log("PASS 8/8: Studio UI CLI v2 regressions and adversarial PreToolUse Path-Jail E2E suite");
+    console.log("PASS 8/9: Studio UI CLI v2 regressions and adversarial PreToolUse Path-Jail E2E suite");
+
+    // 9. install.sh POSIX syntax + isolated file:// auto-install/upgrade/uninstall contract test.
+    const installShPath = path.join(REPO_ROOT, "install.sh");
+    execFileSync("sh", ["-n", installShPath], { stdio: "pipe" });
+    const instTarget =
+      process.platform === "darwin" && process.arch === "arm64"
+        ? "aarch64-macos"
+        : process.platform === "linux" && process.arch === "x64"
+          ? "x86_64-linux-musl"
+          : process.platform === "linux" && process.arch === "arm64"
+            ? "aarch64-linux-musl"
+            : null;
+    assert.ok(instTarget, `unsupported test platform for install.sh check: ${process.platform}/${process.arch}`);
+    const instTmp = fs.mkdtempSync(path.join(os.tmpdir(), "metafs-install-test-"));
+    try {
+      const crypto = await import("node:crypto");
+      const r2Dir = path.join(instTmp, "r2");
+      const stagePkgRoot = path.join(instTmp, "stage");
+      const pkgName = `metafs-9.9.9-${instTarget}`;
+      const pkgDir = path.join(stagePkgRoot, pkgName);
+      fs.mkdirSync(path.join(r2Dir, "latest"), { recursive: true });
+      fs.mkdirSync(path.join(r2Dir, "v9.9.9"), { recursive: true });
+      fs.mkdirSync(path.join(pkgDir, "skills", "metafs"), { recursive: true });
+      fs.mkdirSync(path.join(pkgDir, "plugins", "metafs"), { recursive: true });
+      fs.mkdirSync(path.join(pkgDir, ".claude-plugin"), { recursive: true });
+      fs.mkdirSync(path.join(pkgDir, ".agents", "plugins"), { recursive: true });
+
+      const dummyBin = path.join(pkgDir, "metafs");
+      fs.writeFileSync(dummyBin, "#!/bin/sh\necho 'metafs 9.9.9 (test)'\n", "utf8");
+      fs.chmodSync(dummyBin, 0o755);
+      fs.writeFileSync(path.join(pkgDir, "skills", "metafs", "SKILL.md"), "---\nname: metafs\n---\n", "utf8");
+      fs.writeFileSync(path.join(pkgDir, "plugins", "metafs", "plugin.json"), '{"name":"metafs","version":"9.9.9"}\n', "utf8");
+      fs.writeFileSync(path.join(pkgDir, ".claude-plugin", "marketplace.json"), '{"name":"metafs","plugins":[]}\n', "utf8");
+      fs.writeFileSync(path.join(pkgDir, ".agents", "plugins", "marketplace.json"), '{"name":"metafs","plugins":[]}\n', "utf8");
+
+      const archiveName = `${pkgName}.tar.gz`;
+      const archivePath = path.join(r2Dir, "v9.9.9", archiveName);
+      execFileSync("tar", ["-C", stagePkgRoot, "-czf", archivePath, pkgName], { stdio: "pipe" });
+      const digest = crypto.createHash("sha256").update(fs.readFileSync(archivePath)).digest("hex");
+      fs.writeFileSync(path.join(r2Dir, "v9.9.9", "SHA256SUMS.txt"), `${digest}  ${archiveName}\n`, "utf8");
+      fs.writeFileSync(path.join(r2Dir, "latest", "VERSION"), "9.9.9\n", "utf8");
+
+      const stubBin = path.join(instTmp, "bin");
+      const stubLog = path.join(instTmp, "stub.log");
+      fs.mkdirSync(stubBin, { recursive: true });
+      for (const tool of ["claude", "codex"]) {
+        const stubPath = path.join(stubBin, tool);
+        fs.writeFileSync(
+          stubPath,
+          `#!/bin/sh\nprintf '${tool} %s\\n' "$*" >> "${stubLog}"\nexit 0\n`,
+          "utf8"
+        );
+        fs.chmodSync(stubPath, 0o755);
+      }
+
+      const isoHome = path.join(instTmp, "home");
+      fs.mkdirSync(path.join(isoHome, ".gemini"), { recursive: true });
+      const instEnv = cleanHostEnv({
+        HOME: isoHome,
+        PATH: `${stubBin}:${process.env.PATH || "/usr/bin:/bin"}`,
+        METAFS_BASE_URL: `file://${r2Dir}`,
+      });
+      execFileSync("sh", [installShPath, "--auto"], { env: instEnv, stdio: "pipe" });
+
+      const mpDir = path.join(isoHome, ".local", "share", "metafs", "marketplace");
+      assert.ok(fs.existsSync(path.join(isoHome, ".local", "bin", "metafs")), "installed binary missing");
+      assert.ok(fs.existsSync(path.join(isoHome, ".agents", "skills", "metafs", "SKILL.md")), "standalone skill missing");
+      assert.ok(fs.existsSync(path.join(isoHome, ".gemini", "config", "plugins", "metafs", "plugin.json")), "antigravity plugin missing");
+      assert.ok(fs.existsSync(mpDir), "offline marketplace missing");
+      assert.equal(fs.existsSync(path.join(isoHome, ".metafs")), false, "installer must not create ~/.metafs");
+
+      const stubLines = fs.readFileSync(stubLog, "utf8").trim().split("\n");
+      const expectedCalls = [
+        `claude plugin marketplace add ${mpDir}`,
+        "claude plugin marketplace update metafs",
+        "claude plugin install metafs@metafs",
+        "claude plugin update metafs@metafs",
+        `codex plugin marketplace add ${mpDir}`,
+        "codex plugin add metafs@metafs",
+      ];
+      assert.deepEqual(stubLines, expectedCalls, `unexpected stub CLI sequence: ${JSON.stringify(stubLines)}`);
+
+      execFileSync("sh", [installShPath, "--uninstall"], { env: instEnv, stdio: "pipe" });
+      assert.equal(fs.existsSync(path.join(isoHome, ".local", "bin", "metafs")), false, "uninstall left binary");
+      assert.equal(fs.existsSync(path.join(isoHome, ".local", "share", "metafs")), false, "uninstall left share dir");
+      assert.equal(fs.existsSync(path.join(isoHome, ".agents", "skills", "metafs")), false, "uninstall left skill");
+      assert.equal(fs.existsSync(path.join(isoHome, ".gemini", "config", "plugins", "metafs")), false, "uninstall left antigravity plugin");
+    } finally {
+      fs.rmSync(instTmp, { recursive: true, force: true });
+    }
+    console.log("PASS 9/9: install.sh POSIX syntax and isolated auto-install/upgrade/uninstall contract");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

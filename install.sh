@@ -410,10 +410,13 @@ stage_offline_marketplace() {
 install_claude_from_marketplace() {
     _mp_dir="$1"
     if command -v claude >/dev/null 2>&1; then
-        if claude plugin marketplace add "$_mp_dir" >/dev/null 2>&1 && \
-           claude plugin install metafs@metafs >/dev/null 2>&1; then
-            info "Installed Claude Code plugin: metafs@metafs (from ${_mp_dir})"
-            return 0
+        if claude plugin marketplace add "$_mp_dir" >/dev/null 2>&1; then
+            claude plugin marketplace update metafs >/dev/null 2>&1 || :
+            if claude plugin install metafs@metafs >/dev/null 2>&1; then
+                claude plugin update metafs@metafs >/dev/null 2>&1 || :
+                info "Installed Claude Code plugin: metafs@metafs (from ${_mp_dir})"
+                return 0
+            fi
         fi
         warn "Claude CLI auto-install needed interactive confirmation; staged offline plugin at ${_mp_dir}/plugins/metafs"
         info "  Run inside Claude Code: /plugin install metafs --marketplace ${_mp_dir}"

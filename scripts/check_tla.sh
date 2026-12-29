@@ -111,10 +111,26 @@ if zero:
 PY
 }
 
-run_spec "MetaFSBuildSlots"
-run_spec "MetaFSGitWorktree"
-run_spec "MetaFSNodeLifecycleV2"
-run_spec "MetaFSGitStorage"
-run_spec "MetaFSPreToolJail"
-run_spec "MetaFSResourceLedger"
-echo "All TLA+ specs passed with 0 errors and 100% action coverage."
+if [[ "$#" -gt 0 ]]; then
+  SPECS=("$@")
+  for spec in "${SPECS[@]}"; do
+    if [[ ! -f "$ROOT_DIR/specs/tla/${spec}.tla" || ! -f "$ROOT_DIR/specs/tla/${spec}.cfg" ]]; then
+      echo "ERROR: unknown TLA+ spec '${spec}' (expected specs/tla/${spec}.tla and .cfg)" >&2
+      exit 2
+    fi
+  done
+else
+  SPECS=(
+    "MetaFSBuildSlots"
+    "MetaFSGitWorktree"
+    "MetaFSNodeLifecycleV2"
+    "MetaFSGitStorage"
+    "MetaFSPreToolJail"
+    "MetaFSResourceLedger"
+  )
+fi
+
+for spec in "${SPECS[@]}"; do
+  run_spec "$spec"
+done
+echo "All requested TLA+ specs (${#SPECS[@]}) passed with 0 errors and 100% action coverage."
