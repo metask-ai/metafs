@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.1 (2026-12-30)
+
+Foundation stabilization fixing split-brain lease accounting, non-bare Layer-1 `.metafs/.git` compatibility with `libgit2`/Cargo, in-worktree `-C` traversal in `git-shim=readonly`, and MCP `warm_cache` forwarding (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2`; `state.db` `user_version = 5` and `resources.db` `user_version = 1` unchanged).
+
+### Fixed
+- **Unified `CompositeResourceLedger` (`src/cli/cmd_ctx.zig`, `src/store/slots.zig`, `src/cli/exec_env.zig`, `src/cli/cmd_export_rm.zig`, `src/cli/cmd_snap_restore.zig`, `src/cli/cmd_sys.zig`, `src/cli/doctor.zig`, `src/cli/warm_cache.zig`)**: accounts and checks active/zombie build slot leases across both `$HOME/.metafs/resources.db` and `<repo>/.metafs/state.db` (deduped on `(holder_pid, pid_start_time_ms)`) without lock or transaction nesting, exposes `ledger_scope` (`"global" | "repo_fallback" | "composite"`) and per-lease `ledger` (`"global" | "repo_local"`) in `metafs leases --json`, probes `hasTable("build_slot_leases")` and falls back to `immutable=1` read-only peer DB handles under read-only/Seatbelt `METAFS_HOME`, and avoids touching `$HOME/.metafs` on read-only and `--no-slot` commands.
+- **Non-bare Layer-1 clean-shield barrier (`src/cli/barrier.zig`, `src/cli/cmd_ctx.zig`)**: switched `.metafs/.git/config` from `bare = true` to `bare = false` and stopped writing (and auto-removes legacy) wildcard `.metafs/.gitignore` (`*`), unblocking `libgit2` and Cargo (`cargo test`, `cargo package --list --allow-dirty`) inside workspaces while keeping host `git clean -fdx` protection and automatically migrating existing repositories via `metafs sys doctor --repair`. Also matches `.metafs/.git/HEAD` directly so legacy/partial barrier configs never confuse host repo discovery.
+- **In-worktree chained `-C <dir>` in `git-shim=readonly` (`src/cli/git_shim.zig`)**: resolves `-C <dir>` step by step via `realPathOwned` and enforces `isPathInsideWorkTree` so read-only Git queries across subdirectories inside `work/` work without relaxing `ro-gitdir`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, or `--no-ext-diff`/`--no-textconv` isolation.
+- **MCP `warm_cache` forwarding (`plugins/metafs/scripts/mcp-server.mjs`)**: `metafs_prepare_worker` now forwards `warm_cache: data.warm_cache ?? null` from `metafs create --json`.
+
 ## v1.2.0 (2026-12-30)
 
 Dual-layer configuration, ABI-keyed warm build caches, default-on self-populating Zig auto-harvest with true file-level LRU caps, and concurrency-hardened `warm_cache.zig` extraction (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2`; `state.db` `user_version = 5` and `resources.db` `user_version = 1` unchanged).

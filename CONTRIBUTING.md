@@ -1,6 +1,6 @@
 # Contributing to MetaFS
 
-Thank you for contributing to MetaFS (`v1.2.0` / `CLI v2` / `JSON_SCHEMA_V2`). Please follow the conventions below so builds, formal specs, memory safety guarantees, and JSON contracts stay rock solid.
+Thank you for contributing to MetaFS (`v1.2.1` / `CLI v2` / `JSON_SCHEMA_V2`). Please follow the conventions below so builds, formal specs, memory safety guarantees, and JSON contracts stay rock solid.
 
 Authoritative specifications for `v1.1+`: [`docs/RFC_V2_DOMAIN_MODEL.md`](docs/RFC_V2_DOMAIN_MODEL.md), [`docs/RFC_LOCAL_STORAGE_AND_SLOTS.md`](docs/RFC_LOCAL_STORAGE_AND_SLOTS.md), and [`docs/JSON_SCHEMA_V2.md`](docs/JSON_SCHEMA_V2.md). (`DESIGN.md` is historical `v0.2.0`; `docs/JSON_SCHEMA_V1.md` is historical `v0.3.0`.)
 
@@ -45,7 +45,7 @@ Do not introduce reverse or sideways imports across `store`, `cow`, `git`, and `
 - Never silently swallow errors from Git ref updates, state transitions, or filesystem trust checks.
 - Keep `CLI v2` hard-cut clean: do not re-introduce removed `v1` aliases, `--force`, or `DEPRECATED` shims (`CLI_V1_REMOVED` / `FORCE_FLAG_REMOVED`, exit `2`).
 
-## JSON Schema v2 Contract (`v1.2.0` / `CLI v2`)
+## JSON Schema v2 Contract (`v1.2.1` / `CLI v2`)
 
 `docs/JSON_SCHEMA_V2.md` is frozen at `schema_version: 2`:
 - You may add new optional fields in a backward-compatible way, documenting them in `docs/JSON_SCHEMA_V2.md`.
