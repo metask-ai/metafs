@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.1.7 (2026-12-30)
+
+Self-update release adding the pure-Zig `metafs update` subcommand with SHA-256 verification and pre-swap binary validation (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2`; `state.db` `user_version = 5` and `resources.db` `user_version = 1` unchanged).
+
+### Added
+- **`metafs update` self-updater (`src/cli/cmd_update.zig`, `src/cli/args.zig`, `src/cli/root.zig`, `docs/JSON_SCHEMA_V2.md`, `docs/AGENT_INSTALL.md`, `README.md`, `README.zh-CN.md`)**: supports `--version <ver>`, `--check`, `--binary-only`, `--dry-run`, and `--json` without requiring a Git repo, `.metafs/`, or remote shell execution. Uses `METAFS_BASE_URL` (default `https://metafs.metask.ai`, supports GitHub Releases `.../releases` and `file://` for offline testing) and `METAFS_INSTALL_DIR` (defaults to the running binary's directory). Enforces strict single-entry 64-hex SHA-256 verification before extraction, pre-swap `<stage_bin> --version` validation before atomic replacement, `DEV_BUILD_SELF_UPDATE` protection for `.../zig-out/bin/metafs`, cryptographic lazy temp directories (`store.generateId` + atomic `createDir`), and best-effort sync of standalone skill, Antigravity plugin, and Claude Code / Codex offline marketplace.
+- **Plugin jail guard & offline E2E suite (`plugins/metafs/scripts/metafs-lib.mjs`, `plugins/metafs/scripts/test_plugin.mjs`, `src/cli/e2e/contracts_test.zig`)**: blocked `metafs update` inside jailed workspaces and added an 8-scenario offline E2E test covering `--check`, `--dry-run`, verified install + skill/plugin sync, `--binary-only`, `already_latest`, tampered archive `CHECKSUM_MISMATCH`, `DEV_BUILD_SELF_UPDATE`, and broken-binary pre-swap `VERIFY_FAILED` rollback preservation.
+
+### Fixed
+- **Single-source version validator & CLI help parity (`src/cli/args.zig`, `src/cli/root.zig`, `src/cli/cmd_update.zig`)**: exported `args.normalizeReleaseVersion` shared by argument parsing and `cmd_update`, rejected trailing tokens on matching `SHA256SUMS.txt` lines, reported accurate `update_available` and canonical `effects.runtime_paths`, made Claude CLI plugin sync accept successful `update` after `add`, and listed `metafs version [--json]` in `metafs --help`.
+
 ## v1.1.6 (2026-12-30)
 
 Zig warm-cache release adding clean-B0 Zig `sys warm`, `adapters.zig.warm_cache_cow` CoW seeding, and automatic Zig `0.16.0` `.zig-cache/h/*.txt` manifest relativization (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2` unchanged; `state.db` `user_version = 5` and `resources.db` `user_version = 1` unchanged).

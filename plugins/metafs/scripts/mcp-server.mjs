@@ -14,7 +14,7 @@ import {
 
 const SERVER_INFO = {
   name: "metafs-core",
-  version: "1.1.6",
+  version: "1.1.7",
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
