@@ -1,18 +1,16 @@
 ---
 name: metafs-swarm
-description: Coordinator runbook for replacing git worktree, EnterWorktree, Agent(isolation:"worktree"), and swarm(workspace:"share"|"branch") with sub-second MetaFS CoW workspaces (<repo>/.metafs/), lifecycle-bound KV slots, dynamic port/dir bindings, pooled build leases, and clean branch export across Antigravity, Claude Code, and Codex.
+description: Coordinator runbook for replacing git worktree, EnterWorktree, Agent(isolation:"worktree"), and swarm(workspace:"share"|"branch") with MetaFS's three primitives — Isolation (sub-second CoW workspaces under <repo>/.metafs/ and clean branch export), Resource (lifecycle-bound slots/ports, pooled build leases, and dynamic --lock mutexes), and Cache (declarative warm_dirs and sys warm CoW caching) across Antigravity, Claude Code, and Codex.
 ---
 
 # MetaFS Parallel-Agent & Swarm Orchestration (`CLI v2`)
 
 Use this runbook whenever you coordinate parallel coding agents or isolated risky experiments in a repository backed by MetaFS.
 
-## Why MetaFS Replaces `git worktree`
-- **Project-local `<repo>/.metafs/` storage**: zero writes outside the repo for code copies (`nodes/`), `state.db`, `runtime/`, `ephemeral/`, `warm/`, or `shims/`; `mv <repo>` works with zero migration; two-layer Git barrier shields `.metafs/` from `git clean -fdx` and blocks raw `git` inside `work/` with exit `128`.
-- **Language-agnostic declarative `warm_dirs` cache**: declare `"warm_dirs": [{"path": "<dir>", "exclude": [...], "max_mb": N}]` in `.metafs.json` or `.metafs/config.json` (CoW-seeded on `create`, lazy-seeded before pooled `exec`, auto-harvested on exit `0`, bounded by `build.warm_max_mb`); run `metafs sys warm [<ws>|--from host|<ws>] -- <cmd...>` to pre-warm explicitly (v1 `adapters` removed in v2.0.0).
-- **Deterministic runtime isolation (`Binding`, `slots`, & dynamic `--lock`)**: each workspace gets its own `slot`, `namespace`, safe non-ephemeral TCP ports (`20000–29999` by default via pure host-global `~/.metafs/resources.db` with zero project metadata), `dirs`, and lifecycle-bound free KV variables (`slots` / `METAFS_SLOT_*`) wiped on `rm`. Shared scarce resources use `metafs exec --lock <name>[:count]` (configured via `"resources": {"<name>": <cap>}`, deadlock-free alphabetical acquisition, `METAFS_LOCKS`).
-- **Global build concurrency control (`Lease`)**: `metafs exec <ws> -- <cmd>` throttles parallel heavy builds automatically instead of OOM-thrashing the host.
-- **Zero `.git/worktrees/` or host branch pollution**: O(1) `snap`, `restore`, `diff`, `export`, and `rm`.
+## Why MetaFS Replaces `git worktree` (Three Primitives)
+- **1. Isolation (`<repo>/.metafs/`)**: zero writes outside the repo for code copies (`nodes/`), `state.db`, `runtime/`, `ephemeral/`, `warm/`, or `shims/`; `mv <repo>` works with zero migration; two-layer Git barrier shields `.metafs/` from `git clean -fdx` and blocks raw `git` inside `work/` with exit `128`; zero `.git/worktrees/` or host branch pollution with O(1) `snap`, `restore`, `diff`, `export`, and `rm`.
+- **2. Resource (`slots`/`bindings`, `Lease`, & `--lock`)**: each workspace gets its own `slot`, `namespace`, safe non-ephemeral TCP ports (`20000–29999` by default via host-global `~/.metafs/resources.db` with zero project metadata), `dirs`, and lifecycle-bound free KV variables (`slots` / `METAFS_SLOT_*`) wiped on `rm`. `metafs exec <ws> -- <cmd>` throttles parallel heavy builds automatically (`Lease`) instead of OOM-thrashing the host. Shared scarce resources use `metafs exec --lock <name>[:count]` (configured via `"resources": {"<name>": <cap>}`, deadlock-free alphabetical acquisition, `METAFS_LOCKS`).
+- **3. Cache (`exclude_dirs` & `warm_dirs`)**: separate disposable outputs (`exclude_dirs`) from reusable build caches (`"warm_dirs": [{"path":"<dir>","exclude":[...],"max_mb":N}]`, bounded by `build.warm_max_mb`, default `4096`) in `.metafs.json` or gitignored `.metafs/config.json`. Snapshots live outside `work/` under `.metafs/warm/dirs/<slug>/` — CoW-seeded on `create`, lazy-seeded before pooled `exec`, auto-harvested on clean exit `0`, and explicitly pre-warmed via `metafs sys warm [<ws>|--from host|<ws>] -- <cmd...>`.
 
 ## Isolation Modes (Anti-Footgun Guardrails — Not an OS Security Sandbox)
 
@@ -33,10 +31,15 @@ MetaFS is a CoW workspace manager (`git worktree`++), **not** an OS kernel secur
 
 Keep write commands minimal (`create`, `exec`, `snap`, `export`, `rm`, `restore`); rely on rich read-only observability (`metafs_overview`, `metafs status <ws> --json`, `metafs diff`, `metafs leases --json`, `metafs ops --json`) so agents never guess or run `lsof | xargs kill -9`.
 
-### Step 0: Check State
+### Step 0: Check State & Configure Cache/Resources
 - Ensure `git` is installed and the target directory is a Git repository with at least one commit (run `git init` and make an initial commit first if needed).
 - Call `metafs_overview` (or `metafs ls --json`).
-- If the repo is not initialized yet, run `metafs sys init --json` once. (Declare shared `slots`/config in `.metafs.json` or machine-local overrides in gitignored `.metafs/config.json`; there is no `metafs slot` subcommand.)
+- If the repo is not initialized yet, run `metafs sys init --json` once.
+- Check `.metafs.json` and gitignored `.metafs/config.json`. On compiled or monorepo projects without config, write gitignored `.metafs/config.json` (do not dirty tracked `.metafs.json` for machine-local tuning) declaring:
+  - `exclude_dirs` for disposable outputs (e.g. `["zig-out", "dist", ".pytest_cache"]`)
+  - `warm_dirs` for reusable build caches with volatile subdirs excluded (e.g. `[{"path": "target", "exclude": ["debug/incremental", "tmp"], "max_mb": 2048}]` or `[{"path": ".zig-cache", "exclude": ["tmp"], "max_mb": 2048}]`)
+  - `build.warm_max_mb` (default `4096`) and scarce `resources` (e.g. `{"db": 1, "gpu": 2}`)
+- Optionally run `metafs sys warm --from host --json -- <build-cmd>` before fanning out workers so wave 1 starts warm (otherwise pooled `exec` auto-harvests after the first clean exit `0`).
 - If `ops` shows any `needs_doctor` item, run `metafs sys doctor --repair --json` before spawning workers.
 
 ### Step 1: Provision Worker Workspaces (NEVER `workspace: "share"` / `"branch"`)
@@ -47,7 +50,7 @@ Keep write commands minimal (`create`, `exec`, `snap`, `export`, `rm`, `restore`
   - `owner_scope`: exact file/module ownership
   - `done_criteria`: exact verification commands & acceptance criteria
   - `git_shim`: `"readonly"` (default; supports read-only `git` in build tools while failing closed with exit `126` on mutating `git`) or `"off"`
-- `metafs_prepare_worker` runs `metafs create` and returns `work_path`, `bindings`, `recommended_subagent_call`, `recommended_swarm_call`, and the guardrail-marked `worker_brief`.
+- `metafs_prepare_worker` runs `metafs create` and returns `work_path`, `bindings`, `warm_cache`, `recommended_subagent_call`, `recommended_swarm_call`, and the guardrail-marked `worker_brief`. Inspect `warm_cache` (`hit`/`miss`/`skipped`/`error`) to confirm CoW cache seeding actually landed.
 - Read-only investigators and verifiers do **not** need a new workspace — spawn them with `Workspace: "inherit"` pointed at the host or target worker's `work_path`.
 
 ### Step 2: Fan Out Workers with `Workspace: "inherit"`
