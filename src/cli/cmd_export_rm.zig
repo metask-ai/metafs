@@ -24,6 +24,8 @@ const loadNodeEphemeralExcludes = cmd_ctx.loadNodeEphemeralExcludes;
 const makeGitEnv = cmd_ctx.makeGitEnv;
 const nowMs = cmd_ctx.nowMs;
 const openRepoContextOrErr = cmd_ctx.openRepoContextOrErr;
+const openRepoContextWithMode = cmd_ctx.openRepoContextWithMode;
+const hasActiveBuildLeasesComposite = cmd_ctx.hasActiveBuildLeasesComposite;
 const ownStr = cmd_ctx.ownStr;
 const resolveParsedSnapshotOrErr = cmd_ctx.resolveParsedSnapshotOrErr;
 const resolveParsedTargetPreferWs = cmd_ctx.resolveParsedTargetPreferWs;
@@ -87,7 +89,7 @@ fn resolveDirtySnapshotBaseSha(
 pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "export";
-    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (openRepoContextWithMode(env, t_cmd, .local_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
     };
@@ -490,7 +492,7 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
     const ws_token: []const u8 = ws.host_alloc_token orelse ws.node_id;
 
     if (env.dry_run) {
-        if (store.hasActiveBuildLeases(ctx.resDb(), ws_token) catch {
+        if (hasActiveBuildLeasesComposite(a, env.io, &ctx, ws_token, false) catch {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to check active build slot leases", false, "");
         }) {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before removing");
@@ -568,26 +570,11 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
     };
     defer a.free(rm_payload);
 
-    // Pre-check zero live build leases on host resource ledger (never dual-tx!).
-    {
-        var slock = store.BuildSlotsLock.acquire(env.io, ctx.res_locks_dir) catch {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry");
-        };
-        defer slock.release();
-        const rdb = ctx.resDb();
-        rdb.beginImmediate() catch {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_TX_FAILED", "failed to begin lease check tx", true, "retry");
-        };
-        var ltx_ok = false;
-        defer if (!ltx_ok) rdb.rollback();
-        _ = store.reclaimDeadBuildSlots(a, rdb) catch {};
-        if (store.hasActiveBuildLeases(rdb, ws_token) catch {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to check active build slot leases", false, "");
-        }) {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before removing");
-        }
-        rdb.commit() catch {};
-        ltx_ok = true;
+    // Pre-check zero live build leases across primary + peer ledgers (never dual-tx!).
+    if (hasActiveBuildLeasesComposite(a, env.io, &ctx, ws_token, true) catch {
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to check active build slot leases", false, "");
+    }) {
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before removing");
     }
 
     // Step 1 (`state.db` tx): mark deleting + record pending rm op with opaque host_alloc_token.
@@ -625,6 +612,23 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         if (commands.test_failpoint == .rm_after_deleting_committed) {
             commands.test_failpoint = .none;
             return .general_error;
+        }
+    }
+
+    // Step 2a: check distinct peer ledger before acquiring host locks (zero lock/tx nesting!).
+    if (ctx.hasDistinctLocalPeer() or ctx.peerLeaseDb() != null) {
+        const peer_busy = commands.hasActivePeerBuildLeases(a, env.io, &ctx, ws_token, true) catch |err| switch (err) {
+            error.OpenFailed, error.PragmaInitFailed, error.ExecFailed, error.PrepareFailed, error.BindFailed, error.StepFailed, error.Busy => {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to check local peer lease ledger", true, "run `metafs sys doctor --repair`");
+            },
+            else => {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire local build_slots lock", true, "run `metafs sys doctor --repair`");
+            },
+        };
+        if (peer_busy) {
+            store.transitionWorkspaceState(&ctx.db, ws.node_id, .deleting, .corrupted, nowMs(env.io)) catch {};
+            store.finishOp(&ctx.db, op_id, .needs_doctor, "live build lease detected during rm step 2 (peer ledger)", nowMs(env.io)) catch {};
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for builds and run `metafs sys doctor --repair`");
         }
     }
 
@@ -765,7 +769,7 @@ pub fn cmdPin(env: ExecEnv, args: args_mod.PinArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_NAME", "invalid pin name", false, "use valid git ref suffix without @, :, .., or .lock");
     };
 
-    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (openRepoContextWithMode(env, t_cmd, .local_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
     };
@@ -824,7 +828,7 @@ pub fn cmdUnpin(env: ExecEnv, args: args_mod.UnpinArgs) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_NAME", "invalid pin name", false, "");
     };
 
-    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (openRepoContextWithMode(env, t_cmd, .local_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
     };

@@ -81,6 +81,8 @@ pub const SlotRequest = struct {
     repo_db: ?*Db = null,
     repo_node_id: ?[]const u8 = null,
     repo_locks_dir: ?[]const u8 = null,
+    /// Optional peer ledger DB consulted read-only before opening primary tx so split-brain pooled leases never oversubscribe.
+    peer_db: ?*Db = null,
     requested_jobs: ?u32 = null,
     mem_per_job_mb: u32 = 900,
     max_jobs_per_ws: u32 = 0,
@@ -535,16 +537,74 @@ pub fn acquireBuildSlot(
             var guard = try BuildSlotsLock.acquire(io, locks_dir);
             defer guard.release();
 
+            const PeerPooled = struct {
+                pid: i64,
+                start_ms: i64,
+                jobs: i64,
+            };
+            var peer_entries: std.ArrayList(PeerPooled) = .empty;
+            defer peer_entries.deinit(allocator);
+            if (req.lease_mode == .pooled) {
+                if (req.peer_db) |pdb| {
+                    if (pdb != db) {
+                        if (listActiveBuildSlotsReadOnly(allocator, pdb) catch null) |prows| {
+                            defer {
+                                for (prows) |*pr| pr.deinit(allocator);
+                                allocator.free(prows);
+                            }
+                            for (prows) |pr| {
+                                if (pr.lease_mode == .pooled and
+                                    isLeaseRecordAlive(pr.holder_pid, pr.pid_start_time_ms, pr.holder_pgid, pr.pgid_start_time_ms))
+                                {
+                                    peer_entries.append(allocator, .{
+                                        .pid = pr.holder_pid,
+                                        .start_ms = pr.pid_start_time_ms,
+                                        .jobs = @intCast(pr.jobs_granted),
+                                    }) catch {};
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             try db.beginImmediate();
             var tx_open = true;
             errdefer if (tx_open) db.rollback();
 
             total_reclaimed += try reclaimDeadBuildSlots(allocator, db);
 
-            const used_raw = try db.queryInt(
-                "SELECT COALESCE(SUM(jobs_granted), 0) FROM build_slot_leases WHERE lease_mode = 'pooled';",
-            );
-            const used: i64 = @max(@as(i64, 0), used_raw);
+            const PrimaryKey = struct { pid: i64, start_ms: i64 };
+            var primary_keys: std.ArrayList(PrimaryKey) = .empty;
+            defer primary_keys.deinit(allocator);
+            var used: i64 = 0;
+            {
+                var p_stmt = try db.prepare(
+                    "SELECT holder_pid, pid_start_time_ms, jobs_granted FROM build_slot_leases WHERE lease_mode = 'pooled';",
+                );
+                defer p_stmt.deinit();
+                while (try p_stmt.step()) {
+                    const pid_v = p_stmt.columnInt64(0);
+                    const start_v = p_stmt.columnInt64(1);
+                    const jobs_v = @max(@as(i64, 0), p_stmt.columnInt64(2));
+                    used += jobs_v;
+                    if (peer_entries.items.len > 0 and start_v > 0) {
+                        primary_keys.append(allocator, .{ .pid = pid_v, .start_ms = start_v }) catch {};
+                    }
+                }
+            }
+            for (peer_entries.items) |pe| {
+                var dup = false;
+                if (pe.start_ms > 0) {
+                    for (primary_keys.items) |pk| {
+                        if (pk.pid == pe.pid and pk.start_ms == pe.start_ms) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                if (!dup) used += pe.jobs;
+            }
 
             if (req.lease_mode == .unpooled) {
                 const granted = computeGrantedJobs(.unpooled, global_max, global_max, req.requested_jobs, req.max_jobs_per_ws);

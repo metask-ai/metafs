@@ -726,3 +726,58 @@ test "E2E Doctor 2: --rebuild-cache Stop Rules 1 & 2, Skip Rule, legacy v0.3.0 p
         .restore_external_direct_cursor,
     });
 }
+
+test "E2E Doctor: migrates legacy bare=true .metafs/.git and wildcard .metafs/.gitignore in place" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    const repo_store = try h.repoStorePath(gpa);
+    defer gpa.free(repo_store);
+    const l1_cfg = try Dir.path.join(gpa, &.{ repo_store, ".git", "config" });
+    defer gpa.free(l1_cfg);
+    const l1_cfg_z = try gpa.dupeZ(u8, l1_cfg);
+    defer gpa.free(l1_cfg_z);
+    if (@hasDecl(std.c, "chmod")) _ = std.c.chmod(l1_cfg_z.ptr, 0o644);
+    try Dir.cwd().writeFile(h.io, .{ .sub_path = l1_cfg, .data = "[core]\n\trepositoryformatversion = 0\n\tbare = true\n" });
+    try h.writeFile(repo_store, ".gitignore", "*\n");
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("data").?.object.get("healthy").?.bool);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(j.value.object.get("data").?.object.get("healthy").?.bool);
+    }
+    const upgraded_cfg = try h.readFile(repo_store, ".git/config");
+    defer gpa.free(upgraded_cfg);
+    try std.testing.expect(std.mem.indexOf(u8, upgraded_cfg, "bare = false") != null);
+    try std.testing.expect(!h.fileExists(repo_store, ".gitignore"));
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(j.value.object.get("data").?.object.get("healthy").?.bool);
+    }
+}

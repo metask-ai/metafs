@@ -76,6 +76,11 @@ pub fn freeOwnedStrs(allocator: std.mem.Allocator, owned: *std.ArrayList([]u8)) 
     owned.deinit(allocator);
 }
 
+pub const LedgerOpenMode = enum {
+    auto,
+    local_only,
+};
+
 pub const RepoCtx = struct {
     /// `<repo>/.metafs` (self-contained project plane)
     repo_store: []u8,
@@ -91,6 +96,8 @@ pub const RepoCtx = struct {
     res_db_path: [:0]u8,
     /// `null` when `res_fallback_local == true` so `resDb()` reuses `&self.db` (zero dual-handle deadlock!).
     res_db_opt: ?store.Db = null,
+    /// Read-only view of host `resources.db` when falling back to repo-local `state.db` under a sandbox.
+    peer_ro_res_db_opt: ?store.Db = null,
     res_fallback_local: bool = false,
 
     pub fn resDb(self: *RepoCtx) *store.Db {
@@ -98,7 +105,22 @@ pub const RepoCtx = struct {
         return &self.db;
     }
 
+    pub fn hasDistinctLocalPeer(self: *const RepoCtx) bool {
+        return !self.res_fallback_local and
+            self.res_db_opt != null and
+            !std.mem.eql(u8, self.metafs_home, self.repo_store);
+    }
+
+    pub fn peerLeaseDb(self: *RepoCtx) ?*store.Db {
+        if (self.hasDistinctLocalPeer()) return &self.db;
+        if (self.res_fallback_local) {
+            if (self.peer_ro_res_db_opt) |*pdb| return pdb;
+        }
+        return null;
+    }
+
     pub fn deinit(self: *RepoCtx, allocator: std.mem.Allocator) void {
+        if (self.peer_ro_res_db_opt) |*pdb| pdb.close();
         if (self.res_db_opt) |*rdb| rdb.close();
         self.db.close();
         self.repo.deinit(allocator);
@@ -269,8 +291,48 @@ pub const HostLedgerOpen = struct {
     res_locks_dir: []u8,
     res_db_path: [:0]u8,
     res_db_opt: ?store.Db,
+    peer_ro_res_db_opt: ?store.Db = null,
     fallback_local: bool,
 };
+
+fn tryOpenHostDbReadOnlyPeer(
+    allocator: std.mem.Allocator,
+    io: Io,
+    raw_home: []const u8,
+    repo_store: []const u8,
+) ?store.Db {
+    if (std.mem.eql(u8, raw_home, repo_store)) return null;
+    const db_plain = store.hostResourcesDbPath(allocator, raw_home) catch return null;
+    defer allocator.free(db_plain);
+    if (std.mem.startsWith(u8, db_plain, repo_store) and
+        (db_plain.len == repo_store.len or db_plain[repo_store.len] == '/'))
+    {
+        return null;
+    }
+    _ = Dir.cwd().statFile(io, db_plain, .{ .follow_symlinks = true }) catch return null;
+    const db_z = allocator.dupeZ(u8, db_plain) catch return null;
+    defer allocator.free(db_z);
+    if (store.Db.openFileReadOnly(db_z) catch null) |db_val| {
+        var db = db_val;
+        if (db.hasTable("build_slot_leases")) |exists| {
+            if (exists) return db;
+            db.close();
+            return null;
+        } else |_| {
+            // In a 0o555 / Seatbelt directory, opening a WAL-mode DB succeeds and the
+            // first query fails when SQLite tries to create `-shm`; fall back to immutable=1.
+            db.close();
+        }
+    }
+    if (store.Db.openFileReadOnlyImmutable(allocator, db_plain) catch null) |db_val| {
+        var db = db_val;
+        if (db.hasTable("build_slot_leases")) |exists| {
+            if (exists) return db;
+        } else |_| {}
+        db.close();
+    }
+    return null;
+}
 
 fn isHostLedgerWriteCmd(cmd: []const u8) bool {
     return std.mem.eql(u8, cmd, "create") or
@@ -410,6 +472,7 @@ pub fn openHostResourceLedger(
         .res_locks_dir = try allocator.dupe(u8, repo_locks_dir),
         .res_db_path = try allocator.dupeZ(u8, repo_db_path),
         .res_db_opt = null,
+        .peer_ro_res_db_opt = tryOpenHostDbReadOnlyPeer(allocator, io, raw_home, repo_store),
         .fallback_local = true,
     };
 }
@@ -575,6 +638,20 @@ fn tryDiscoverHostFromMetafsDir(
     return git.discoverRepoWithEnv(allocator, io, candidate_host, environ_map) catch null;
 }
 
+fn isLayer1BarrierRepo(
+    allocator: std.mem.Allocator,
+    io: Io,
+    host_root: []const u8,
+    git_dir: []const u8,
+) bool {
+    if (!std.mem.eql(u8, Dir.path.basename(host_root), ".metafs")) return false;
+    const head_p = Dir.path.join(allocator, &.{ git_dir, "HEAD" }) catch return false;
+    defer allocator.free(head_p);
+    const h = Dir.cwd().readFileAlloc(io, head_p, allocator, .limited(256)) catch return false;
+    defer allocator.free(h);
+    return std.mem.eql(u8, h, barrier.barrier_head_content);
+}
+
 /// Discovers the host git repository from `start_path`, falling back when invoked
 /// from inside an initialized workspace `work/` directory (without weakening raw
 /// `git`'s Layer-2 `.git` barrier).
@@ -584,8 +661,13 @@ pub fn discoverHostRepoWithEnv(
     start_path: []const u8,
     environ_map: ?*const std.process.Environ.Map,
 ) !git.RepoInfo {
-    if (git.discoverRepoWithEnv(allocator, io, start_path, environ_map)) |info| {
-        return info;
+    if (git.discoverRepoWithEnv(allocator, io, start_path, environ_map)) |info_val| {
+        var info = info_val;
+        if (!isLayer1BarrierRepo(allocator, io, info.host_root, info.git_dir)) {
+            return info;
+        }
+        // Never treat the dummy non-bare `.metafs/.git` clean-shield barrier as a real host repo.
+        info.deinit(allocator);
     } else |err| switch (err) {
         error.NotAGitRepo => {},
         else => return err,
@@ -655,6 +737,10 @@ pub fn discoverHostRepoWithEnv(
 }
 
 pub fn openRepoContextOrErr(env: ExecEnv, cmd: []const u8) RepoCtxResult {
+    return openRepoContextWithMode(env, cmd, .auto);
+}
+
+pub fn openRepoContextWithMode(env: ExecEnv, cmd: []const u8, mode: LedgerOpenMode) RepoCtxResult {
     const a = env.allocator;
     var info = discoverHostRepoWithEnv(a, env.io, env.cwd, env.environ_map) catch {
         return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, cmd, "NOT_A_GIT_REPO", "current directory is not inside a git repository", false, "cd into a git repository and retry") };
@@ -684,7 +770,9 @@ pub fn openRepoContextOrErr(env: ExecEnv, cmd: []const u8) RepoCtxResult {
         break :blk true;
     };
     if (!local_exists) {
-        const legacy_hint: []const u8 = blk: {
+        const legacy_hint: []const u8 = if (mode == .local_only)
+            "run `metafs sys init` first"
+        else blk: {
             const mh = store.resolveMetafsHome(a, env.environ_map) catch break :blk "run `metafs sys init` first";
             defer a.free(mh);
             const ldb = store.stateDbPath(a, mh) catch break :blk "run `metafs sys init` first";
@@ -726,9 +814,18 @@ pub fn openRepoContextOrErr(env: ExecEnv, cmd: []const u8) RepoCtxResult {
     a.free(repo.ws_root_path);
     repo.ws_root_path = resolved_ws_root;
 
-    const create_host_ledger = !env.dry_run and isHostLedgerWriteCmd(cmd);
-    const hl = openHostResourceLedger(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path, create_host_ledger) catch {
-        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_OPEN_FAILED", "failed to open host resource ledger", false, "") };
+    const hl: HostLedgerOpen = if (mode == .local_only) .{
+        .host_home = a.dupe(u8, p.repo_store) catch return .{ .exit_code = .general_error },
+        .res_locks_dir = a.dupe(u8, p.locks) catch return .{ .exit_code = .general_error },
+        .res_db_path = a.dupeZ(u8, p.db_path) catch return .{ .exit_code = .general_error },
+        .res_db_opt = null,
+        .peer_ro_res_db_opt = null,
+        .fallback_local = true,
+    } else blk: {
+        const create_host_ledger = !env.dry_run and isHostLedgerWriteCmd(cmd);
+        break :blk openHostResourceLedger(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path, create_host_ledger) catch {
+            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_OPEN_FAILED", "failed to open host resource ledger", false, "") };
+        };
     };
 
     return .{ .ok = .{
@@ -741,6 +838,7 @@ pub fn openRepoContextOrErr(env: ExecEnv, cmd: []const u8) RepoCtxResult {
         .res_locks_dir = hl.res_locks_dir,
         .res_db_path = hl.res_db_path,
         .res_db_opt = hl.res_db_opt,
+        .peer_ro_res_db_opt = hl.peer_ro_res_db_opt,
         .res_fallback_local = hl.fallback_local,
     } };
 }
@@ -1240,4 +1338,85 @@ pub fn loadNodeEphemeralExcludes(
         .rows = rows,
         .patterns = try pats.toOwnedSlice(allocator),
     };
+}
+
+fn checkActiveBuildLeasesReadOnlyDb(
+    allocator: std.mem.Allocator,
+    db: *store.Db,
+    owner_token_opt: ?[]const u8,
+) !bool {
+    const rows = try store.listActiveBuildSlotsReadOnly(allocator, db);
+    defer store.freeRecords(store.BuildSlotLeaseRecord, allocator, rows);
+    for (rows) |s| {
+        if (owner_token_opt) |want| {
+            const tok = s.owner_token orelse continue;
+            if (!std.mem.eql(u8, tok, want)) continue;
+        }
+        if (store.isLeaseRecordAlive(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn checkActiveBuildLeasesLockedDb(
+    allocator: std.mem.Allocator,
+    io: Io,
+    db: *store.Db,
+    locks_dir: []const u8,
+    owner_token_opt: ?[]const u8,
+) !bool {
+    var slock = try store.BuildSlotsLock.acquire(io, locks_dir);
+    defer slock.release();
+    try db.beginImmediate();
+    var tx_ok = false;
+    defer if (!tx_ok) db.rollback();
+    _ = store.reclaimDeadBuildSlots(allocator, db) catch {};
+    const busy = if (owner_token_opt) |tok|
+        try store.hasActiveBuildLeases(db, tok)
+    else blk: {
+        const rows = try store.listActiveBuildSlots(allocator, db);
+        defer store.freeRecords(store.BuildSlotLeaseRecord, allocator, rows);
+        break :blk rows.len > 0;
+    };
+    try db.commit();
+    tx_ok = true;
+    return busy;
+}
+
+/// Checks `owner_token_opt` (or any lease if null) against the peer ledger only
+/// (without holding primary `BuildSlotsLock`, preventing lock/tx nesting).
+pub fn hasActivePeerBuildLeases(
+    allocator: std.mem.Allocator,
+    io: Io,
+    ctx: *RepoCtx,
+    owner_token_opt: ?[]const u8,
+    do_reclaim_locked: bool,
+) !bool {
+    if (ctx.hasDistinctLocalPeer()) {
+        if (do_reclaim_locked) {
+            return try checkActiveBuildLeasesLockedDb(allocator, io, &ctx.db, ctx.locks_dir, owner_token_opt);
+        }
+        return try checkActiveBuildLeasesReadOnlyDb(allocator, &ctx.db, owner_token_opt);
+    }
+    if (ctx.peer_ro_res_db_opt) |*pdb| {
+        return checkActiveBuildLeasesReadOnlyDb(allocator, pdb, owner_token_opt) catch false;
+    }
+    return false;
+}
+
+/// Checks `owner_token` across BOTH primary `ctx.resDb()` and peer ledger (sequentially, zero lock nesting).
+pub fn hasActiveBuildLeasesComposite(
+    allocator: std.mem.Allocator,
+    io: Io,
+    ctx: *RepoCtx,
+    owner_token: []const u8,
+    do_reclaim_locked: bool,
+) !bool {
+    if (do_reclaim_locked) {
+        if (try checkActiveBuildLeasesLockedDb(allocator, io, ctx.resDb(), ctx.res_locks_dir, owner_token)) return true;
+    } else {
+        if (try checkActiveBuildLeasesReadOnlyDb(allocator, ctx.resDb(), owner_token)) return true;
+    }
+    return try hasActivePeerBuildLeases(allocator, io, ctx, owner_token, do_reclaim_locked);
 }

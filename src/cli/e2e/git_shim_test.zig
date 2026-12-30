@@ -85,7 +85,7 @@ test "E2E Git Shim & Barrier: two-layer barrier, ro-gitdir, readonly happy path,
         try std.testing.expectEqual(@as(u8, 0), r.exit_code);
     }
 
-    // 1. Two-layer Git barrier survives `git clean -fdx`, raw git exits 128 in `.metafs/` and `work/` (E2E 53 A).
+    // 1. Two-layer Git barrier survives `git clean -fdx`; Layer-1 is non-bare without wildcard `.gitignore`, Layer-2 exits 128 in `work/` (E2E 53 A).
     const repo_store = try h.repoStorePath(gpa);
     defer gpa.free(repo_store);
     try std.testing.expect(std.mem.startsWith(u8, ws_work, repo_store));
@@ -95,10 +95,19 @@ test "E2E Git Shim & Barrier: two-layer barrier, ro-gitdir, readonly happy path,
         try std.testing.expectEqual(@as(u8, 0), gc.exit_code);
     }
     try std.testing.expect(h.fileExists(repo_store, "state.db") and h.fileExists(ws_work, "src.txt"));
+    try std.testing.expect(!h.fileExists(repo_store, ".gitignore"));
     {
-        var g1 = try git.runGitInCwd(gpa, h.io, repo_store, &.{"status"}, false);
+        var g1 = try git.runGitInCwd(gpa, h.io, repo_store, &.{ "rev-parse", "--show-toplevel" }, false);
         defer g1.deinit(gpa);
-        try std.testing.expectEqual(@as(u8, 128), g1.exit_code);
+        try std.testing.expectEqual(@as(u8, 0), g1.exit_code);
+        try std.testing.expectEqualStrings(repo_store, std.mem.trim(u8, g1.stdout, " \t\r\n"));
+        var g1d = try git.runGitInCwd(gpa, h.io, repo_store, &.{ "rev-parse", "--git-dir" }, false);
+        defer g1d.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), g1d.exit_code);
+        const gd_trim = std.mem.trim(u8, g1d.stdout, " \t\r\n");
+        const want_gd = try Dir.path.join(gpa, &.{ repo_store, ".git" });
+        defer gpa.free(want_gd);
+        try std.testing.expect(std.mem.eql(u8, gd_trim, ".git") or std.mem.eql(u8, gd_trim, want_gd));
         var g2 = try git.runGitInCwd(gpa, h.io, ws_work, &.{"status"}, false);
         defer g2.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 128), g2.exit_code);
@@ -496,4 +505,115 @@ test "E2E Git Shim & Barrier: two-layer barrier, ro-gitdir, readonly happy path,
     try std.testing.expect(!h.fileExists(node_dir, "ro-gitdir"));
     try cow.removeSubtree(parent_dir, Dir.path.basename(h.repo_root));
     try std.testing.expect(!h.fileExists(parent_dir, Dir.path.basename(h.repo_root)));
+}
+
+test "E2E Git Shim -C chaining & nested Cargo build.rs/package compatibility" {
+    const gpa = std.testing.allocator;
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "sys", "init", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    var ws_work: []u8 = undefined;
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "create", "c-ws", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ws_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(ws_work);
+
+    const sub_dir = try Dir.path.join(gpa, &.{ ws_work, "sub" });
+    defer gpa.free(sub_dir);
+    try Dir.cwd().createDirPath(h.io, sub_dir);
+    const sym_out = try Dir.path.join(gpa, &.{ ws_work, "sym_escape" });
+    defer gpa.free(sym_out);
+    try Dir.cwd().symLink(h.io, h.repo_root, sym_out, .{});
+
+    var host_before = try HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
+    defer host_before.deinit(gpa);
+
+    // Allowed in-worktree `-C` and chained `-C` (plus --ext-diff neutralization after `-C`).
+    const allow_cmds = [_][]u8{
+        try std.fmt.allocPrint(gpa, "git -C '{s}' ls-files | grep -q '^src\\.txt$'", .{ws_work}),
+        try std.fmt.allocPrint(gpa, "git -C sub -C .. status --short", .{}),
+        try std.fmt.allocPrint(gpa, "git -C '{s}/sub' -C .. diff", .{ws_work}),
+    };
+    defer for (allow_cmds) |s| gpa.free(s);
+    for (allow_cmds) |cmd_s| {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "c-ws", "--no-slot", "--git-shim=readonly", "--", "sh", "-c", cmd_s });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    // Blocked escaping/nonexistent `-C` and `--ext-diff` after `-C`.
+    const block_cmds = [_][]u8{
+        try std.fmt.allocPrint(gpa, "git -C sub -C ../.. status", .{}),
+        try std.fmt.allocPrint(gpa, "git -C '{s}' status", .{h.repo_root}),
+        try std.fmt.allocPrint(gpa, "git -C '{s}' status", .{sym_out}),
+        try std.fmt.allocPrint(gpa, "git -C /nonexistent_metafs_dir status", .{}),
+        try std.fmt.allocPrint(gpa, "git -C sub -C .. diff --ext-diff", .{}),
+    };
+    defer for (block_cmds) |s| gpa.free(s);
+    for (block_cmds) |cmd_s| {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "c-ws", "--no-slot", "--git-shim=readonly", "--", "sh", "-c", cmd_s });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 126), r.exit_code);
+    }
+
+    // Nested Rust crate with `build.rs`: if `cargo` is on PATH, verify both `cargo test` and `cargo package --list --allow-dirty`.
+    const has_cargo = blk: {
+        const cr = std.process.run(gpa, h.io, .{ .argv = &.{ "cargo", "--version" }, .environ_map = &h.env_map }) catch break :blk false;
+        defer gpa.free(cr.stdout);
+        defer gpa.free(cr.stderr);
+        break :blk switch (cr.term) {
+            .exited => |c| c == 0,
+            else => false,
+        };
+    };
+    if (has_cargo) {
+        const crate_dir = try Dir.path.join(gpa, &.{ ws_work, "sub", "crate" });
+        defer gpa.free(crate_dir);
+        try h.writeFile(crate_dir, "Cargo.toml",
+            \\[package]
+            \\name = "metafs-barrier-probe"
+            \\version = "0.1.0"
+            \\edition = "2021"
+            \\license = "MIT"
+            \\description = "barrier regression probe"
+            \\
+        );
+        try h.writeFile(crate_dir, "build.rs", "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n");
+        try h.writeFile(crate_dir, "src/lib.rs", "pub fn ok() -> u32 { 42 }\n#[test]\nfn works() { assert_eq!(ok(), 42); }\n");
+
+        var rt = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "c-ws", "--no-slot", "--git-shim=readonly", "--", "cargo", "test", "--manifest-path", "sub/crate/Cargo.toml", "--offline" });
+        defer rt.deinit(gpa);
+        if (rt.exit_code != 0) {
+            std.debug.print("CARGO TEST STDERR:\n{s}\n", .{rt.stderr});
+        }
+        try std.testing.expectEqual(@as(u8, 0), rt.exit_code);
+
+        var rp = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "c-ws", "--no-slot", "--git-shim=readonly", "--", "cargo", "package", "--manifest-path", "sub/crate/Cargo.toml", "--list", "--allow-dirty", "--offline" });
+        defer rp.deinit(gpa);
+        if (rp.exit_code != 0) {
+            std.debug.print("CARGO PACKAGE STDERR:\n{s}\n", .{rp.stderr});
+        }
+        try std.testing.expectEqual(@as(u8, 0), rp.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, rp.stdout, "Cargo.toml") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rp.stdout, "build.rs") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rp.stdout, "src/lib.rs") != null);
+    }
+
+    var host_after = try HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
+    defer host_after.deinit(gpa);
+    try host_before.expectEqual(host_after);
 }

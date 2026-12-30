@@ -22,7 +22,7 @@ const ResultOrExit = cmd_ctx.ResultOrExit;
 const hydrateWsSlice = cmd_ctx.hydrateWsSlice;
 const loadNodeEphemeralExcludes = cmd_ctx.loadNodeEphemeralExcludes;
 const makeGitEnv = cmd_ctx.makeGitEnv;
-const openRepoContextOrErr = cmd_ctx.openRepoContextOrErr;
+const openRepoContextWithMode = cmd_ctx.openRepoContextWithMode;
 const resolveParsedSnapshotOrErr = cmd_ctx.resolveParsedSnapshotOrErr;
 const resolveParsedTargetPreferWs = cmd_ctx.resolveParsedTargetPreferWs;
 const resolveParsedTreeOrErr = cmd_ctx.resolveParsedTreeOrErr;
@@ -78,7 +78,7 @@ const LsDeletedJson = struct {
 pub fn cmdLs(env: ExecEnv, args: args_mod.LsArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "ls";
-    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (openRepoContextWithMode(env, t_cmd, .local_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
     };
@@ -216,7 +216,7 @@ const ShowWorkspaceFields = struct {
 pub fn cmdShow(env: ExecEnv, args: args_mod.ShowArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "show";
-    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (openRepoContextWithMode(env, t_cmd, .local_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
     };
@@ -366,7 +366,7 @@ pub fn cmdShow(env: ExecEnv, args: args_mod.ShowArgs) core.ExitCode {
 pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "status";
-    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (openRepoContextWithMode(env, t_cmd, .local_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
     };
@@ -555,7 +555,7 @@ fn resolveDiffSideOrErr(
 pub fn cmdDiff(env: ExecEnv, args: args_mod.DiffArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "diff";
-    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (openRepoContextWithMode(env, t_cmd, .local_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
     };
@@ -674,7 +674,7 @@ fn classifyMetafsRef(ref_name: []const u8) struct {
 pub fn cmdRefs(env: ExecEnv, args: args_mod.RefsArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "refs";
-    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (openRepoContextWithMode(env, t_cmd, .local_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
     };
@@ -747,7 +747,7 @@ const OpItemJson = struct {
 pub fn cmdOps(env: ExecEnv, args: args_mod.OpsArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "ops";
-    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (openRepoContextWithMode(env, t_cmd, .local_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
     };

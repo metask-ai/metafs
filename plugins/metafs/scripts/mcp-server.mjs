@@ -14,7 +14,7 @@ import {
 
 const SERVER_INFO = {
   name: "metafs-core",
-  version: "1.2.0",
+  version: "1.2.1",
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
@@ -859,6 +859,7 @@ async function handlePrepareWorker(args) {
     name,
     work_path: workPath,
     bindings: data.bindings ?? null,
+    warm_cache: data.warm_cache ?? null,
     effects: res.json.effects ?? null,
     warnings: res.json.warnings ?? [],
     recommended_subagent_call: {

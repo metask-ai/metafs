@@ -1,8 +1,8 @@
-# MetaFS JSON Schema v2 (Frozen — `CLI v2` / `v1.2.0`)
+# MetaFS JSON Schema v2 (Frozen — `CLI v2` / `v1.2.1`)
 
 `schema_version` is frozen at `2`. All `--json` responses emit **exact single-line JSON** to `stdout` matching either the success envelope or the error envelope below (exception: non-`--dry-run` `metafs exec` streams child stdout/stderr and preserves the child exit code `0–255` directly).
 
-> **Scope note (`v1.2.0`)**: Hard cut to `CLI v2` — zero `v1` aliases, zero `DEPRECATED` shims, zero `METAFS_DISABLE_V1_ALIASES`. While a full standalone CLI MCP Server covering all 26 commands remains deferred, `plugins/metafs/` ships an Antigravity stdio MCP wrapper (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio` + 3 app-only Studio tools) over `CLI v2 --json`. Two-plane local storage (`<repo>/.metafs/` + `~/.metafs/resources.db`), project `state.db` `PRAGMA user_version = 5`, flexible `.metafs.json` `"slots"`, and `sys resources ls`/`release` are strictly additive under `schema_version = 2`. For historical `v0.3.0` (`schema_version = 1`), see [`JSON_SCHEMA_V1.md`](JSON_SCHEMA_V1.md).
+> **Scope note (`v1.2.1`)**: Hard cut to `CLI v2` — zero `v1` aliases, zero `DEPRECATED` shims, zero `METAFS_DISABLE_V1_ALIASES`. While a full standalone CLI MCP Server covering all 26 commands remains deferred, `plugins/metafs/` ships an Antigravity stdio MCP wrapper (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio` + 3 app-only Studio tools) over `CLI v2 --json`. Two-plane local storage (`<repo>/.metafs/` + `~/.metafs/resources.db`), project `state.db` `PRAGMA user_version = 5`, flexible `.metafs.json` `"slots"`, and `sys resources ls`/`release` are strictly additive under `schema_version = 2`. For historical `v0.3.0` (`schema_version = 1`), see [`JSON_SCHEMA_V1.md`](JSON_SCHEMA_V1.md).
 
 ## Envelopes
 
@@ -231,7 +231,7 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 
 #### `version` (`metafs --version --json`)
 Read-only (`op_id: null`, `effects: null`).
-- `version`: `string` (`"1.2.0"`)
+- `version`: `string` (`"1.2.1"`)
 - `git_commit`: `string` (12-char short SHA or `"unknown"`)
 - `zig_version`: `string`
 - `sqlite_version`: `string`
@@ -392,10 +392,11 @@ Reads Git `refs/metafs/*` directly (no SQLite `node_git_refs` table).
 - `refs`: `Array<{ ref: string, sha: string, kind: "base" | "head" | "branch" | "cursor" | "cursor_next" | "pin", node_id: string | null, seq: integer | null, pin_name: string | null, transient: boolean }>`
 
 #### 13. `leases` (`metafs leases --json`)
-Read-only across `~/.metafs/resources.db` (or project `<repo>/.metafs/state.db` under `METAFS_HOST_RESOURCES=local` / fallback; never creates directories, DBs, or migrates schema).
+Read-only across `~/.metafs/resources.db` and project `<repo>/.metafs/state.db` (deduped across ledgers on `(holder_pid, pid_start_time_ms)`; falls back to `immutable=1` read-only handles under read-only/Seatbelt `METAFS_HOME`; never creates directories, DBs, or migrates schema).
+- `ledger_scope`: `"global" | "repo_fallback" | "composite"`
 - `global_max_jobs`: `integer`
 - `used_pooled_jobs`: `integer`
-- `leases`: `Array<{ slot_id: integer, owner_token: string | null, workspace_name: string | null, holder_pid: integer, holder_pgid: integer, jobs_granted: integer, lease_mode: "pooled" | "unpooled", acquired_at_ms: integer, alive_status: "alive" | "dead" | "indeterminate" }>`
+- `leases`: `Array<{ slot_id: integer, ledger: "global" | "repo_local", owner_token: string | null, workspace_name: string | null, holder_pid: integer, holder_pgid: integer, jobs_granted: integer, lease_mode: "pooled" | "unpooled", acquired_at_ms: integer, alive_status: "alive" | "dead" | "indeterminate" }>`
 
 #### 14. `ops` (`metafs ops [--all] [--node <ws>] --json`)
 Default returns `status IN ('pending', 'needs_doctor')`; `--all` includes `committed` and `aborted`.

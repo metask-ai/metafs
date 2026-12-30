@@ -805,20 +805,9 @@ fn verifyWarmReadyAndNoActiveLeases(
     }
 
     const rtok: []const u8 = ws.host_alloc_token orelse ws.node_id;
-    var slock = store.BuildSlotsLock.acquire(env.io, ctx.res_locks_dir) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry");
-    };
-    defer slock.release();
-    const rdb = ctx.resDb();
-    rdb.beginImmediate() catch return .general_error;
-    var tx_done = false;
-    defer if (!tx_done) rdb.rollback();
-    _ = store.reclaimDeadBuildSlots(a, rdb) catch {};
-    if (store.hasActiveBuildLeases(rdb, rtok) catch false) {
+    if (commands.hasActiveBuildLeasesComposite(a, env.io, ctx, rtok, true) catch false) {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before warming cache");
     }
-    rdb.commit() catch return .general_error;
-    tx_done = true;
     return null;
 }
 
@@ -851,6 +840,7 @@ const WarmSlotGuard = struct {
             .repo_db = &ctx.db,
             .repo_node_id = if (ws_opt) |ws| ws.node_id else null,
             .repo_locks_dir = ctx.locks_dir,
+            .peer_db = ctx.peerLeaseDb(),
             .requested_jobs = args.jobs,
             .mem_per_job_mb = eff_build.mem_per_job_mb,
             .max_jobs_per_ws = eff_build.max_jobs_per_ws,
@@ -1196,7 +1186,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     if (env.dry_run) {
         if (ws_ptr) |ws| {
             const ws_token: []const u8 = ws.host_alloc_token orelse ws.node_id;
-            if (store.hasActiveBuildLeases(ctx.resDb(), ws_token) catch false) {
+            if (commands.hasActiveBuildLeasesComposite(a, env.io, &ctx, ws_token, false) catch false) {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before warming cache");
             }
         }
@@ -1473,7 +1463,7 @@ fn cmdWarmZig(
     if (env.dry_run) {
         if (ws_opt) |ws| {
             const ws_token: []const u8 = ws.host_alloc_token orelse ws.node_id;
-            if (store.hasActiveBuildLeases(ctx.resDb(), ws_token) catch false) {
+            if (commands.hasActiveBuildLeasesComposite(a, env.io, ctx, ws_token, false) catch false) {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before warming cache");
             }
         }

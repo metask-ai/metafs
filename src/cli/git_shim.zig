@@ -683,24 +683,103 @@ fn validateGrepArgs(rest: []const []const u8) ValidationResult {
     return .allow;
 }
 
+const GlobalFlagStep = union(enum) {
+    zero_arg,
+    info_only,
+    change_dir: struct {
+        path: []const u8,
+        next_idx: usize,
+    },
+    subcommand,
+    reject: []const u8,
+};
+
+fn advanceGlobalFlag(user_args: []const []const u8, idx: usize) GlobalFlagStep {
+    const tok = user_args[idx];
+    if (isAllowedZeroArgGlobalFlag(tok)) return .zero_arg;
+    if (isInfoOnlyGlobalFlag(tok)) return .info_only;
+    if (std.mem.eql(u8, tok, "-C")) {
+        if (idx + 1 >= user_args.len) {
+            return .{ .reject = "missing directory value for `-C` in readonly git shim mode" };
+        }
+        const path = user_args[idx + 1];
+        if (path.len == 0) {
+            return .{ .reject = "empty directory value for `-C` in readonly git shim mode" };
+        }
+        return .{ .change_dir = .{ .path = path, .next_idx = idx + 2 } };
+    }
+    if (tok.len > 2 and std.mem.startsWith(u8, tok, "-C")) {
+        return .{ .change_dir = .{ .path = tok[2..], .next_idx = idx + 1 } };
+    }
+    if (std.mem.startsWith(u8, tok, "-")) {
+        return .{ .reject = "global git option is blocked in readonly mode (use workspace cwd or in-worktree `-C <dir>` without -c/--git-dir/--work-tree)" };
+    }
+    return .subcommand;
+}
+
+/// Folds leading `-C` flags in order (matching POSIX `chdir` across symlinks) and
+/// verifies the canonical final directory stays within `wt_canon`.
+pub fn resolveAndValidateCPaths(
+    allocator: std.mem.Allocator,
+    io: Io,
+    user_args: []const []const u8,
+    cwd_canon: []const u8,
+    wt_canon: []const u8,
+) ValidationResult {
+    var cur_dir = allocator.dupe(u8, cwd_canon) catch {
+        return .{ .reject = "out of memory while resolving `-C` target path" };
+    };
+    defer allocator.free(cur_dir);
+
+    var idx: usize = 0;
+    while (idx < user_args.len) {
+        switch (advanceGlobalFlag(user_args, idx)) {
+            .zero_arg, .info_only => idx += 1,
+            .change_dir => |cd| {
+                if (cd.path.len == 0) {
+                    return .{ .reject = "empty directory value for `-C` in readonly git shim mode" };
+                }
+                const candidate = if (Dir.path.isAbsolute(cd.path))
+                    allocator.dupe(u8, cd.path) catch return .{ .reject = "out of memory while resolving `-C` target path" }
+                else
+                    Dir.path.join(allocator, &.{ cur_dir, cd.path }) catch return .{ .reject = "out of memory while resolving `-C` target path" };
+                defer allocator.free(candidate);
+                const next_canon = realPathOwned(allocator, io, candidate) catch {
+                    return .{ .reject = "-C target path does not exist or is inaccessible in readonly mode" };
+                };
+                allocator.free(cur_dir);
+                cur_dir = next_canon;
+                idx = cd.next_idx;
+            },
+            .subcommand => break,
+            .reject => |reason| return .{ .reject = reason },
+        }
+    }
+
+    if (!isPathInsideWorkTree(cur_dir, wt_canon)) {
+        return .{ .reject = "-C target path escapes the active MetaFS workspace work tree" };
+    }
+    return .allow;
+}
+
 /// Pure fail-closed allowlist validator for git arguments under `--git-shim=readonly`.
 pub fn validateArgs(user_args: []const []const u8) ValidationResult {
     var idx: usize = 0;
     var saw_info_flag = false;
-    while (idx < user_args.len) : (idx += 1) {
-        const tok = user_args[idx];
+    while (idx < user_args.len) {
         if (saw_info_flag) {
             return .{ .reject = "info flags (--version/-v/--help/-h) cannot be combined with other flags or subcommands" };
         }
-        if (isAllowedZeroArgGlobalFlag(tok)) continue;
-        if (isInfoOnlyGlobalFlag(tok)) {
-            saw_info_flag = true;
-            continue;
+        switch (advanceGlobalFlag(user_args, idx)) {
+            .zero_arg => idx += 1,
+            .info_only => {
+                saw_info_flag = true;
+                idx += 1;
+            },
+            .change_dir => |cd| idx = cd.next_idx,
+            .subcommand => break,
+            .reject => |reason| return .{ .reject = reason },
         }
-        if (std.mem.startsWith(u8, tok, "-")) {
-            return .{ .reject = "global git option is blocked in readonly mode (use workspace cwd without -C/-c/--git-dir/--work-tree)" };
-        }
-        break;
     }
 
     if (idx >= user_args.len) {
@@ -859,18 +938,23 @@ const no_textconv_injected_flags: []const [:0]const u8 = &.{"--no-textconv"};
 /// path and errors out with `error: cannot run : No such file or directory`.
 fn injectedFlagsForSubcommand(user_args: []const []const u8) ?InjectedFlags {
     var idx: usize = 0;
-    while (idx < user_args.len) : (idx += 1) {
-        const tok = user_args[idx];
-        if (isAllowedZeroArgGlobalFlag(tok)) continue;
-        if (isInfoOnlyGlobalFlag(tok)) return null;
-        if (std.mem.startsWith(u8, tok, "-")) return null;
-        if (isDiffFamilySubcommand(tok)) {
-            return .{ .subcmd_idx = idx, .flags = diff_family_injected_flags };
+    while (idx < user_args.len) {
+        switch (advanceGlobalFlag(user_args, idx)) {
+            .zero_arg => idx += 1,
+            .info_only => return null,
+            .change_dir => |cd| idx = cd.next_idx,
+            .reject => return null,
+            .subcommand => {
+                const tok = user_args[idx];
+                if (isDiffFamilySubcommand(tok)) {
+                    return .{ .subcmd_idx = idx, .flags = diff_family_injected_flags };
+                }
+                if (std.mem.eql(u8, tok, "blame") or std.mem.eql(u8, tok, "grep")) {
+                    return .{ .subcmd_idx = idx, .flags = no_textconv_injected_flags };
+                }
+                return null;
+            },
         }
-        if (std.mem.eql(u8, tok, "blame") or std.mem.eql(u8, tok, "grep")) {
-            return .{ .subcmd_idx = idx, .flags = no_textconv_injected_flags };
-        }
-        return null;
     }
     return null;
 }
@@ -1000,6 +1084,11 @@ pub fn runExec(
     for (user_args, 0..) |a, i| slice_args[i] = a;
 
     switch (validateArgs(slice_args)) {
+        .allow => {},
+        .reject => |reason| return writeBlocked(stderr, reason),
+    }
+
+    switch (resolveAndValidateCPaths(allocator, io, slice_args, cwd_canon, wt_canon)) {
         .allow => {},
         .reject => |reason| return writeBlocked(stderr, reason),
     }
@@ -1178,9 +1267,17 @@ test "validateArgs enforces strict fail-closed allowlist" {
     try expectAllow(&.{ "diff-tree", "HEAD" });
     try expectAllow(&.{ "blame", "src.txt" });
 
+    // `-C` is syntactically allowed only with non-empty value (path containment enforced by resolveAndValidateCPaths).
+    try expectAllow(&.{ "-C", "/tmp/work", "status" });
+    try expectAllow(&.{ "-C/tmp/work", "status" });
+    try expectAllow(&.{ "-C", "sub", "-C", "..", "diff" });
+    try expectReject(&.{ "-C" });
+    try expectReject(&.{ "-C", "", "status" });
+    try expectReject(&.{ "-C", "/tmp/work", "commit", "-m", "evil" });
+    try expectReject(&.{ "-C", "/tmp/work", "diff", "--ext-diff" });
+    try expectReject(&.{ "--version", "-C", "/tmp/work" });
+
     // Blocked global bypass flags.
-    try expectReject(&.{ "-C", "/tmp/host", "status" });
-    try expectReject(&.{ "-C/tmp/host", "status" });
     try expectReject(&.{ "--git-dir=/tmp/host/.git", "status" });
     try expectReject(&.{ "--git-dir", "/tmp/host/.git", "status" });
     try expectReject(&.{ "--work-tree=/tmp/host", "status" });
@@ -1643,8 +1740,77 @@ test "injectedFlagsForSubcommand neutralizes rev-list, shortlog, grep, blame, an
 
     const diff_plan = injectedFlagsForSubcommand(&.{ "diff", "HEAD" }).?;
     try std.testing.expectEqual(@as(usize, 2), diff_plan.flags.len);
+    const c_diff_plan = injectedFlagsForSubcommand(&.{ "-C", "sub", "-C", "..", "diff", "HEAD" }).?;
+    try std.testing.expectEqual(@as(usize, 4), c_diff_plan.subcmd_idx);
+    try std.testing.expectEqualStrings("--no-ext-diff", c_diff_plan.flags[0]);
+    try std.testing.expectEqualStrings("--no-textconv", c_diff_plan.flags[1]);
+    const c_grep_plan = injectedFlagsForSubcommand(&.{ "-Csub", "grep", "needle" }).?;
+    try std.testing.expectEqual(@as(usize, 1), c_grep_plan.subcmd_idx);
+    try std.testing.expectEqualStrings("--no-textconv", c_grep_plan.flags[0]);
     try std.testing.expect(injectedFlagsForSubcommand(&.{"status"}) == null);
     try std.testing.expect(injectedFlagsForSubcommand(&.{"--version"}) == null);
+}
+
+test "resolveAndValidateCPaths enforces canonical containment across chained -C and symlinks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const wt = try Dir.path.join(gpa, &.{ root, "work" });
+    defer gpa.free(wt);
+    const sub = try Dir.path.join(gpa, &.{ wt, "a", "b" });
+    defer gpa.free(sub);
+    const sibling = try Dir.path.join(gpa, &.{ root, "work-evil" });
+    defer gpa.free(sibling);
+    const outside = try Dir.path.join(gpa, &.{ root, "outside" });
+    defer gpa.free(outside);
+    try Dir.cwd().createDirPath(io, sub);
+    try Dir.cwd().createDirPath(io, sibling);
+    try Dir.cwd().createDirPath(io, outside);
+
+    const sym_out = try Dir.path.join(gpa, &.{ wt, "sym-out" });
+    defer gpa.free(sym_out);
+    try Dir.cwd().symLink(io, outside, sym_out, .{});
+
+    const expectCAllow = struct {
+        fn call(a: std.mem.Allocator, io_arg: Io, args: []const []const u8, cwd_c: []const u8, wt_c: []const u8) !void {
+            switch (resolveAndValidateCPaths(a, io_arg, args, cwd_c, wt_c)) {
+                .allow => {},
+                .reject => |r| {
+                    std.debug.print("unexpected -C reject for {any}: {s}\n", .{ args, r });
+                    return error.TestUnexpectedResult;
+                },
+            }
+        }
+    }.call;
+    const expectCReject = struct {
+        fn call(a: std.mem.Allocator, io_arg: Io, args: []const []const u8, cwd_c: []const u8, wt_c: []const u8) !void {
+            switch (resolveAndValidateCPaths(a, io_arg, args, cwd_c, wt_c)) {
+                .allow => {
+                    std.debug.print("unexpected -C allow for {any}\n", .{args});
+                    return error.TestUnexpectedResult;
+                },
+                .reject => {},
+            }
+        }
+    }.call;
+
+    try expectCAllow(gpa, io, &.{ "status" }, wt, wt);
+    try expectCAllow(gpa, io, &.{ "-C", wt, "ls-files" }, wt, wt);
+    try expectCAllow(gpa, io, &.{ "-C", "a", "-C", "b", "-C", "../..", "status" }, wt, wt);
+    try expectCAllow(gpa, io, &.{ "-Ca", "-Cb", "diff" }, wt, wt);
+    try expectCAllow(gpa, io, &.{ "-C", "..", "status" }, sub, wt);
+    try expectCReject(gpa, io, &.{ "-C", "..", "status" }, wt, wt);
+    try expectCReject(gpa, io, &.{ "-C", "a", "-C", "../..", "status" }, wt, wt);
+    try expectCReject(gpa, io, &.{ "-C", sibling, "status" }, wt, wt);
+    try expectCReject(gpa, io, &.{ "-C", sym_out, "status" }, wt, wt);
+    try expectCReject(gpa, io, &.{ "-C", "nonexistent", "status" }, wt, wt);
+    try expectCReject(gpa, io, &.{ "-C", "", "status" }, wt, wt);
+    try expectCReject(gpa, io, &.{ "-C" }, wt, wt);
 }
 
 test "ensureRoGitDir rejects symlinked ro-gitdir as unavailable" {

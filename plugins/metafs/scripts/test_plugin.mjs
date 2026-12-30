@@ -543,6 +543,7 @@ async function main() {
       const dryData = JSON.parse(prepDry.result.content[0].text);
       assert.equal(dryData.ok, true);
       assert.equal(dryData.dry_run, true);
+      assert.ok(Object.prototype.hasOwnProperty.call(dryData, "warm_cache"), "dry-run prepare_worker missing warm_cache");
       assert.deepEqual(dryData.recommended_subagent_call, { TypeName: "self", Workspace: "inherit" });
       assert.equal(dryData.recommended_swarm_call.workspace, "inherit");
       const dryFirstLine = dryData.worker_brief.split("\n")[0];
@@ -569,6 +570,7 @@ async function main() {
       const realData = JSON.parse(prepReal.result.content[0].text);
       assert.equal(realData.ok, true);
       assert.equal(realData.dry_run, false);
+      assert.ok(Object.prototype.hasOwnProperty.call(realData, "warm_cache"), "real prepare_worker missing warm_cache");
       assert.deepEqual(realData.recommended_subagent_call, { TypeName: "self", Workspace: "inherit" });
       assert.ok(fs.existsSync(realData.work_path), "created work_path does not exist");
       const realFirstLine = realData.worker_brief.split("\n")[0];

@@ -1,9 +1,12 @@
 //! Two-layer Git barrier and ecosystem hygiene for `<repo>/.metafs/`
 //! (`docs/RFC_LOCAL_STORAGE_AND_SLOTS.md` §2).
 //!
-//! - Layer 1: `<repo>/.metafs/.git/` (0755 dir, 0444 bare `HEAD` + `config`)
-//!   shields `.metafs/` from host `git clean -fdx` while aborting raw `git`
-//!   inside `.metafs/` with exit 128 (`must be run in a work tree`).
+//! - Layer 1: `<repo>/.metafs/.git/` (0755 dir, 0444 non-bare `HEAD` + `config`)
+//!   shields `.metafs/` from host `git clean -fdx` and prevents `libgit2`/Cargo
+//!   (which ignore `GIT_CEILING_DIRECTORIES` and skip invalid gitfiles) from
+//!   either failing on a bare repo or escaping upward into host `.git`.
+//!   Legacy wildcard `.metafs/.gitignore` (`*`) is removed so non-bare `.metafs/.git`
+//!   never marks `nodes/<ws>/work/**` files as gitignored during Cargo packaging.
 //! - Layer 2: `<ws_root>/.git` (0444 invalid gitfile) hard-aborts raw `git`
 //!   inside `<ws_root>/<id>/work/**` with exit 128 (`invalid gitfile format`)
 //!   so detached commands never pierce upward into host `.git`.
@@ -15,7 +18,7 @@ const Io = std.Io;
 const Dir = Io.Dir;
 
 pub const barrier_head_content: []const u8 = "ref: refs/heads/metafs-clean-shield\n";
-pub const barrier_config_content: []const u8 = "[core]\n\trepositoryformatversion = 0\n\tbare = true\n";
+pub const barrier_config_content: []const u8 = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
 pub const barrier_gitfile_content: []const u8 = "not a git repository (MetaFS barrier: use metafs exec)\n";
 pub const exclude_line: []const u8 = "/.metafs/";
 pub const cachedir_tag_content: []const u8 =
@@ -104,6 +107,14 @@ pub fn ensureInfoExclude(allocator: std.mem.Allocator, io: Io, common_git_dir: [
     try file.writeStreamingAll(io, updated);
 }
 
+fn hasLegacyWildcardGitignore(allocator: std.mem.Allocator, io: Io, repo_store: []const u8) bool {
+    const gitignore_path = Dir.path.join(allocator, &.{ repo_store, ".gitignore" }) catch return false;
+    defer allocator.free(gitignore_path);
+    const bytes = Dir.cwd().readFileAlloc(io, gitignore_path, allocator, .limited(4096)) catch return false;
+    defer allocator.free(bytes);
+    return std.mem.eql(u8, std.mem.trim(u8, bytes, " \t\r\n"), "*");
+}
+
 /// Installs/repairs the two-layer Git barrier and ecosystem hygiene markers under `<repo>/.metafs/`.
 pub fn ensureLocalMetafsBarrierAndHygiene(
     allocator: std.mem.Allocator,
@@ -115,7 +126,7 @@ pub fn ensureLocalMetafsBarrierAndHygiene(
     try Dir.cwd().createDirPath(io, repo_store);
     try Dir.cwd().createDirPath(io, ws_root);
 
-    // Layer 1: bare dummy gitdir at `<repo_store>/.git/` (0755 dir, 0444 HEAD/config).
+    // Layer 1: minimal non-bare dummy gitdir at `<repo_store>/.git/` (0755 dir, 0444 HEAD/config).
     const l1_dir = try Dir.path.join(allocator, &.{ repo_store, ".git" });
     defer allocator.free(l1_dir);
     const l1_objects = try Dir.path.join(allocator, &.{ l1_dir, "objects" });
@@ -141,9 +152,14 @@ pub fn ensureLocalMetafsBarrierAndHygiene(
     // Ecosystem hygiene.
     try ensureInfoExclude(allocator, io, common_git_dir);
 
-    const gitignore_path = try Dir.path.join(allocator, &.{ repo_store, ".gitignore" });
-    defer allocator.free(gitignore_path);
-    writeFileIfMissing(io, gitignore_path, "*\n");
+    // Remove legacy wildcard `.metafs/.gitignore` (`*`): with non-bare `.metafs/.git`,
+    // libgit2/Cargo treats `.metafs/` as a worktree root and would mark all `work/**` ignored.
+    // Host-side ignore is already guaranteed by `<common_git_dir>/info/exclude` (`/.metafs/`).
+    if (hasLegacyWildcardGitignore(allocator, io, repo_store)) {
+        const gitignore_path = try Dir.path.join(allocator, &.{ repo_store, ".gitignore" });
+        defer allocator.free(gitignore_path);
+        Dir.cwd().deleteFile(io, gitignore_path) catch {};
+    }
 
     const spotlight_path = try Dir.path.join(allocator, &.{ repo_store, ".metadata_never_index" });
     defer allocator.free(spotlight_path);
@@ -184,6 +200,8 @@ pub fn verifyLocalMetafsBarrier(
     const c = Dir.cwd().readFileAlloc(io, l1_cfg, allocator, .limited(256)) catch return false;
     defer allocator.free(c);
     if (!std.mem.eql(u8, c, barrier_config_content)) return false;
+
+    if (hasLegacyWildcardGitignore(allocator, io, repo_store)) return false;
 
     const g = Dir.cwd().readFileAlloc(io, l2_file, allocator, .limited(256)) catch return false;
     defer allocator.free(g);

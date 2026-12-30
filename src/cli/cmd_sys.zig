@@ -241,6 +241,7 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
 
     var hl_init = openHostResourceLedger(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path, false) catch null;
     defer if (hl_init) |*hli| {
+        if (hli.peer_ro_res_db_opt) |*pdb| pdb.close();
         if (hli.res_db_opt) |*rdb| rdb.close();
         a.free(hli.res_db_path);
         a.free(hli.res_locks_dir);
@@ -387,13 +388,12 @@ fn scanAndCleanTempDirs(
 fn purgeWarmCaches(
     allocator: std.mem.Allocator,
     io: Io,
-    db: *store.Db,
-    repo_store: []const u8,
-    repo_locks_dir: []const u8,
-    res_locks_dir: []const u8,
+    ctx: *cmd_ctx.RepoCtx,
     dry_run: bool,
     warnings: *std.ArrayList([]u8),
 ) !usize {
+    const repo_store = ctx.repo_store;
+    const repo_locks_dir = ctx.locks_dir;
     const buckets = [_][]const u8{ "rust-warm-target", "zig-warm-cache" };
 
     var any_bucket_exists = false;
@@ -410,18 +410,22 @@ fn purgeWarmCaches(
     }
     if (!any_bucket_exists) return 0;
 
-    var slock = try store.BuildSlotsLock.acquire(io, res_locks_dir);
+    // Check peer ledger before holding primary BuildSlotsLock (zero lock nesting).
+    const peer_active = try cmd_ctx.hasActivePeerBuildLeases(allocator, io, ctx, null, true);
+
+    var slock = try store.BuildSlotsLock.acquire(io, ctx.res_locks_dir);
     defer slock.release();
 
-    var has_active_lease = false;
+    var has_active_lease = peer_active;
     {
+        const db = ctx.resDb();
         try db.beginImmediate();
         var tx_done = false;
         defer if (!tx_done) db.rollback();
         _ = store.reclaimDeadBuildSlots(allocator, db) catch {};
         const leases = try store.listActiveBuildSlots(allocator, db);
         defer store.freeRecords(store.BuildSlotLeaseRecord, allocator, leases);
-        has_active_lease = leases.len > 0;
+        if (leases.len > 0) has_active_lease = true;
         try db.commit();
         tx_done = true;
     }
@@ -515,7 +519,7 @@ pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
 
     var warm_caches_purged: usize = 0;
     if (args.purge_warm_cache) {
-        warm_caches_purged = purgeWarmCaches(a, env.io, ctx.resDb(), ctx.repo_store, ctx.locks_dir, ctx.res_locks_dir, env.dry_run, &gc_warnings) catch {
+        warm_caches_purged = purgeWarmCaches(a, env.io, &ctx, env.dry_run, &gc_warnings) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REMOVE_FAILED", "failed to purge warm build caches", false, "");
         };
         if (warm_caches_purged > 0) effects.addFacet(a, .ephemeral) catch {};

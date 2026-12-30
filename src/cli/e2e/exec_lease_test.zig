@@ -510,3 +510,314 @@ test "E2E Exec & Lease 1: subprocess pooled/--no-slot leases, SIGKILL PGID survi
     try store.markOpStatus(&db, "op_nd_exec_b11", .needs_doctor, "stuck", 2);
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", "exec-ws", "--no-slot", "--json", "--", "true" }, .state_conflict, "NODE_BUSY");
 }
+
+test "E2E Composite Ledger: zero HOME touch for --no-slot/readonly and split-brain lease accounting/guards/doctor" {
+    const gpa = std.testing.allocator;
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    var ws_id: []u8 = undefined;
+    var ws_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "comp-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        ws_id = try gpa.dupe(u8, d.get("node_id").?.string);
+        ws_work = try gpa.dupe(u8, d.get("work_path").?.string);
+    }
+    defer gpa.free(ws_id);
+    defer gpa.free(ws_work);
+
+    // 1. With unreadable/unwritable METAFS_HOME (0o000), `--no-slot` and read-only commands succeed without touching HOME.
+    if (@hasDecl(std.c, "chmod") and (!@hasDecl(std.c, "geteuid") or std.c.geteuid() != 0)) {
+        const base_dir = Dir.path.dirname(h.metafs_home).?;
+        const locked_home = try Dir.path.join(gpa, &.{ base_dir, "locked_home_000" });
+        defer gpa.free(locked_home);
+        try Dir.cwd().createDirPath(h.io, locked_home);
+        const locked_z = try gpa.dupeZ(u8, locked_home);
+        defer gpa.free(locked_z);
+        _ = std.c.chmod(locked_z.ptr, 0o000);
+        defer _ = std.c.chmod(locked_z.ptr, 0o755);
+
+        var env_000 = try h.env_map.clone(gpa);
+        defer env_000.deinit();
+        try env_000.put("METAFS_HOME", locked_home);
+
+        try h.writeFile(ws_work, "src.txt", "offline-edit\n");
+        const cmds = [_][]const []const u8{
+            &.{ "exec", "comp-ws", "--no-slot", "--", "true" },
+            &.{ "ls", "--json" },
+            &.{ "status", "comp-ws", "--json" },
+            &.{ "snap", "comp-ws", "-m", "s1", "--json" },
+        };
+        for (cmds) |argv| {
+            var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &env_000, argv);
+            defer r.deinit(gpa);
+            if (r.exit_code != 0) {
+                std.debug.print("locked-home cmd failed ({any}): {s}\n{s}\n", .{ argv, r.stdout, r.stderr });
+            }
+            try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        }
+    }
+
+    // 2. Simulate split-brain: live pooled lease in repo-local state.db + live pooled lease in global resources.db.
+    const db_plain = try h.projectDbPath(gpa);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    var rdb = try store.Db.openFile(rdb_z);
+    defer rdb.close();
+    try rdb.initHostResourcesSchema();
+
+    var ws_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
+    defer ws_rec.deinit(gpa);
+    const ws_tok = ws_rec.host_alloc_token orelse ws_id;
+
+    // Spawn two distinct live child processes so cross-DB dedup keeps both leases.
+    var child_local = try std.process.spawn(h.io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer {
+        _ = std.c.kill(child_local.id.?, std.posix.SIG.KILL);
+        _ = child_local.wait(h.io) catch {};
+    }
+    var child_global = try std.process.spawn(h.io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer {
+        _ = std.c.kill(child_global.id.?, std.posix.SIG.KILL);
+        _ = child_global.wait(h.io) catch {};
+    }
+    const local_pid: i64 = @intCast(child_local.id.?);
+    const local_start = store.getProcessStartTimeMs(local_pid) orelse return error.TestUnexpectedResult;
+    const global_pid: i64 = @intCast(child_global.id.?);
+    const global_start = store.getProcessStartTimeMs(global_pid) orelse return error.TestUnexpectedResult;
+
+    {
+        var ins = try db.prepare("INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode) VALUES (?, ?, ?, 500, 1024, 1, 1, 'pooled');");
+        defer ins.deinit();
+        try ins.bindInt64(1, local_pid);
+        try ins.bindInt64(2, local_start);
+        try ins.bindText(3, ws_tok);
+        try ins.execDone();
+    }
+    // Check ACTIVE_LEASE blocks unsandboxed `rm` and `restore` even while global resources.db is empty!
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "comp-ws", "--discard-unexported", "--json" }, .state_conflict, "ACTIVE_LEASE");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "restore", "comp-ws", "comp-ws@base", "--json" }, .state_conflict, "ACTIVE_LEASE");
+    // Check write-side acquireBuildSlot rejects oversubscription from peer local lease!
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", "comp-ws", "--slot-wait-timeout", "0", "--json", "--", "true" }, .slot_timeout, "SLOT_TIMEOUT");
+
+    // Add live lease to global resources.db -> `leases --json` reports composite scope with sum of both.
+    {
+        var ins = try rdb.prepare("INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode) VALUES (?, ?, 'tok_other_ws', 3, 1024, 2, 2, 'pooled');");
+        defer ins.deinit();
+        try ins.bindInt64(1, global_pid);
+        try ins.bindInt64(2, global_start);
+        try ins.execDone();
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "leases", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expectEqualStrings("composite", data.get("ledger_scope").?.string);
+        try std.testing.expectEqual(@as(i64, 503), data.get("used_pooled_jobs").?.integer);
+        const leases = data.get("leases").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), leases.len);
+        try std.testing.expectEqualStrings("global", leases[0].object.get("ledger").?.string);
+        try std.testing.expectEqualStrings("repo_local", leases[1].object.get("ledger").?.string);
+    }
+    {
+        var local_env = try h.env_map.clone(gpa);
+        defer local_env.deinit();
+        try local_env.put("METAFS_HOST_RESOURCES", "local");
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &local_env, &.{ "leases", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expectEqualStrings("repo_fallback", data.get("ledger_scope").?.string);
+        try std.testing.expectEqual(@as(i64, 500), data.get("used_pooled_jobs").?.integer);
+    }
+
+    // Add zombie lease in repo-local state.db -> `sys doctor --repair` detects and reclaims it even with global primary!
+    try db.exec("INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode) VALUES (999999998, 1000, 0, 0, NULL, 1, 900, 3, 3, 'pooled');");
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expectEqual(@as(i64, 1), data.get("zombie_slots_found").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), data.get("zombie_slots_reclaimed").?.integer);
+    }
+    try rdb.exec("DELETE FROM build_slot_leases;");
+    try db.exec("DELETE FROM build_slot_leases;");
+}
+
+test "reverse split-brain: 0o555 METAFS_HOME falls back to immutable peer DB and blocks exec/rm/restore" {
+    if (!@hasDecl(std.c, "chmod") or (@hasDecl(std.c, "geteuid") and std.c.geteuid() == 0)) {
+        return error.SkipZigTest;
+    }
+    const gpa = std.testing.allocator;
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    var repo_id: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        repo_id = try gpa.dupe(u8, j.value.object.get("data").?.object.get("repo_id").?.string);
+    }
+    defer gpa.free(repo_id);
+
+    var baseline = try hmod.HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
+    defer baseline.deinit(gpa);
+
+    var ws_id: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "rev-ws", "--from", "host", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ws_id = try gpa.dupe(u8, j.value.object.get("data").?.object.get("node_id").?.string);
+    }
+    defer gpa.free(ws_id);
+
+    const db_plain = try h.projectDbPath(gpa);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var ws_tok: []u8 = undefined;
+    {
+        var db = try store.Db.openFile(db_z);
+        defer db.close();
+        var ws_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
+        defer ws_rec.deinit(gpa);
+        ws_tok = try gpa.dupe(u8, ws_rec.host_alloc_token orelse ws_id);
+    }
+    defer gpa.free(ws_tok);
+
+    var child_global = try std.process.spawn(h.io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer {
+        _ = std.c.kill(child_global.id.?, std.posix.SIG.KILL);
+        _ = child_global.wait(h.io) catch {};
+    }
+    const global_pid: i64 = @intCast(child_global.id.?);
+    const global_start = store.getProcessStartTimeMs(global_pid) orelse return error.TestUnexpectedResult;
+
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    {
+        var rdb = try store.Db.openFile(rdb_z);
+        defer rdb.close();
+        try rdb.initHostResourcesSchema();
+        var ins = try rdb.prepare("INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode) VALUES (?, ?, ?, 500, 1024, 1, 1, 'pooled');");
+        defer ins.deinit();
+        try ins.bindInt64(1, global_pid);
+        try ins.bindInt64(2, global_start);
+        try ins.bindText(3, ws_tok);
+        try ins.execDone();
+        try rdb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    const metafs_home_z = try gpa.dupeZ(u8, h.metafs_home);
+    defer gpa.free(metafs_home_z);
+    const locks_dir = try Dir.path.join(gpa, &.{ h.metafs_home, "locks" });
+    defer gpa.free(locks_dir);
+    const locks_dir_z = try gpa.dupeZ(u8, locks_dir);
+    defer gpa.free(locks_dir_z);
+
+    var locks_chmodded = false;
+    if (std.c.chmod(locks_dir_z.ptr, 0o555) == 0) locks_chmodded = true;
+    const home_rc = std.c.chmod(metafs_home_z.ptr, 0o555);
+    try std.testing.expectEqual(@as(c_int, 0), home_rc);
+    defer {
+        _ = std.c.chmod(metafs_home_z.ptr, 0o755);
+        if (locks_chmodded) _ = std.c.chmod(locks_dir_z.ptr, 0o755);
+    }
+
+    // Write-side exec falls back to local primary + immutable global peer DB and hits SLOT_TIMEOUT.
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "rev-ws", "--slot-wait-timeout", "0", "--json", "--", "true" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@intFromEnum(core.ExitCode.slot_timeout), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("SLOT_TIMEOUT", j.value.object.get("error").?.object.get("code").?.string);
+    }
+    // rm and restore also see the checkpointed live lease in immutable global resources.db.
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "rm", "rev-ws", "--discard-unexported", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@intFromEnum(core.ExitCode.state_conflict), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("ACTIVE_LEASE", j.value.object.get("error").?.object.get("code").?.string);
+    }
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "restore", "rev-ws", "rev-ws@base", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@intFromEnum(core.ExitCode.state_conflict), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("ACTIVE_LEASE", j.value.object.get("error").?.object.get("code").?.string);
+    }
+    // leases --json succeeds via immutable fallback, shows used_pooled_jobs == 500, and warns.
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "leases", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expectEqual(@as(i64, 500), data.get("used_pooled_jobs").?.integer);
+        try std.testing.expect(j.value.object.get("warnings").?.array.items.len >= 1);
+    }
+
+    // Restore permissions and clear lease row before assertGlobalInvariants.
+    _ = std.c.chmod(metafs_home_z.ptr, 0o755);
+    if (locks_chmodded) {
+        _ = std.c.chmod(locks_dir_z.ptr, 0o755);
+        locks_chmodded = false;
+    }
+    {
+        var rdb = try store.Db.openFile(rdb_z);
+        defer rdb.close();
+        try rdb.exec("DELETE FROM build_slot_leases;");
+    }
+    try h.assertGlobalInvariants(baseline, .{ .repo_id = repo_id });
+}

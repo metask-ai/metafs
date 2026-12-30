@@ -25,6 +25,8 @@ const loadNodeEphemeralExcludes = cmd_ctx.loadNodeEphemeralExcludes;
 const makeGitEnv = cmd_ctx.makeGitEnv;
 const nowMs = cmd_ctx.nowMs;
 const openRepoContextOrErr = cmd_ctx.openRepoContextOrErr;
+const openRepoContextWithMode = cmd_ctx.openRepoContextWithMode;
+const hasActiveBuildLeasesComposite = cmd_ctx.hasActiveBuildLeasesComposite;
 const ownStr = cmd_ctx.ownStr;
 const realPathOwned = cmd_ctx.realPathOwned;
 const refreshRoGitDirLocked = cmd_ctx.refreshRoGitDirLocked;
@@ -349,7 +351,7 @@ pub fn snapWorkspaceLocked(
 pub fn cmdSnap(env: ExecEnv, args: args_mod.SnapArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "snap";
-    var ctx = switch (openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (openRepoContextWithMode(env, t_cmd, .local_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
     };
@@ -610,25 +612,12 @@ pub fn restoreWorkspaceInternal(
         }) {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "NODE_BUSY", "workspace has a pending or needs_doctor operation", true, "run `metafs sys doctor --repair` first") };
         }
-        var slock = store.BuildSlotsLock.acquire(env.io, ctx.res_locks_dir) catch {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry") };
-        };
-        defer slock.release();
-        const rdb = ctx.resDb();
-        rdb.beginImmediate() catch {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_TX_FAILED", "failed to begin lease check tx", true, "retry") };
-        };
-        var tx_ok = false;
-        defer if (!tx_ok) rdb.rollback();
-        _ = store.reclaimDeadBuildSlots(allocator, rdb) catch {};
-        if (store.hasActiveBuildLeases(rdb, ws_token) catch {
+        if (hasActiveBuildLeasesComposite(allocator, env.io, ctx, ws_token, true) catch {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_QUERY_FAILED", "failed to check active build leases", false, "") };
         }) {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before restoring") };
         }
-        rdb.commit() catch {};
-        tx_ok = true;
-    } else if (store.hasActiveBuildLeases(ctx.resDb(), ws_token) catch false) {
+    } else if (hasActiveBuildLeasesComposite(allocator, env.io, ctx, ws_token, false) catch false) {
         return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, dry_run, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before restoring") };
     }
 
@@ -731,23 +720,8 @@ pub fn restoreWorkspaceInternal(
         };
         defer allocator.free(payload);
 
-        {
-            var slock = store.BuildSlotsLock.acquire(env.io, ctx.res_locks_dir) catch {
-                return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "LOCK_FAILED", "failed to acquire build_slots lock", true, "retry") };
-            };
-            defer slock.release();
-            const rdb = ctx.resDb();
-            rdb.beginImmediate() catch {
-                return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_TX_FAILED", "failed to begin lease check tx", true, "retry") };
-            };
-            var ltx_ok = false;
-            defer if (!ltx_ok) rdb.rollback();
-            _ = store.reclaimDeadBuildSlots(allocator, rdb) catch {};
-            if (store.hasActiveBuildLeases(rdb, ws_token) catch false) {
-                return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit") };
-            }
-            rdb.commit() catch {};
-            ltx_ok = true;
+        if (hasActiveBuildLeasesComposite(allocator, env.io, ctx, ws_token, true) catch false) {
+            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit") };
         }
         ctx.db.beginImmediate() catch {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_TX_FAILED", "failed to begin restore tx", true, "retry") };

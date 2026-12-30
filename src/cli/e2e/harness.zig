@@ -293,6 +293,9 @@ pub const Harness = struct {
                 try std.testing.expectEqual(@as(i64, 0), try rdb.queryInt("SELECT COUNT(*) FROM build_slot_leases;"));
             }
         } else |_| {}
+        if (opts.expect_zero_leases and (try db.queryInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='build_slot_leases';")) > 0) {
+            try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM build_slot_leases;"));
+        }
 
         // 5. Zero stray `.lock` files under `<repo>/.git/refs/metafs`.
         const metafs_refs_dir = try Dir.path.join(a, &.{ git_dir, "refs/metafs" });

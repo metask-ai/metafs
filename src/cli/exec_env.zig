@@ -779,9 +779,12 @@ pub fn emitSlotTimeoutError(
     t_cmd: []const u8,
     global_max: u32,
 ) core.ExitCode {
+    const PidStart = struct { pid: i64, start_ms: i64 };
+    var seen: std.ArrayList(PidStart) = .empty;
+    defer seen.deinit(allocator);
     var pooled_count: usize = 0;
     var used_pooled_jobs: u64 = 0;
-    if (store.listActiveBuildSlots(allocator, ctx.resDb())) |rows| {
+    if (store.listActiveBuildSlotsReadOnly(allocator, ctx.resDb())) |rows| {
         defer store.freeRecords(store.BuildSlotLeaseRecord, allocator, rows);
         for (rows) |s| {
             if (s.lease_mode == .pooled and
@@ -789,9 +792,37 @@ pub fn emitSlotTimeoutError(
             {
                 pooled_count += 1;
                 used_pooled_jobs += s.jobs_granted;
+                if (s.pid_start_time_ms > 0) {
+                    seen.append(allocator, .{ .pid = s.holder_pid, .start_ms = s.pid_start_time_ms }) catch {};
+                }
             }
         }
     } else |_| {}
+    if (ctx.peerLeaseDb()) |pdb| {
+        if (store.listActiveBuildSlotsReadOnly(allocator, pdb)) |prows| {
+            defer store.freeRecords(store.BuildSlotLeaseRecord, allocator, prows);
+            for (prows) |s| {
+                if (s.lease_mode != .pooled or
+                    !store.isLeaseRecordAlive(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms))
+                {
+                    continue;
+                }
+                var dup = false;
+                if (s.pid_start_time_ms > 0) {
+                    for (seen.items) |pk| {
+                        if (pk.pid == s.holder_pid and pk.start_ms == s.pid_start_time_ms) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                if (!dup) {
+                    pooled_count += 1;
+                    used_pooled_jobs += s.jobs_granted;
+                }
+            }
+        } else |_| {}
+    }
 
     const hint = "run 'metafs leases --json' to inspect active/hung holders, retry with '--jobs <N>' to share slots, or use '--no-slot' only for lightweight non-build commands";
     if (pooled_count > 0) {
@@ -869,7 +900,7 @@ fn finalizeBuildSlot(
 pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "env";
-    var ctx = switch (commands.openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (commands.openRepoContextWithMode(env, t_cmd, .local_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
     };
@@ -1171,6 +1202,7 @@ fn runExecCore(
             .repo_db = &ctx.db,
             .repo_node_id = ws.node_id,
             .repo_locks_dir = ctx.locks_dir,
+            .peer_db = ctx.peerLeaseDb(),
             .requested_jobs = jobs_opt,
             .mem_per_job_mb = eff.cfg.build.mem_per_job_mb,
             .max_jobs_per_ws = eff.cfg.build.max_jobs_per_ws,
@@ -1395,7 +1427,7 @@ fn runExecCore(
 pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
     const a = env.allocator;
     const t_cmd = "exec";
-    var ctx = switch (commands.openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (commands.openRepoContextWithMode(env, t_cmd, if (args.no_slot) .local_only else .auto)) {
         .ok => |c| c,
         .exit_code => |code| return @intFromEnum(code),
     };
@@ -1437,7 +1469,7 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
 pub fn cmdTry(env: commands.ExecEnv, args: args_mod.TryArgs) u8 {
     const a = env.allocator;
     const t_cmd = "try";
-    var ctx = switch (commands.openRepoContextOrErr(env, t_cmd)) {
+    var ctx = switch (commands.openRepoContextWithMode(env, t_cmd, if (args.no_slot) .local_only else .auto)) {
         .ok => |c| c,
         .exit_code => |code| return @intFromEnum(code),
     };
@@ -1681,6 +1713,7 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         lease_mode: []const u8,
         acquired_at_ms: i64,
         alive_status: []const u8,
+        ledger: []const u8,
     };
 
     const force_local = std.mem.eql(u8, env.environ_map.get("METAFS_HOST_RESOURCES") orelse "", "local");
@@ -1688,6 +1721,8 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
 
     var local_db_opt: ?store.Db = null;
     defer if (local_db_opt) |*ldb| ldb.close();
+    var local_db_plain_opt: ?[]u8 = null;
+    defer if (local_db_plain_opt) |lp| a.free(lp);
     var local_repo_id_opt: ?[]u8 = null;
     defer if (local_repo_id_opt) |rid| a.free(rid);
 
@@ -1699,20 +1734,27 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
             if (store.projectStoreDir(a, hr) catch null) |rstore| {
                 defer a.free(rstore);
                 if (store.projectStateDbPath(a, rstore) catch null) |lp| {
-                    defer a.free(lp);
                     if (a.dupeZ(u8, lp) catch null) |lpz| {
                         defer a.free(lpz);
-                        if (store.Db.openFileReadOnly(lpz) catch null) |ldb_val| {
+                        const opened_opt = (store.Db.openFileReadOnly(lpz) catch null) orelse
+                            (store.Db.openFileReadOnlyImmutable(a, lp) catch null);
+                        if (opened_opt) |ldb_val| {
                             var ldb = ldb_val;
                             if (store.getPrimaryRepo(a, &ldb) catch null) |r_val| {
                                 var r = r_val;
                                 local_repo_id_opt = a.dupe(u8, r.repo_id) catch null;
                                 r.deinit(a);
                                 local_db_opt = ldb;
+                                local_db_plain_opt = lp;
                             } else {
                                 ldb.close();
+                                a.free(lp);
                             }
+                        } else {
+                            a.free(lp);
                         }
+                    } else {
+                        a.free(lp);
                     }
                 }
             }
@@ -1775,18 +1817,17 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         }
     }
 
-    const query_db_opt: ?*store.Db = if (host_db_opt != null)
-        &host_db_opt.?
-    else if (local_db_opt != null)
-        &local_db_opt.?
-    else
-        null;
-
     const imm_warn_msg = "host resource ledger opened immutable read-only (sandbox/read-only METAFS_HOME); uncheckpointed WAL entries may not be visible";
 
-    if (query_db_opt == null) {
+    const host_same_as_local = if (host_db_plain != null and local_db_plain_opt != null)
+        std.mem.eql(u8, host_db_plain.?, local_db_plain_opt.?)
+    else
+        false;
+
+    if (host_db_opt == null and local_db_opt == null) {
         if (env.json) {
             return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
+                .ledger_scope = "global",
                 .global_max_jobs = global_max_jobs,
                 .used_pooled_jobs = @as(u64, 0),
                 .leases = &[_]LeaseJson{},
@@ -1796,29 +1837,89 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         return .ok;
     }
 
-    const rows = store.listActiveBuildSlotsReadOnly(a, query_db_opt.?) catch blk: {
-        if (host_db_opt != null and !immutable_warning and host_db_plain != null) {
-            host_db_opt.?.close();
-            host_db_opt = null;
-            host_db_opt = store.Db.openFileReadOnlyImmutable(a, host_db_plain.?) catch {
+    var host_rows: []store.BuildSlotLeaseRecord = &.{};
+    var host_rows_owned = false;
+    defer if (host_rows_owned) store.freeRecords(store.BuildSlotLeaseRecord, a, host_rows);
+    if (host_db_opt) |*hdb| {
+        host_rows = store.listActiveBuildSlotsReadOnly(a, hdb) catch blk: {
+            if (!immutable_warning and host_db_plain != null) {
+                host_db_opt.?.close();
+                host_db_opt = null;
+                host_db_opt = store.Db.openFileReadOnlyImmutable(a, host_db_plain.?) catch {
+                    return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
+                };
+                immutable_warning = true;
+                break :blk store.listActiveBuildSlotsReadOnly(a, &host_db_opt.?) catch {
+                    return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
+                };
+            }
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
+        };
+        host_rows_owned = true;
+    }
+
+    var local_rows: []store.BuildSlotLeaseRecord = &.{};
+    var local_rows_owned = false;
+    defer if (local_rows_owned) store.freeRecords(store.BuildSlotLeaseRecord, a, local_rows);
+    if (local_db_opt != null and !host_same_as_local) {
+        if (store.listActiveBuildSlotsReadOnly(a, &local_db_opt.?)) |lr| {
+            local_rows = lr;
+            local_rows_owned = true;
+        } else |_| {
+            if (host_db_opt == null) {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
-            };
-            immutable_warning = true;
-            break :blk store.listActiveBuildSlotsReadOnly(a, &host_db_opt.?) catch {
-                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
-            };
+            }
         }
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
-    };
-    defer store.freeRecords(store.BuildSlotLeaseRecord, a, rows);
+    }
+
+    const ledger_scope: []const u8 = if (force_local or (host_db_opt == null and local_db_opt != null))
+        "repo_fallback"
+    else if (host_db_opt != null and local_rows.len > 0)
+        "composite"
+    else
+        "global";
 
     const warn_slice: []const []const u8 = if (immutable_warning) &.{imm_warn_msg} else &.{};
 
+    const PidStartKey = struct { pid: i64, start_ms: i64 };
+    var host_keys: std.ArrayList(PidStartKey) = .empty;
+    defer host_keys.deinit(a);
     var items: std.ArrayList(LeaseJson) = .empty;
     defer items.deinit(a);
     var used_pooled_jobs: u64 = 0;
 
-    for (rows) |s| {
+    for (host_rows) |s| {
+        const status = store.classifyLeaseLiveness(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms);
+        if (s.lease_mode == .pooled) used_pooled_jobs += s.jobs_granted;
+        if (s.pid_start_time_ms > 0) {
+            host_keys.append(a, .{ .pid = s.holder_pid, .start_ms = s.pid_start_time_ms }) catch {};
+        }
+        const local_ws_name: ?[]const u8 = if (s.owner_token) |tok| local_token_to_name.get(tok) else null;
+        items.append(a, .{
+            .slot_id = s.slot_id,
+            .owner_token = s.owner_token,
+            .workspace_name = local_ws_name,
+            .holder_pid = s.holder_pid,
+            .holder_pgid = s.holder_pgid,
+            .jobs_granted = s.jobs_granted,
+            .lease_mode = s.lease_mode.dbName(),
+            .acquired_at_ms = s.acquired_at_ms,
+            .alive_status = status.asString(),
+            .ledger = "global",
+        }) catch return .general_error;
+    }
+
+    for (local_rows) |s| {
+        var dup = false;
+        if (host_db_opt != null and s.pid_start_time_ms > 0) {
+            for (host_keys.items) |hk| {
+                if (hk.pid == s.holder_pid and hk.start_ms == s.pid_start_time_ms) {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        if (dup) continue;
         const status = store.classifyLeaseLiveness(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms);
         if (s.lease_mode == .pooled) used_pooled_jobs += s.jobs_granted;
         const local_ws_name: ?[]const u8 = if (s.owner_token) |tok| local_token_to_name.get(tok) else null;
@@ -1832,11 +1933,13 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
             .lease_mode = s.lease_mode.dbName(),
             .acquired_at_ms = s.acquired_at_ms,
             .alive_status = status.asString(),
+            .ledger = "repo_local",
         }) catch return .general_error;
     }
 
     if (env.json) {
         return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
+            .ledger_scope = ledger_scope,
             .global_max_jobs = global_max_jobs,
             .used_pooled_jobs = used_pooled_jobs,
             .leases = items.items,
@@ -1849,7 +1952,7 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         env.stdout.writeAll("(no active or zombie leases)\n") catch return .general_error;
         return .ok;
     }
-    env.stdout.print("global_max_jobs={d} used_pooled_jobs={d}\n", .{ global_max_jobs, used_pooled_jobs }) catch return .general_error;
+    env.stdout.print("global_max_jobs={d} used_pooled_jobs={d} ledger_scope={s}\n", .{ global_max_jobs, used_pooled_jobs, ledger_scope }) catch return .general_error;
     env.stdout.writeAll("SLOT\tOWNER\tWORKSPACE\tPID\tPGID\tJOBS\tMODE\tSTATUS\tACQUIRED_MS\n") catch return .general_error;
     for (items.items) |it| {
         env.stdout.print("{d}\t{s}\t{s}\t{d}\t{d}\t{d}\t{s}\t{s}\t{d}\n", .{

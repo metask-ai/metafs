@@ -885,7 +885,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         temp_removed = tr.removed;
     } else |_| {}
 
-    // 4. Detect & reclaim zombie `build_slot_leases` in host resource ledger.
+    // 4. Detect & reclaim zombie `build_slot_leases` in host resource ledger AND distinct repo-local fallback ledger.
     var zombie_slots_found: usize = 0;
     var zombie_slots_reclaimed: usize = 0;
     if (store.listActiveBuildSlots(a, ctx.resDb())) |slots_list| {
@@ -896,15 +896,36 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         for (slots_list) |s| {
             if (!store.isLeaseRecordAlive(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms)) {
                 zombie_slots_found += 1;
-                appendFmt(a, &issues, "zombie build slot {d} (pid={d}, pgid={d}, owner_token={s})", .{ s.slot_id, s.holder_pid, s.holder_pgid, s.owner_token orelse "-" });
+                appendFmt(a, &issues, "zombie build slot {d} (ledger=primary, pid={d}, pgid={d}, owner_token={s})", .{ s.slot_id, s.holder_pid, s.holder_pgid, s.owner_token orelse "-" });
             }
         }
         if (do_repair and zombie_slots_found > 0) {
             if (store.reclaimDeadBuildSlotsLocked(a, env.io, ctx.resDb(), ctx.res_locks_dir)) |rec| {
-                zombie_slots_reclaimed = @intCast(rec);
+                zombie_slots_reclaimed += @intCast(rec);
             } else |_| {}
         }
     } else |_| {}
+    if (ctx.hasDistinctLocalPeer()) {
+        var local_zombies: usize = 0;
+        if (store.listActiveBuildSlots(a, &ctx.db)) |local_slots| {
+            defer {
+                for (local_slots) |*s| s.deinit(a);
+                a.free(local_slots);
+            }
+            for (local_slots) |s| {
+                if (!store.isLeaseRecordAlive(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms)) {
+                    local_zombies += 1;
+                    zombie_slots_found += 1;
+                    appendFmt(a, &issues, "zombie build slot {d} (ledger=repo_local, pid={d}, pgid={d}, owner_token={s})", .{ s.slot_id, s.holder_pid, s.holder_pgid, s.owner_token orelse "-" });
+                }
+            }
+            if (do_repair and local_zombies > 0) {
+                if (store.reclaimDeadBuildSlotsLocked(a, env.io, &ctx.db, ctx.locks_dir)) |rec| {
+                    zombie_slots_reclaimed += @intCast(rec);
+                } else |_| {}
+            }
+        } else |_| {}
+    }
 
     // 5. Check & repair macOS Spotlight `.metadata_never_index`.
     var spotlight_missing: usize = 0;
@@ -1288,6 +1309,19 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
                 break;
             }
         }
+        var local_slots_opt: ?[]store.BuildSlotLeaseRecord = null;
+        defer if (local_slots_opt) |ls| store.freeRecords(store.BuildSlotLeaseRecord, a, ls);
+        if (matched == null and ctx.hasDistinctLocalPeer()) {
+            if (store.listActiveBuildSlots(a, &ctx.db) catch null) |ls| {
+                local_slots_opt = ls;
+                for (ls) |s| {
+                    if (s.slot_id == args.slot_id) {
+                        matched = s;
+                        break;
+                    }
+                }
+            }
+        }
         const rec = matched orelse {
             return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, null, true, "LEASE_NOT_FOUND", "build slot lease not found", false, "run `metafs leases`", &.{});
         };
@@ -1316,9 +1350,14 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
     var op_done = false;
     defer if (!op_done) store.finishOp(&ctx.db, op_id, .aborted, "lease revoke failed", commands.nowMs(env.io)) catch {};
 
-    const revoked_opt = store.revokeBuildSlotLocked(a, env.io, ctx.resDb(), ctx.res_locks_dir, args.slot_id) catch {
+    var revoked_opt = store.revokeBuildSlotLocked(a, env.io, ctx.resDb(), ctx.res_locks_dir, args.slot_id) catch {
         return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, op_id, false, "DB_QUERY_FAILED", "failed to revoke build slot lease", true, "retry", &.{});
     };
+    if (revoked_opt == null and ctx.hasDistinctLocalPeer()) {
+        revoked_opt = store.revokeBuildSlotLocked(a, env.io, &ctx.db, ctx.locks_dir, args.slot_id) catch {
+            return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, op_id, false, "DB_QUERY_FAILED", "failed to revoke build slot lease", true, "retry", &.{});
+        };
+    }
     var rec = revoked_opt orelse {
         return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, op_id, false, "LEASE_NOT_FOUND", "build slot lease not found", false, "run `metafs leases`", &.{});
     };
