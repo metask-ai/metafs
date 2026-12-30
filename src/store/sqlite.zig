@@ -273,6 +273,30 @@ pub const schema_v2_sql: [:0]const u8 =
     \\    ON build_slot_leases(owner_token)
     \\    WHERE owner_token IS NOT NULL;
     \\
+    \\CREATE TABLE IF NOT EXISTS resource_locks (
+    \\    lock_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    \\    resource_name      TEXT NOT NULL,
+    \\    count_granted      INTEGER NOT NULL CHECK (count_granted > 0),
+    \\    capacity_hint      INTEGER NOT NULL CHECK (capacity_hint > 0),
+    \\    owner_token        TEXT,
+    \\    holder_pid         INTEGER NOT NULL,
+    \\    pid_start_time_ms  INTEGER NOT NULL,
+    \\    holder_pgid        INTEGER NOT NULL DEFAULT 0,
+    \\    pgid_start_time_ms INTEGER NOT NULL DEFAULT 0,
+    \\    acquired_at_ms     INTEGER NOT NULL,
+    \\    heartbeat_at_ms    INTEGER NOT NULL
+    \\);
+    \\
+    \\CREATE INDEX IF NOT EXISTS idx_resource_locks_name
+    \\    ON resource_locks(resource_name);
+    \\
+    \\CREATE INDEX IF NOT EXISTS idx_resource_locks_pid
+    \\    ON resource_locks(holder_pid, pid_start_time_ms);
+    \\
+    \\CREATE INDEX IF NOT EXISTS idx_resource_locks_owner
+    \\    ON resource_locks(owner_token)
+    \\    WHERE owner_token IS NOT NULL;
+    \\
     \\CREATE TABLE IF NOT EXISTS op_journal (
     \\    op_id             TEXT PRIMARY KEY,
     \\    repo_id           TEXT NOT NULL REFERENCES repos(repo_id) ON DELETE RESTRICT,
@@ -702,6 +726,29 @@ pub const Db = struct {
 
     /// Pure host-global resource ledger DDL (`~/.metafs/resources.db`, `PRAGMA user_version = 1`).
     /// ZERO project metadata (`repo_id`, `host_root_path`, `node_id`, `adapter`, `command`).
+    pub const resource_locks_schema_sql: [:0]const u8 =
+        \\CREATE TABLE IF NOT EXISTS resource_locks (
+        \\    lock_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        \\    resource_name      TEXT NOT NULL,
+        \\    count_granted      INTEGER NOT NULL CHECK (count_granted > 0),
+        \\    capacity_hint      INTEGER NOT NULL CHECK (capacity_hint > 0),
+        \\    owner_token        TEXT,
+        \\    holder_pid         INTEGER NOT NULL,
+        \\    pid_start_time_ms  INTEGER NOT NULL,
+        \\    holder_pgid        INTEGER NOT NULL DEFAULT 0,
+        \\    pgid_start_time_ms INTEGER NOT NULL DEFAULT 0,
+        \\    acquired_at_ms     INTEGER NOT NULL,
+        \\    heartbeat_at_ms    INTEGER NOT NULL
+        \\);
+        \\CREATE INDEX IF NOT EXISTS idx_resource_locks_name
+        \\    ON resource_locks(resource_name);
+        \\CREATE INDEX IF NOT EXISTS idx_resource_locks_pid
+        \\    ON resource_locks(holder_pid, pid_start_time_ms);
+        \\CREATE INDEX IF NOT EXISTS idx_resource_locks_owner
+        \\    ON resource_locks(owner_token)
+        \\    WHERE owner_token IS NOT NULL;
+    ;
+
     pub const host_resources_schema_sql: [:0]const u8 =
         \\CREATE TABLE IF NOT EXISTS build_slot_leases (
         \\    slot_id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -720,6 +767,26 @@ pub const Db = struct {
         \\    ON build_slot_leases(holder_pid, pid_start_time_ms);
         \\CREATE INDEX IF NOT EXISTS idx_build_slots_owner
         \\    ON build_slot_leases(owner_token)
+        \\    WHERE owner_token IS NOT NULL;
+        \\CREATE TABLE IF NOT EXISTS resource_locks (
+        \\    lock_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        \\    resource_name      TEXT NOT NULL,
+        \\    count_granted      INTEGER NOT NULL CHECK (count_granted > 0),
+        \\    capacity_hint      INTEGER NOT NULL CHECK (capacity_hint > 0),
+        \\    owner_token        TEXT,
+        \\    holder_pid         INTEGER NOT NULL,
+        \\    pid_start_time_ms  INTEGER NOT NULL,
+        \\    holder_pgid        INTEGER NOT NULL DEFAULT 0,
+        \\    pgid_start_time_ms INTEGER NOT NULL DEFAULT 0,
+        \\    acquired_at_ms     INTEGER NOT NULL,
+        \\    heartbeat_at_ms    INTEGER NOT NULL
+        \\);
+        \\CREATE INDEX IF NOT EXISTS idx_resource_locks_name
+        \\    ON resource_locks(resource_name);
+        \\CREATE INDEX IF NOT EXISTS idx_resource_locks_pid
+        \\    ON resource_locks(holder_pid, pid_start_time_ms);
+        \\CREATE INDEX IF NOT EXISTS idx_resource_locks_owner
+        \\    ON resource_locks(owner_token)
         \\    WHERE owner_token IS NOT NULL;
         \\CREATE TABLE IF NOT EXISTS host_resource_allocations (
         \\    pool_name       TEXT NOT NULL,
@@ -744,6 +811,14 @@ pub const Db = struct {
             (try self.hasTable("build_slot_leases")) and
             (try self.hasTable("host_resource_allocations")))
         {
+            if (try self.hasTable("resource_locks")) return;
+            // Additive v2.0.0 table on existing user_version=1 ledger DBs.
+            try self.beginImmediate();
+            var committed = false;
+            defer if (!committed) self.rollback();
+            try self.exec(resource_locks_schema_sql);
+            try self.commit();
+            committed = true;
             return;
         }
         try self.beginImmediate();
@@ -766,6 +841,14 @@ pub const Db = struct {
             (try self.hasTable("project_slot_allocations")) and
             (try self.hasTable("host_resource_allocations")))
         {
+            if (try self.hasTable("resource_locks")) return;
+            // Additive v2.0.0 table on existing user_version=5 project DBs.
+            try self.beginImmediate();
+            var committed = false;
+            defer if (!committed) self.rollback();
+            try self.exec(resource_locks_schema_sql);
+            try self.commit();
+            committed = true;
             return;
         }
         if (uv != 0 or

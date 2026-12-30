@@ -57,7 +57,7 @@ test "E2E Exec & Lease 1: subprocess pooled/--no-slot leases, SIGKILL PGID survi
 
     // Initialize repo and workspace.
     {
-        const r = try h.runCli(&.{ "metafs", "sys", "init", "--adapters", "zig", "--json" });
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
@@ -818,6 +818,197 @@ test "reverse split-brain: 0o555 METAFS_HOME falls back to immutable peer DB and
         var rdb = try store.Db.openFile(rdb_z);
         defer rdb.close();
         try rdb.exec("DELETE FROM build_slot_leases;");
+    }
+    try h.assertGlobalInvariants(baseline, .{ .repo_id = repo_id });
+}
+
+test "dynamic --lock: capacity, timeout, ACTIVE_LEASE, leases JSON, zombie reclaim, and 0o555 reverse split-brain" {
+    if (!@hasDecl(std.c, "chmod") or (@hasDecl(std.c, "geteuid") and std.c.geteuid() == 0)) {
+        return error.SkipZigTest;
+    }
+    const gpa = std.testing.allocator;
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"version\":2,\"resources\":{\"gpu\":2,\"db\":1}}");
+    var repo_id: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        repo_id = try gpa.dupe(u8, j.value.object.get("data").?.object.get("repo_id").?.string);
+    }
+    defer gpa.free(repo_id);
+
+    var baseline = try hmod.HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
+    defer baseline.deinit(gpa);
+
+    var ws_id: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "lock-ws", "--from", "host", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ws_id = try gpa.dupe(u8, j.value.object.get("data").?.object.get("node_id").?.string);
+    }
+    defer gpa.free(ws_id);
+
+    // 1. Happy path `--lock` sets METAFS_LOCKS and `--no-slot --lock` runs cleanly.
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "lock-ws", "--no-slot", "--lock", "gpu:2", "--lock", "db", "--", "sh", "-c", "test \"$METAFS_LOCKS\" = \"db:1,gpu:2\"",
+        });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    // 2. Requesting count > capacity fails immediately with LOCK_EXCEEDS_CAPACITY.
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", "lock-ws", "--no-slot", "--lock", "gpu:3", "--json", "--", "true" }, .usage_or_config, "LOCK_EXCEEDS_CAPACITY");
+
+    // 3. Live lock in global resources.db blocks LOCK_TIMEOUT, rm, restore, and appears in leases --json.
+    const db_plain = try h.projectDbPath(gpa);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var ws_tok: []u8 = undefined;
+    {
+        var db = try store.Db.openFile(db_z);
+        defer db.close();
+        var ws_rec = (try h.getHydratedWs(gpa, &db, ws_id)).?;
+        defer ws_rec.deinit(gpa);
+        ws_tok = try gpa.dupe(u8, ws_rec.host_alloc_token orelse ws_id);
+    }
+    defer gpa.free(ws_tok);
+
+    var sleeper = try std.process.spawn(h.io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer {
+        _ = std.c.kill(sleeper.id.?, std.posix.SIG.KILL);
+        _ = sleeper.wait(h.io) catch {};
+    }
+    const spid: i64 = @intCast(sleeper.id.?);
+    const sstart = store.getProcessStartTimeMs(spid) orelse return error.TestUnexpectedResult;
+
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    {
+        var rdb = try store.Db.openFile(rdb_z);
+        defer rdb.close();
+        try rdb.initHostResourcesSchema();
+        var ins = try rdb.prepare("INSERT INTO resource_locks (resource_name, count_granted, capacity_hint, owner_token, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, acquired_at_ms, heartbeat_at_ms) VALUES ('db', 1, 1, ?, ?, ?, 0, 0, 1, 1);");
+        defer ins.deinit();
+        try ins.bindText(1, ws_tok);
+        try ins.bindInt64(2, spid);
+        try ins.bindInt64(3, sstart);
+        try ins.execDone();
+        try rdb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", "lock-ws", "--no-slot", "--lock", "db", "--lock-wait-timeout", "0", "--json", "--", "true" }, .slot_timeout, "LOCK_TIMEOUT");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "lock-ws", "--discard-unexported", "--json" }, .state_conflict, "ACTIVE_LEASE");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "restore", "lock-ws", "lock-ws@base", "--json" }, .state_conflict, "ACTIVE_LEASE");
+
+    var live_lock_id: i64 = 0;
+    {
+        const r = try h.runCli(&.{ "metafs", "leases", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const rl = j.value.object.get("data").?.object.get("resource_locks").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), rl.len);
+        try std.testing.expectEqualStrings("db", rl[0].object.get("resource_name").?.string);
+        try std.testing.expectEqualStrings("global", rl[0].object.get("ledger").?.string);
+        live_lock_id = rl[0].object.get("lock_id").?.integer;
+    }
+    var lock_arg_buf: [40]u8 = undefined;
+    const lock_arg_z = try std.fmt.bufPrintZ(&lock_arg_buf, "lock:{d}", .{live_lock_id});
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "lease", "revoke", lock_arg_z, "--ack-unsafe", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("data").?.object.get("lease_revoked").?.bool);
+        try std.testing.expectEqual(live_lock_id, j.value.object.get("data").?.object.get("lock_id").?.integer);
+    }
+
+    // 4. Reverse split-brain: 0o555 METAFS_HOME still blocks --lock db via immutable peer DB.
+    const home_z = try gpa.dupeZ(u8, h.metafs_home);
+    defer gpa.free(home_z);
+    const locks_dir = try Dir.path.join(gpa, &.{ h.metafs_home, "locks" });
+    defer gpa.free(locks_dir);
+    const locks_z = try gpa.dupeZ(u8, locks_dir);
+    defer gpa.free(locks_z);
+    const locks_ok = std.c.chmod(locks_z.ptr, 0o555) == 0;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(home_z.ptr, 0o555));
+    defer {
+        _ = std.c.chmod(home_z.ptr, 0o755);
+        if (locks_ok) _ = std.c.chmod(locks_z.ptr, 0o755);
+    }
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "lock-ws", "--no-slot", "--lock", "db", "--lock-wait-timeout", "0", "--json", "--", "true",
+        });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@intFromEnum(core.ExitCode.slot_timeout), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("LOCK_TIMEOUT", j.value.object.get("error").?.object.get("code").?.string);
+    }
+
+    _ = std.c.chmod(home_z.ptr, 0o755);
+    if (locks_ok) _ = std.c.chmod(locks_z.ptr, 0o755);
+
+    // 4b. Live `sys lease revoke lock:<id> --ack-unsafe` removes the active lock cleanly.
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "lease", "revoke", lock_arg_z, "--ack-unsafe", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        try std.testing.expect(d.get("lease_revoked").?.bool);
+        try std.testing.expectEqual(live_lock_id, d.get("lock_id").?.integer);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "leases", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqual(@as(usize, 0), j.value.object.get("data").?.object.get("resource_locks").?.array.items.len);
+    }
+
+    // 5. Zombie resource_lock is reclaimed by `sys doctor --repair`.
+    {
+        var rdb = try store.Db.openFile(rdb_z);
+        defer rdb.close();
+        try rdb.exec("DELETE FROM resource_locks;");
+        try rdb.exec("INSERT INTO resource_locks (resource_name, count_granted, capacity_hint, owner_token, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, acquired_at_ms, heartbeat_at_ms) VALUES ('gpu', 1, 2, NULL, 999999996, 1000, 0, 0, 1, 1);");
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        try std.testing.expectEqual(@as(i64, 1), d.get("zombie_locks_found").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), d.get("zombie_locks_reclaimed").?.integer);
     }
     try h.assertGlobalInvariants(baseline, .{ .repo_id = repo_id });
 }

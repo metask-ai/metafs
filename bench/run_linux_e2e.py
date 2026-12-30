@@ -117,7 +117,7 @@ def main():
         ver_ok = (
             ver["ok"] is True
             and ver["schema_version"] == 2
-            and ver["data"]["version"] == "1.0.0"
+            and ver["data"]["version"] == "2.0.0"
             and ver["data"]["zig_version"] == "0.16.0"
             and ver["data"]["sqlite_version"] == "3.55.0"
             and bool(re.fullmatch(r"[0-9a-f]{12}|unknown", git_commit))
@@ -131,7 +131,7 @@ def main():
         run(["git", "commit", "-m", "init"], cwd=repo, env=env, check=True)
 
         # 2. init_and_fs_probe
-        _, init_j = run_json([METAFS, "sys", "init", "--adapters", "cpp", "--json"], cwd=repo, env=env)
+        _, init_j = run_json([METAFS, "sys", "init", "--exclude", "build", "--json"], cwd=repo, env=env)
         init_ok = (
             init_j["ok"] is True
             and init_j["schema_version"] == 2

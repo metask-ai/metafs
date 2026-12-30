@@ -6,7 +6,6 @@ const core = @import("core");
 const store = @import("store");
 const cow = @import("cow");
 const git = @import("git");
-const adapter = @import("adapter");
 const json_mod = @import("json.zig");
 const exec_env = @import("exec_env.zig");
 
@@ -36,9 +35,7 @@ pub fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
 
 pub const LoadedPolicy = struct {
     parsed_cfg: ?std.json.Parsed(core.MetafsConfig),
-    enabled_adapters: [][]u8,
     repo_excludes: [][]u8,
-    composed: adapter.OwnedCompiledPolicy,
     rules: []core.PolicyRule,
     policy_entries: []store.PolicyEntryInput,
     ephemeral_patterns: [][]const u8,
@@ -51,9 +48,8 @@ pub const LoadedPolicy = struct {
         allocator.free(self.ephemeral_patterns);
         allocator.free(self.policy_entries);
         allocator.free(self.rules);
-        self.composed.deinit(allocator);
-        adapter.deinitAdapterIds(allocator, self.repo_excludes);
-        adapter.deinitAdapterIds(allocator, self.enabled_adapters);
+        for (self.repo_excludes) |s| allocator.free(s);
+        allocator.free(self.repo_excludes);
         if (self.parsed_cfg) |*p| p.deinit();
     }
 
@@ -125,7 +121,7 @@ pub fn loadComposedPolicy(
     allocator: std.mem.Allocator,
     io: Io,
     host_root: []const u8,
-    default_adapters_json: []const u8,
+    _: []const u8,
     default_excludes_json: []const u8,
     explicit_config_opt: ?[]const u8,
     extra_excludes: []const []const u8,
@@ -134,26 +130,37 @@ pub fn loadComposedPolicy(
     errdefer if (parsed_cfg) |*p| p.deinit();
     const cfg: core.MetafsConfig = if (parsed_cfg) |p| p.value else .{};
 
-    const enabled_adapters = try exec_env.resolveAdaptersForRepo(allocator, io, host_root, default_adapters_json, &cfg);
-    errdefer adapter.deinitAdapterIds(allocator, enabled_adapters);
-
     const repo_excludes = try exec_env.decodeStringListJson(allocator, default_excludes_json);
-    errdefer adapter.deinitAdapterIds(allocator, repo_excludes);
-
-    const empty_cfg: core.MetafsConfig = .{ .adapters = cfg.adapters };
-    var composed = try adapter.composePolicyRules(allocator, enabled_adapters, &empty_cfg, &.{});
-    errdefer composed.deinit(allocator);
+    errdefer {
+        for (repo_excludes) |s| allocator.free(s);
+        allocator.free(repo_excludes);
+    }
 
     var rules: std.ArrayList(core.PolicyRule) = .empty;
     errdefer rules.deinit(allocator);
-    for (composed.rules) |r| {
-        try upsertRuleCopy(allocator, &rules, r);
-    }
     for (repo_excludes) |pat| {
         try upsertRuleCopy(allocator, &rules, .{
             .rel_pattern = pat,
             .policy = .ephemeral,
             .source_rule = "repo:default_exclude",
+            .placement = .in_work_tree,
+            .seed_mode = .empty,
+        });
+    }
+    for (cfg.exclude_dirs) |pat| {
+        try upsertRuleCopy(allocator, &rules, .{
+            .rel_pattern = pat,
+            .policy = .ephemeral,
+            .source_rule = "config:exclude_dirs",
+            .placement = .in_work_tree,
+            .seed_mode = .empty,
+        });
+    }
+    for (cfg.warm_dirs) |wd| {
+        try upsertRuleCopy(allocator, &rules, .{
+            .rel_pattern = wd.path,
+            .policy = .ephemeral,
+            .source_rule = "config:warm_dirs",
             .placement = .in_work_tree,
             .seed_mode = .empty,
         });
@@ -188,9 +195,7 @@ pub fn loadComposedPolicy(
 
     var lp: LoadedPolicy = .{
         .parsed_cfg = parsed_cfg,
-        .enabled_adapters = enabled_adapters,
         .repo_excludes = repo_excludes,
-        .composed = composed,
         .rules = try rules.toOwnedSlice(allocator),
         .policy_entries = &.{},
         .ephemeral_patterns = &.{},
@@ -217,7 +222,7 @@ pub fn reconcilePolicyWithTrackedFiles(
 
     var kept: std.ArrayList(core.PolicyRule) = .empty;
     errdefer kept.deinit(allocator);
-    var changed = false;
+    const changed = false;
 
     for (lp.rules) |r| {
         if (r.policy != .ephemeral or r.seed_mode == .cow_from_parent) {
@@ -234,13 +239,6 @@ pub fn reconcilePolicyWithTrackedFiles(
             }
         }
         if (hit) |tp| {
-            if (std.mem.startsWith(u8, r.source_rule, "adapter:")) {
-                changed = true;
-                if (std.fmt.allocPrint(allocator, "dropped adapter ephemeral rule '{s}' ({s}) colliding with tracked file '{s}'", .{ r.rel_pattern, r.source_rule, tp })) |w| {
-                    lp.warnings.append(allocator, w) catch allocator.free(w);
-                } else |_| {}
-                continue;
-            }
             conflict_msg_out.* = std.fmt.allocPrint(allocator, "explicit exclude rule '{s}' ({s}) collides with tracked file '{s}'", .{ r.rel_pattern, r.source_rule, tp }) catch null;
             return error.TrackedPathExcluded;
         }
@@ -328,13 +326,6 @@ pub const PolicySkipCtx = struct {
 pub fn skipDirByPolicy(raw_ctx: *const anyopaque, rel_dir: []const u8) bool {
     const ctx: *const PolicySkipCtx = @ptrCast(@alignCast(raw_ctx));
     return cow.policy.isExcluded(rel_dir, ctx.compiled);
-}
-
-pub fn isAdapterEnabled(enabled: []const []u8, target: []const u8) bool {
-    for (enabled) |id| {
-        if (std.mem.eql(u8, id, target)) return true;
-    }
-    return false;
 }
 
 pub fn setPolicySeedMode(entries: []store.PolicyEntryInput, norm_path: []const u8, mode: core.SeedMode) void {
@@ -499,57 +490,6 @@ pub fn walkDirNoFollow(
             continue;
         };
     }
-}
-
-pub fn stripIncrementalDirsUnderAbsPath(
-    allocator: std.mem.Allocator,
-    io: Io,
-    canon_root: []const u8,
-    target_rel: []const u8,
-) void {
-    var root_dir = Dir.cwd().openDir(io, canon_root, .{ .follow_symlinks = false }) catch return;
-    defer root_dir.close(io);
-    var dir = openSubdirNoFollow(io, root_dir, target_rel) catch return;
-    defer dir.close(io);
-
-    var matches: std.ArrayList([]u8) = .empty;
-    defer {
-        for (matches.items) |m| allocator.free(m);
-        matches.deinit(allocator);
-    }
-
-    const StripCtx = struct {
-        allocator: std.mem.Allocator,
-        matches: *std.ArrayList([]u8),
-
-        fn visit(c: *@This(), _: Dir, name: []const u8, rel_path: []const u8, kind: Io.File.Kind) bool {
-            if (kind != .directory) return false;
-            if (!std.mem.eql(u8, name, "incremental")) return true;
-            const dup = c.allocator.dupe(u8, rel_path) catch return false;
-            c.matches.append(c.allocator, dup) catch c.allocator.free(dup);
-            return false;
-        }
-    };
-    var sctx: StripCtx = .{ .allocator = allocator, .matches = &matches };
-    walkDirNoFollow(allocator, io, dir, &sctx, StripCtx.visit, null, target_rel);
-
-    for (matches.items) |sub_rel| {
-        const ws_rel = std.fmt.allocPrint(allocator, "{s}/{s}", .{ target_rel, sub_rel }) catch continue;
-        defer allocator.free(ws_rel);
-        cow.removeSubtree(canon_root, ws_rel) catch {};
-    }
-}
-
-pub fn stripIncrementalDirsUnderTarget(
-    allocator: std.mem.Allocator,
-    io: Io,
-    canon_ws_root: []const u8,
-    node_id: []const u8,
-    target_rel: []const u8,
-) void {
-    const ws_target_rel = std.fmt.allocPrint(allocator, "{s}/work/{s}", .{ node_id, target_rel }) catch return;
-    defer allocator.free(ws_target_rel);
-    stripIncrementalDirsUnderAbsPath(allocator, io, canon_ws_root, ws_target_rel);
 }
 
 pub fn convertSeedInputs(

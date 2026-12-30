@@ -69,14 +69,14 @@ test "E2E Doctor 1: NodeState x CLI matrix, OpType/two-DB/cursor-next/barrier cr
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "restore", "host", "host@HEAD", "--json" }, .usage_or_config, "INVALID_NAME");
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "export", "host", "--branch", "metafs/x", "-m", "x", "--json" }, .usage_or_config, "INVALID_NAME");
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", "host", "--json", "--", "true" }, .usage_or_config, "INVALID_NAME");
-    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "host", "--dry-run", "--json" }, .usage_or_config, "UNSUPPORTED_ADAPTER");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "host", "--dry-run", "--json", "--", "true" }, .usage_or_config, "NO_WARM_DIRS_CONFIGURED");
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "host", "--json" }, .usage_or_config, "INVALID_NAME");
     for ([_][:0]const u8{ "ws-creating", "ws-deleting", "ws-corrupted" }) |ws| {
         try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "snap", ws, "-m", "x", "--json" }, .state_conflict, "INVALID_STATE");
         try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "restore", ws, "ws-creating@base", "--json" }, .state_conflict, "INVALID_STATE");
         try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "export", ws, "--branch", "metafs/x", "-m", "x", "--json" }, .state_conflict, "INVALID_STATE");
         try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", ws, "--json", "--", "true" }, .state_conflict, "INVALID_STATE");
-        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", ws, "--dry-run", "--json" }, .state_conflict, "INVALID_STATE");
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", ws, "--dry-run", "--json", "--", "true" }, .state_conflict, "INVALID_STATE");
         try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "fork", ws, "child-x", "--json" }, .state_conflict, "INVALID_STATE");
     }
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "ws-creating", "--json" }, .state_conflict, "INVALID_STATE");

@@ -7,7 +7,6 @@ const core = @import("core");
 const store = @import("store");
 const cow = @import("cow");
 const git = @import("git");
-const adapter = @import("adapter");
 
 pub const args_mod = @import("args.zig");
 pub const json_mod = @import("json.zig");
@@ -38,7 +37,7 @@ fn stripUsagePrefix(comptime s: []const u8) []const u8 {
 }
 
 const usage_text =
-    "metafs - CoW multi-workspace orchestrator for compiled-language AI agents (CLI v2)\n\n" ++
+    "metafs - Language-agnostic CoW workspace, resource, and cache orchestrator (CLI v2)\n\n" ++
     "Usage:\n" ++
     "  metafs version [--json]\n" ++
     "  metafs --version [--json]\n" ++
@@ -74,7 +73,7 @@ const usage_text =
     "  " ++ stripUsagePrefix(args_mod.usage.sys_lease_revoke) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.sys_resources_ls) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.sys_resources_release) ++ "\n\n" ++
-    "Warning: `metafs sys lease revoke <slot_id> --ack-unsafe` force-removes a lease and may race with live build processes.\n";
+    "Warning: `metafs sys lease revoke <slot_id|lock:<lock_id>> --ack-unsafe` force-removes a lease or resource lock and may race with live processes.\n";
 
 pub fn zigVersionString() []const u8 {
     return comptime std.fmt.comptimePrint(
@@ -99,7 +98,6 @@ pub fn run(
 ) core.ExitCode {
     _ = cow.CowBackend;
     _ = git.GitEnv;
-    _ = adapter.LanguageAdapter;
 
     switch (args_mod.parse(argv)) {
         .err => |pe| {
@@ -398,5 +396,6 @@ test {
     _ = bindings;
     _ = commands.cmd_create;
     _ = cmd_update;
+    _ = doctor;
     _ = warm_cache;
 }

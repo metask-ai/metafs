@@ -1,5 +1,5 @@
-//! CLI v2 handlers for `env`, `exec`, `try`, `sys warm`, and `leases`,
-//! plus shared adapter, effective-config, and Rust warm-manifest helpers.
+//! CLI v2 handlers for `env`, `exec`, `try`, and `leases`,
+//! plus universal concurrency env, dual-layer config, dynamic lock, and warm-command runners.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -7,7 +7,6 @@ const core = @import("core");
 const store = @import("store");
 const cow = @import("cow");
 const git = @import("git");
-const adapter = @import("adapter");
 const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
 const commands = @import("commands.zig");
@@ -33,12 +32,12 @@ fn forwardSignalHandler(sig: std.posix.SIG) callconv(.c) void {
 pub const NodeEffectiveConfig = struct {
     schema_version: u32 = 2,
     git_shim: []const u8 = "off",
-    adapters: ?[]const []const u8 = null,
-    rust: core.RustAdapterConfig = .{},
-    zig: core.ZigAdapterConfig = .{},
     build: core.BuildConfig = .{},
     seed_include: []const []const u8 = &.{},
     ephemeral_exclude: []const []const u8 = &.{},
+    exclude_dirs: []const []const u8 = &.{},
+    warm_dirs: []const core.WarmDirConfig = &.{},
+    resources: ?core.ResourcesConfig = null,
     bindings_spec: ?core.BindingsConfig = null,
     bindings_frozen: ?core.FrozenBindings = null,
 };
@@ -390,34 +389,25 @@ pub const SlotBindCtx = struct {
     io: Io,
     db: *store.Db,
     locks_dir: []const u8,
-    slot_id: i64,
+    slot_id: ?i64,
+    lock_ids: []const i64,
     out_child_pgid: *i64,
 };
 
 pub fn bindSlotCb(raw_ctx: ?*anyopaque, pgid: i64, pgid_start_ms: i64) anyerror!void {
     const bctx: *SlotBindCtx = @ptrCast(@alignCast(raw_ctx.?));
-    try store.bindBuildSlotToChildPgid(bctx.io, bctx.db, bctx.locks_dir, bctx.slot_id, pgid, pgid_start_ms);
+    if (bctx.slot_id) |sid| {
+        try store.bindBuildSlotToChildPgid(bctx.io, bctx.db, bctx.locks_dir, sid, pgid, pgid_start_ms);
+    }
+    if (bctx.lock_ids.len > 0) {
+        try store.bindChildPgidToLocks(bctx.io, bctx.db, bctx.locks_dir, bctx.lock_ids, pgid, pgid_start_ms);
+    }
     bctx.out_child_pgid.* = pgid;
 }
 
-pub fn parseAdaptersCsv(allocator: std.mem.Allocator, csv: []const u8) ![][]u8 {
-    var list: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (list.items) |s| allocator.free(s);
-        list.deinit(allocator);
-    }
-    const trimmed = std.mem.trim(u8, csv, " \t\r\n");
-    if (trimmed.len == 0) return list.toOwnedSlice(allocator);
-
-    var it = std.mem.splitScalar(u8, trimmed, ',');
-    while (it.next()) |raw| {
-        const part = std.mem.trim(u8, raw, " \t\r\n");
-        if (part.len == 0) continue;
-        const dup = try allocator.dupe(u8, part);
-        errdefer allocator.free(dup);
-        try list.append(allocator, dup);
-    }
-    return list.toOwnedSlice(allocator);
+pub fn freeStringList(allocator: std.mem.Allocator, list: [][]u8) void {
+    for (list) |s| allocator.free(s);
+    allocator.free(list);
 }
 
 pub fn decodeStringListJson(allocator: std.mem.Allocator, raw_json: []const u8) ![][]u8 {
@@ -442,14 +432,6 @@ pub fn encodeStringListJson(allocator: std.mem.Allocator, items: []const []const
     return std.json.Stringify.valueAlloc(allocator, items, .{});
 }
 
-pub fn decodeDefaultAdaptersJson(allocator: std.mem.Allocator, raw_json: []const u8) ![][]u8 {
-    return decodeStringListJson(allocator, raw_json);
-}
-
-pub fn encodeAdaptersJson(allocator: std.mem.Allocator, ids: []const []const u8) ![]u8 {
-    return encodeStringListJson(allocator, ids);
-}
-
 pub fn encodeNodeEffectiveConfig(allocator: std.mem.Allocator, cfg: NodeEffectiveConfig) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, cfg, .{});
 }
@@ -460,28 +442,32 @@ pub fn decodeNodeEffectiveConfig(
 ) !?std.json.Parsed(NodeEffectiveConfig) {
     const trimmed = std.mem.trim(u8, raw_json, " \t\r\n");
     if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "{}")) return null;
-    var parsed = std.json.parseFromSlice(NodeEffectiveConfig, allocator, trimmed, .{
+    // Ignore unknown fields so legacy v1.x `metadata_json` (`adapters`/`rust`/`zig`) decodes cleanly.
+    return std.json.parseFromSlice(NodeEffectiveConfig, allocator, trimmed, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
-    }) catch return null;
-    if (parsed.value.adapters == null) {
-        parsed.deinit();
-        return null;
-    }
-    return parsed;
+    }) catch null;
+}
+
+fn checkNoLegacyAdaptersKey(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var val_parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidConfig;
+    defer val_parsed.deinit();
+    if (val_parsed.value != .object) return error.InvalidConfig;
+    if (val_parsed.value.object.contains("adapters")) return error.LegacyAdaptersRemoved;
 }
 
 fn parseAndValidateConfig(
     allocator: std.mem.Allocator,
     bytes: []const u8,
 ) !std.json.Parsed(core.MetafsConfig) {
+    try checkNoLegacyAdaptersKey(allocator, bytes);
     var parsed = core.parseConfig(allocator, bytes) catch return error.InvalidConfig;
-    if (core.GitShimMode.fromString(parsed.value.git_shim) == null or
-        !core.isValidZigOptimize(parsed.value.adapters.zig.warm_optimize) or
-        std.mem.startsWith(u8, parsed.value.adapters.zig.warm_step, "-"))
-    {
-        parsed.deinit();
-        return error.InvalidConfig;
+    errdefer parsed.deinit();
+    if (parsed.value.version != 1 and parsed.value.version != 2) return error.InvalidConfig;
+    if (core.GitShimMode.fromString(parsed.value.git_shim) == null) return error.InvalidConfig;
+    try core.validateWarmDirsConfig(allocator, parsed.value.warm_dirs);
+    if (parsed.value.resources) |*res| {
+        if (!core.validateResourcesConfig(res)) return error.InvalidConfig;
     }
     return parsed;
 }
@@ -518,9 +504,7 @@ fn mergeJsonObjectKeys(
         if (should_deep and src_val == .object) {
             if (dst.getPtr(key)) |dst_ptr| {
                 if (dst_ptr.* == .object) {
-                    if (std.mem.eql(u8, key, "adapters")) {
-                        try mergeJsonObjectKeys(arena, &dst_ptr.object, &src_val.object, &.{ "rust", "zig" });
-                    } else if (std.mem.eql(u8, key, "bindings")) {
+                    if (std.mem.eql(u8, key, "bindings")) {
                         try mergeJsonObjectKeys(arena, &dst_ptr.object, &src_val.object, &.{ "port_pool", "shared", "env" });
                     } else {
                         try mergeJsonObjectKeys(arena, &dst_ptr.object, &src_val.object, &.{});
@@ -580,7 +564,7 @@ pub fn loadMetafsConfig(
     if (base_val != .object or local_val != .object) return error.InvalidConfig;
 
     var merged_obj = base_val.object;
-    try mergeJsonObjectKeys(arena, &merged_obj, &local_val.object, &.{ "adapters", "paths", "build", "bindings", "slots" });
+    try mergeJsonObjectKeys(arena, &merged_obj, &local_val.object, &.{ "paths", "build", "resources", "bindings", "slots" });
 
     const merged_bytes = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = merged_obj }, .{});
     defer allocator.free(merged_bytes);
@@ -602,33 +586,13 @@ pub fn nodeEphemeralDir(
     return store.projectNodeEphemeralPath(allocator, repo_store, node_id);
 }
 
-pub fn resolveAdaptersForRepo(
-    allocator: std.mem.Allocator,
-    io: Io,
-    host_root: []const u8,
-    default_adapters_json: []const u8,
-    cfg: *const core.MetafsConfig,
-) ![][]u8 {
-    if (cfg.adapters.enabled) |enabled| {
-        return adapter.resolveAdapters(allocator, io, host_root, enabled, null);
-    }
-    if (std.json.parseFromSlice([]const []const u8, allocator, default_adapters_json, .{ .allocate = .alloc_always })) |parsed_val| {
-        var parsed = parsed_val;
-        defer parsed.deinit();
-        return adapter.resolveAdapters(allocator, io, host_root, parsed.value, null);
-    } else |_| {}
-    return adapter.resolveAdapters(allocator, io, host_root, null, null);
-}
-
 pub const EffectiveNodeState = struct {
     parsed_node_cfg: ?std.json.Parsed(NodeEffectiveConfig) = null,
     parsed_host_cfg: ?std.json.Parsed(core.MetafsConfig) = null,
     cfg: core.MetafsConfig = .{},
-    enabled: [][]u8,
     bindings_frozen: ?core.FrozenBindings = null,
 
-    pub fn deinit(self: *EffectiveNodeState, allocator: std.mem.Allocator) void {
-        adapter.deinitAdapterIds(allocator, self.enabled);
+    pub fn deinit(self: *EffectiveNodeState, _: std.mem.Allocator) void {
         if (self.parsed_node_cfg) |*p| p.deinit();
         if (self.parsed_host_cfg) |*p| p.deinit();
     }
@@ -643,84 +607,224 @@ pub fn loadEffectiveNodeState(
     var parsed_node = try decodeNodeEffectiveConfig(allocator, ws.metadata_json);
     errdefer if (parsed_node) |*p| p.deinit();
 
+    var parsed_host: ?std.json.Parsed(core.MetafsConfig) = loadMetafsConfig(allocator, io, repo.host_root_path, null) catch |err| switch (err) {
+        error.LegacyAdaptersRemoved, error.InvalidConfig => return err,
+        else => null,
+    };
+    errdefer if (parsed_host) |*p| p.deinit();
+
     if (parsed_node) |pn| {
-        const eff_adapters = pn.value.adapters.?;
-        const enabled = try adapter.resolveAdapters(allocator, io, repo.host_root_path, eff_adapters, null);
+        var eff_cfg: core.MetafsConfig = .{
+            .version = pn.value.schema_version,
+            .git_shim = pn.value.git_shim,
+            .paths = .{
+                .seed_include = pn.value.seed_include,
+                .ephemeral_exclude = pn.value.ephemeral_exclude,
+            },
+            .exclude_dirs = pn.value.exclude_dirs,
+            .warm_dirs = pn.value.warm_dirs,
+            .build = pn.value.build,
+            .resources = pn.value.resources,
+            .bindings = pn.value.bindings_spec,
+        };
+        if (parsed_host) |ph| {
+            if (ph.value.warm_dirs.len > 0) eff_cfg.warm_dirs = ph.value.warm_dirs;
+            if (ph.value.resources != null) eff_cfg.resources = ph.value.resources;
+        }
         return .{
             .parsed_node_cfg = parsed_node,
-            .parsed_host_cfg = null,
-            .cfg = .{
-                .version = pn.value.schema_version,
-                .git_shim = pn.value.git_shim,
-                .adapters = .{
-                    .enabled = eff_adapters,
-                    .rust = pn.value.rust,
-                    .zig = pn.value.zig,
-                },
-                .paths = .{
-                    .seed_include = pn.value.seed_include,
-                    .ephemeral_exclude = pn.value.ephemeral_exclude,
-                },
-                .build = pn.value.build,
-                .bindings = pn.value.bindings_spec,
-            },
-            .enabled = enabled,
+            .parsed_host_cfg = parsed_host,
+            .cfg = eff_cfg,
             .bindings_frozen = pn.value.bindings_frozen,
         };
     }
 
-    var parsed_host = try loadMetafsConfig(allocator, io, repo.host_root_path, null);
-    errdefer if (parsed_host) |*p| p.deinit();
     const cfg: core.MetafsConfig = if (parsed_host) |p| p.value else .{};
-    const enabled = try resolveAdaptersForRepo(allocator, io, repo.host_root_path, repo.default_adapters_json, &cfg);
     return .{
         .parsed_node_cfg = null,
         .parsed_host_cfg = parsed_host,
         .cfg = cfg,
-        .enabled = enabled,
     };
 }
 
-pub fn probeRustcVerboseVersion(
-    allocator: std.mem.Allocator,
-    io: Io,
-    environ_map: *const std.process.Environ.Map,
-) ?[]u8 {
-    const res = std.process.run(allocator, io, .{
-        .argv = &.{ "rustc", "-vV" },
-        .environ_map = environ_map,
-        .stdout_limit = .limited(16 * 1024),
-        .stderr_limit = .limited(4096),
-    }) catch return null;
-    defer {
-        allocator.free(res.stdout);
-        allocator.free(res.stderr);
+pub const OwnedEnvList = struct {
+    entries: []core.EnvEntry = &.{},
+
+    pub fn deinit(self: *OwnedEnvList, allocator: std.mem.Allocator) void {
+        for (self.entries) |e| {
+            allocator.free(e.key);
+            allocator.free(e.value);
+        }
+        allocator.free(self.entries);
+        self.* = .{};
     }
-    if (res.term != .exited or res.term.exited != 0) return null;
-    const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    return allocator.dupe(u8, trimmed) catch null;
+};
+
+fn putOwnedEnv(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(core.EnvEntry),
+    key: []const u8,
+    val: []const u8,
+) !void {
+    const k = try allocator.dupe(u8, key);
+    errdefer allocator.free(k);
+    const v = try allocator.dupe(u8, val);
+    errdefer allocator.free(v);
+    try list.append(allocator, .{ .key = k, .value = v });
 }
 
-pub fn probeZigVersion(
+fn buildMakeflagsWithJobs(
     allocator: std.mem.Allocator,
-    io: Io,
-    environ_map: *const std.process.Environ.Map,
-) ?[]u8 {
-    const res = std.process.run(allocator, io, .{
-        .argv = &.{ "zig", "version" },
-        .environ_map = environ_map,
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    }) catch return null;
-    defer {
-        allocator.free(res.stdout);
-        allocator.free(res.stderr);
+    caller_makeflags: ?[]const u8,
+    jobs: u32,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var saw_j = false;
+    if (caller_makeflags) |raw| {
+        var it = std.mem.tokenizeAny(u8, raw, " \t");
+        while (it.next()) |tok| {
+            if (std.mem.eql(u8, tok, "-j") or
+                std.mem.startsWith(u8, tok, "-j") or
+                std.mem.startsWith(u8, tok, "--jobs"))
+            {
+                saw_j = true;
+            }
+            if (out.items.len > 0) try out.append(allocator, ' ');
+            try out.appendSlice(allocator, tok);
+        }
     }
-    if (res.term != .exited or res.term.exited != 0) return null;
-    const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    return allocator.dupe(u8, trimmed) catch null;
+    if (!saw_j) {
+        if (out.items.len > 0) try out.append(allocator, ' ');
+        var jbuf: [24]u8 = undefined;
+        const jflag = try std.fmt.bufPrint(&jbuf, "-j{d}", .{@max(@as(u32, 1), jobs)});
+        try out.appendSlice(allocator, jflag);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub const BaseEnvMeta = struct {
+    node_id: ?[]const u8 = null,
+    node_name: ?[]const u8 = null,
+    work_dir: []const u8,
+    base_commit: ?[]const u8 = null,
+    git_head: ?[]const u8 = null,
+    ephemeral_dir: ?[]const u8 = null,
+    build_jobs: u32,
+    locks_csv: ?[]const u8 = null,
+};
+
+pub fn composeBaseEnvPlan(
+    allocator: std.mem.Allocator,
+    caller_env: *const std.process.Environ.Map,
+    meta: BaseEnvMeta,
+) !OwnedEnvList {
+    var list: std.ArrayList(core.EnvEntry) = .empty;
+    errdefer {
+        for (list.items) |e| {
+            allocator.free(e.key);
+            allocator.free(e.value);
+        }
+        list.deinit(allocator);
+    }
+
+    if (meta.node_id) |nid| try putOwnedEnv(allocator, &list, "METAFS_NODE_ID", nid);
+    if (meta.node_name) |nm| try putOwnedEnv(allocator, &list, "METAFS_NODE_NAME", nm);
+    try putOwnedEnv(allocator, &list, "METAFS_WORK_DIR", meta.work_dir);
+    if (meta.base_commit) |bc| {
+        if (bc.len > 0) try putOwnedEnv(allocator, &list, "METAFS_BASE_COMMIT", bc);
+    }
+    if (meta.git_head) |gh| {
+        if (gh.len > 0) try putOwnedEnv(allocator, &list, "METAFS_GIT_HEAD", gh);
+    }
+    if (meta.ephemeral_dir) |ed| try putOwnedEnv(allocator, &list, "METAFS_EPHEMERAL_DIR", ed);
+
+    const eff_jobs: u32 = @max(@as(u32, 1), meta.build_jobs);
+    var jobs_buf: [24]u8 = undefined;
+    const jobs_str = try std.fmt.bufPrint(&jobs_buf, "{d}", .{eff_jobs});
+    try putOwnedEnv(allocator, &list, "METAFS_BUILD_JOBS", jobs_str);
+    try putOwnedEnv(allocator, &list, "CARGO_BUILD_JOBS", jobs_str);
+    try putOwnedEnv(allocator, &list, "CMAKE_BUILD_PARALLEL_LEVEL", jobs_str);
+
+    const mf = try buildMakeflagsWithJobs(allocator, caller_env.get("MAKEFLAGS"), eff_jobs);
+    defer allocator.free(mf);
+    try putOwnedEnv(allocator, &list, "MAKEFLAGS", mf);
+
+    if (meta.locks_csv) |lc| {
+        if (lc.len > 0) try putOwnedEnv(allocator, &list, "METAFS_LOCKS", lc);
+    }
+
+    return .{ .entries = try list.toOwnedSlice(allocator) };
+}
+
+fn needsDotenvQuote(val: []const u8) bool {
+    if (val.len == 0) return true;
+    for (val) |ch| {
+        if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or
+            ch == '"' or ch == '\'' or ch == '\\' or ch == '$' or ch == '#')
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn formatEnv(
+    allocator: std.mem.Allocator,
+    entries: []const core.EnvEntry,
+    format: core.EnvFormat,
+) ![]u8 {
+    var aw: Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    switch (format) {
+        .dotenv => {
+            for (entries) |e| {
+                try w.writeAll(e.key);
+                try w.writeByte('=');
+                if (needsDotenvQuote(e.value)) {
+                    try w.writeByte('"');
+                    for (e.value) |ch| {
+                        switch (ch) {
+                            '"' => try w.writeAll("\\\""),
+                            '\\' => try w.writeAll("\\\\"),
+                            '\n' => try w.writeAll("\\n"),
+                            '\r' => try w.writeAll("\\r"),
+                            else => try w.writeByte(ch),
+                        }
+                    }
+                    try w.writeByte('"');
+                } else {
+                    try w.writeAll(e.value);
+                }
+                try w.writeByte('\n');
+            }
+        },
+        .sh => {
+            for (entries) |e| {
+                try w.print("export {s}='", .{e.key});
+                for (e.value) |ch| {
+                    if (ch == '\'') {
+                        try w.writeAll("'\\''");
+                    } else {
+                        try w.writeByte(ch);
+                    }
+                }
+                try w.writeAll("'\n");
+            }
+        },
+        .json => {
+            try w.writeByte('{');
+            for (entries, 0..) |e, idx| {
+                if (idx > 0) try w.writeByte(',');
+                try std.json.Stringify.value(e.key, .{}, w);
+                try w.writeByte(':');
+                try std.json.Stringify.value(e.value, .{}, w);
+            }
+            try w.writeByte('}');
+        },
+    }
+    return aw.toOwnedSlice();
 }
 
 fn joinCommandPreview(allocator: std.mem.Allocator, cmd: []const []const u8) ![]u8 {
@@ -765,11 +869,94 @@ fn buildExecArgv(
     return .{ .argv = out, .injected_flag = flag };
 }
 
-pub fn isAdapterEnabled(enabled: []const []const u8, target: []const u8) bool {
-    for (enabled) |id| {
-        if (std.mem.eql(u8, id, target)) return true;
+fn resolveLockSpecs(
+    allocator: std.mem.Allocator,
+    locks: args_mod.LockArgList,
+    cfg_resources: ?*const core.ResourcesConfig,
+) ![]store.LockSpec {
+    const slice = locks.slice();
+    if (slice.len == 0) return &.{};
+    const out = try allocator.alloc(store.LockSpec, slice.len);
+    for (slice, 0..) |la, i| {
+        const cap: u32 = if (cfg_resources) |res|
+            (res.map.get(la.name) orelse 1)
+        else
+            1;
+        out[i] = .{
+            .name = la.name,
+            .count = la.count,
+            .capacity = cap,
+        };
     }
-    return false;
+    std.mem.sort(store.LockSpec, out, {}, struct {
+        fn lessThan(_: void, a: store.LockSpec, b: store.LockSpec) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lessThan);
+    return out;
+}
+
+fn formatLocksCsv(allocator: std.mem.Allocator, specs: []const store.LockSpec) !?[]u8 {
+    if (specs.len == 0) return null;
+    var aw: Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    for (specs, 0..) |s, i| {
+        if (i > 0) try aw.writer.writeByte(',');
+        try aw.writer.print("{s}:{d}", .{ s.name, s.count });
+    }
+    return try aw.toOwnedSlice();
+}
+
+fn emitLockTimeoutError(
+    allocator: std.mem.Allocator,
+    env: commands.ExecEnv,
+    ctx: *commands.RepoCtx,
+    t_cmd: []const u8,
+) core.ExitCode {
+    const LockKey = struct { name: []u8, pid: i64, start_ms: i64 };
+    var seen: std.ArrayList(LockKey) = .empty;
+    defer {
+        for (seen.items) |k| allocator.free(k.name);
+        seen.deinit(allocator);
+    }
+    var active_count: usize = 0;
+    if (store.listActiveResourceLocksReadOnly(allocator, ctx.resDb()) catch null) |rows| {
+        defer store.freeRecords(store.ResourceLockRecord, allocator, rows);
+        for (rows) |lr| {
+            if (store.isLeaseRecordAlive(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms)) {
+                active_count += 1;
+                if (lr.pid_start_time_ms > 0) {
+                    if (allocator.dupe(u8, lr.resource_name) catch null) |nm| {
+                        seen.append(allocator, .{ .name = nm, .pid = lr.holder_pid, .start_ms = lr.pid_start_time_ms }) catch allocator.free(nm);
+                    }
+                }
+            }
+        }
+    }
+    if (ctx.peerLeaseDb()) |pdb| {
+        if (store.listActiveResourceLocksReadOnly(allocator, pdb) catch null) |prows| {
+            defer store.freeRecords(store.ResourceLockRecord, allocator, prows);
+            for (prows) |lr| {
+                if (!store.isLeaseRecordAlive(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms)) continue;
+                var dup = false;
+                if (lr.pid_start_time_ms > 0) {
+                    for (seen.items) |sk| {
+                        if (sk.pid == lr.holder_pid and sk.start_ms == lr.pid_start_time_ms and std.mem.eql(u8, sk.name, lr.resource_name)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                if (!dup) active_count += 1;
+            }
+        }
+    }
+    const hint = "run 'metafs leases --json' to inspect active resource locks or retry with '--lock-wait-timeout <S>'";
+    const msg = std.fmt.allocPrint(allocator, "timed out waiting for dynamic resource lock ({d} active lock holder(s))", .{active_count}) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "LOCK_TIMEOUT", "timed out waiting for dynamic resource lock", true, hint);
+    };
+    defer allocator.free(msg);
+    return json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "LOCK_TIMEOUT", msg, true, hint);
 }
 
 pub fn emitSlotTimeoutError(
@@ -855,19 +1042,17 @@ fn refreshRoGitDirForReadonlyShim(
     return commands.refreshRoGitDirLocked(allocator, io, ctx, &fresh_ws, environ_map, null, null, warnings_out);
 }
 
-fn finalizeBuildSlot(
+fn finalizeResources(
     io: Io,
     stderr: *Io.Writer,
     db: *store.Db,
     locks_dir: []const u8,
-    slot_id: i64,
+    slot_id_opt: ?i64,
+    lock_ids: []const i64,
     child_pgid: i64,
     forwarded_sig: ?c_int,
 ) bool {
     if (child_pgid > 0 and store.isProcessGroupAlive(child_pgid)) {
-        // If the wrapper exited due to a forwarded SIGINT/SIGTERM, re-deliver
-        // once to close the POSIX fork()-vs-kill(-pgid) window where a
-        // grandchild spawned just as the group leader received the first signal.
         if (forwarded_sig) |sig| {
             if (sig == @intFromEnum(std.posix.SIG.INT)) {
                 _ = std.c.kill(-@as(std.posix.pid_t, @intCast(child_pgid)), std.posix.SIG.INT);
@@ -875,22 +1060,30 @@ fn finalizeBuildSlot(
                 _ = std.c.kill(-@as(std.posix.pid_t, @intCast(child_pgid)), std.posix.SIG.TERM);
             }
         }
-        // Bounded poll up to 500ms so exiting grandchildren settle before deciding retention.
         var waited_ms: u32 = 0;
         while (waited_ms < 500 and store.isProcessGroupAlive(child_pgid)) {
             io.sleep(Io.Duration.fromMilliseconds(25), .awake) catch break;
             waited_ms += 25;
         }
         if (store.isProcessGroupAlive(child_pgid)) {
-            stderr.print("warning: child process group {d} still alive after wrapper exit; retaining build slot lease {d}\n", .{ child_pgid, slot_id }) catch {};
+            stderr.print("warning: child process group {d} still alive after wrapper exit; retaining lease/locks\n", .{child_pgid}) catch {};
             return true;
         }
     }
-    store.releaseBuildSlot(io, db, locks_dir, slot_id) catch |err| {
-        stderr.print("warning: failed to release build slot lease {d} ({s}); retaining lease\n", .{ slot_id, @errorName(err) }) catch {};
-        return true;
-    };
-    return false;
+    var retained = false;
+    if (slot_id_opt) |sid| {
+        store.releaseBuildSlot(io, db, locks_dir, sid) catch |err| {
+            stderr.print("warning: failed to release build slot lease {d} ({s}); retaining lease\n", .{ sid, @errorName(err) }) catch {};
+            retained = true;
+        };
+    }
+    if (lock_ids.len > 0) {
+        store.releaseResourceLocks(io, db, locks_dir, lock_ids) catch |err| {
+            stderr.print("warning: failed to release resource locks ({s}); retaining locks\n", .{@errorName(err)}) catch {};
+            retained = true;
+        };
+    }
+    return retained;
 }
 
 // ---------------------------------------------------------------------------
@@ -917,16 +1110,11 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
     }
 
     var eff = loadEffectiveNodeState(a, env.io, &ctx.repo, &ws) catch |err| switch (err) {
+        error.LegacyAdaptersRemoved => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "CONFIG_V1_ADAPTERS_REMOVED", "adapters were removed in v2.0.0; declare warm_dirs / exclude_dirs instead", false, "update .metafs.json to version 2"),
         error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json", false, ""),
-        error.UnknownAdapter => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNKNOWN_ADAPTER", "unknown adapter configured for repository", false, ""),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CONFIG_READ_FAILED", "failed to read effective workspace config", false, ""),
     };
     defer eff.deinit(a);
-
-    const cache_root = ensureCacheRoot(a, env.io, ctx.repo_store) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create .metafs/cache", false, "");
-    };
-    defer a.free(cache_root);
 
     const eph_dir = nodeEphemeralDir(a, ctx.repo_store, ws.node_id) catch return .general_error;
     defer a.free(eph_dir);
@@ -934,18 +1122,7 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
     const default_jobs = store.computeGlobalMaxJobs(store.probeHostResources(), eff.cfg.build.mem_per_job_mb);
     const eff_jobs: u32 = args.jobs orelse store.defaultPooledJobsCap(default_jobs, eff.cfg.build.max_jobs_per_ws);
 
-    const actx: adapter.AdapterContext = .{
-        .repo_root = ctx.repo.host_root_path,
-        .work_dir = ws.work_path,
-        .ephemeral_dir = eph_dir,
-        .cache_root = cache_root,
-        .build_jobs = eff_jobs,
-        .config = &eff.cfg.adapters,
-        .io = env.io,
-        .environ_map = env.environ_map,
-    };
-
-    var plan = adapter.composeEnvPlan(a, env.io, &actx, eff.enabled, env.environ_map, .{
+    var plan = composeBaseEnvPlan(a, env.environ_map, .{
         .node_id = ws.node_id,
         .node_name = ws.name,
         .work_dir = ws.work_path,
@@ -954,13 +1131,9 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
         .ephemeral_dir = eph_dir,
         .build_jobs = eff_jobs,
     }) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to compute adapter env plan", false, "");
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to compute environment plan", false, "");
     };
     defer plan.deinit(a);
-
-    if (args.strict_cache and plan.missing_required_tools) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "CACHE_TOOL_MISSING", "required compiler cache tool is missing in PATH (--strict-cache)", false, "install ccache or sccache");
-    }
 
     const eff_git_shim: core.GitShimMode = args.git_shim orelse (core.GitShimMode.fromString(eff.cfg.git_shim) orelse .off);
     var ro_gitdir_owned: ?[]u8 = null;
@@ -1010,7 +1183,6 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
     defer if (binding_env_opt) |*be| be.deinit(a);
     var combined_warnings: std.ArrayList([]const u8) = .empty;
     defer combined_warnings.deinit(a);
-    combined_warnings.appendSlice(a, plan.warnings) catch return .general_error;
     for (shim_warnings.items) |sw| combined_warnings.append(a, sw) catch {};
 
     const out_entries: []const core.EnvEntry = if (eff.bindings_frozen) |*frozen| blk: {
@@ -1026,8 +1198,8 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
         break :blk binding_env_opt.?.entries;
     } else base_entries;
 
-    const eff_fmt: adapter.EnvFormat = if (env.json) .json else args.format;
-    const formatted = adapter.formatEnv(a, out_entries, eff_fmt) catch {
+    const eff_fmt: core.EnvFormat = if (env.json) .json else args.format;
+    const formatted = formatEnv(a, out_entries, eff_fmt) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to format environment entries", false, "");
     };
     defer a.free(formatted);
@@ -1040,9 +1212,7 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
         return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
             .node_id = ws.node_id,
             .name = ws.name,
-            .adapters = eff.enabled,
             .build_jobs = eff_jobs,
-            .missing_required_tools = plan.missing_required_tools,
             .git_shim = eff_git_shim.asString(),
             .ro_gitdir = ro_gitdir_owned,
             .env = parsed_map.value,
@@ -1076,12 +1246,14 @@ fn runExecCore(
     ws: *const store.WorkspaceRecord,
     jobs_opt: ?u32,
     no_slot: bool,
-    strict_cache: bool,
+    locks: args_mod.LockArgList,
     slot_wait_timeout_s: u64,
+    lock_wait_timeout_s: u64,
     git_shim_override: ?core.GitShimMode,
     cmd: []const [:0]const u8,
     t_cmd: []const u8,
     dry_run_only: bool,
+    skip_auto_harvest: bool,
 ) RunExecCoreResult {
     const a = env.allocator;
 
@@ -1105,11 +1277,11 @@ fn runExecCore(
     }
 
     var eff = loadEffectiveNodeState(a, env.io, &ctx.repo, ws) catch |err| switch (err) {
+        error.LegacyAdaptersRemoved => {
+            return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "CONFIG_V1_ADAPTERS_REMOVED", "adapters were removed in v2.0.0; declare warm_dirs / exclude_dirs instead", false, "update .metafs.json to version 2")) };
+        },
         error.InvalidConfig => {
             return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json / .metafs/config.json", false, "")) };
-        },
-        error.UnknownAdapter => {
-            return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNKNOWN_ADAPTER", "unknown adapter configured for repository", false, "")) };
         },
         else => {
             return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CONFIG_READ_FAILED", "failed to read effective workspace config", false, "")) };
@@ -1117,39 +1289,14 @@ fn runExecCore(
     };
     defer eff.deinit(a);
 
-    const cache_root = ensureCacheRoot(a, env.io, ctx.repo_store) catch {
-        return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create .metafs/cache", false, "")) };
-    };
-    defer a.free(cache_root);
-
     const eph_dir = nodeEphemeralDir(a, ctx.repo_store, ws.node_id) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
     defer a.free(eph_dir);
 
-    if (strict_cache) {
-        const probe_ctx: adapter.AdapterContext = .{
-            .repo_root = ctx.repo.host_root_path,
-            .work_dir = ws.work_path,
-            .ephemeral_dir = eph_dir,
-            .cache_root = cache_root,
-            .build_jobs = 1,
-            .config = &eff.cfg.adapters,
-            .io = env.io,
-            .environ_map = env.environ_map,
-        };
-        var probe_plan = adapter.composeEnvPlan(a, env.io, &probe_ctx, eff.enabled, env.environ_map, .{
-            .node_id = ws.node_id,
-            .node_name = ws.name,
-            .work_dir = ws.work_path,
-            .base_commit = if (ws.base_commit_sha.len > 0) ws.base_commit_sha else null,
-            .git_head = ws.public_base_sha,
-            .ephemeral_dir = eph_dir,
-            .build_jobs = 1,
-        }) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
-        defer probe_plan.deinit(a);
-        if (probe_plan.missing_required_tools) {
-            return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "CACHE_TOOL_MISSING", "required compiler cache tool is missing in PATH (--strict-cache)", false, "install ccache or sccache")) };
-        }
-    }
+    const res_cfg_ptr: ?*const core.ResourcesConfig = if (eff.cfg.resources) |*rc| rc else null;
+    const lock_specs = resolveLockSpecs(a, locks, res_cfg_ptr) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+    defer if (lock_specs.len > 0) a.free(lock_specs);
+    const locks_csv_opt = formatLocksCsv(a, lock_specs) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+    defer if (locks_csv_opt) |s| a.free(s);
 
     // Lock hierarchy: acquire+release NodeLock(ws) for ro-gitdir refresh strictly BEFORE BuildSlotsLock!
     const eff_git_shim: core.GitShimMode = git_shim_override orelse (core.GitShimMode.fromString(eff.cfg.git_shim) orelse .off);
@@ -1186,23 +1333,26 @@ fn runExecCore(
     var granted_jobs: u32 = store.computeGrantedJobs(lease_mode, host_max_jobs, host_max_jobs, jobs_opt, eff.cfg.build.max_jobs_per_ws);
 
     const ws_token: []const u8 = ws.host_alloc_token orelse ws.node_id;
-    var acquired_opt: ?store.AcquiredSlot = null;
+    var acquired_res_opt: ?store.AcquiredResources = null;
     var child_pgid: i64 = 0;
-    // Normal completion clears `acquired_opt` via `finalizeBuildSlot` before returning
-    // so `ExecOutcome.lease_retained` matches the exact release outcome. This `defer`
-    // handles early error exits only.
-    defer if (acquired_opt) |slot| {
-        _ = finalizeBuildSlot(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, slot.slot_id, child_pgid, null);
+    defer if (acquired_res_opt) |*ar| {
+        const sid: ?i64 = if (ar.slot) |s| s.slot_id else null;
+        _ = finalizeResources(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, sid, ar.lock_ids, child_pgid, null);
+        ar.deinit(a);
     };
 
     if (!dry_run_only) {
         const timeout_ms = std.math.mul(u64, slot_wait_timeout_s, 1000) catch std.math.maxInt(u64);
-        const slot = store.acquireBuildSlot(a, env.io, ctx.resDb(), ctx.res_locks_dir, .{
+        const lock_timeout_ms = std.math.mul(u64, lock_wait_timeout_s, 1000) catch std.math.maxInt(u64);
+        const acq = store.acquireBuildSlotAndLocks(a, env.io, ctx.resDb(), ctx.res_locks_dir, .{
             .owner_token = ws_token,
             .repo_db = &ctx.db,
             .repo_node_id = ws.node_id,
             .repo_locks_dir = ctx.locks_dir,
             .peer_db = ctx.peerLeaseDb(),
+            .acquire_slot = true,
+            .locks = lock_specs,
+            .lock_timeout_ms = lock_timeout_ms,
             .requested_jobs = jobs_opt,
             .mem_per_job_mb = eff.cfg.build.mem_per_job_mb,
             .max_jobs_per_ws = eff.cfg.build.max_jobs_per_ws,
@@ -1216,15 +1366,21 @@ fn runExecCore(
             error.NodeBusy => {
                 return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry or run `metafs sys doctor --repair`")) };
             },
+            error.LockExceedsCapacity => {
+                return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "LOCK_EXCEEDS_CAPACITY", "requested --lock count exceeds configured resource capacity", false, "lower --lock count or raise capacity in .metafs.json `resources`")) };
+            },
+            error.LockTimeout => {
+                return .{ .err_exit = @intFromEnum(emitLockTimeoutError(a, env, ctx, t_cmd)) };
+            },
             error.SlotTimeout => {
                 return .{ .err_exit = @intFromEnum(emitSlotTimeoutError(a, env, ctx, t_cmd, host_max_jobs)) };
             },
             else => {
-                return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to acquire build slot lease", true, "run `metafs sys doctor --repair`")) };
+                return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to acquire build slot lease or resource lock", true, "run `metafs sys doctor --repair`")) };
             },
         };
-        acquired_opt = slot;
-        granted_jobs = slot.jobs_granted;
+        acquired_res_opt = acq;
+        if (acq.slot) |slot| granted_jobs = slot.jobs_granted;
     }
 
     const built_argv = buildExecArgv(a, cmd, granted_jobs) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
@@ -1235,17 +1391,7 @@ fn runExecCore(
     const cmd_preview = joinCommandPreview(a, built_argv.argv) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
     defer a.free(cmd_preview);
 
-    const actx: adapter.AdapterContext = .{
-        .repo_root = ctx.repo.host_root_path,
-        .work_dir = ws.work_path,
-        .ephemeral_dir = eph_dir,
-        .cache_root = cache_root,
-        .build_jobs = granted_jobs,
-        .config = &eff.cfg.adapters,
-        .io = env.io,
-        .environ_map = env.environ_map,
-    };
-    var plan = adapter.composeEnvPlan(a, env.io, &actx, eff.enabled, env.environ_map, .{
+    var plan = composeBaseEnvPlan(a, env.environ_map, .{
         .node_id = ws.node_id,
         .node_name = ws.name,
         .work_dir = ws.work_path,
@@ -1253,6 +1399,7 @@ fn runExecCore(
         .git_head = ws.public_base_sha,
         .ephemeral_dir = eph_dir,
         .build_jobs = granted_jobs,
+        .locks_csv = locks_csv_opt,
     }) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
     defer plan.deinit(a);
 
@@ -1277,7 +1424,7 @@ fn runExecCore(
     defer if (zig_shim_plan_opt) |*zp| zp.deinit(a);
     var merged_with_zig: std.ArrayList(core.EnvEntry) = .empty;
     defer merged_with_zig.deinit(a);
-    const exec_env_entries: []const core.EnvEntry = if (!dry_run_only and !builtin.is_test and isAdapterEnabled(eff.enabled, "zig")) blk: {
+    const exec_env_entries: []const core.EnvEntry = if (!dry_run_only and !builtin.is_test and lease_mode == .pooled) blk: {
         var current_path: []const u8 = env.environ_map.get("PATH") orelse "";
         for (exec_base_entries) |entry| {
             if (std.mem.eql(u8, entry.key, "PATH")) {
@@ -1312,7 +1459,6 @@ fn runExecCore(
     defer if (binding_probes_opt) |*bp| bp.deinit(a);
     var exec_warnings: std.ArrayList([]const u8) = .empty;
     defer exec_warnings.deinit(a);
-    exec_warnings.appendSlice(a, plan.warnings) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
     for (shim_warnings.items) |sw| exec_warnings.append(a, sw) catch {};
 
     const final_entries: []const core.EnvEntry = if (eff.bindings_frozen) |*frozen| blk: {
@@ -1366,30 +1512,39 @@ fn runExecCore(
     for (final_entries) |entry| {
         child_env.put(entry.key, entry.value) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
     }
-    if (acquired_opt) |slot| {
-        var slot_id_buf: [32]u8 = undefined;
-        const slot_id_str = std.fmt.bufPrint(&slot_id_buf, "{d}", .{slot.slot_id}) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+    if (acquired_res_opt) |ar| {
         child_env.put("METAFS_LEASE_MODE", lease_mode.dbName()) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
-        child_env.put("METAFS_LEASE_ID", slot_id_str) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+        if (ar.slot) |slot| {
+            var slot_id_buf: [32]u8 = undefined;
+            const slot_id_str = std.fmt.bufPrint(&slot_id_buf, "{d}", .{slot.slot_id}) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+            child_env.put("METAFS_LEASE_ID", slot_id_str) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
+        }
     }
 
     var bind_ctx: SlotBindCtx = undefined;
     var bind_cb: ?BindChildFn = null;
-    if (acquired_opt) |slot| {
+    if (acquired_res_opt) |ar| {
         bind_ctx = .{
             .io = env.io,
             .db = ctx.resDb(),
             .locks_dir = ctx.res_locks_dir,
-            .slot_id = slot.slot_id,
+            .slot_id = if (ar.slot) |s| s.slot_id else null,
+            .lock_ids = ar.lock_ids,
             .out_child_pgid = &child_pgid,
         };
         bind_cb = bindSlotCb;
     }
 
-    const zig_harvest_enabled = !dry_run_only and
-        isAdapterEnabled(eff.enabled, "zig") and
-        eff.cfg.adapters.zig.warm_cache_cow;
-    const pre_zig_mtimes: warm_cache.ZigCacheMtimes = if (zig_harvest_enabled) warm_cache.statZigCacheMtimes(a, env.io, ws.work_path) else .{};
+    const warm_enabled = !dry_run_only and lease_mode == .pooled and eff.cfg.warm_dirs.len > 0;
+    const cow_backend = cow.nativeBackend();
+    if (warm_enabled) {
+        warm_cache.lazySeedWarmDirs(a, env.io, ctx.repo_store, ws.work_path, eff.cfg.warm_dirs, cow_backend);
+    }
+    const pre_warm_fps: []warm_cache.WarmDirFingerprint = if (warm_enabled and !skip_auto_harvest)
+        (warm_cache.captureWarmDirFingerprints(a, env.io, ws.work_path, eff.cfg.warm_dirs) catch &.{})
+    else
+        &.{};
+    defer if (pre_warm_fps.len > 0) a.free(pre_warm_fps);
 
     var diag_errno: c_int = 0;
     const res = spawnWithLaunchBarrier(a, env.io, .{
@@ -1410,12 +1565,25 @@ fn runExecCore(
     };
     child_pgid = res.child_pgid;
     var lease_retained = false;
-    if (acquired_opt) |slot| {
-        acquired_opt = null;
-        lease_retained = finalizeBuildSlot(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, slot.slot_id, child_pgid, res.term_signal);
+    if (acquired_res_opt) |*ar| {
+        const sid: ?i64 = if (ar.slot) |s| s.slot_id else null;
+        lease_retained = finalizeResources(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, sid, ar.lock_ids, child_pgid, res.term_signal);
+        ar.deinit(a);
+        acquired_res_opt = null;
     }
-    if (zig_harvest_enabled and res.exit_code == 0 and res.term_signal == null and !lease_retained) {
-        warm_cache.maybeAutoHarvestZigWarmCache(a, env, ctx, ws, &eff, built_argv.argv, pre_zig_mtimes);
+    if (warm_enabled and !skip_auto_harvest and res.exit_code == 0 and res.term_signal == null and !lease_retained) {
+        warm_cache.autoHarvestWarmDirs(
+            a,
+            env.io,
+            ctx.repo_store,
+            ctx.locks_dir,
+            ws.work_path,
+            if (ws.cursor_commit_sha.len > 0) ws.cursor_commit_sha else null,
+            eff.cfg.warm_dirs,
+            pre_warm_fps,
+            eff.cfg.build.warm_max_mb,
+            cow_backend,
+        );
     }
     return .{ .ok = .{
         .exit_code = res.exit_code,
@@ -1424,10 +1592,155 @@ fn runExecCore(
     } };
 }
 
+pub const RunWarmCmdOpts = struct {
+    jobs: ?u32 = null,
+    no_slot: bool = false,
+    locks: args_mod.LockArgList = .{},
+    slot_wait_timeout_s: u64 = 300,
+    lock_wait_timeout_s: u64 = 300,
+    git_shim_override: ?core.GitShimMode = null,
+    cmd: []const [:0]const u8,
+    t_cmd: []const u8,
+};
+
+pub fn runCommandInWorkspace(
+    env: commands.ExecEnv,
+    ctx: *commands.RepoCtx,
+    ws: *const store.WorkspaceRecord,
+    opts: RunWarmCmdOpts,
+) ExecOutcome {
+    return switch (runExecCore(
+        env,
+        ctx,
+        ws,
+        opts.jobs,
+        opts.no_slot,
+        opts.locks,
+        opts.slot_wait_timeout_s,
+        opts.lock_wait_timeout_s,
+        opts.git_shim_override,
+        opts.cmd,
+        opts.t_cmd,
+        false,
+        true,
+    )) {
+        .ok => |o| o,
+        .err_exit => |code| .{ .exit_code = code },
+    };
+}
+
+pub fn runCommandInStagingDir(
+    env: commands.ExecEnv,
+    ctx: *commands.RepoCtx,
+    stage_dir: []const u8,
+    cfg: *const core.MetafsConfig,
+    opts: RunWarmCmdOpts,
+) ExecOutcome {
+    const a = env.allocator;
+    const lease_mode: store.LeaseMode = if (opts.no_slot) .unpooled else .pooled;
+    const res_cfg_ptr: ?*const core.ResourcesConfig = if (cfg.resources) |*rc| rc else null;
+    const lock_specs = resolveLockSpecs(a, opts.locks, res_cfg_ptr) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
+    defer if (lock_specs.len > 0) a.free(lock_specs);
+    const locks_csv_opt = formatLocksCsv(a, lock_specs) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
+    defer if (locks_csv_opt) |s| a.free(s);
+
+    const host_max_jobs = store.computeGlobalMaxJobs(store.probeHostResources(), cfg.build.mem_per_job_mb);
+    var granted_jobs: u32 = store.computeGrantedJobs(lease_mode, host_max_jobs, host_max_jobs, opts.jobs, cfg.build.max_jobs_per_ws);
+
+    var acquired_res_opt: ?store.AcquiredResources = null;
+    var child_pgid: i64 = 0;
+    defer if (acquired_res_opt) |*ar| {
+        const sid: ?i64 = if (ar.slot) |s| s.slot_id else null;
+        _ = finalizeResources(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, sid, ar.lock_ids, child_pgid, null);
+        ar.deinit(a);
+    };
+
+    const timeout_ms = std.math.mul(u64, opts.slot_wait_timeout_s, 1000) catch std.math.maxInt(u64);
+    const lock_timeout_ms = std.math.mul(u64, opts.lock_wait_timeout_s, 1000) catch std.math.maxInt(u64);
+    const acq = store.acquireBuildSlotAndLocks(a, env.io, ctx.resDb(), ctx.res_locks_dir, .{
+        .owner_token = "sys-warm-host",
+        .peer_db = ctx.peerLeaseDb(),
+        .acquire_slot = true,
+        .locks = lock_specs,
+        .lock_timeout_ms = lock_timeout_ms,
+        .requested_jobs = opts.jobs,
+        .mem_per_job_mb = cfg.build.mem_per_job_mb,
+        .max_jobs_per_ws = cfg.build.max_jobs_per_ws,
+        .timeout_ms = timeout_ms,
+        .lease_mode = lease_mode,
+        .validate_node_ready = false,
+    }) catch |err| switch (err) {
+        error.LockExceedsCapacity => return .{ .exit_code = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, opts.t_cmd, "LOCK_EXCEEDS_CAPACITY", "requested --lock count exceeds configured resource capacity", false, "")) },
+        error.LockTimeout => return .{ .exit_code = @intFromEnum(emitLockTimeoutError(a, env, ctx, opts.t_cmd)) },
+        error.SlotTimeout => return .{ .exit_code = @intFromEnum(emitSlotTimeoutError(a, env, ctx, opts.t_cmd, host_max_jobs)) },
+        else => return .{ .exit_code = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, opts.t_cmd, "INTERNAL_ERROR", "failed to acquire warm build lease", true, "run `metafs sys doctor --repair`")) },
+    };
+    acquired_res_opt = acq;
+    if (acq.slot) |slot| granted_jobs = slot.jobs_granted;
+
+    const built_argv = buildExecArgv(a, opts.cmd, granted_jobs) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
+    defer {
+        a.free(built_argv.argv);
+        if (built_argv.injected_flag) |f| a.free(f);
+    }
+
+    var plan = composeBaseEnvPlan(a, env.environ_map, .{
+        .work_dir = stage_dir,
+        .build_jobs = granted_jobs,
+        .locks_csv = locks_csv_opt,
+    }) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
+    defer plan.deinit(a);
+
+    var child_env = env.environ_map.clone(a) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
+    defer child_env.deinit();
+    const trimmed_stage = if (stage_dir.len > 1) std.mem.trimEnd(u8, stage_dir, "/") else stage_dir;
+    scrubGitEnvAndSetCeiling(&child_env, Dir.path.dirname(trimmed_stage)) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
+    for (plan.entries) |entry| child_env.put(entry.key, entry.value) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
+
+    var zig_shim_plan_opt: ?zig_shim.ZigShimEnvPlan = null;
+    defer if (zig_shim_plan_opt) |*zp| zp.deinit(a);
+    if (!builtin.is_test and lease_mode == .pooled) {
+        const cur_path = child_env.get("PATH") orelse "";
+        if (zig_shim.prepareEnv(a, env.io, ctx.repo_store, env.environ_map, cur_path) catch null) |zp| {
+            zig_shim_plan_opt = zp;
+            for (zp.entries) |ze| child_env.put(ze.key, ze.value) catch {};
+        }
+    }
+    child_env.put("METAFS_LEASE_MODE", lease_mode.dbName()) catch {};
+
+    var bind_ctx: SlotBindCtx = .{
+        .io = env.io,
+        .db = ctx.resDb(),
+        .locks_dir = ctx.res_locks_dir,
+        .slot_id = if (acq.slot) |s| s.slot_id else null,
+        .lock_ids = acq.lock_ids,
+        .out_child_pgid = &child_pgid,
+    };
+    const res = spawnWithLaunchBarrier(a, env.io, .{
+        .argv = built_argv.argv,
+        .cwd = stage_dir,
+        .env_map = &child_env,
+        .install_signals = !builtin.is_test,
+        .bind_ctx = &bind_ctx,
+        .bind_cb = bindSlotCb,
+    }) catch {
+        return .{ .exit_code = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, opts.t_cmd, "INTERNAL_ERROR", "failed to spawn warm command", false, "check command exists in PATH")) };
+    };
+    child_pgid = res.child_pgid;
+    var retained = false;
+    if (acquired_res_opt) |*ar| {
+        const sid: ?i64 = if (ar.slot) |s| s.slot_id else null;
+        retained = finalizeResources(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, sid, ar.lock_ids, child_pgid, res.term_signal);
+        ar.deinit(a);
+        acquired_res_opt = null;
+    }
+    return .{ .exit_code = res.exit_code, .term_signal = res.term_signal, .lease_retained = retained };
+}
+
 pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
     const a = env.allocator;
     const t_cmd = "exec";
-    var ctx = switch (commands.openRepoContextWithMode(env, t_cmd, if (args.no_slot) .local_only else .auto)) {
+    var ctx = switch (commands.openRepoContextWithMode(env, t_cmd, if (args.no_slot and args.locks.len == 0) .local_only else .auto)) {
         .ok => |c| c,
         .exit_code => |code| return @intFromEnum(code),
     };
@@ -1449,12 +1762,14 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
         &ws,
         args.jobs,
         args.no_slot,
-        args.strict_cache,
+        args.locks,
         args.slot_wait_timeout_s,
+        args.lock_wait_timeout_s,
         args.git_shim,
         args.cmd,
         t_cmd,
         env.dry_run,
+        false,
     )) {
         .ok => |o| o,
         .err_exit => |code| return code,
@@ -1469,7 +1784,7 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
 pub fn cmdTry(env: commands.ExecEnv, args: args_mod.TryArgs) u8 {
     const a = env.allocator;
     const t_cmd = "try";
-    var ctx = switch (commands.openRepoContextWithMode(env, t_cmd, if (args.no_slot) .local_only else .auto)) {
+    var ctx = switch (commands.openRepoContextWithMode(env, t_cmd, if (args.no_slot and args.locks.len == 0) .local_only else .auto)) {
         .ok => |c| c,
         .exit_code => |code| return @intFromEnum(code),
     };
@@ -1579,11 +1894,13 @@ pub fn cmdTry(env: commands.ExecEnv, args: args_mod.TryArgs) u8 {
         &ws,
         args.jobs,
         args.no_slot,
-        args.strict_cache,
+        args.locks,
         args.slot_wait_timeout_s,
+        args.lock_wait_timeout_s,
         args.git_shim,
         args.cmd,
         t_cmd,
+        false,
         false,
     )) {
         .ok => |o| o,
@@ -1715,6 +2032,19 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         alive_status: []const u8,
         ledger: []const u8,
     };
+    const ResourceLockJson = struct {
+        lock_id: i64,
+        resource_name: []const u8,
+        count_granted: u32,
+        capacity_hint: u32,
+        owner_token: ?[]const u8,
+        workspace_name: ?[]const u8,
+        holder_pid: i64,
+        holder_pgid: i64,
+        acquired_at_ms: i64,
+        alive_status: []const u8,
+        ledger: []const u8,
+    };
 
     const force_local = std.mem.eql(u8, env.environ_map.get("METAFS_HOST_RESOURCES") orelse "", "local");
     const global_max_jobs = store.computeGlobalMaxJobs(store.probeHostResources(), (core.BuildConfig{}).mem_per_job_mb);
@@ -1831,6 +2161,7 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
                 .global_max_jobs = global_max_jobs,
                 .used_pooled_jobs = @as(u64, 0),
                 .leases = &[_]LeaseJson{},
+                .resource_locks = &[_]ResourceLockJson{},
             }, &.{});
         }
         env.stdout.writeAll("(no active or zombie leases)\n") catch return .general_error;
@@ -1861,6 +2192,19 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
     var local_rows: []store.BuildSlotLeaseRecord = &.{};
     var local_rows_owned = false;
     defer if (local_rows_owned) store.freeRecords(store.BuildSlotLeaseRecord, a, local_rows);
+    var host_lock_rows: []store.ResourceLockRecord = &.{};
+    var host_lock_rows_owned = false;
+    defer if (host_lock_rows_owned) store.freeRecords(store.ResourceLockRecord, a, host_lock_rows);
+    var local_lock_rows: []store.ResourceLockRecord = &.{};
+    var local_lock_rows_owned = false;
+    defer if (local_lock_rows_owned) store.freeRecords(store.ResourceLockRecord, a, local_lock_rows);
+
+    if (host_db_opt) |*hdb| {
+        if (store.listActiveResourceLocksReadOnly(a, hdb) catch null) |hlr| {
+            host_lock_rows = hlr;
+            host_lock_rows_owned = true;
+        }
+    }
     if (local_db_opt != null and !host_same_as_local) {
         if (store.listActiveBuildSlotsReadOnly(a, &local_db_opt.?)) |lr| {
             local_rows = lr;
@@ -1870,11 +2214,15 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
             }
         }
+        if (store.listActiveResourceLocksReadOnly(a, &local_db_opt.?) catch null) |llr| {
+            local_lock_rows = llr;
+            local_lock_rows_owned = true;
+        }
     }
 
     const ledger_scope: []const u8 = if (force_local or (host_db_opt == null and local_db_opt != null))
         "repo_fallback"
-    else if (host_db_opt != null and local_rows.len > 0)
+    else if (host_db_opt != null and (local_rows.len > 0 or local_lock_rows.len > 0))
         "composite"
     else
         "global";
@@ -1937,27 +2285,92 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         }) catch return .general_error;
     }
 
+    const LockKey = struct { name: []const u8, pid: i64, start_ms: i64 };
+    var host_lock_keys: std.ArrayList(LockKey) = .empty;
+    defer host_lock_keys.deinit(a);
+    var lock_items: std.ArrayList(ResourceLockJson) = .empty;
+    defer lock_items.deinit(a);
+
+    for (host_lock_rows) |lr| {
+        const status = store.classifyLeaseLiveness(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms);
+        if (lr.pid_start_time_ms > 0) {
+            host_lock_keys.append(a, .{ .name = lr.resource_name, .pid = lr.holder_pid, .start_ms = lr.pid_start_time_ms }) catch {};
+        }
+        const local_ws_name: ?[]const u8 = if (lr.owner_token) |tok| local_token_to_name.get(tok) else null;
+        lock_items.append(a, .{
+            .lock_id = lr.lock_id,
+            .resource_name = lr.resource_name,
+            .count_granted = lr.count_granted,
+            .capacity_hint = lr.capacity_hint,
+            .owner_token = lr.owner_token,
+            .workspace_name = local_ws_name,
+            .holder_pid = lr.holder_pid,
+            .holder_pgid = lr.holder_pgid,
+            .acquired_at_ms = lr.acquired_at_ms,
+            .alive_status = status.asString(),
+            .ledger = "global",
+        }) catch return .general_error;
+    }
+    for (local_lock_rows) |lr| {
+        var dup = false;
+        if (host_db_opt != null and lr.pid_start_time_ms > 0) {
+            for (host_lock_keys.items) |hk| {
+                if (hk.pid == lr.holder_pid and hk.start_ms == lr.pid_start_time_ms and std.mem.eql(u8, hk.name, lr.resource_name)) {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        if (dup) continue;
+        const status = store.classifyLeaseLiveness(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms);
+        const local_ws_name: ?[]const u8 = if (lr.owner_token) |tok| local_token_to_name.get(tok) else null;
+        lock_items.append(a, .{
+            .lock_id = lr.lock_id,
+            .resource_name = lr.resource_name,
+            .count_granted = lr.count_granted,
+            .capacity_hint = lr.capacity_hint,
+            .owner_token = lr.owner_token,
+            .workspace_name = local_ws_name,
+            .holder_pid = lr.holder_pid,
+            .holder_pgid = lr.holder_pgid,
+            .acquired_at_ms = lr.acquired_at_ms,
+            .alive_status = status.asString(),
+            .ledger = "repo_local",
+        }) catch return .general_error;
+    }
+
     if (env.json) {
         return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
             .ledger_scope = ledger_scope,
             .global_max_jobs = global_max_jobs,
             .used_pooled_jobs = used_pooled_jobs,
             .leases = items.items,
+            .resource_locks = lock_items.items,
         }, warn_slice);
     }
     if (immutable_warning) {
         env.stderr.print("warning: {s}\n", .{imm_warn_msg}) catch return .general_error;
     }
-    if (items.items.len == 0) {
+    if (items.items.len == 0 and lock_items.items.len == 0) {
         env.stdout.writeAll("(no active or zombie leases)\n") catch return .general_error;
         return .ok;
     }
     env.stdout.print("global_max_jobs={d} used_pooled_jobs={d} ledger_scope={s}\n", .{ global_max_jobs, used_pooled_jobs, ledger_scope }) catch return .general_error;
-    env.stdout.writeAll("SLOT\tOWNER\tWORKSPACE\tPID\tPGID\tJOBS\tMODE\tSTATUS\tACQUIRED_MS\n") catch return .general_error;
-    for (items.items) |it| {
-        env.stdout.print("{d}\t{s}\t{s}\t{d}\t{d}\t{d}\t{s}\t{s}\t{d}\n", .{
-            it.slot_id, it.owner_token orelse "-", it.workspace_name orelse "external", it.holder_pid, it.holder_pgid, it.jobs_granted, it.lease_mode, it.alive_status, it.acquired_at_ms,
-        }) catch return .general_error;
+    if (items.items.len > 0) {
+        env.stdout.writeAll("SLOT\tOWNER\tWORKSPACE\tPID\tPGID\tJOBS\tMODE\tSTATUS\tACQUIRED_MS\n") catch return .general_error;
+        for (items.items) |it| {
+            env.stdout.print("{d}\t{s}\t{s}\t{d}\t{d}\t{d}\t{s}\t{s}\t{d}\n", .{
+                it.slot_id, it.owner_token orelse "-", it.workspace_name orelse "external", it.holder_pid, it.holder_pgid, it.jobs_granted, it.lease_mode, it.alive_status, it.acquired_at_ms,
+            }) catch return .general_error;
+        }
+    }
+    if (lock_items.items.len > 0) {
+        env.stdout.writeAll("LOCK\tRESOURCE\tCOUNT/CAP\tOWNER\tWORKSPACE\tPID\tPGID\tSTATUS\tLEDGER\n") catch return .general_error;
+        for (lock_items.items) |li| {
+            env.stdout.print("{d}\t{s}\t{d}/{d}\t{s}\t{s}\t{d}\t{d}\t{s}\t{s}\n", .{
+                li.lock_id, li.resource_name, li.count_granted, li.capacity_hint, li.owner_token orelse "-", li.workspace_name orelse "external", li.holder_pid, li.holder_pgid, li.alive_status, li.ledger,
+            }) catch return .general_error;
+        }
     }
     return .ok;
 }
@@ -2182,31 +2595,33 @@ test "loadMetafsConfig merges shared .metafs.json and local .metafs/config.json 
     try Dir.cwd().writeFile(io, .{
         .sub_path = shared_p,
         .data =
-        \\{"version":1,"adapters":{"enabled":["zig"],"zig":{"warm_step":"check","warm_cache_cow":true}},"build":{"warm_max_mb":1024},"slots":{"a":{"kind":"const","value":"from_shared"},"b":{"kind":"const","value":"keep_shared"}}}
+        \\{"version":2,"warm_dirs":[{"path":".zig-cache"}],"exclude_dirs":["dist/"],"resources":{"gpu":2,"db":1},"build":{"warm_max_mb":1024},"slots":{"a":{"kind":"const","value":"from_shared"},"b":{"kind":"const","value":"keep_shared"}}}
         ,
     });
     {
         var p = (try loadMetafsConfig(gpa, io, root, null)).?;
         defer p.deinit();
-        try std.testing.expect(p.value.adapters.zig.warm_cache_cow);
-        try std.testing.expectEqualStrings("check", p.value.adapters.zig.warm_step);
+        try std.testing.expectEqual(@as(usize, 1), p.value.warm_dirs.len);
+        try std.testing.expectEqualStrings(".zig-cache", p.value.warm_dirs[0].path);
+        try std.testing.expectEqual(@as(u32, 2), p.value.resources.?.map.get("gpu").?);
         try std.testing.expectEqual(@as(u64, 1024), p.value.build.warm_max_mb);
     }
 
-    // Both exist: local overrides zig.warm_cache_cow and replaces slot `a` atomically while preserving `b` and `warm_step`.
+    // Both exist: local overrides resources.gpu and replaces slot `a` atomically while preserving `db`, `b`, and `warm_dirs`.
     const local_p = try Dir.path.join(gpa, &.{ local_dir, "config.json" });
     defer gpa.free(local_p);
     try Dir.cwd().writeFile(io, .{
         .sub_path = local_p,
         .data =
-        \\{"adapters":{"zig":{"warm_cache_cow":false}},"slots":{"a":{"kind":"port"}}}
+        \\{"resources":{"gpu":4},"slots":{"a":{"kind":"port"}}}
         ,
     });
     {
         var p = (try loadMetafsConfig(gpa, io, root, null)).?;
         defer p.deinit();
-        try std.testing.expect(!p.value.adapters.zig.warm_cache_cow);
-        try std.testing.expectEqualStrings("check", p.value.adapters.zig.warm_step);
+        try std.testing.expectEqual(@as(u32, 4), p.value.resources.?.map.get("gpu").?);
+        try std.testing.expectEqual(@as(u32, 1), p.value.resources.?.map.get("db").?);
+        try std.testing.expectEqualStrings(".zig-cache", p.value.warm_dirs[0].path);
         try std.testing.expectEqual(@as(u64, 1024), p.value.build.warm_max_mb);
         const sa = p.value.slots.?.map.get("a").?;
         try std.testing.expectEqual(core.SlotKind.port, sa.kind);
@@ -2218,16 +2633,48 @@ test "loadMetafsConfig merges shared .metafs.json and local .metafs/config.json 
     // Explicit --config ignores both shared and local files.
     const ext_p = try Dir.path.join(gpa, &.{ root, "explicit.json" });
     defer gpa.free(ext_p);
-    try Dir.cwd().writeFile(io, .{ .sub_path = ext_p, .data = "{\"version\":1,\"build\":{\"warm_max_mb\":256}}" });
+    try Dir.cwd().writeFile(io, .{ .sub_path = ext_p, .data = "{\"version\":2,\"build\":{\"warm_max_mb\":256}}" });
     {
         var p = (try loadMetafsConfig(gpa, io, root, ext_p)).?;
         defer p.deinit();
         try std.testing.expectEqual(@as(u64, 256), p.value.build.warm_max_mb);
-        try std.testing.expect(p.value.adapters.zig.warm_cache_cow);
+        try std.testing.expectEqual(@as(usize, 0), p.value.warm_dirs.len);
     }
+
+    // Legacy v1 `adapters` key in local config fails closed with LegacyAdaptersRemoved.
+    try Dir.cwd().writeFile(io, .{ .sub_path = local_p, .data = "{\"adapters\":{\"enabled\":[\"zig\"]}}" });
+    try std.testing.expectError(error.LegacyAdaptersRemoved, loadMetafsConfig(gpa, io, root, null));
 
     // Invalid field in local .metafs/config.json fails closed.
     try Dir.cwd().writeFile(io, .{ .sub_path = local_p, .data = "{\"unknown_key\":true}" });
     try std.testing.expectError(error.InvalidConfig, loadMetafsConfig(gpa, io, root, null));
+}
+
+test "composeBaseEnvPlan and formatEnv emit universal concurrency vars and preserve MAKEFLAGS" {
+    const gpa = std.testing.allocator;
+    var caller = std.process.Environ.Map.init(gpa);
+    defer caller.deinit();
+    try caller.put("MAKEFLAGS", "--no-print-directory");
+
+    var plan = try composeBaseEnvPlan(gpa, &caller, .{
+        .node_id = "ws_1",
+        .node_name = "demo",
+        .work_dir = "/tmp/w",
+        .base_commit = "abc",
+        .build_jobs = 3,
+        .locks_csv = "db:1,gpu:2",
+    });
+    defer plan.deinit(gpa);
+
+    const json_out = try formatEnv(gpa, plan.entries, .json);
+    defer gpa.free(json_out);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_out, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("3", obj.get("METAFS_BUILD_JOBS").?.string);
+    try std.testing.expectEqualStrings("3", obj.get("CARGO_BUILD_JOBS").?.string);
+    try std.testing.expectEqualStrings("3", obj.get("CMAKE_BUILD_PARALLEL_LEVEL").?.string);
+    try std.testing.expectEqualStrings("--no-print-directory -j3", obj.get("MAKEFLAGS").?.string);
+    try std.testing.expectEqualStrings("db:1,gpu:2", obj.get("METAFS_LOCKS").?.string);
 }
 

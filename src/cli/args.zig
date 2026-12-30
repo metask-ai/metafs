@@ -4,9 +4,49 @@
 
 const std = @import("std");
 const core = @import("core");
-const adapter = @import("adapter");
 
 pub const max_cli_excludes: usize = 64;
+pub const max_cli_locks: usize = 16;
+
+pub const LockArg = struct {
+    name: []const u8,
+    count: u32 = 1,
+};
+
+pub const LockArgList = struct {
+    items: [max_cli_locks]LockArg = undefined,
+    len: usize = 0,
+
+    pub fn append(self: *LockArgList, val: LockArg) bool {
+        if (self.len >= max_cli_locks) return false;
+        self.items[self.len] = val;
+        self.len += 1;
+        return true;
+    }
+
+    pub fn hasName(self: *const LockArgList, name: []const u8) bool {
+        for (self.items[0..self.len]) |it| {
+            if (std.mem.eql(u8, it.name, name)) return true;
+        }
+        return false;
+    }
+
+    pub fn slice(self: *const LockArgList) []const LockArg {
+        return self.items[0..self.len];
+    }
+};
+
+fn parseLockArg(raw: []const u8) ?LockArg {
+    if (std.mem.indexOfScalar(u8, raw, ':')) |idx| {
+        const name = raw[0..idx];
+        const cnt_raw = raw[idx + 1 ..];
+        if (!core.validateLockName(name)) return null;
+        const cnt = parsePositiveU32(cnt_raw) orelse return null;
+        return .{ .name = name, .count = cnt };
+    }
+    if (!core.validateLockName(raw)) return null;
+    return .{ .name = raw, .count = 1 };
+}
 
 pub const ExcludeList = struct {
     items: [max_cli_excludes][]const u8 = undefined,
@@ -85,8 +125,9 @@ pub const ExecArgs = struct {
     ws: []const u8,
     jobs: ?u32 = null,
     no_slot: bool = false,
-    strict_cache: bool = false,
+    locks: LockArgList = .{},
     slot_wait_timeout_s: u64 = 300,
+    lock_wait_timeout_s: u64 = 300,
     git_shim: ?core.GitShimMode = null,
     cmd: []const [:0]const u8,
 };
@@ -120,9 +161,8 @@ pub const OpsArgs = struct {
 
 pub const EnvArgs = struct {
     ws: []const u8,
-    format: adapter.EnvFormat = .dotenv,
+    format: core.EnvFormat = .dotenv,
     jobs: ?u32 = null,
-    strict_cache: bool = false,
     git_shim: ?core.GitShimMode = null,
 };
 
@@ -145,8 +185,9 @@ pub const TryArgs = struct {
     message: ?[]const u8 = null,
     jobs: ?u32 = null,
     no_slot: bool = false,
-    strict_cache: bool = false,
+    locks: LockArgList = .{},
     slot_wait_timeout_s: u64 = 300,
+    lock_wait_timeout_s: u64 = 300,
     git_shim: ?core.GitShimMode = null,
     cmd: []const [:0]const u8,
 };
@@ -159,7 +200,6 @@ pub const StatusArgs = struct {
 
 pub const InitArgs = struct {
     ws_root: ?[]const u8 = null,
-    adapters_csv: ?[]const u8 = null,
     excludes: ExcludeList = .{},
     allow_cross_fs_copy: bool = false,
 };
@@ -200,20 +240,17 @@ pub const PoolInitArgs = struct {
 };
 
 pub const WarmArgs = struct {
-    ws: ?[]const u8 = null,
-    adapter: ?[]const u8 = null,
-    profile: ?[]const u8 = null,
-    optimize: ?[]const u8 = null,
-    step: ?[]const u8 = null,
-    target_triple: ?[]const u8 = null,
-    features_csv: ?[]const u8 = null,
-    offline: bool = false,
+    from: ?[]const u8 = null,
     jobs: ?u32 = null,
     no_slot: bool = false,
+    locks: LockArgList = .{},
+    lock_wait_timeout_s: u64 = 300,
+    cmd: []const [:0]const u8 = &.{},
 };
 
 pub const LeaseRevokeArgs = struct {
     slot_id: i64,
+    is_resource_lock: bool = false,
     ack_unsafe: bool,
 };
 
@@ -348,24 +385,24 @@ pub const usage = struct {
     pub const rm = "usage: metafs rm <ws> [--discard-unexported] [--dry-run] [--json]";
     pub const pin = "usage: metafs pin <snapshot> <name> [--overwrite-ref] [--dry-run] [--json]";
     pub const unpin = "usage: metafs unpin <name> [--dry-run] [--json]";
-    pub const exec = "usage: metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>";
+    pub const exec = "usage: metafs exec <ws> [--jobs N] [--no-slot] [--lock <name>[:count]] [--slot-wait-timeout S] [--lock-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>";
     pub const ls = "usage: metafs ls [--deleted] [--json]";
     pub const show = "usage: metafs show <target> [--json]";
     pub const diff = "usage: metafs diff <range|ws> [--stat] [--json]";
     pub const refs = "usage: metafs refs [--node <ws>] [--pins] [--json]";
     pub const leases = "usage: metafs leases [--json]";
     pub const ops = "usage: metafs ops [--all] [--node <ws>] [--json]";
-    pub const env = "usage: metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] [--git-shim=readonly|off] [--json]";
+    pub const env = "usage: metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--git-shim=readonly|off] [--json]";
     pub const fork = "usage: metafs fork <src> <new> [--seeds <tree|none>] [--no-snap-source] [--require-clean] [--copy-build-cache] [--config <path>] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]";
-    pub const try_cmd = "usage: metafs try <ws> [-m <msg>] [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>";
+    pub const try_cmd = "usage: metafs try <ws> [-m <msg>] [--jobs N] [--no-slot] [--lock <name>[:count]] [--slot-wait-timeout S] [--lock-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>";
     pub const status = "usage: metafs status <ws> [--json]";
     pub const sys = "usage: metafs sys <init|doctor|gc|pool init|warm|lease revoke|resources ls|resources release> [flags]";
-    pub const sys_init = "usage: metafs sys init [--ws-root <path>] [--adapters csv] [--exclude pat] [--allow-cross-fs-copy] [--dry-run] [--json]";
+    pub const sys_init = "usage: metafs sys init [--ws-root <path>] [--exclude pat] [--allow-cross-fs-copy] [--dry-run] [--json]";
     pub const sys_doctor = "usage: metafs sys doctor [--repair] [--rebuild-cache] [--dry-run] [--json]";
     pub const sys_gc = "usage: metafs sys gc [--purge-warm-cache] [--dry-run] [--json]";
     pub const sys_pool_init = "usage: metafs sys pool init [--size <N><M|G|T>] [--fs btrfs|xfs] [--path <dir>] [--dry-run] [--json]";
-    pub const sys_warm = "usage: metafs sys warm [<ws>|--from host|<ws>] [--adapter rust|zig] [--profile dev|release] [--optimize Debug|ReleaseSafe|ReleaseFast|ReleaseSmall] [--step <step>] [--target triple] [--features csv] [--offline] [--jobs N] [--no-slot] [--dry-run] [--json]";
-    pub const sys_lease_revoke = "usage: metafs sys lease revoke <slot_id> --ack-unsafe [--dry-run] [--json]";
+    pub const sys_warm = "usage: metafs sys warm [<ws>|--from host|<ws>] [--jobs N] [--no-slot] [--lock <name>[:count]] [--lock-wait-timeout S] [--dry-run] [--json] -- <cmd...>";
+    pub const sys_lease_revoke = "usage: metafs sys lease revoke <slot_id|lock:<lock_id>> --ack-unsafe [--dry-run] [--json]";
     pub const sys_resources = "usage: metafs sys resources <ls|release <owner_token>> [--json]";
     pub const sys_resources_ls = "usage: metafs sys resources ls [--json]";
     pub const sys_resources_release = "usage: metafs sys resources release <owner_token> [--dry-run] [--json]";
@@ -945,9 +982,10 @@ fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
     var ws: ?[]const u8 = null;
     var jobs: ?u32 = null;
     var no_slot = false;
-    var strict_cache = false;
+    var locks: LockArgList = .{};
     var git_shim_mode: ?core.GitShimMode = null;
     var timeout_s: u64 = 300;
+    var lock_timeout_s: u64 = 300;
     var cmd_slice: []const [:0]const u8 = &.{};
 
     var i: usize = 0;
@@ -967,7 +1005,21 @@ fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
         } else if (std.mem.eql(u8, a, "--no-slot")) {
             no_slot = true;
         } else if (std.mem.eql(u8, a, "--strict-cache")) {
-            strict_cache = true;
+            return fail("exec", "--strict-cache was removed in v2.0.0", "remove --strict-cache; configure declarative warm_dirs in .metafs.json");
+        } else if (std.mem.eql(u8, a, "--lock")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("exec", "missing value for --lock", "pass --lock <name>[:count]");
+            }
+            i += 1;
+            const parsed_lock = parseLockArg(rest[i]) orelse return fail("exec", rest[i], "expected --lock <name>[:count] with valid name and count >= 1");
+            if (locks.hasName(parsed_lock.name)) return fail("exec", rest[i], "duplicate --lock name");
+            if (!locks.append(parsed_lock)) return fail("exec", rest[i], "too many --lock flags (max 16)");
+        } else if (std.mem.eql(u8, a, "--lock-wait-timeout")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("exec", "missing value for --lock-wait-timeout", "pass --lock-wait-timeout <seconds>");
+            }
+            i += 1;
+            lock_timeout_s = std.fmt.parseInt(u64, rest[i], 10) catch return fail("exec", rest[i], "expected non-negative integer seconds");
         } else if (std.mem.startsWith(u8, a, "--git-shim=")) {
             const raw = a["--git-shim=".len..];
             git_shim_mode = core.GitShimMode.fromString(raw) orelse {
@@ -1007,8 +1059,9 @@ fn parseExec(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResul
         .ws = target,
         .jobs = jobs,
         .no_slot = no_slot,
-        .strict_cache = strict_cache,
+        .locks = locks,
         .slot_wait_timeout_s = timeout_s,
+        .lock_wait_timeout_s = lock_timeout_s,
         .git_shim = git_shim_mode,
         .cmd = cmd_slice,
     } }, .json = json, .dry_run = dry_run } };
@@ -1183,9 +1236,8 @@ fn parseEnv(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
     var json = json_in;
     var dry_run = dry_in;
     var ws: ?[]const u8 = null;
-    var format: adapter.EnvFormat = .dotenv;
+    var format: core.EnvFormat = .dotenv;
     var jobs: ?u32 = null;
-    var strict_cache = false;
     var git_shim_mode: ?core.GitShimMode = null;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
@@ -1199,7 +1251,7 @@ fn parseEnv(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
         } else if (isForceFlag(a)) {
             return failForceRemoved("env", "use --overwrite-ref (export/pin) or --discard-unexported (rm)");
         } else if (std.mem.eql(u8, a, "--strict-cache")) {
-            strict_cache = true;
+            return fail("env", "--strict-cache was removed in v2.0.0", "remove --strict-cache");
         } else if (std.mem.startsWith(u8, a, "--git-shim=")) {
             const raw = a["--git-shim=".len..];
             git_shim_mode = core.GitShimMode.fromString(raw) orelse {
@@ -1246,7 +1298,6 @@ fn parseEnv(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
         .ws = target,
         .format = format,
         .jobs = jobs,
-        .strict_cache = strict_cache,
         .git_shim = git_shim_mode,
     } }, .json = json, .dry_run = dry_run } };
 }
@@ -1339,9 +1390,10 @@ fn parseTry(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
     var message: ?[]const u8 = null;
     var jobs: ?u32 = null;
     var no_slot = false;
-    var strict_cache = false;
+    var locks: LockArgList = .{};
     var git_shim_mode: ?core.GitShimMode = null;
     var timeout_s: u64 = 300;
+    var lock_timeout_s: u64 = 300;
     var cmd_slice: []const [:0]const u8 = &.{};
 
     var i: usize = 0;
@@ -1370,7 +1422,21 @@ fn parseTry(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
         } else if (std.mem.eql(u8, a, "--no-slot")) {
             no_slot = true;
         } else if (std.mem.eql(u8, a, "--strict-cache")) {
-            strict_cache = true;
+            return fail("try", "--strict-cache was removed in v2.0.0", "remove --strict-cache; configure declarative warm_dirs in .metafs.json");
+        } else if (std.mem.eql(u8, a, "--lock")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("try", "missing value for --lock", "pass --lock <name>[:count]");
+            }
+            i += 1;
+            const parsed_lock = parseLockArg(rest[i]) orelse return fail("try", rest[i], "expected --lock <name>[:count] with valid name and count >= 1");
+            if (locks.hasName(parsed_lock.name)) return fail("try", rest[i], "duplicate --lock name");
+            if (!locks.append(parsed_lock)) return fail("try", rest[i], "too many --lock flags (max 16)");
+        } else if (std.mem.eql(u8, a, "--lock-wait-timeout")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("try", "missing value for --lock-wait-timeout", "pass --lock-wait-timeout <seconds>");
+            }
+            i += 1;
+            lock_timeout_s = std.fmt.parseInt(u64, rest[i], 10) catch return fail("try", rest[i], "expected non-negative integer seconds");
         } else if (std.mem.startsWith(u8, a, "--git-shim=")) {
             const raw = a["--git-shim=".len..];
             git_shim_mode = core.GitShimMode.fromString(raw) orelse {
@@ -1411,8 +1477,9 @@ fn parseTry(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult
         .message = message,
         .jobs = jobs,
         .no_slot = no_slot,
-        .strict_cache = strict_cache,
+        .locks = locks,
         .slot_wait_timeout_s = timeout_s,
+        .lock_wait_timeout_s = lock_timeout_s,
         .git_shim = git_shim_mode,
         .cmd = cmd_slice,
     } }, .json = json, .dry_run = dry_run } };
@@ -1544,11 +1611,7 @@ fn parseSysInit(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
             i += 1;
             out.ws_root = rest[i];
         } else if (std.mem.eql(u8, a, "--adapters")) {
-            if (i + 1 >= rest.len) {
-                return fail("sys init", "missing value for --adapters", "pass --adapters cpp,rust,zig");
-            }
-            i += 1;
-            out.adapters_csv = rest[i];
+            return fail("sys init", "--adapters was removed in v2.0.0", "MetaFS is now language-agnostic; declare warm_dirs / exclude_dirs in .metafs.json");
         } else if (std.mem.eql(u8, a, "--exclude")) {
             if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
                 return fail("sys init", "missing value for --exclude", "pass --exclude <pattern>");
@@ -1730,20 +1793,19 @@ fn parseSysWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
     var dry_run = dry_in;
     var ws: ?[]const u8 = null;
     var from_src: ?[]const u8 = null;
-    var warm_adapter: ?[]const u8 = null;
-    var profile: ?[]const u8 = null;
-    var optimize: ?[]const u8 = null;
-    var step: ?[]const u8 = null;
-    var target_triple: ?[]const u8 = null;
-    var features_csv: ?[]const u8 = null;
-    var offline = false;
     var jobs: ?u32 = null;
     var no_slot = false;
+    var locks: LockArgList = .{};
+    var lock_timeout_s: u64 = 300;
+    var cmd_slice: []const [:0]const u8 = &.{};
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const a = rest[i];
-        if (isHelpFlag(a)) {
+        if (std.mem.eql(u8, a, "--")) {
+            cmd_slice = rest[i + 1 ..];
+            break;
+        } else if (isHelpFlag(a)) {
             return helpResult("sys warm", u, json, rest[i + 1 ..], dry_run);
         } else if (std.mem.eql(u8, a, "--json")) {
             json = true;
@@ -1751,8 +1813,6 @@ fn parseSysWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
             dry_run = true;
         } else if (isForceFlag(a)) {
             return failForceRemoved("sys warm", "use --overwrite-ref (export/pin) or --discard-unexported (rm)");
-        } else if (std.mem.eql(u8, a, "--offline")) {
-            offline = true;
         } else if (std.mem.eql(u8, a, "--no-slot")) {
             no_slot = true;
         } else if (std.mem.eql(u8, a, "--jobs")) {
@@ -1761,45 +1821,20 @@ fn parseSysWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
             }
             i += 1;
             jobs = parsePositiveU32(rest[i]) orelse return fail("sys warm", rest[i], "--jobs must be a positive integer >= 1");
-        } else if (std.mem.eql(u8, a, "--adapter")) {
+        } else if (std.mem.eql(u8, a, "--lock")) {
             if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
-                return fail("sys warm", "missing value for --adapter", "pass --adapter rust|zig");
+                return fail("sys warm", "missing value for --lock", "pass --lock <name>[:count]");
             }
             i += 1;
-            if (!std.mem.eql(u8, rest[i], "rust") and !std.mem.eql(u8, rest[i], "zig")) {
-                return fail("sys warm", rest[i], "expected rust or zig");
-            }
-            warm_adapter = rest[i];
-        } else if (std.mem.eql(u8, a, "--profile")) {
+            const parsed_lock = parseLockArg(rest[i]) orelse return fail("sys warm", rest[i], "expected --lock <name>[:count] with valid name and count >= 1");
+            if (locks.hasName(parsed_lock.name)) return fail("sys warm", rest[i], "duplicate --lock name");
+            if (!locks.append(parsed_lock)) return fail("sys warm", rest[i], "too many --lock flags (max 16)");
+        } else if (std.mem.eql(u8, a, "--lock-wait-timeout")) {
             if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
-                return fail("sys warm", "missing value for --profile", "pass --profile dev|release");
+                return fail("sys warm", "missing value for --lock-wait-timeout", "pass --lock-wait-timeout <seconds>");
             }
             i += 1;
-            if (!std.mem.eql(u8, rest[i], "dev") and !std.mem.eql(u8, rest[i], "release")) {
-                return fail("sys warm", rest[i], "expected dev or release");
-            }
-            profile = rest[i];
-        } else if (std.mem.eql(u8, a, "--optimize")) {
-            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
-                return fail("sys warm", "missing value for --optimize", "pass --optimize Debug|ReleaseSafe|ReleaseFast|ReleaseSmall");
-            }
-            i += 1;
-            if (rest[i].len == 0 or !core.isValidZigOptimize(rest[i])) {
-                return fail("sys warm", rest[i], "expected Debug, ReleaseSafe, ReleaseFast, or ReleaseSmall");
-            }
-            optimize = rest[i];
-        } else if (std.mem.eql(u8, a, "--step")) {
-            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
-                return fail("sys warm", "missing value for --step", "pass --step <step>");
-            }
-            i += 1;
-            step = rest[i];
-        } else if (std.mem.eql(u8, a, "--target")) {
-            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
-                return fail("sys warm", "missing value for --target", "pass --target <triple>");
-            }
-            i += 1;
-            target_triple = rest[i];
+            lock_timeout_s = std.fmt.parseInt(u64, rest[i], 10) catch return fail("sys warm", rest[i], "expected non-negative integer seconds");
         } else if (std.mem.eql(u8, a, "--from")) {
             if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
                 return fail("sys warm", "missing value for --from", "pass --from host|<ws>");
@@ -1809,12 +1844,15 @@ fn parseSysWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
                 return fail("sys warm", a, "duplicate --from option");
             }
             from_src = rest[i];
-        } else if (std.mem.eql(u8, a, "--features")) {
-            if (i + 1 >= rest.len) {
-                return fail("sys warm", "missing value for --features", "pass --features <csv>");
-            }
-            i += 1;
-            features_csv = rest[i];
+        } else if (std.mem.eql(u8, a, "--adapter") or
+            std.mem.eql(u8, a, "--profile") or
+            std.mem.eql(u8, a, "--optimize") or
+            std.mem.eql(u8, a, "--step") or
+            std.mem.eql(u8, a, "--target") or
+            std.mem.eql(u8, a, "--features") or
+            std.mem.eql(u8, a, "--offline"))
+        {
+            return fail("sys warm", a, "language-specific warm flags were removed in v2.0.0; configure warm_dirs in .metafs.json and pass `-- <cmd...>`");
         } else if (std.mem.startsWith(u8, a, "-")) {
             return fail("sys warm", a, u);
         } else if (ws == null) {
@@ -1826,31 +1864,16 @@ fn parseSysWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
     if (ws != null and from_src != null) {
         return fail("sys warm", "conflicting positional <ws> and --from", u);
     }
-    const target_ws: ?[]const u8 = from_src orelse ws;
-    const has_rust_flags = (profile != null or features_csv != null or offline);
-    const has_zig_flags = (optimize != null or step != null);
-    if (has_rust_flags and has_zig_flags) {
-        return fail("sys warm", "conflicting rust and zig flags", "do not mix --profile/--features/--offline with --optimize/--step");
-    }
-    if (warm_adapter) |ad| {
-        if (std.mem.eql(u8, ad, "zig") and has_rust_flags) {
-            return fail("sys warm", "rust-only flag used with --adapter zig", "use --optimize, --step, and --target for Zig warm caches");
-        }
-        if (std.mem.eql(u8, ad, "rust") and has_zig_flags) {
-            return fail("sys warm", "zig-only flag used with --adapter rust", "use --profile, --features, --offline, and --target for Rust warm caches");
-        }
+    if (cmd_slice.len == 0) {
+        return fail("sys warm", "missing warm command after `--`", u);
     }
     return .{ .ok = .{ .command = .{ .sys_warm = .{
-        .ws = target_ws,
-        .adapter = warm_adapter,
-        .profile = profile,
-        .optimize = optimize,
-        .step = step,
-        .target_triple = target_triple,
-        .features_csv = features_csv,
-        .offline = offline,
+        .from = from_src orelse ws,
         .jobs = jobs,
         .no_slot = no_slot,
+        .locks = locks,
+        .lock_wait_timeout_s = lock_timeout_s,
+        .cmd = cmd_slice,
     } }, .json = json, .dry_run = dry_run } };
 }
 
@@ -1884,6 +1907,7 @@ fn parseSysLeaseRevoke(rest: []const [:0]const u8, json_in: bool, dry_in: bool) 
     var json = json_in;
     var dry_run = dry_in;
     var slot_id: ?i64 = null;
+    var is_resource_lock = false;
     var ack_unsafe = false;
     for (rest, 0..) |a, idx| {
         if (isHelpFlag(a)) {
@@ -1899,24 +1923,33 @@ fn parseSysLeaseRevoke(rest: []const [:0]const u8, json_in: bool, dry_in: bool) 
         } else if (std.mem.startsWith(u8, a, "-")) {
             return fail("sys lease revoke", a, u);
         } else if (slot_id == null) {
-            slot_id = parsePositiveSlotId(a) orelse {
-                return fail("sys lease revoke", a, "expected positive integer <slot_id>");
-            };
+            if (std.mem.startsWith(u8, a, "lock:")) {
+                const raw_id = a["lock:".len..];
+                slot_id = parsePositiveSlotId(raw_id) orelse {
+                    return fail("sys lease revoke", a, "expected positive integer in lock:<lock_id>");
+                };
+                is_resource_lock = true;
+            } else {
+                slot_id = parsePositiveSlotId(a) orelse {
+                    return fail("sys lease revoke", a, "expected positive integer <slot_id> or lock:<lock_id>");
+                };
+            }
         } else {
             return fail("sys lease revoke", a, "unexpected extra positional argument");
         }
     }
-    const id = slot_id orelse return fail("sys lease revoke", "missing <slot_id> argument", u);
+    const id = slot_id orelse return fail("sys lease revoke", "missing <slot_id|lock:<lock_id>> argument", u);
     if (!ack_unsafe) {
         return failCode(
             "sys lease revoke",
             "ACK_UNSAFE_REQUIRED",
-            "revoking a build lease requires explicit --ack-unsafe confirmation",
-            "re-run with: metafs sys lease revoke <slot_id> --ack-unsafe",
+            "revoking a build lease or resource lock requires explicit --ack-unsafe confirmation",
+            "re-run with: metafs sys lease revoke <slot_id|lock:<lock_id>> --ack-unsafe",
         );
     }
     return .{ .ok = .{ .command = .{ .sys_lease_revoke = .{
         .slot_id = id,
+        .is_resource_lock = is_resource_lock,
         .ack_unsafe = ack_unsafe,
     } }, .json = json, .dry_run = dry_run } };
 }
@@ -2082,7 +2115,7 @@ test "all 26 canonical CLI v2 commands parse accurately" {
 
     // 8. exec
     {
-        const r = parse(&.{ "metafs", "exec", "w1", "--jobs", "4", "--no-slot", "--strict-cache", "--slot-wait-timeout", "10", "--git-shim=readonly", "--", "zig", "build", "--json", "--dry-run", "--force" });
+        const r = parse(&.{ "metafs", "exec", "w1", "--jobs", "4", "--no-slot", "--lock", "gpu:2", "--lock", "db", "--slot-wait-timeout", "10", "--lock-wait-timeout", "15", "--git-shim=readonly", "--", "zig", "build", "--json", "--dry-run", "--force" });
         try std.testing.expect(r == .ok);
         try std.testing.expect(!r.ok.json);
         try std.testing.expect(!r.ok.dry_run);
@@ -2091,11 +2124,19 @@ test "all 26 canonical CLI v2 commands parse accurately" {
         try std.testing.expectEqualStrings("w1", x.ws);
         try std.testing.expectEqual(@as(?u32, 4), x.jobs);
         try std.testing.expect(x.no_slot);
-        try std.testing.expect(x.strict_cache);
+        try std.testing.expectEqual(@as(usize, 2), x.locks.len);
+        try std.testing.expectEqualStrings("gpu", x.locks.slice()[0].name);
+        try std.testing.expectEqual(@as(u32, 2), x.locks.slice()[0].count);
+        try std.testing.expectEqualStrings("db", x.locks.slice()[1].name);
+        try std.testing.expectEqual(@as(u32, 1), x.locks.slice()[1].count);
         try std.testing.expectEqual(@as(u64, 10), x.slot_wait_timeout_s);
+        try std.testing.expectEqual(@as(u64, 15), x.lock_wait_timeout_s);
         try std.testing.expectEqual(core.GitShimMode.readonly, x.git_shim.?);
         try std.testing.expectEqual(@as(usize, 5), x.cmd.len);
         try std.testing.expectEqualStrings("--force", x.cmd[4]);
+        try std.testing.expect(parse(&.{ "metafs", "exec", "w1", "--strict-cache", "--", "true" }) == .err);
+        try std.testing.expect(parse(&.{ "metafs", "exec", "w1", "--lock", "gpu:0", "--", "true" }) == .err);
+        try std.testing.expect(parse(&.{ "metafs", "exec", "w1", "--lock", "gpu", "--lock", "gpu:2", "--", "true" }) == .err);
     }
 
     // 9. ls
@@ -2151,13 +2192,13 @@ test "all 26 canonical CLI v2 commands parse accurately" {
 
     // 15. env
     {
-        const r = parse(&.{ "metafs", "env", "w1", "--format", "json", "--jobs", "2", "--strict-cache", "--git-shim=off" });
+        const r = parse(&.{ "metafs", "env", "w1", "--format", "json", "--jobs", "2", "--git-shim=off" });
         try std.testing.expect(r == .ok);
         try std.testing.expectEqualStrings("env", commandName(r.ok.command));
-        try std.testing.expectEqual(adapter.EnvFormat.json, r.ok.command.env.format);
+        try std.testing.expectEqual(core.EnvFormat.json, r.ok.command.env.format);
         try std.testing.expectEqual(@as(?u32, 2), r.ok.command.env.jobs);
-        try std.testing.expect(r.ok.command.env.strict_cache);
         try std.testing.expectEqual(core.GitShimMode.off, r.ok.command.env.git_shim.?);
+        try std.testing.expect(parse(&.{ "metafs", "env", "w1", "--strict-cache" }) == .err);
     }
 
     // 16. fork
@@ -2179,7 +2220,7 @@ test "all 26 canonical CLI v2 commands parse accurately" {
 
     // 17. try (passthrough flags after -- untouched)
     {
-        const r = parse(&.{ "metafs", "--dry-run", "try", "w1", "-m", "exp", "--jobs", "3", "--no-slot", "--strict-cache", "--slot-wait-timeout", "5", "--git-shim=readonly", "--", "cargo", "test", "--json", "--force" });
+        const r = parse(&.{ "metafs", "--dry-run", "try", "w1", "-m", "exp", "--jobs", "3", "--no-slot", "--lock", "db", "--slot-wait-timeout", "5", "--git-shim=readonly", "--", "cargo", "test", "--json", "--force" });
         try std.testing.expect(r == .ok);
         try std.testing.expect(r.ok.dry_run);
         try std.testing.expect(!r.ok.json);
@@ -2189,7 +2230,7 @@ test "all 26 canonical CLI v2 commands parse accurately" {
         try std.testing.expectEqualStrings("exp", t.message.?);
         try std.testing.expectEqual(@as(?u32, 3), t.jobs);
         try std.testing.expect(t.no_slot);
-        try std.testing.expect(t.strict_cache);
+        try std.testing.expectEqual(@as(usize, 1), t.locks.len);
         try std.testing.expectEqual(@as(u64, 5), t.slot_wait_timeout_s);
         try std.testing.expectEqual(core.GitShimMode.readonly, t.git_shim.?);
         try std.testing.expectEqual(@as(usize, 4), t.cmd.len);
@@ -2207,14 +2248,14 @@ test "all 26 canonical CLI v2 commands parse accurately" {
 
     // 19. sys init
     {
-        const r = parse(&.{ "metafs", "sys", "--json", "init", "--ws-root", "/pool", "--adapters", "rust,zig", "--exclude", "tmp/", "--allow-cross-fs-copy" });
+        const r = parse(&.{ "metafs", "sys", "--json", "init", "--ws-root", "/pool", "--exclude", "tmp/", "--allow-cross-fs-copy" });
         try std.testing.expect(r == .ok);
         try std.testing.expect(r.ok.json);
         try std.testing.expectEqualStrings("sys init", commandName(r.ok.command));
         try std.testing.expectEqualStrings("/pool", r.ok.command.sys_init.ws_root.?);
-        try std.testing.expectEqualStrings("rust,zig", r.ok.command.sys_init.adapters_csv.?);
         try std.testing.expectEqual(@as(usize, 1), r.ok.command.sys_init.excludes.len);
         try std.testing.expect(r.ok.command.sys_init.allow_cross_fs_copy);
+        try std.testing.expect(parse(&.{ "metafs", "sys", "init", "--adapters", "rust,zig" }) == .err);
     }
 
     // 20. sys doctor
@@ -2245,57 +2286,30 @@ test "all 26 canonical CLI v2 commands parse accurately" {
         try std.testing.expectEqualStrings("/mnt/p", r.ok.command.sys_pool_init.path.?);
     }
 
-    // 23. sys warm (rust + zig + cross-flag rejection)
+    // 23. sys warm (language-agnostic `-- <cmd...>`)
     {
-        const r = parse(&.{ "metafs", "sys", "warm", "w1", "--profile", "release", "--target", "x86_64-unknown-linux-musl", "--features", "serde", "--offline", "--jobs", "8", "--no-slot" });
-        try std.testing.expect(r == .ok);
-        try std.testing.expectEqualStrings("sys warm", commandName(r.ok.command));
-        const w = r.ok.command.sys_warm;
-        try std.testing.expectEqualStrings("w1", w.ws.?);
-        try std.testing.expect(w.adapter == null);
-        try std.testing.expectEqualStrings("release", w.profile.?);
-        try std.testing.expectEqualStrings("x86_64-unknown-linux-musl", w.target_triple.?);
-        try std.testing.expectEqualStrings("serde", w.features_csv.?);
-        try std.testing.expect(w.offline);
-        try std.testing.expectEqual(@as(?u32, 8), w.jobs);
-        try std.testing.expect(w.no_slot);
-
-        const r_host_default = parse(&.{ "metafs", "sys", "warm" });
+        const r_host_default = parse(&.{ "metafs", "sys", "warm", "--", "zig", "build" });
         try std.testing.expect(r_host_default == .ok);
-        try std.testing.expect(r_host_default.ok.command.sys_warm.ws == null);
+        try std.testing.expect(r_host_default.ok.command.sys_warm.from == null);
+        try std.testing.expectEqual(@as(usize, 2), r_host_default.ok.command.sys_warm.cmd.len);
 
-        const r_from_host = parse(&.{ "metafs", "sys", "warm", "--from", "host", "--adapter", "zig" });
+        const r_from_host = parse(&.{ "metafs", "sys", "warm", "--from", "host", "--jobs", "4", "--lock", "gpu", "--", "cargo", "build" });
         try std.testing.expect(r_from_host == .ok);
-        try std.testing.expectEqualStrings("host", r_from_host.ok.command.sys_warm.ws.?);
-        try std.testing.expectEqualStrings("zig", r_from_host.ok.command.sys_warm.adapter.?);
+        try std.testing.expectEqualStrings("host", r_from_host.ok.command.sys_warm.from.?);
+        try std.testing.expectEqual(@as(?u32, 4), r_from_host.ok.command.sys_warm.jobs);
+        try std.testing.expectEqual(@as(usize, 1), r_from_host.ok.command.sys_warm.locks.len);
 
-        const r_from_ws = parse(&.{ "metafs", "sys", "warm", "--from", "w1" });
+        const r_from_ws = parse(&.{ "metafs", "sys", "warm", "w1", "--no-slot", "--", "make", "all" });
         try std.testing.expect(r_from_ws == .ok);
-        try std.testing.expectEqualStrings("w1", r_from_ws.ok.command.sys_warm.ws.?);
+        try std.testing.expectEqualStrings("w1", r_from_ws.ok.command.sys_warm.from.?);
+        try std.testing.expect(r_from_ws.ok.command.sys_warm.no_slot);
 
-        const r_dup_src = parse(&.{ "metafs", "sys", "warm", "w1", "--from", "host" });
-        try std.testing.expect(r_dup_src == .err);
-
-        const rz = parse(&.{ "metafs", "sys", "warm", "z1", "--adapter", "zig", "--optimize", "ReleaseSafe", "--step", "check", "--target", "x86_64-linux-musl", "--jobs", "4" });
-        try std.testing.expect(rz == .ok);
-        const wz = rz.ok.command.sys_warm;
-        try std.testing.expectEqualStrings("z1", wz.ws.?);
-        try std.testing.expectEqualStrings("zig", wz.adapter.?);
-        try std.testing.expectEqualStrings("ReleaseSafe", wz.optimize.?);
-        try std.testing.expectEqualStrings("check", wz.step.?);
-        try std.testing.expectEqualStrings("x86_64-linux-musl", wz.target_triple.?);
-        try std.testing.expectEqual(@as(?u32, 4), wz.jobs);
-
-        const r_mix = parse(&.{ "metafs", "sys", "warm", "w1", "--profile", "release", "--optimize", "Debug" });
-        try std.testing.expect(r_mix == .err);
-        const r_bad_zig = parse(&.{ "metafs", "sys", "warm", "z1", "--adapter", "zig", "--offline" });
-        try std.testing.expect(r_bad_zig == .err);
-        const r_bad_rust = parse(&.{ "metafs", "sys", "warm", "w1", "--adapter", "rust", "--step", "check" });
-        try std.testing.expect(r_bad_rust == .err);
-        const r_bad_opt = parse(&.{ "metafs", "sys", "warm", "z1", "--optimize", "Fast" });
-        try std.testing.expect(r_bad_opt == .err);
-        const r_bad_adapter = parse(&.{ "metafs", "sys", "warm", "w1", "--adapter", "cpp" });
-        try std.testing.expect(r_bad_adapter == .err);
+        try std.testing.expect(parse(&.{ "metafs", "sys", "warm" }) == .err);
+        try std.testing.expect(parse(&.{ "metafs", "sys", "warm", "w1", "--from", "host", "--", "true" }) == .err);
+        try std.testing.expect(parse(&.{ "metafs", "sys", "warm", "--adapter", "zig", "--", "true" }) == .err);
+        try std.testing.expect(parse(&.{ "metafs", "sys", "warm", "--profile", "release", "--", "true" }) == .err);
+        try std.testing.expect(parse(&.{ "metafs", "sys", "warm", "--optimize", "ReleaseSafe", "--", "true" }) == .err);
+        try std.testing.expect(parse(&.{ "metafs", "sys", "warm", "--offline", "--", "true" }) == .err);
     }
 
     // 24. sys lease revoke
@@ -2304,7 +2318,17 @@ test "all 26 canonical CLI v2 commands parse accurately" {
         try std.testing.expect(r == .ok);
         try std.testing.expectEqualStrings("sys lease revoke", commandName(r.ok.command));
         try std.testing.expectEqual(@as(i64, 7), r.ok.command.sys_lease_revoke.slot_id);
+        try std.testing.expect(!r.ok.command.sys_lease_revoke.is_resource_lock);
         try std.testing.expect(r.ok.command.sys_lease_revoke.ack_unsafe);
+
+        const rl = parse(&.{ "metafs", "sys", "lease", "revoke", "lock:12", "--ack-unsafe", "--dry-run" });
+        try std.testing.expect(rl == .ok);
+        try std.testing.expectEqual(@as(i64, 12), rl.ok.command.sys_lease_revoke.slot_id);
+        try std.testing.expect(rl.ok.command.sys_lease_revoke.is_resource_lock);
+        try std.testing.expect(rl.ok.dry_run);
+
+        try std.testing.expect(parse(&.{ "metafs", "sys", "lease", "revoke", "lock:0", "--ack-unsafe" }) == .err);
+        try std.testing.expect(parse(&.{ "metafs", "sys", "lease", "revoke", "lock:abc", "--ack-unsafe" }) == .err);
     }
 
     // 25. sys resources ls

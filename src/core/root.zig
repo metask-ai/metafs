@@ -61,7 +61,7 @@ pub const Degradation = effects.Degradation;
 pub const Effects = effects.Effects;
 pub const EffectsBuilder = effects.EffectsBuilder;
 
-pub const app_version: []const u8 = "1.2.1";
+pub const app_version: []const u8 = "2.0.0";
 pub const git_commit: []const u8 = build_options.git_commit;
 pub const schema_version: u32 = 2;
 
@@ -253,37 +253,36 @@ pub const CompiledPolicy = struct {
     rules: []const PolicyRule = &.{},
 };
 
-pub const RustAdapterConfig = struct {
-    warm_target_cow: bool = false,
-    warm_profile: []const u8 = "dev",
-    warm_target: ?[]const u8 = null,
-    warm_features: []const u8 = "",
+pub const EnvFormat = enum {
+    dotenv,
+    sh,
+    json,
 };
 
-pub const ZigAdapterConfig = struct {
-    warm_cache_cow: bool = true,
-    warm_step: []const u8 = "",
-    warm_optimize: []const u8 = "",
-    warm_target: ?[]const u8 = null,
+pub const OwnedCompiledPolicy = struct {
+    rules: []PolicyRule = &.{},
+
+    pub fn asCompiled(self: *const OwnedCompiledPolicy) CompiledPolicy {
+        return .{ .rules = self.rules };
+    }
+
+    pub fn deinit(self: *OwnedCompiledPolicy, allocator: std.mem.Allocator) void {
+        for (self.rules) |rule| {
+            allocator.free(rule.rel_pattern);
+            allocator.free(rule.source_rule);
+        }
+        allocator.free(self.rules);
+        self.* = .{};
+    }
 };
 
-pub fn effectiveZigOptimize(opt: []const u8) []const u8 {
-    return if (opt.len == 0) "Debug" else opt;
-}
-
-pub fn isValidZigOptimize(opt: []const u8) bool {
-    return opt.len == 0 or
-        std.mem.eql(u8, opt, "Debug") or
-        std.mem.eql(u8, opt, "ReleaseSafe") or
-        std.mem.eql(u8, opt, "ReleaseFast") or
-        std.mem.eql(u8, opt, "ReleaseSmall");
-}
-
-pub const AdapterConfig = struct {
-    enabled: ?[]const []const u8 = null,
-    rust: RustAdapterConfig = .{},
-    zig: ZigAdapterConfig = .{},
+pub const WarmDirConfig = struct {
+    path: []const u8,
+    exclude: []const []const u8 = &.{},
+    max_mb: u64 = 0,
 };
+
+pub const ResourcesConfig = std.json.ArrayHashMap(u32);
 
 pub const PathsConfig = struct {
     seed_include: []const []const u8 = &.{},
@@ -293,18 +292,20 @@ pub const PathsConfig = struct {
 pub const BuildConfig = struct {
     mem_per_job_mb: u32 = 900,
     max_jobs_per_ws: u32 = 0,
-    /// Total warm cache budget across `.metafs/warm/*` in MiB (`0` disables pruning/eviction).
+    /// Total warm cache budget across `.metafs/warm/dirs/*` in MiB (`0` disables pruning/eviction).
     warm_max_mb: u64 = 4096,
 };
 
-/// Declarative `.metafs.json` repository override schema (DESIGN.md §6.1).
+/// Declarative `.metafs.json` / `.metafs/config.json` repository schema (zero executable shell commands).
 pub const MetafsConfig = struct {
-    version: u32 = 1,
+    version: u32 = 2,
     git_shim: []const u8 = "off",
     min_free_disk_mb: u64 = 512,
-    adapters: AdapterConfig = .{},
     paths: PathsConfig = .{},
+    exclude_dirs: []const []const u8 = &.{},
+    warm_dirs: []const WarmDirConfig = &.{},
     build: BuildConfig = .{},
+    resources: ?ResourcesConfig = null,
     bindings: ?BindingsConfig = null,
     slots: ?SlotsConfig = null,
 };
@@ -314,15 +315,104 @@ pub const EnvEntry = struct {
     value: []const u8,
 };
 
-pub const AdapterEnvPlan = struct {
-    entries: []const EnvEntry = &.{},
-    warnings: []const []const u8 = &.{},
+pub fn validateLockName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    if (name[0] == '-' or name[0] == '.') return false;
+    for (name) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or
+            (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or
+            ch == '.' or ch == '_' or ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+pub fn validateResourcesConfig(res: *const ResourcesConfig) bool {
+    var it = res.map.iterator();
+    while (it.next()) |kv| {
+        if (!validateLockName(kv.key_ptr.*)) return false;
+        if (kv.value_ptr.* < 1) return false;
+    }
+    return true;
+}
+
+/// Normalizes a config-relative POSIX path by stripping leading `./` and trailing `/`.
+/// Does NOT strip leading `/` so absolute paths remain detectable during validation.
+pub fn normalizeConfigRelPath(raw: []const u8) []const u8 {
+    var p = raw;
+    while (std.mem.startsWith(u8, p, "./")) {
+        p = p[2..];
+    }
+    while (p.len > 0 and p[p.len - 1] == '/') {
+        p = p[0 .. p.len - 1];
+    }
+    return p;
+}
+
+fn hasDotDotSegment(p: []const u8) bool {
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return true;
+    }
+    return false;
+}
+
+fn isReservedRootPath(norm: []const u8) bool {
+    return std.mem.eql(u8, norm, ".git") or
+        std.mem.startsWith(u8, norm, ".git/") or
+        std.mem.eql(u8, norm, ".metafs") or
+        std.mem.startsWith(u8, norm, ".metafs/");
+}
+
+fn pathsOverlapOrEqual(a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    if (a.len < b.len and b[a.len] == '/' and std.mem.startsWith(u8, b, a)) return true;
+    if (b.len < a.len and a[b.len] == '/' and std.mem.startsWith(u8, a, b)) return true;
+    return false;
+}
+
+pub const WarmDirValidationError = error{
+    InvalidConfig,
+    OutOfMemory,
 };
 
-pub const AdapterHealth = struct {
-    ok: bool,
-    summary: []const u8,
-};
+pub fn validateWarmDirsConfig(
+    allocator: std.mem.Allocator,
+    warm_dirs: []const WarmDirConfig,
+) WarmDirValidationError!void {
+    if (warm_dirs.len == 0) return;
+    var norm_paths = try allocator.alloc([]const u8, warm_dirs.len);
+    defer allocator.free(norm_paths);
+
+    for (warm_dirs, 0..) |wd, i| {
+        const norm = normalizeConfigRelPath(wd.path);
+        if (norm.len == 0 or
+            norm[0] == '/' or
+            std.mem.eql(u8, norm, ".") or
+            std.mem.eql(u8, norm, "..") or
+            hasDotDotSegment(norm) or
+            isReservedRootPath(norm))
+        {
+            return error.InvalidConfig;
+        }
+        // Reject redundant internal empty segments ("a//b") or "." segments ("a/./b").
+        var seg_it = std.mem.splitScalar(u8, norm, '/');
+        while (seg_it.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) return error.InvalidConfig;
+        }
+        for (wd.exclude) |ex| {
+            const ex_norm = normalizeConfigRelPath(ex);
+            if (ex_norm.len == 0 or ex_norm[0] == '/' or hasDotDotSegment(ex_norm)) {
+                return error.InvalidConfig;
+            }
+        }
+        for (norm_paths[0..i]) |prev| {
+            if (pathsOverlapOrEqual(prev, norm)) return error.InvalidConfig;
+        }
+        norm_paths[i] = norm;
+    }
+}
 
 pub fn parseConfig(
     allocator: std.mem.Allocator,
@@ -339,20 +429,19 @@ test "parse minimal and full MetafsConfig" {
 
     const full_json =
         \\{
-        \\  "version": 1,
-        \\  "adapters": {
-        \\    "enabled": ["rust", "cpp", "zig"],
-        \\    "rust": { "warm_target_cow": false },
-        \\    "zig": {
-        \\      "warm_cache_cow": true,
-        \\      "warm_step": "check",
-        \\      "warm_optimize": "ReleaseSafe",
-        \\      "warm_target": "x86_64-linux-musl"
-        \\    }
-        \\  },
+        \\  "version": 2,
         \\  "paths": {
         \\    "seed_include": [".env.local", "config/local.yaml"],
         \\    "ephemeral_exclude": ["out/temp-bench"]
+        \\  },
+        \\  "exclude_dirs": ["node_modules", "dist/"],
+        \\  "warm_dirs": [
+        \\    { "path": ".zig-cache", "exclude": ["tmp/"], "max_mb": 1024 },
+        \\    { "path": "apps/tui/target" }
+        \\  ],
+        \\  "resources": {
+        \\    "gpu": 2,
+        \\    "test-db": 4
         \\  },
         \\  "build": {
         \\    "mem_per_job_mb": 900,
@@ -364,15 +453,20 @@ test "parse minimal and full MetafsConfig" {
     var parsed = try parseConfig(gpa, full_json);
     defer parsed.deinit();
 
-    try std.testing.expectEqual(@as(u32, 1), parsed.value.version);
-    try std.testing.expect(parsed.value.adapters.enabled != null);
-    try std.testing.expectEqual(@as(usize, 3), parsed.value.adapters.enabled.?.len);
-    try std.testing.expectEqualStrings("rust", parsed.value.adapters.enabled.?[0]);
-    try std.testing.expect(!parsed.value.adapters.rust.warm_target_cow);
-    try std.testing.expect(parsed.value.adapters.zig.warm_cache_cow);
-    try std.testing.expectEqualStrings("check", parsed.value.adapters.zig.warm_step);
-    try std.testing.expectEqualStrings("ReleaseSafe", parsed.value.adapters.zig.warm_optimize);
-    try std.testing.expectEqualStrings("x86_64-linux-musl", parsed.value.adapters.zig.warm_target.?);
+    try std.testing.expectEqual(@as(u32, 2), parsed.value.version);
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.exclude_dirs.len);
+    try std.testing.expectEqualStrings("node_modules", parsed.value.exclude_dirs[0]);
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.warm_dirs.len);
+    try std.testing.expectEqualStrings(".zig-cache", parsed.value.warm_dirs[0].path);
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.warm_dirs[0].exclude.len);
+    try std.testing.expectEqual(@as(u64, 1024), parsed.value.warm_dirs[0].max_mb);
+    try std.testing.expectEqualStrings("apps/tui/target", parsed.value.warm_dirs[1].path);
+    try std.testing.expectEqual(@as(u64, 0), parsed.value.warm_dirs[1].max_mb);
+    try validateWarmDirsConfig(gpa, parsed.value.warm_dirs);
+    try std.testing.expect(parsed.value.resources != null);
+    try std.testing.expect(validateResourcesConfig(&parsed.value.resources.?));
+    try std.testing.expectEqual(@as(u32, 2), parsed.value.resources.?.map.get("gpu").?);
+    try std.testing.expectEqual(@as(u32, 4), parsed.value.resources.?.map.get("test-db").?);
     try std.testing.expectEqual(@as(usize, 2), parsed.value.paths.seed_include.len);
     try std.testing.expectEqual(@as(u32, 900), parsed.value.build.mem_per_job_mb);
     try std.testing.expectEqual(@as(u32, 8), parsed.value.build.max_jobs_per_ws);
@@ -380,26 +474,60 @@ test "parse minimal and full MetafsConfig" {
 
     var defaults = try parseConfig(gpa, "{}");
     defer defaults.deinit();
-    try std.testing.expectEqual(@as(u32, 1), defaults.value.version);
-    try std.testing.expect(defaults.value.adapters.enabled == null);
-    try std.testing.expect(!defaults.value.adapters.rust.warm_target_cow);
-    try std.testing.expectEqualStrings("dev", defaults.value.adapters.rust.warm_profile);
-    try std.testing.expect(defaults.value.adapters.rust.warm_target == null);
-    try std.testing.expectEqualStrings("", defaults.value.adapters.rust.warm_features);
-    try std.testing.expect(defaults.value.adapters.zig.warm_cache_cow);
-    try std.testing.expectEqualStrings("Debug", effectiveZigOptimize(""));
-    try std.testing.expectEqualStrings("ReleaseSafe", effectiveZigOptimize("ReleaseSafe"));
-    try std.testing.expectEqualStrings("", defaults.value.adapters.zig.warm_step);
-    try std.testing.expectEqualStrings("", defaults.value.adapters.zig.warm_optimize);
-    try std.testing.expect(defaults.value.adapters.zig.warm_target == null);
+    try std.testing.expectEqual(@as(u32, 2), defaults.value.version);
+    try std.testing.expectEqual(@as(usize, 0), defaults.value.exclude_dirs.len);
+    try std.testing.expectEqual(@as(usize, 0), defaults.value.warm_dirs.len);
+    try std.testing.expect(defaults.value.resources == null);
     try std.testing.expectEqual(@as(u64, 4096), defaults.value.build.warm_max_mb);
-    try std.testing.expect(isValidZigOptimize(""));
-    try std.testing.expect(isValidZigOptimize("Debug"));
-    try std.testing.expect(isValidZigOptimize("ReleaseSafe"));
-    try std.testing.expect(isValidZigOptimize("ReleaseFast"));
-    try std.testing.expect(isValidZigOptimize("ReleaseSmall"));
-    try std.testing.expect(!isValidZigOptimize("Fast"));
     try std.testing.expectEqual(@as(u32, 0), defaults.value.build.max_jobs_per_ws);
+
+    // Reject legacy adapters field cleanly via strict unknown-field check.
+    try std.testing.expectError(error.UnknownField, parseConfig(gpa, "{\"adapters\":{\"enabled\":[\"zig\"]}}"));
+}
+
+test "validateLockName, validateResourcesConfig, and validateWarmDirsConfig reject invalid inputs" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expect(validateLockName("gpu"));
+    try std.testing.expect(validateLockName("test_db-1.2"));
+    try std.testing.expect(!validateLockName(""));
+    try std.testing.expect(!validateLockName("-bad"));
+    try std.testing.expect(!validateLockName(".hidden"));
+    try std.testing.expect(!validateLockName("has space"));
+    try std.testing.expect(!validateLockName("a/b"));
+    try std.testing.expect(!validateLockName("a:b"));
+
+    const ok_dirs = [_]WarmDirConfig{
+        .{ .path = "./.zig-cache/" },
+        .{ .path = "apps/tui/target", .exclude = &.{"tmp/"} },
+    };
+    try validateWarmDirsConfig(gpa, &ok_dirs);
+
+    const bad_cases = [_][]const WarmDirConfig{
+        &.{.{ .path = "" }},
+        &.{.{ .path = "." }},
+        &.{.{ .path = ".." }},
+        &.{.{ .path = "/abs/cache" }},
+        &.{.{ .path = "a/../b" }},
+        &.{.{ .path = ".git" }},
+        &.{.{ .path = ".git/hooks" }},
+        &.{.{ .path = ".metafs" }},
+        &.{.{ .path = ".metafs/warm" }},
+        &.{.{ .path = "a//b" }},
+        &.{.{ .path = "a/./b" }},
+        &.{ .{ .path = "target" }, .{ .path = "./target/" } },
+        &.{ .{ .path = "target" }, .{ .path = "target/debug" } },
+        &.{ .{ .path = "apps/tui/target" }, .{ .path = "apps/tui" } },
+        &.{.{ .path = "cache", .exclude = &.{"/abs"} }},
+        &.{.{ .path = "cache", .exclude = &.{"../escape"} }},
+    };
+    for (bad_cases) |case| {
+        try std.testing.expectError(error.InvalidConfig, validateWarmDirsConfig(gpa, case));
+    }
+
+    var bad_res = try parseConfig(gpa, "{\"resources\":{\"gpu\":0}}");
+    defer bad_res.deinit();
+    try std.testing.expect(!validateResourcesConfig(&bad_res.value.resources.?));
 }
 
 test "parseConfig allocates all string slices independently of input buffer (no UAF)" {
@@ -407,16 +535,12 @@ test "parseConfig allocates all string slices independently of input buffer (no 
 
     const raw_json =
         \\{
-        \\  "version": 1,
-        \\  "adapters": {
-        \\    "enabled": ["rust", "zig", "cpp"],
-        \\    "rust": {
-        \\      "warm_target_cow": true,
-        \\      "warm_profile": "release",
-        \\      "warm_target": "aarch64-unknown-linux-musl",
-        \\      "warm_features": "serde,tls"
-        \\    }
-        \\  },
+        \\  "version": 2,
+        \\  "exclude_dirs": ["build/"],
+        \\  "warm_dirs": [
+        \\    { "path": "target", "exclude": ["incremental/"], "max_mb": 512 }
+        \\  ],
+        \\  "resources": { "gpu": 1 },
         \\  "paths": {
         \\    "seed_include": [".env.local", "config/secrets.toml"],
         \\    "ephemeral_exclude": ["target/", "out/tmp-bench"]
@@ -436,17 +560,11 @@ test "parseConfig allocates all string slices independently of input buffer (no 
     @memset(input_buf, 0xAA);
     gpa.free(input_buf);
 
-    try std.testing.expectEqual(@as(u32, 1), parsed.value.version);
-    const enabled = parsed.value.adapters.enabled.?;
-    try std.testing.expectEqual(@as(usize, 3), enabled.len);
-    try std.testing.expectEqualStrings("rust", enabled[0]);
-    try std.testing.expectEqualStrings("zig", enabled[1]);
-    try std.testing.expectEqualStrings("cpp", enabled[2]);
-    try std.testing.expect(parsed.value.adapters.rust.warm_target_cow);
-    try std.testing.expectEqualStrings("release", parsed.value.adapters.rust.warm_profile);
-    try std.testing.expect(parsed.value.adapters.rust.warm_target != null);
-    try std.testing.expectEqualStrings("aarch64-unknown-linux-musl", parsed.value.adapters.rust.warm_target.?);
-    try std.testing.expectEqualStrings("serde,tls", parsed.value.adapters.rust.warm_features);
+    try std.testing.expectEqual(@as(u32, 2), parsed.value.version);
+    try std.testing.expectEqualStrings("build/", parsed.value.exclude_dirs[0]);
+    try std.testing.expectEqualStrings("target", parsed.value.warm_dirs[0].path);
+    try std.testing.expectEqualStrings("incremental/", parsed.value.warm_dirs[0].exclude[0]);
+    try std.testing.expectEqual(@as(u32, 1), parsed.value.resources.?.map.get("gpu").?);
 
     try std.testing.expectEqual(@as(usize, 2), parsed.value.paths.seed_include.len);
     try std.testing.expectEqualStrings(".env.local", parsed.value.paths.seed_include[0]);
@@ -458,7 +576,7 @@ test "parseConfig allocates all string slices independently of input buffer (no 
 }
 
 test "4-state NodeState transitions, v2 domain enums, and version constants" {
-    try std.testing.expectEqualStrings("1.2.1", app_version);
+    try std.testing.expectEqualStrings("2.0.0", app_version);
     try std.testing.expectEqual(@as(u32, 2), schema_version);
 
     const all_states = std.meta.tags(NodeState);

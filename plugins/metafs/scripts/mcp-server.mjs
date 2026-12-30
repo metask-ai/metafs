@@ -14,7 +14,7 @@ import {
 
 const SERVER_INFO = {
   name: "metafs-core",
-  version: "1.2.1",
+  version: "2.0.0",
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
@@ -405,6 +405,10 @@ async function handleOverview(args) {
   const deleted = args.include_deleted ? extractDeletedWorkspaces(lsRes.json?.data) : undefined;
   const { pins } = extractRefsAndPins(refsRes.json?.data);
   const leases = leasesRes.json?.data || null;
+  const resourceLocks = Array.isArray(leases?.resource_locks) ? leases.resource_locks : [];
+  const activeLocksCount = resourceLocks.filter(
+    (l) => l && (l.alive_status === "alive" || l.alive_status === "indeterminate")
+  ).length;
   const opsList = Array.isArray(opsRes.json?.data?.ops) ? opsRes.json.data.ops : [];
   const blockingOps = opsList.filter(isBlockingOp);
 
@@ -417,6 +421,7 @@ async function handleOverview(args) {
     summary: {
       workspace_count: workspaces.length,
       blocking_ops_count: blockingOps.length,
+      active_locks_count: activeLocksCount,
       host_dirty_count: hostGit.dirtyCount,
       pin_count: pins.length,
     },
@@ -481,7 +486,7 @@ async function buildStudioState(args) {
   const rawWorkspaces = Array.isArray(lsRes.json?.data?.workspaces) ? lsRes.json.data.workspaces : [];
   const deleted = includeDeleted ? extractDeletedWorkspaces(lsRes.json?.data) : [];
   const { refs, pins } = extractRefsAndPins(refsRes.json?.data);
-  const leases = leasesRes.json?.data ?? { global_max_jobs: 0, used_pooled_jobs: 0, leases: [] };
+  const leases = leasesRes.json?.data ?? { global_max_jobs: 0, used_pooled_jobs: 0, leases: [], resource_locks: [] };
   const ops = Array.isArray(opsRes.json?.data?.ops) ? opsRes.json.data.ops : [];
   const blockingOps = ops.filter(isBlockingOp);
 

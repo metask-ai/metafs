@@ -1,5 +1,27 @@
 # Changelog
 
+## v2.0.0 (2026-12-30)
+
+Language-agnostic 3-primitive architecture refactor (`Workspace`, `Resource`, `Cache`) deleting `src/adapter/` (`~4,000+` lines of compiler-coupled code removed; net `-2,400+` lines across Phase A) while preserving SQLite backward compatibility (`state.db` `PRAGMA user_version = 5`, `resources.db` `PRAGMA user_version = 1`, tolerant decoding for legacy v1.x `metadata_json`).
+
+### Breaking Changes
+- **Removed language adapters (`src/adapter/*`)**: deleted C++/Rust/Zig adapters and removed `adapters` / `default_adapters` / `--adapters` / `--strict-cache` / language-specific `sys warm` flags (`--adapter`, `--profile`, `--optimize`, `--step`, `--target`, `--features`, `--offline`). Repos declaring `"adapters"` in `.metafs.json` or `.metafs/config.json` now fail closed with exit `2` / `CONFIG_V1_ADAPTERS_REMOVED`. Replace with declarative `exclude_dirs` and `warm_dirs`.
+- **Simplified `metafs sys warm`**: now accepts `metafs sys warm [<ws>|--from host|<ws>] [--jobs N] [--no-slot] [--lock <name>[:count]] [--lock-wait-timeout S] [--dry-run] [--json] -- <cmd...>`. Returns `NO_WARM_DIRS_CONFIGURED` if no `warm_dirs` are declared.
+- **Removed hardcoded Rust `incremental/` stripping**: `stripIncrementalDirsUnderTarget` / `stripIncrementalDirsUnderAbsPath` deleted; `--copy-build-cache` now honors declarative `warm_dirs[].exclude` (e.g. `{"path":"target","exclude":["debug/incremental"]}`).
+- **Hard redlines preserved**: zero shell hooks (`pre_exec`/`post_exec`/`on_rm`) or executable commands in Git-tracked `.metafs.json`; zero new `metafs cache seed/put` CLI subcommands.
+
+### Added
+- **Dynamic named resource locks (`src/store/slots.zig`, `src/store/sqlite.zig`, `src/cli/exec_env.zig`, `src/cli/args.zig`, `src/cli/doctor.zig`)**: added `resource_locks` table (additive `CREATE TABLE IF NOT EXISTS` in `state.db` & `resources.db`), `"resources": {"<name>": <cap>}` config (default capacity `1`), `--lock <name>[:count]` & `--lock-wait-timeout <S>` on `exec`/`try`/`sys warm`, canonical alphabetical deadlock-free acquisition (`METAFS_LOCKS`), independent slot vs. lock timeouts, composite peer DB accounting (`LOCK_TIMEOUT`, `LOCK_EXCEEDS_CAPACITY`, `ACTIVE_LEASE`), zombie lock detection/repair in `sys doctor`, `resource_locks` in `leases --json`, and `metafs sys lease revoke lock:<lock_id> --ack-unsafe`.
+- **Universal parallel-job env vars (`src/cli/exec_env.zig`)**: pooled and unpooled `exec`/`env` now export `METAFS_BUILD_JOBS`, `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, and `MAKEFLAGS` (preserving caller flags), with thin `zig build -jN` shim decoupled from adapters.
+- **Declarative `warm_dirs` CoW cache engine (`src/cli/warm_cache.zig`, `src/core/root.zig`)**: replaced language-specific warm buckets with `<repo_store>/warm/dirs/<slug>/{data, manifest.json}` (`schema_version = 4`), `exclude_dirs` and `warm_dirs: [{path, exclude, max_mb}]`, CoW seed on `create`, atomic lazy CoW seed before pooled `exec`, non-blocking auto-harvest on clean exit `0`, regular-file-only LRU eviction (zero directory `atime` poisoning), and strict symlink containment (`resolveContainedWorkTarget`).
+- **Live-PID warm temp hygiene (`src/cli/doctor.zig`)**: Step 4b scans `.metafs/warm/{.tmp-stage-*, dirs/.tmp-*, dirs/.old-*}` and workspace-contained `*.metafs-seed.*` directories, skipping entries owned by live embedded PIDs (`extractEmbeddedPid`).
+- **Plugin, MCP, Studio UI & Skill Bench v2.0.0 (`plugins/metafs/`, `skills/`, `bench/skill_eval/`)**: added `active_locks_count` and `resource_locks` to `metafs_overview`, hooks, and Studio UI (`dist/studio.html`); updated skills and added v2.0.0 scenario `H13` (`warm_dirs` + `resources` + `--lock`).
+
+### Fixed
+- **Canonical `METAFS_LOCKS` ordering (`src/cli/exec_env.zig`)**: sorted `resolveLockSpecs` output alphabetically by name to match lock acquisition order.
+- **Fail-closed host config (`src/cli/exec_env.zig`)**: `loadEffectiveNodeState` now rejects invalid/legacy host `.metafs.json` / `.metafs/config.json` even when the node already has persisted `metadata_json`.
+- **`cmdWarm` target validation order (`src/cli/warm_cache.zig`)**: validates non-host target existence and `ready` state before checking `warm_dirs.len == 0` or `--dry-run`.
+
 ## v1.2.1 (2026-12-30)
 
 Foundation stabilization fixing split-brain lease accounting, non-bare Layer-1 `.metafs/.git` compatibility with `libgit2`/Cargo, in-worktree `-C` traversal in `git-shim=readonly`, and MCP `warm_cache` forwarding (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2`; `state.db` `user_version = 5` and `resources.db` `user_version = 1` unchanged).

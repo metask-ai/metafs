@@ -1,8 +1,8 @@
-# MetaFS JSON Schema v2 (Frozen — `CLI v2` / `v1.2.1`)
+# MetaFS JSON Schema v2 (Frozen — `CLI v2` / `v2.0.0`)
 
 `schema_version` is frozen at `2`. All `--json` responses emit **exact single-line JSON** to `stdout` matching either the success envelope or the error envelope below (exception: non-`--dry-run` `metafs exec` streams child stdout/stderr and preserves the child exit code `0–255` directly).
 
-> **Scope note (`v1.2.1`)**: Hard cut to `CLI v2` — zero `v1` aliases, zero `DEPRECATED` shims, zero `METAFS_DISABLE_V1_ALIASES`. While a full standalone CLI MCP Server covering all 26 commands remains deferred, `plugins/metafs/` ships an Antigravity stdio MCP wrapper (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio` + 3 app-only Studio tools) over `CLI v2 --json`. Two-plane local storage (`<repo>/.metafs/` + `~/.metafs/resources.db`), project `state.db` `PRAGMA user_version = 5`, flexible `.metafs.json` `"slots"`, and `sys resources ls`/`release` are strictly additive under `schema_version = 2`. For historical `v0.3.0` (`schema_version = 1`), see [`JSON_SCHEMA_V1.md`](JSON_SCHEMA_V1.md).
+> **Scope note (`v2.0.0`)**: Language-agnostic 3-primitive architecture (`Workspace`, `Resource`, `Cache`) — `src/adapter/*`, `adapters`, `--adapters`, `--strict-cache`, and language-specific `sys warm` flags were removed. Hard cut to `CLI v2` — zero `v1` aliases, zero `DEPRECATED` shims, zero shell hooks in `.metafs.json`. `plugins/metafs/` ships a shared stdio MCP wrapper (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio` + 3 app-only Studio tools) over `CLI v2 --json`. Two-plane local storage (`<repo>/.metafs/` + `~/.metafs/resources.db`), project `state.db` `PRAGMA user_version = 5`, host `resources.db` `PRAGMA user_version = 1` (with additive `resource_locks` table), flexible `.metafs.json` `"slots"`, `"resources"`, `"exclude_dirs"`, and `"warm_dirs"` are all served under `schema_version = 2`. Legacy v1.x `workspaces.metadata_json` continues to decode tolerantly (`ignore_unknown_fields = true`). For historical `v0.3.0` (`schema_version = 1`), see [`JSON_SCHEMA_V1.md`](JSON_SCHEMA_V1.md).
 
 ## Envelopes
 
@@ -131,14 +131,17 @@ Emitted on `create`, `fork`, `show <ws>`, and `status` (`null` for legacy `slot 
 
 `"creating" | "ready" | "deleting" | "corrupted"` (no `"pruned"` tombstone state; deleted workspaces move to `deleted_workspaces` audit rows and become `"absent"`).
 
-## `.metafs.json`, `.metafs/config.json`, `min_free_disk_mb`, `build.warm_max_mb`, and `git_shim`
+## `.metafs.json`, `.metafs/config.json`, `exclude_dirs`, `warm_dirs`, `resources`, `min_free_disk_mb`, `build.warm_max_mb`, and `git_shim`
 
-Configuration loads in two layers unless `--config <path>` is passed explicitly:
+Configuration loads in two layers unless `--config <path>` is passed explicitly (both layers fail closed on invalid JSON, unknown keys, or legacy `"adapters"` -> `CONFIG_V1_ADAPTERS_REMOVED`):
 1. `<repo>/.metafs.json` (optional, committed, team-shared).
-2. `<repo>/.metafs/config.json` (optional, gitignored, machine-local private overrides merged onto `.metafs.json`; object sections `adapters`, `paths`, `build`, `bindings`, and `slots` merge cleanly while individual `slots.<name>` and `bindings.shared.<name>` entries replace atomically).
+2. `<repo>/.metafs/config.json` (optional, gitignored, machine-local private overrides merged onto `.metafs.json`; object sections `paths`, `build`, `resources`, `bindings`, and `slots` deep-merge cleanly while individual `slots.<name>` and `bindings.shared.<name>` entries replace atomically).
 
-- `build.warm_max_mb`: `integer` (default `4096`; `0` disables warm cache pruning and LRU bucket eviction under `.metafs/warm/*`).
-- `adapters.zig.warm_cache_cow`: `boolean` (default `true`; auto-harvests `.zig-cache/` into an ABI-keyed `.metafs/warm/zig-warm-cache/<key>` after clean `metafs exec` builds unless disabled or `.zig-cache/` contains tracked files).
+- `version`: `1 | 2` (default `2`).
+- `exclude_dirs`: `string[]` (declarative ephemeral build directories excluded from CoW clone/diff/snap).
+- `warm_dirs`: `Array<{ path: string, exclude?: string[], max_mb?: integer }>` (declarative CoW warm cache snapshots stored outside `work/` under `.metafs/warm/dirs/<slug>/{data, manifest.json}`, `schema_version = 4`; symlink ancestors/leaves rejected fail-closed; seeded on `create`, atomically lazy-seeded before pooled `exec`, auto-harvested after clean exit `0`; `exclude` also applies during `--copy-build-cache`).
+- `resources`: `Record<string, integer>` (dynamic lock capacities for `--lock <name>[:count]`; default capacity `1` for undeclared lock names).
+- `build.warm_max_mb`: `integer` (default `4096`; `0` disables warm cache pruning and LRU bucket eviction under `.metafs/warm/dirs/*`).
 - `min_free_disk_mb`: `integer` (default `512`; `0` disables the `statfs` floor check on `create` / `fork`; below floor returns exit `5` / `DISK_SPACE_LOW`).
 - `git_shim`: `"off" | "readonly"` (default `"off"`; overridable per invocation with `--git-shim=readonly|off`).
   - Under `"readonly"`, `env`/`exec` prepend `<repo>/.metafs/shims/readonly` to `PATH`, scrub ambient `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `PAGER` / `MANPAGER` / `BROWSER` / `LESSOPEN` / `LESSCLOSE`, pin `--no-pager` / `-c core.pager=cat` / `-c diff.autoRefreshIndex=false` / `GIT_OPTIONAL_LOCKS=0`, and point `METAFS_GIT_SHIM_GIT_DIR` at canonical `<node_dir>/ro-gitdir` (dir `0755`, detached `HEAD` + canonical `commondir` files `0444`, **never** a GC root, **never** registered in `.git/worktrees/`).
@@ -177,11 +180,11 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 | --- | --- | --- |
 | `0` | `ok` | Command succeeded |
 | `1` | `general_error` | `INTERNAL_ERROR`, `INTERNAL_INVARIANT_VIOLATION`, `ENV_REQUIRED`, `BARRIER_FAILED`, `DB_OPEN_FAILED`, `DB_QUERY_FAILED`, `DB_INSERT_FAILED`, `DB_TX_FAILED`, `DB_COMMIT_FAILED`, `LOCK_FAILED`, `JOURNAL_FAILED`, `CLONE_FAILED`, `MKDIR_FAILED`, `REMOVE_FAILED`, `REALPATH_FAILED`, `PATH_FAILED`, `FS_PROBE_FAILED`, `CONFIG_READ_FAILED`, `POLICY_LOAD_FAILED`, `BINDINGS_FAILED`, `BINDINGS_MATERIALIZE_FAILED`, `IMAGE_CREATE_FAILED`, `IMAGE_PUBLISH_FAILED`, `TRUNCATE_FAILED`, `MKFS_FAILED`, `OOM` |
-| `2` | `usage_or_config` | `INVALID_ARGUMENT`, `CLI_V1_REMOVED`, `FORCE_FLAG_REMOVED`, `INVALID_NAME`, `INVALID_CONFIG`, `INVALID_SELECTOR`, `INVALID_REF`, `INVALID_PATH`, `SEEDS_FLAG_REQUIRED`, `MUTUALLY_EXCLUSIVE_FLAGS`, `ACK_UNSAFE_REQUIRED`, `FORK_ONTO_BASE_FORBIDDEN`, `POOL_LINUX_ONLY`, `UNTRUSTED_PARENT_DIR`, `UNKNOWN_ADAPTER`, `SYMLINK_ESCAPE` |
-| `3` | `state_conflict` | `TARGET_NOT_FOUND`, `SEED_SOURCE_DELETED`, `SNAPSHOT_NOT_FOUND`, `PIN_NOT_FOUND`, `NAME_CONFLICT`, `REPO_NOT_INITIALIZED`, `INVALID_STATE`, `DIRTY_WORKTREE`, `SOURCE_DIRTY`, `BORN_DIRTY`, `UNEXPORTED_CHANGES`, `ACTIVE_LEASE`, `NESTED_POOLED_EXEC`, `NODE_BUSY`, `LEASE_NOT_FOUND`, `SLOT_RESOURCE_EXHAUSTED`, `UNSUPPORTED_LEGACY_SCHEMA`, `UNSUPPORTED_FUTURE_SCHEMA`, `MISSING_BASE`, `MISSING_INDEX`, `POOL_IMAGE_EXISTS`, `POOL_DIR_NOT_EMPTY`, `POOL_IMAGE_TAMPERED` |
+| `2` | `usage_or_config` | `INVALID_ARGUMENT`, `CLI_V1_REMOVED`, `FORCE_FLAG_REMOVED`, `INVALID_NAME`, `INVALID_CONFIG`, `CONFIG_V1_ADAPTERS_REMOVED`, `NO_WARM_DIRS_CONFIGURED`, `LOCK_EXCEEDS_CAPACITY`, `INVALID_SELECTOR`, `INVALID_REF`, `INVALID_PATH`, `SEEDS_FLAG_REQUIRED`, `MUTUALLY_EXCLUSIVE_FLAGS`, `ACK_UNSAFE_REQUIRED`, `FORK_ONTO_BASE_FORBIDDEN`, `POOL_LINUX_ONLY`, `UNTRUSTED_PARENT_DIR`, `SYMLINK_ESCAPE` |
+| `3` | `state_conflict` | `TARGET_NOT_FOUND`, `SEED_SOURCE_DELETED`, `SNAPSHOT_NOT_FOUND`, `PIN_NOT_FOUND`, `NAME_CONFLICT`, `REPO_NOT_INITIALIZED`, `INVALID_STATE`, `DIRTY_WORKTREE`, `SOURCE_DIRTY`, `BORN_DIRTY`, `UNEXPORTED_CHANGES`, `ACTIVE_LEASE`, `NESTED_POOLED_EXEC`, `NODE_BUSY`, `LEASE_NOT_FOUND`, `LOCK_NOT_FOUND`, `SLOT_RESOURCE_EXHAUSTED`, `UNSUPPORTED_LEGACY_SCHEMA`, `UNSUPPORTED_FUTURE_SCHEMA`, `MISSING_BASE`, `MISSING_INDEX`, `POOL_IMAGE_EXISTS`, `POOL_DIR_NOT_EMPTY`, `POOL_IMAGE_TAMPERED` |
 | `4` | `git_conflict` | `NOT_A_GIT_REPO`, `NO_HOST_HEAD`, `NESTED_GIT_UNSUPPORTED`, `SUBMODULE_GITLINK_UNSUPPORTED`, `CANNOT_OVERWRITE_HOST_HEAD`, `CHECKED_OUT_BRANCH_CONFLICT`, `SYMBOLIC_REF_FORBIDDEN`, `DIRTY_HOST_ONTO_REQUIRED`, `REF_NOT_FAST_FORWARD`, `REF_CAS_CONFLICT`, `INVALID_EXPORT_NAMESPACE`, `AMBIGUOUS_SHA`, `OBJECT_PRUNED`, `CACHE_TRAILER_MISMATCH` *(diagnostic)*, `DUPLICATE_SEQ_CONFLICT`, `GIT_FAILED` |
 | `5` | `env_missing` | `EXDEV_CROSS_FS`, `DISK_SPACE_LOW`, `CACHE_TOOL_MISSING`, `MKFS_TOOL_MISSING`, `MOUNT_PERMISSION_REQUIRED` |
-| `6` | `slot_timeout` | `SLOT_TIMEOUT` |
+| `6` | `slot_timeout` | `SLOT_TIMEOUT`, `LOCK_TIMEOUT` |
 
 ### Key `v2` Error Codes
 
@@ -231,7 +234,7 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 
 #### `version` (`metafs --version --json`)
 Read-only (`op_id: null`, `effects: null`).
-- `version`: `string` (`"1.2.1"`)
+- `version`: `string` (`"2.0.0"`)
 - `git_commit`: `string` (12-char short SHA or `"unknown"`)
 - `zig_version`: `string`
 - `sqlite_version`: `string`
@@ -257,10 +260,7 @@ Read-only (`op_id: null`, `effects: null`).
 - `seed_source`: `string | null` (`"host" | "<ws>" | "id:<id>" | "none"`)
 - `seed_files_count`: `integer`
 - `copied_build_dirs`: `string[]`
-- `adapters`: `string[]`
-- `rust_warm_seeded`: `boolean`
-- `zig_warm_seeded`: `boolean`
-- `warm_cache`: `{ zig: WarmCacheAdapterStatus | null, rust: WarmCacheAdapterStatus | null }` where each status is `{ status: "hit" | "miss" | "disabled" | "skipped", reason: string | null, provenance: string | null, warm_key: string | null, size_bytes: integer | null, age_ms: integer | null }` (populated identically on `--dry-run`)
+- `warm_cache`: `Array<{ path: string, status: "hit" | "miss" | "skipped" | "error", reason: string, size_bytes: integer, age_ms: integer }>` *(populated identically on `--dry-run`)*
 - `bindings`: `BindingsObject`
 - `duration_ms`: `integer`
 
@@ -334,8 +334,8 @@ Pure Git atomic CAS (`op_id: null`).
 - `pin_ref`: `string` (`"refs/metafs/pins/<name>"`)
 - `deleted_commit_sha`: `string` (40-hex)
 
-#### 8. `exec` (`metafs exec <ws> [--jobs N] [--no-slot] [--strict-cache] [--slot-wait-timeout S] [--git-shim=readonly|off] [--dry-run] --json -- <cmd...>`)
-- **Live (`dry_run: false`)**: passes child `stdout`, `stderr`, and exit code (`0–255`) directly. Injects `METAFS_LEASE_MODE` (`"pooled" | "unpooled"`), `METAFS_LEASE_ID`, binding vars, and (when `git_shim == "readonly"`) `METAFS_GIT_SHIM_*` pointing at canonical `<node_dir>/ro-gitdir` (lazily refreshed under `NodeLock(ws)` strictly before acquiring `BuildSlotsLock`). Pooled `exec` inside `METAFS_LEASE_MODE=pooled` fails with exit `3` / `NESTED_POOLED_EXEC`.
+#### 8. `exec` (`metafs exec <ws> [--jobs N] [--no-slot] [--lock <name>[:count]] [--lock-wait-timeout S] [--slot-wait-timeout S] [--git-shim=readonly|off] [--dry-run] --json -- <cmd...>`)
+- **Live (`dry_run: false`)**: passes child `stdout`, `stderr`, and exit code (`0–255`) directly. Injects `METAFS_LEASE_MODE` (`"pooled" | "unpooled"`), `METAFS_LEASE_ID`, universal build-job env vars (`METAFS_BUILD_JOBS`, `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAKEFLAGS`), canonical alphabetical `METAFS_LOCKS`, binding vars, and (when `git_shim == "readonly"`) `METAFS_GIT_SHIM_*` pointing at canonical `<node_dir>/ro-gitdir` (lazily refreshed under `NodeLock(ws)` strictly before acquiring `BuildSlotsLock`). Pooled `exec` inside `METAFS_LEASE_MODE=pooled` fails with exit `3` / `NESTED_POOLED_EXEC`.
 - **Dry-run (`--dry-run --json`)**:
   - `node_id`: `string`
   - `name`: `string`
@@ -397,6 +397,7 @@ Read-only across `~/.metafs/resources.db` and project `<repo>/.metafs/state.db` 
 - `global_max_jobs`: `integer`
 - `used_pooled_jobs`: `integer`
 - `leases`: `Array<{ slot_id: integer, ledger: "global" | "repo_local", owner_token: string | null, workspace_name: string | null, holder_pid: integer, holder_pgid: integer, jobs_granted: integer, lease_mode: "pooled" | "unpooled", acquired_at_ms: integer, alive_status: "alive" | "dead" | "indeterminate" }>`
+- `resource_locks`: `Array<{ lock_id: integer, resource_name: string, count_granted: integer, capacity_hint: integer, owner_token: string | null, workspace_name: string | null, holder_pid: integer, holder_pgid: integer, acquired_at_ms: integer, alive_status: "alive" | "dead" | "indeterminate", ledger: "global" | "repo_local" }>`
 
 #### 14. `ops` (`metafs ops [--all] [--node <ws>] --json`)
 Default returns `status IN ('pending', 'needs_doctor')`; `--all` includes `committed` and `aborted`.
@@ -404,15 +405,13 @@ Default returns `status IN ('pending', 'needs_doctor')`; `--all` includes `commi
 - `include_all`: `boolean`
 - `ops`: `Array<{ op_id: string, node_id: string | null, op_type: string, step: string, status: "pending" | "committed" | "aborted" | "needs_doctor", pid: integer, pid_start_time_ms: integer, alive_status: "alive" | "dead" | "indeterminate", started_at_ms: integer, updated_at_ms: integer, error_message: string | null, payload_json: string }>`
 
-#### 15. `env` (`metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--strict-cache] [--git-shim=readonly|off] --json`)
+#### 15. `env` (`metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--git-shim=readonly|off] --json`)
 - `node_id`: `string`
 - `name`: `string`
-- `adapters`: `string[]`
 - `build_jobs`: `integer`
-- `missing_required_tools`: `boolean`
 - `git_shim`: `"off" | "readonly"`
 - `ro_gitdir`: `string | null`
-- `env`: `Record<string, string>`
+- `env`: `Record<string, string>` *(includes `METAFS_BUILD_JOBS`, `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAKEFLAGS`)*
 
 ### C. 3 Sugar Commands (Isomorphic `effects` to Expanded Primitives)
 
@@ -444,15 +443,14 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 
 ### D. 8 `sys` Operations Commands
 
-#### 19. `sys init` (`metafs sys init [--ws-root <path>] [--adapters csv] [--exclude pat] [--allow-cross-fs-copy] [--dry-run] --json`)
-`command: "sys init"`. Defaults to single-layout project-local `<repo>/.metafs/` (`--ws-root` is an optional external escape hatch, e.g. for Linux loopback CoW pools). `repos` table stores no `common_git_dir_path` column.
+#### 19. `sys init` (`metafs sys init [--ws-root <path>] [--exclude pat] [--allow-cross-fs-copy] [--dry-run] --json`)
+`command: "sys init"`. Defaults to single-layout project-local `<repo>/.metafs/` (`--ws-root` is an optional external escape hatch, e.g. for Linux loopback CoW pools). `--adapters` was removed in `v2.0.0`. `repos` table stores no `common_git_dir_path` column.
 - `repo_id`: `string`
 - `host_root_path`: `string`
 - `git_dir_path`: `string`
 - `ws_root_path`: `string`
 - `fs_type`: `"apfs" | "btrfs" | "xfs_reflink" | "bcachefs" | "ext4_fallback" | "loopback_btrfs" | "loopback_xfs"`
 - `cow_capability`: `"clonefile" | "ficlone" | "btrfs_subvol" | "copy_fallback"`
-- `default_adapters`: `string[]`
 - `default_excludes`: `string[]`
 - `already_initialized`: `boolean`
 
@@ -473,13 +471,14 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 - `orphan_temp_dirs_removed`: `integer`
 - `zombie_slots_found`: `integer`
 - `zombie_slots_reclaimed`: `integer`
+- `zombie_locks_found`: `integer`
+- `zombie_locks_reclaimed`: `integer`
 - `spotlight_markers_missing`: `integer`
 - `spotlight_markers_repaired`: `integer`
 - `cache_nodes_rebuilt`: `integer`
 - `cache_rows_rebuilt`: `integer`
 - `cache_trailer_mismatches`: `string[]`
 - `duplicate_seq_conflicts`: `string[]`
-- `adapters`: `Array<{ adapter_id: string, ok: boolean, summary: string, missing_cache_tool: boolean }>`
 - `issues`: `string[]`
 
 #### 21. `sys gc` (`metafs sys gc [--purge-warm-cache] [--dry-run] --json`)
@@ -503,40 +502,17 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 - `commands`: `string[]`
 - `next_steps`: `string[]`
 
-#### 23. `sys warm` (`metafs sys warm [<ws>|--from host|<ws>] [--adapter rust|zig] [--profile dev|release] [--optimize Debug|ReleaseSafe|ReleaseFast|ReleaseSmall] [--step <step>] [--target triple] [--features csv] [--offline] [--jobs N] [--no-slot] [--dry-run] --json`)
-`command: "sys warm"`. Defaults to `host` `HEAD` when no `<ws>` or `--from` is provided. Warm keys are scoped strictly to toolchain ABI (no `b0_tree_sha`), and manifests use `schema_version: 3` with `size_bytes`.
-Common fields:
-- `adapter`: `"rust" | "zig"` *(additive under `schema_version = 2`)*
-- `source`: `string` (`"host"` or workspace name)
-- `node_id`: `string | null` (`null` when warming from `host`)
-- `warm_key`: `string`
-- `source_commit_sha`: `string`
-- `cache_dir`: `string`
-- `target_triple`: `string | null`
-- `provenance`: `string` (`"metafs_warm_clean_b0_build"` or `"metafs_auto_harvest"`)
-- `size_bytes`: `integer` (omitted on `--dry-run`)
+#### 23. `sys warm` (`metafs sys warm [<ws>|--from host|<ws>] [--jobs N] [--no-slot] [--lock <name>[:count]] [--lock-wait-timeout S] [--dry-run] [--json] -- <cmd...>`)
+`command: "sys warm"`. Language-agnostic; requires `warm_dirs` in `.metafs.json` / `.metafs/config.json` (else `NO_WARM_DIRS_CONFIGURED`). Defaults to `host` staging under `.metafs/warm/.tmp-stage-<pid>-<seq>`. Warm manifests under `.metafs/warm/dirs/<slug>/manifest.json` use `schema_version: 4`.
+- `target`: `string` (`"host"` or workspace name)
+- `warm_dirs`: `string[]`
+- `command`: `string[]` *(on `--dry-run`)*
+- `harvested`: `string[]` *(on live run)*
 
-Rust-only fields:
-- `profile`: `string`
-- `features`: `string`
-- `rustc_vv`: `string | null` (`null` on `--dry-run`)
-- `effective_rustflags`: `string | null` (`null` on `--dry-run`)
-- `cargo_argv`: `string[]`
-
-Zig-only fields:
-- `step`: `string`
-- `optimize`: `string`
-- `zig_version`: `string | null` (`null` on `--dry-run`)
-- `zig_argv`: `string[]`
-
-#### 24. `sys lease revoke` (`metafs sys lease revoke <slot_id> --ack-unsafe [--dry-run] --json`)
-`command: "sys lease revoke"`. Requires `--ack-unsafe` (else exit `2` / `ACK_UNSAFE_REQUIRED`). Emits an `AUDIT` entry in `warnings[]`.
-- `slot_id`: `integer`
-- `owner_token`: `string | null`
-- `holder_pid`: `integer`
-- `holder_pgid`: `integer`
-- `alive_status`: `"alive" | "dead" | "indeterminate"`
-- `lease_revoked`: `boolean` (`false` on `--dry-run`)
+#### 24. `sys lease revoke` (`metafs sys lease revoke <slot_id|lock:<lock_id>> --ack-unsafe [--dry-run] --json`)
+`command: "sys lease revoke"`. Requires `--ack-unsafe` (else exit `2` / `ACK_UNSAFE_REQUIRED`). Emits an `AUDIT` entry in `warnings[]`. Returns `LEASE_NOT_FOUND` (for `<slot_id>`) or `LOCK_NOT_FOUND` (for `lock:<lock_id>`) if absent.
+- Build slot (`<slot_id>`): `slot_id`, `owner_token`, `holder_pid`, `holder_pgid`, `alive_status`, `lease_revoked`
+- Dynamic lock (`lock:<lock_id>`): `lock_id`, `resource_name`, `owner_token`, `holder_pid`, `holder_pgid`, `alive_status`, `lease_revoked`
 
 #### 25. `sys resources ls` (`metafs sys resources ls --json`)
 `command: "sys resources ls"`. Read-only (`op_id: null`, `effects: null`) across `~/.metafs/resources.db` (returns empty `allocations` if `resources.db` does not exist).

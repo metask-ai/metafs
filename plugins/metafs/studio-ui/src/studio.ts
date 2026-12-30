@@ -52,6 +52,20 @@ type LeaseItem = {
   command?: string;
 };
 
+type ResourceLockItem = {
+  lock_id?: number;
+  resource_name?: string;
+  count_granted?: number;
+  capacity_hint?: number;
+  owner_token?: string | null;
+  workspace_name?: string | null;
+  holder_pid?: number;
+  holder_pgid?: number;
+  acquired_at_ms?: number;
+  alive_status?: string;
+  ledger?: string;
+};
+
 type OpItem = {
   op_id?: string;
   node_id?: string | null;
@@ -101,6 +115,7 @@ type StudioState = {
     global_max_jobs?: number;
     used_pooled_jobs?: number;
     leases?: LeaseItem[];
+    resource_locks?: ResourceLockItem[];
   } | null;
   ops?: OpItem[] | { ops?: OpItem[] };
   blocking_ops?: OpItem[];
@@ -208,7 +223,7 @@ type ToolResultLike = {
   isError?: boolean;
 };
 
-const app = new App({ name: "MetaFS Studio", version: "1.2.1" }, {});
+const app = new App({ name: "MetaFS Studio", version: "2.0.0" }, {});
 
 let state: StudioState | null = null;
 let lastCwd: string | undefined;
@@ -1295,6 +1310,7 @@ function renderLeasesTab(): HTMLElement {
   const maxJobs = state?.leases?.global_max_jobs ?? 0;
   const usedJobs = state?.leases?.used_pooled_jobs ?? 0;
   const leases = state?.leases?.leases ?? [];
+  const resourceLocks = state?.leases?.resource_locks ?? [];
   const ops = extractOps();
   const blocking = getBlockingOps();
 
@@ -1430,7 +1446,64 @@ function renderLeasesTab(): HTMLElement {
         )
   );
 
-  return h("div", { style: "display:flex;flex-direction:column;gap:12px" }, leasesSection, opsSection);
+  const resourceLocksSection = h(
+    "section",
+    { className: "section-card" },
+    h(
+      "div",
+      { className: "section-head" },
+      h("span", { className: "section-title" }, `Active Dynamic Resource Locks (${resourceLocks.length})`)
+    ),
+    resourceLocks.length === 0
+      ? h("div", { className: "section-body muted" }, "No active or zombie dynamic resource locks.")
+      : h(
+          "div",
+          { className: "table-scroll" },
+          h(
+            "table",
+            { className: "data-table" },
+            h(
+              "thead",
+              null,
+              h(
+                "tr",
+                null,
+                h("th", null, "Lock"),
+                h("th", null, "Resource"),
+                h("th", null, "Count/Cap"),
+                h("th", null, "Workspace / Owner"),
+                h("th", null, "PID / PGID"),
+                h("th", null, "Status"),
+                h("th", null, "Ledger")
+              )
+            ),
+            h(
+              "tbody",
+              null,
+              ...resourceLocks.map((lr) => {
+                const dead = lr.alive_status && lr.alive_status !== "alive";
+                return h(
+                  "tr",
+                  { className: dead ? "row-warn" : "" },
+                  h("td", { className: "mono" }, `lock:${lr.lock_id ?? "—"}`),
+                  h("td", { className: "mono" }, lr.resource_name || "—"),
+                  h("td", { className: "mono" }, `${lr.count_granted ?? 0}/${lr.capacity_hint ?? 0}`),
+                  h("td", { className: "mono cell-trunc", title: lr.owner_token || "" }, lr.workspace_name || lr.owner_token || "external"),
+                  h("td", { className: "mono" }, `${lr.holder_pid ?? "?"} / ${lr.holder_pgid ?? "?"}`),
+                  h(
+                    "td",
+                    null,
+                    h("span", { className: dead ? "pill pill-warn" : "pill pill-ok" }, lr.alive_status || "unknown")
+                  ),
+                  h("td", { className: "mono" }, lr.ledger || "—")
+                );
+              })
+            )
+          )
+        )
+  );
+
+  return h("div", { style: "display:flex;flex-direction:column;gap:12px" }, leasesSection, resourceLocksSection, opsSection);
 }
 
 function renderDeletedTab(): HTMLElement {

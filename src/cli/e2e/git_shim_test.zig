@@ -432,6 +432,11 @@ test "E2E Git Shim & Barrier: two-layer barrier, ro-gitdir, readonly happy path,
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 2), r.exit_code);
     }
+    {
+        const cfg_p = try Dir.path.join(gpa, &.{ h.repo_root, ".metafs.json" });
+        defer gpa.free(cfg_p);
+        Dir.cwd().deleteFile(h.io, cfg_p) catch {};
+    }
     const ext_marker = try Dir.path.join(gpa, &.{ h.metafs_home, "ext_diff_ran" });
     defer gpa.free(ext_marker);
     const tc_marker = try Dir.path.join(gpa, &.{ h.metafs_home, "textconv_ran" });

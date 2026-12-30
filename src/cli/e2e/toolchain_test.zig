@@ -1,151 +1,162 @@
-//! Fast E2E adapter config, env formats, --strict-cache, and doctor adapters tests (no external compiler builds).
-//! Real `zig build` and offline Rust `cargo build` warm-target tests live in `toolchain_heavy_test.zig` (`zig build test-toolchains`).
+//! Fast E2E tests for v2.0.0 3-primitive config, universal concurrency env vars,
+//! declarative `warm_dirs` (seed/lazy-seed/auto-harvest/LRU/no-resurrect), `sys warm -- <cmd>`,
+//! and legacy v1.x `state.db` / `metadata_json` backward compatibility.
 
 const std = @import("std");
 const core = @import("core");
 const git = @import("git");
+const store = @import("store");
 const hmod = @import("harness.zig");
 const Harness = hmod.Harness;
 const parseJsonTree = hmod.parseJsonTree;
 const expectCliErrorCode = hmod.expectCliErrorCode;
+const runMetafsSubproc = hmod.runMetafsSubproc;
 const Dir = std.Io.Dir;
 
-test "E2E Adapters & Env: config, env formats, --strict-cache, and doctor adapters" {
+test "E2E v2 Primitives: declarative warm_dirs, universal env, dual-layer config, sys warm, and v1.x metadata compat" {
     const gpa = std.testing.allocator;
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
     var h = try Harness.init(gpa);
     defer h.deinit();
 
     try h.writeFile(h.repo_root, ".claude/secret.txt", "ignore-me\n");
-    try h.writeFile(h.repo_root, "CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n");
-    try h.writeFile(h.repo_root, "build.zig", "");
+    try h.writeFile(h.repo_root, ".metafs.json",
+        \\{
+        \\  "version": 2,
+        \\  "exclude_dirs": ["dist/"],
+        \\  "warm_dirs": [{ "path": "build-cache", "exclude": ["tmp/"] }],
+        \\  "resources": { "gpu": 2 },
+        \\  "paths": { "seed_include": [".env.local"] }
+        \\}
+    );
     {
-        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", "CMakeLists.txt", "build.zig" }, false);
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", ".metafs.json" }, false);
         defer r1.deinit(gpa);
         var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
-            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "adapter markers",
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "v2 metafs config",
         }, false);
         defer r2.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
     }
 
-    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "init", "--adapters", "bogus", "--json" }, .usage_or_config, "UNKNOWN_ADAPTER");
+    // Legacy --adapters rejected on sys init.
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "init", "--adapters", "zig", "--json" }, .usage_or_config, "INVALID_ARGUMENT");
     {
-        const r = try h.runCli(&.{ "metafs", "sys", "init", "--adapters", "zig,cpp", "--json" });
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--exclude", ".claude", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
-        var j = try parseJsonTree(gpa, r.stdout);
-        defer j.deinit();
-        const arr = j.value.object.get("data").?.object.get("default_adapters").?.array;
-        try std.testing.expectEqual(@as(usize, 2), arr.items.len);
-        try std.testing.expectEqualStrings("cpp", arr.items[0].string);
-        try std.testing.expectEqualStrings("zig", arr.items[1].string);
     }
 
-    const ext_cfg_path = try Dir.path.join(gpa, &.{ h.metafs_home, "ext.metafs.json" });
-    defer gpa.free(ext_cfg_path);
-    try Dir.cwd().writeFile(h.io, .{
-        .sub_path = ext_cfg_path,
-        .data = "{\"version\":1,\"paths\":{\"seed_include\":[\".env.local\"],\"ephemeral_exclude\":[]}}",
-    });
-    const ext_cfg_z = try gpa.dupeZ(u8, ext_cfg_path);
-    defer gpa.free(ext_cfg_z);
-    var ws_path: []u8 = undefined;
+    // Warm via host staging without touching host tree.
     {
-        const r = try h.runCli(&.{ "metafs", "create", "zws", "--config", ext_cfg_z, "--exclude", ".claude", "--json" });
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "sys", "warm", "--json", "--", "sh", "-c", "mkdir -p build-cache/tmp && printf warm-v1 > build-cache/art.bin && printf junk > build-cache/tmp/junk.tmp",
+        });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqual(@as(usize, 1), j.value.object.get("data").?.object.get("harvested").?.array.items.len);
+    }
+    try std.testing.expect(!h.fileExists(h.repo_root, "build-cache"));
+
+    // Create workspace -> seeded from warm cache (exclude `tmp/` applied, `.claude` excluded, `.env.local` seeded).
+    var ws1_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w1", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
         const data = j.value.object.get("data").?.object;
-        ws_path = try gpa.dupe(u8, data.get("work_path").?.string);
-        try std.testing.expectEqual(@as(i64, 1), data.get("seed_files_count").?.integer);
+        ws1_path = try gpa.dupe(u8, data.get("work_path").?.string);
+        const wc = data.get("warm_cache").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), wc.len);
+        try std.testing.expectEqualStrings("hit", wc[0].object.get("status").?.string);
+        try std.testing.expectEqualStrings("seeded_from_warm", wc[0].object.get("reason").?.string);
     }
-    defer gpa.free(ws_path);
-    try std.testing.expect(!h.fileExists(h.repo_root, ".metafs.json"));
-    try std.testing.expect(!h.fileExists(ws_path, ".claude"));
-    try std.testing.expect(h.fileExists(ws_path, ".env.local"));
+    defer gpa.free(ws1_path);
+    try std.testing.expect(!h.fileExists(ws1_path, ".claude"));
+    try std.testing.expect(h.fileExists(ws1_path, ".env.local"));
+    try std.testing.expect(h.fileExists(ws1_path, "build-cache/art.bin"));
+    try std.testing.expect(!h.fileExists(ws1_path, "build-cache/tmp/junk.tmp"));
 
+    // Universal concurrency env vars across json.
     {
-        const r = try h.runCli(&.{ "metafs", "env", "zws", "--format", "dotenv", "--jobs", "2" });
-        defer gpa.free(r.stdout);
-        defer gpa.free(r.stderr);
-        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "METAFS_BUILD_JOBS=2") != null);
-        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "ZIG_LOCAL_CACHE_DIR=") != null);
-    }
-    {
-        const r = try h.runCli(&.{ "metafs", "env", "zws", "--format", "sh", "--jobs", "3" });
-        defer gpa.free(r.stdout);
-        defer gpa.free(r.stderr);
-        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "export METAFS_BUILD_JOBS='3'") != null);
-    }
-    {
-        const r = try h.runCli(&.{ "metafs", "env", "zws", "--format", "json", "--jobs", "4" });
+        const r = try h.runCli(&.{ "metafs", "env", "w1", "--format", "json", "--jobs", "4" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
         try std.testing.expectEqualStrings("4", j.value.object.get("METAFS_BUILD_JOBS").?.string);
+        try std.testing.expectEqualStrings("4", j.value.object.get("CARGO_BUILD_JOBS").?.string);
+        try std.testing.expectEqualStrings("4", j.value.object.get("CMAKE_BUILD_PARALLEL_LEVEL").?.string);
+        try std.testing.expectEqualStrings("-j4", j.value.object.get("MAKEFLAGS").?.string);
+    }
+
+    // Delete `build-cache` inside w1 -> next pooled `exec` lazy-seeds it atomically!
+    const w1_cache = try Dir.path.join(gpa, &.{ ws1_path, "build-cache" });
+    defer gpa.free(w1_cache);
+    try Dir.cwd().deleteTree(h.io, w1_cache);
+    try std.testing.expect(!h.fileExists(ws1_path, "build-cache"));
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "w1", "--", "sh", "-c", "test \"$(cat build-cache/art.bin)\" = warm-v1",
+        });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    try std.testing.expect(h.fileExists(ws1_path, "build-cache/art.bin"));
+
+    // `gc --purge-warm-cache` removes warm cache; running an unrelated exec does NOT resurrect it.
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "gc", "--purge-warm-cache", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
     {
-        const r = try h.runCli(&.{ "metafs", "env", "zws", "--json", "--jobs", "2" });
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "w1", "--", "true" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w2", "--dry-run", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
-        try std.testing.expectEqualStrings("2", j.value.object.get("data").?.object.get("env").?.object.get("METAFS_BUILD_JOBS").?.string);
+        const wc = j.value.object.get("data").?.object.get("warm_cache").?.array.items;
+        try std.testing.expectEqualStrings("miss", wc[0].object.get("status").?.string);
     }
 
-    const empty_bin = try Dir.path.join(gpa, &.{ h.metafs_home, "empty_bin" });
-    defer gpa.free(empty_bin);
-    try Dir.cwd().createDirPath(h.io, empty_bin);
-    const old_path = try gpa.dupe(u8, h.env_map.get("PATH").?);
-    defer gpa.free(old_path);
-    try h.env_map.put("PATH", empty_bin);
-    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "env", "zws", "--strict-cache", "--json" }, .env_missing, "CACHE_TOOL_MISSING");
-    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", "zws", "--strict-cache", "--json", "--", "true" }, .env_missing, "CACHE_TOOL_MISSING");
-    try h.env_map.put("PATH", old_path);
-
+    // Legacy v1.x `metadata_json` containing `adapters`/`rust`/`zig` still decodes cleanly!
+    const db_plain = try h.projectDbPath(gpa);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
     {
-        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--json" });
-        defer gpa.free(r.stdout);
-        defer gpa.free(r.stderr);
-        var j = try parseJsonTree(gpa, r.stdout);
-        defer j.deinit();
-        const adapters = j.value.object.get("data").?.object.get("adapters").?.array;
-        try std.testing.expectEqual(@as(usize, 2), adapters.items.len);
-        try std.testing.expectEqualStrings("cpp", adapters.items[0].object.get("adapter_id").?.string);
-        try std.testing.expectEqualStrings("zig", adapters.items[1].object.get("adapter_id").?.string);
+        var db = try store.Db.openFile(db_z);
+        defer db.close();
+        try db.exec("UPDATE workspaces SET metadata_json = '{\"schema_version\":2,\"git_shim\":\"off\",\"adapters\":[\"zig\"],\"zig\":{\"warm_cache_cow\":true},\"build\":{\"mem_per_job_mb\":900,\"max_jobs_per_ws\":2}}' WHERE name = 'w1';");
     }
-
-    // Dual-layer config: `.metafs/config.json` overrides `.metafs.json` without dirtying host git status.
-    try h.writeFile(h.repo_root, ".metafs.json", "{\"version\":1,\"adapters\":{\"enabled\":[\"zig\"],\"zig\":{\"warm_cache_cow\":true}}}");
     {
-        var r_add = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", ".metafs.json" }, false);
-        defer r_add.deinit(gpa);
-        var r_ci = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
-            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "add shared metafs config",
-        }, false);
-        defer r_ci.deinit(gpa);
-        try std.testing.expectEqual(@as(u8, 0), r_ci.exit_code);
-    }
-    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"adapters\":{\"zig\":{\"warm_cache_cow\":false}}}");
-    {
-        const r = try h.runCli(&.{ "metafs", "create", "local-override", "--dry-run", "--json" });
+        const r = try h.runCli(&.{ "metafs", "env", "w1", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
-        const wc = j.value.object.get("data").?.object.get("warm_cache").?.object;
-        try std.testing.expectEqualStrings("disabled", wc.get("zig").?.object.get("status").?.string);
-        try std.testing.expectEqualStrings("config_disabled", wc.get("zig").?.object.get("reason").?.string);
+        try std.testing.expectEqualStrings("2", j.value.object.get("data").?.object.get("env").?.object.get("METAFS_BUILD_JOBS").?.string);
     }
-    {
-        var gs = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "status", "--porcelain" }, false);
-        defer gs.deinit(gpa);
-        try std.testing.expectEqual(@as(u8, 0), gs.exit_code);
-        try std.testing.expect(std.mem.indexOf(u8, gs.stdout, ".metafs") == null);
-    }
+
+    // Verify local `.metafs/config.json` rejects legacy `adapters` cleanly (fail-closed across create/env/exec).
+    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"adapters\":{\"enabled\":[\"zig\"]}}");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "create", "bad-cfg", "--dry-run", "--json" }, .usage_or_config, "CONFIG_V1_ADAPTERS_REMOVED");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "env", "w1", "--json" }, .usage_or_config, "CONFIG_V1_ADAPTERS_REMOVED");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", "w1", "--no-slot", "--json", "--", "true" }, .usage_or_config, "CONFIG_V1_ADAPTERS_REMOVED");
 }

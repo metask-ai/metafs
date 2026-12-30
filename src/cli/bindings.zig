@@ -6,7 +6,7 @@ const builtin = @import("builtin");
 const core = @import("core");
 const store = @import("store");
 const cow = @import("cow");
-const adapter = @import("adapter");
+const exec_env = @import("exec_env.zig");
 const commands = @import("commands.zig");
 
 const Io = std.Io;
@@ -351,7 +351,7 @@ pub fn mergeBindingsEnv(
             continue;
         }
         if (containsEnvKey(base_entries, e.key)) {
-            const msg = try std.fmt.allocPrint(allocator, "skipped binding env '{s}': already set by adapter or git-shim", .{e.key});
+            const msg = try std.fmt.allocPrint(allocator, "skipped binding env '{s}': already set by metafs base env or git-shim", .{e.key});
             errdefer allocator.free(msg);
             try warnings.append(allocator, msg);
             continue;
@@ -470,7 +470,7 @@ pub fn materializeRuntimeBindings(
         errdefer allocator.free(dup);
         try warnings.append(allocator, dup);
     }
-    const env_bytes = try adapter.formatEnv(allocator, env_plan.entries, .dotenv);
+    const env_bytes = try exec_env.formatEnv(allocator, env_plan.entries, .dotenv);
     defer allocator.free(env_bytes);
 
     try writeAtomicReadOnlyFile(allocator, io, frozen.runtime_dir, "bindings.json", json_with_nl);
@@ -864,7 +864,6 @@ test "materializeRuntimeBindings creates 0o444 files, subdirs, and cleans up via
 
 test "NodeEffectiveConfig ArrayHashMap round-trip encode/decode preserves bindings_spec and bindings_frozen" {
     const gpa = std.testing.allocator;
-    const exec_env = @import("exec_env.zig");
 
     const cfg_json =
         \\{
@@ -892,11 +891,9 @@ test "NodeEffectiveConfig ArrayHashMap round-trip encode/decode preserves bindin
     });
     defer eval.deinit(gpa);
 
-    const adapters = [_][]const u8{"zig"};
     const encoded = try exec_env.encodeNodeEffectiveConfig(gpa, .{
         .schema_version = 1,
         .git_shim = "off",
-        .adapters = &adapters,
         .bindings_spec = parsed_cfg.value.bindings,
         .bindings_frozen = eval.frozen,
     });

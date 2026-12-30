@@ -506,7 +506,7 @@ def test_1_full_lifecycle(
         pre_hello = read_text(os.path.join(repo, "hello.txt"))
 
         _, _, init_j = run_metafs_timed(
-            bin_path, home, repo, ["sys", "init", "--ws-root", ws_root, "--adapters", "cpp", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["sys", "init", "--ws-root", ws_root, "--exclude", "build", "--json"], aug_path, expect_rc=0
         )
         expected_fs = EXPECTED_FS_TYPE[fs_name]
         assert init_j is not None
@@ -1006,7 +1006,7 @@ def _run_anti_stale_lang(
         bin_path,
         home,
         repo,
-        ["sys", "init", "--ws-root", ws_root, "--adapters", adapter, "--json"],
+        ["sys", "init", "--ws-root", ws_root, *[arg for d in artifact_dirs for arg in ("--exclude", d)], "--json"],
         aug_path,
         expect_rc=0,
     )
@@ -1595,7 +1595,7 @@ def test_6_bench_10k(
         statvfs_after_repo = fs_used_bytes(mnt)
         print(f"[{fs_name}] statvfs after 10k repo: {statvfs_after_repo}", flush=True)
         _, _, init_j = run_metafs_timed(
-            bin_path, home, repo, ["sys", "init", "--ws-root", ws_root, "--adapters", "cpp", "--json"], aug_path, expect_rc=0
+            bin_path, home, repo, ["sys", "init", "--ws-root", ws_root, "--exclude", "build", "--json"], aug_path, expect_rc=0
         )
         assert init_j is not None and init_j["data"]["cow_capability"] == "ficlone", init_j
 

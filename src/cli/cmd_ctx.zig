@@ -1356,6 +1356,18 @@ fn checkActiveBuildLeasesReadOnlyDb(
             return true;
         }
     }
+    if (store.listActiveResourceLocksReadOnly(allocator, db) catch null) |lrows| {
+        defer store.freeRecords(store.ResourceLockRecord, allocator, lrows);
+        for (lrows) |lr| {
+            if (owner_token_opt) |want| {
+                const tok = lr.owner_token orelse continue;
+                if (!std.mem.eql(u8, tok, want)) continue;
+            }
+            if (store.isLeaseRecordAlive(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms)) {
+                return true;
+            }
+        }
+    }
     return false;
 }
 
@@ -1372,12 +1384,18 @@ fn checkActiveBuildLeasesLockedDb(
     var tx_ok = false;
     defer if (!tx_ok) db.rollback();
     _ = store.reclaimDeadBuildSlots(allocator, db) catch {};
+    _ = store.reclaimDeadResourceLocks(allocator, db) catch {};
     const busy = if (owner_token_opt) |tok|
-        try store.hasActiveBuildLeases(db, tok)
+        (try store.hasActiveBuildLeases(db, tok)) or (store.hasActiveResourceLocks(db, tok) catch false)
     else blk: {
         const rows = try store.listActiveBuildSlots(allocator, db);
         defer store.freeRecords(store.BuildSlotLeaseRecord, allocator, rows);
-        break :blk rows.len > 0;
+        if (rows.len > 0) break :blk true;
+        if (store.listActiveResourceLocks(allocator, db) catch null) |lrows| {
+            defer store.freeRecords(store.ResourceLockRecord, allocator, lrows);
+            break :blk lrows.len > 0;
+        }
+        break :blk false;
     };
     try db.commit();
     tx_ok = true;

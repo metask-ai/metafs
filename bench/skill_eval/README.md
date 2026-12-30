@@ -14,9 +14,9 @@
 ## 目录结构
 - `common.py`：共享的 `ScenarioContext`、`ScenarioSpec`、夹具辅助与确定性评分函数。
 - `scenarios_l1.py`：`H0-pos`、`H0-neg`、`H1`–`H8`（10 道 L1 深度动作链场景，覆盖宿主状态矩阵、OriginKind、Slot 全类型、双模式回滚、Pin 跨 GC、NeedsDoctor/Corrupted 恢复、`work/` 内自动识别宿主仓与嵌套池化）。
-- `scenarios_l2.py`：`H9`–`H12`（4 道 L2 场景，覆盖多波次并行 DAG、DetachedHEAD 跨分支发布、Coordinator 并行 Sub-Agent 与 `work/` 内自主子分叉）。
+- `scenarios_l2.py`：`H9`–`H13`（5 道 L2 场景，覆盖多波次并行 DAG、DetachedHEAD 跨分支发布、Coordinator 并行 Sub-Agent、`work/` 内自主子分叉，以及 v2.0.0 声明式 `warm_dirs` + 动态 `--lock` 闭环）。
 - `scenarios_open.py`：`O1`–`O3`（3 道开放目标自然触发场景，含配对并发隔离与 DB 槽位校验、共享入口冲突合并）。
-- `scenarios.py`：聚合导出全部 17 道场景的薄入口。
+- `scenarios.py`：聚合导出全部 18 道场景的薄入口。
 - `shims.py`：透明 `metafs`/`git` PATH 包装器（`fcntl.flock` 并发安全追加 JSONL，过滤内部 git 探针）。
 - `invariants.py`：全局 Hard-Veto 不变量检查器。
 - `adapters.py`：隔离的 `claude` / `codex` / `reference` 适配器（独立 `METAFS_HOME` + 端口池 `25000–25999`）。
@@ -25,10 +25,10 @@
 
 ## 常用命令
 ```sh
-# 列出全部 17 道中文题目
+# 列出全部 18 道中文题目
 python3 bench/skill_eval/run.py --list
 
-# 零 LLM 成本自检：用真实 metafs 二进制跑通 17 道参考解 + 17 项对抗/单元检查
+# 零 LLM 成本自检：用真实 metafs 二进制跑通 18 道参考解 + 对抗/单元检查
 python3 bench/skill_eval/run.py --self-test
 
 # 单场景快测（Claude Code 双臂对比）

@@ -1,6 +1,6 @@
 # MetaFS Unified Agent Plugin (Antigravity · Claude Code · Codex)
 
-One shared plugin bundle (`scripts/mcp-server.mjs`, `scripts/metafs-lib.mjs`, `scripts/claude-hook.mjs`, and `skills/`) with native manifests for **Antigravity**, **Claude Code**, and **Codex**. Replaces cold `git worktree` / `EnterWorktree` / `swarm(workspace: "share"|"branch")` checkouts with sub-second MetaFS CoW workspaces, dynamic `Binding` port/slot isolation, pooled `Lease` build slots, and host-clean branch export.
+One shared plugin bundle (`scripts/mcp-server.mjs`, `scripts/metafs-lib.mjs`, `scripts/claude-hook.mjs`, and `skills/`) with native manifests for **Antigravity**, **Claude Code**, and **Codex**. Replaces cold `git worktree` / `EnterWorktree` / `swarm(workspace: "share"|"branch")` checkouts with MetaFS v2.0.0's three language-agnostic primitives: CoW `Workspace` isolation, `Resource` pools/bindings/dynamic `--lock`, and declarative `warm_dirs` `Cache`.
 
 ## Bundle Contents
 

@@ -5,7 +5,6 @@ const core = @import("core");
 const store = @import("store");
 const cow = @import("cow");
 const git = @import("git");
-const adapter = @import("adapter");
 const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
 const exec_env = @import("exec_env.zig");
@@ -37,7 +36,6 @@ const InitData = struct {
     ws_root_path: []const u8,
     fs_type: []const u8,
     cow_capability: []const u8,
-    default_adapters: []const []const u8,
     default_excludes: []const []const u8,
     already_initialized: bool,
 };
@@ -137,10 +135,8 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         if (!env.dry_run) {
             barrier.ensureLocalMetafsBarrierAndHygiene(a, env.io, common_git_dir, p.repo_store, resolved_ws_root) catch {};
         }
-        const stored_adapters = exec_env.decodeDefaultAdaptersJson(a, existing.default_adapters_json) catch return .general_error;
-        defer adapter.deinitAdapterIds(a, stored_adapters);
         const stored_excludes = exec_env.decodeStringListJson(a, existing.default_excludes_json) catch return .general_error;
-        defer adapter.deinitAdapterIds(a, stored_excludes);
+        defer exec_env.freeStringList(a, stored_excludes);
         const data: InitData = .{
             .repo_id = existing.repo_id,
             .host_root_path = host_root,
@@ -148,7 +144,6 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
             .ws_root_path = resolved_ws_root,
             .fs_type = existing.fs_type.dbName(),
             .cow_capability = existing.cow_capability.dbName(),
-            .default_adapters = stored_adapters,
             .default_excludes = stored_excludes,
             .already_initialized = true,
         };
@@ -162,28 +157,12 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     }
 
     var parsed_cfg = exec_env.loadMetafsConfig(a, env.io, host_root, null) catch |err| switch (err) {
+        error.LegacyAdaptersRemoved => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "CONFIG_V1_ADAPTERS_REMOVED", "adapters were removed in v2.0.0; declare warm_dirs / exclude_dirs instead", false, "update .metafs.json to version 2"),
         error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json / .metafs/config.json configuration", false, "fix syntax or unknown fields in .metafs.json or .metafs/config.json"),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CONFIG_READ_FAILED", "failed to read .metafs.json / .metafs/config.json", false, ""),
     };
     defer if (parsed_cfg) |*pc| pc.deinit();
-    const cfg_enabled: ?[]const []const u8 = if (parsed_cfg) |pc| pc.value.adapters.enabled else null;
 
-    var cli_adapters_owned: ?[][]u8 = null;
-    defer if (cli_adapters_owned) |list| adapter.deinitAdapterIds(a, list);
-    const cli_adapters_opt: ?[]const []const u8 = if (args.adapters_csv) |csv| blk: {
-        const parsed = exec_env.parseAdaptersCsv(a, csv) catch return .general_error;
-        cli_adapters_owned = parsed;
-        break :blk parsed;
-    } else null;
-
-    const resolved_adapters = adapter.resolveAdapters(a, env.io, host_root, cfg_enabled, cli_adapters_opt) catch |err| switch (err) {
-        error.UnknownAdapter => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNKNOWN_ADAPTER", "unknown adapter id in --adapters or config", false, "supported adapters: cpp, rust, zig"),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to resolve adapters", false, ""),
-    };
-    defer adapter.deinitAdapterIds(a, resolved_adapters);
-
-    const adapters_json = exec_env.encodeAdaptersJson(a, resolved_adapters) catch return .general_error;
-    defer a.free(adapters_json);
     const excludes_json = exec_env.encodeStringListJson(a, args.excludes.slice()) catch return .general_error;
     defer a.free(excludes_json);
 
@@ -288,7 +267,7 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
             .ws_root_path = stored_ws_root,
             .fs_type = fs_type,
             .cow_capability = effective_cow_cap,
-            .default_adapters_json = adapters_json,
+            .default_adapters_json = "[]",
             .default_excludes_json = excludes_json,
             .created_at_ms = now,
             .updated_at_ms = now,
@@ -313,20 +292,18 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         .ws_root_path = ws_root,
         .fs_type = fs_type.dbName(),
         .cow_capability = effective_cow_cap.dbName(),
-        .default_adapters = resolved_adapters,
         .default_excludes = args.excludes.slice(),
         .already_initialized = false,
     };
     if (env.json) {
         return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id_owned, env.dry_run, data, effects.build(), warnings.items);
     }
-    env.stdout.print("{s}repo_id={s} ws_root={s} fs={s} cow={s} adapters={s}\n", .{
+    env.stdout.print("{s}repo_id={s} ws_root={s} fs={s} cow={s}\n", .{
         if (env.dry_run) "dry-run sys init: " else "initialized: ",
         data.repo_id,
         data.ws_root_path,
         data.fs_type,
         data.cow_capability,
-        adapters_json,
     }) catch return .general_error;
     for (warnings.items) |w| {
         env.stderr.print("warning: {s}\n", .{w}) catch {};
@@ -394,7 +371,7 @@ fn purgeWarmCaches(
 ) !usize {
     const repo_store = ctx.repo_store;
     const repo_locks_dir = ctx.locks_dir;
-    const buckets = [_][]const u8{ "rust-warm-target", "zig-warm-cache" };
+    const buckets = [_][]const u8{ "dirs", "rust-warm-target", "zig-warm-cache" };
 
     var any_bucket_exists = false;
     for (buckets) |bucket| {

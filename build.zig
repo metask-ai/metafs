@@ -42,11 +42,11 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "git_commit", git_commit);
 
-    // Strict unidirectional module DAG per DESIGN.md §2.2:
-    //   core            -> std only
-    //   store/cow/git/adapter -> core (+ vendored sqlite3.c for store)
-    //   cli             -> core, store, cow, git, adapter
-    //   metafs exe      -> cli, core (links libc transitively via store)
+    // Strict unidirectional module DAG:
+    //   core          -> std only
+    //   store/cow/git -> core (+ vendored sqlite3.c for store)
+    //   cli           -> core, store, cow, git
+    //   metafs exe    -> cli, core (links libc transitively via store)
     const core_mod = b.addModule("core", .{
         .root_source_file = b.path("src/core/root.zig"),
         .target = target,
@@ -96,15 +96,6 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const adapter_mod = b.addModule("adapter", .{
-        .root_source_file = b.path("src/adapter/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "core", .module = core_mod },
-        },
-    });
-
     const cli_mod = b.addModule("cli", .{
         .root_source_file = b.path("src/cli/root.zig"),
         .target = target,
@@ -114,7 +105,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "store", .module = store_mod },
             .{ .name = "cow", .module = cow_mod },
             .{ .name = "git", .module = git_mod },
-            .{ .name = "adapter", .module = adapter_mod },
         },
     });
 
@@ -147,7 +137,6 @@ pub fn build(b: *std.Build) void {
         store_mod,
         cow_mod,
         git_mod,
-        adapter_mod,
         cli_mod,
         exe.root_module,
     };
@@ -164,7 +153,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "store", .module = store_mod },
         .{ .name = "cow", .module = cow_mod },
         .{ .name = "git", .module = git_mod },
-        .{ .name = "adapter", .module = adapter_mod },
         .{ .name = "cli", .module = cli_mod },
     };
     const e2e_suites = [_][]const u8{

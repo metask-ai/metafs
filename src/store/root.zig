@@ -181,6 +181,9 @@ pub const purgeOldFinishedOps = gc.purgeOldFinishedOps;
 pub const LeaseMode = slots.LeaseMode;
 pub const HostResources = slots.HostResources;
 pub const BuildSlotLeaseRecord = slots.BuildSlotLeaseRecord;
+pub const LockSpec = slots.LockSpec;
+pub const ResourceLockRecord = slots.ResourceLockRecord;
+pub const AcquiredResources = slots.AcquiredResources;
 pub const SlotRequest = slots.SlotRequest;
 pub const AcquiredSlot = slots.AcquiredSlot;
 pub const BuildSlotsLock = slots.BuildSlotsLock;
@@ -190,16 +193,26 @@ pub const defaultPooledJobsCap = slots.defaultPooledJobsCap;
 pub const computeGrantedJobs = slots.computeGrantedJobs;
 pub const currentPid = slots.currentPid;
 pub const getProcessStartTimeMs = slots.getProcessStartTimeMs;
+pub const isProcessAlive = slots.isProcessAlive;
 pub const isLeaseRecordAlive = slots.isLeaseRecordAlive;
 pub const isLeaseHolderAlive = slots.isLeaseHolderAlive;
 pub const reclaimDeadBuildSlots = slots.reclaimDeadBuildSlots;
 pub const reclaimDeadBuildSlotsLocked = slots.reclaimDeadBuildSlotsLocked;
+pub const reclaimDeadResourceLocks = slots.reclaimDeadResourceLocks;
+pub const reclaimDeadResourceLocksLocked = slots.reclaimDeadResourceLocksLocked;
 pub const acquireBuildSlot = slots.acquireBuildSlot;
+pub const acquireBuildSlotAndLocks = slots.acquireBuildSlotAndLocks;
 pub const bindBuildSlotToChildPgid = slots.bindBuildSlotToChildPgid;
+pub const bindChildPgidToLocks = slots.bindChildPgidToLocks;
 pub const releaseBuildSlot = slots.releaseBuildSlot;
+pub const releaseResourceLocks = slots.releaseResourceLocks;
 pub const revokeBuildSlotLocked = slots.revokeBuildSlotLocked;
+pub const revokeResourceLock = slots.revokeResourceLock;
 pub const listActiveBuildSlots = slots.listActiveBuildSlots;
 pub const listActiveBuildSlotsReadOnly = slots.listActiveBuildSlotsReadOnly;
+pub const listActiveResourceLocks = slots.listActiveResourceLocks;
+pub const listActiveResourceLocksReadOnly = slots.listActiveResourceLocksReadOnly;
+pub const hasActiveResourceLocks = slots.hasActiveResourceLocks;
 
 // Pure host-global resource ledger & project-scoped slot allocations
 pub const PortRangeConfig = resources.PortRangeConfig;
@@ -236,7 +249,7 @@ test "sqlite compile options and v2 version constants" {
     try std.testing.expect(isLoadExtensionOmitted());
     try std.testing.expect(!isFts5Enabled());
     try std.testing.expectEqual(@as(u32, 2), core.schema_version);
-    try std.testing.expectEqualStrings("1.2.1", core.app_version);
+    try std.testing.expectEqualStrings("2.0.0", core.app_version);
 }
 
 test "Db.openFileReadOnlyImmutable reads WAL DB without creating -shm" {

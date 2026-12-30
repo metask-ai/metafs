@@ -292,9 +292,15 @@ pub const Harness = struct {
             if (opts.expect_zero_leases and (try rdb.queryInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='build_slot_leases';")) > 0) {
                 try std.testing.expectEqual(@as(i64, 0), try rdb.queryInt("SELECT COUNT(*) FROM build_slot_leases;"));
             }
+            if (opts.expect_zero_leases and (try rdb.queryInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='resource_locks';")) > 0) {
+                try std.testing.expectEqual(@as(i64, 0), try rdb.queryInt("SELECT COUNT(*) FROM resource_locks;"));
+            }
         } else |_| {}
         if (opts.expect_zero_leases and (try db.queryInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='build_slot_leases';")) > 0) {
             try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM build_slot_leases;"));
+        }
+        if (opts.expect_zero_leases and (try db.queryInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='resource_locks';")) > 0) {
+            try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM resource_locks;"));
         }
 
         // 5. Zero stray `.lock` files under `<repo>/.git/refs/metafs`.

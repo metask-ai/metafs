@@ -11,7 +11,7 @@ const liveness = @import("liveness.zig");
 const ledger_trace = @import("ledger_trace.zig");
 
 pub const Db = sqlite.Db;
-pub const Error = sqlite.Error || error{ SlotTimeout, NodeNotReady, NodeBusy };
+pub const Error = sqlite.Error || error{ SlotTimeout, LockTimeout, LockExceedsCapacity, NodeNotReady, NodeBusy };
 
 pub const start_time_tolerance_ms = liveness.start_time_tolerance_ms;
 pub const LeaseAliveStatus = liveness.LeaseAliveStatus;
@@ -74,6 +74,42 @@ pub const BuildSlotLeaseRecord = struct {
     }
 };
 
+pub const LockSpec = struct {
+    name: []const u8,
+    count: u32 = 1,
+    capacity: u32 = 1,
+};
+
+pub const ResourceLockRecord = struct {
+    lock_id: i64,
+    resource_name: []u8,
+    count_granted: u32,
+    capacity_hint: u32,
+    owner_token: ?[]u8,
+    holder_pid: i64,
+    pid_start_time_ms: i64,
+    holder_pgid: i64,
+    pgid_start_time_ms: i64,
+    acquired_at_ms: i64,
+    heartbeat_at_ms: i64,
+
+    pub fn deinit(self: *ResourceLockRecord, allocator: std.mem.Allocator) void {
+        allocator.free(self.resource_name);
+        if (self.owner_token) |s| allocator.free(s);
+    }
+};
+
+pub const AcquiredResources = struct {
+    slot: ?AcquiredSlot = null,
+    lock_ids: []i64 = &.{},
+    reclaimed_zombie_locks: u64 = 0,
+
+    pub fn deinit(self: *AcquiredResources, allocator: std.mem.Allocator) void {
+        if (self.lock_ids.len > 0) allocator.free(self.lock_ids);
+        self.lock_ids = &.{};
+    }
+};
+
 pub const SlotRequest = struct {
     /// Opaque token recorded in pure host `resources.db` (`build_slot_leases.owner_token`).
     owner_token: ?[]const u8 = null,
@@ -81,8 +117,11 @@ pub const SlotRequest = struct {
     repo_db: ?*Db = null,
     repo_node_id: ?[]const u8 = null,
     repo_locks_dir: ?[]const u8 = null,
-    /// Optional peer ledger DB consulted read-only before opening primary tx so split-brain pooled leases never oversubscribe.
+    /// Optional peer ledger DB consulted read-only before opening primary tx so split-brain pooled leases/locks never oversubscribe.
     peer_db: ?*Db = null,
+    acquire_slot: bool = true,
+    locks: []const LockSpec = &.{},
+    lock_timeout_ms: u64 = 300_000,
     requested_jobs: ?u32 = null,
     mem_per_job_mb: u32 = 900,
     max_jobs_per_ws: u32 = 0,
@@ -491,10 +530,6 @@ fn insertBuildSlotRow(
     return db.lastInsertRowId();
 }
 
-/// Acquires a global build slot lease under the deadlock-free lock hierarchy:
-/// `RepoNodeLock(repo_node_id)` -> validate on `repo_db` (closed before touching `db`) ->
-/// `BuildSlotsLock(locks_dir)` -> `BEGIN IMMEDIATE` on `db`.
-/// Releases all locks and rolls back before exponential backoff (`20ms -> 50ms -> 100ms -> 250ms`).
 pub fn acquireBuildSlot(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -502,6 +537,111 @@ pub fn acquireBuildSlot(
     locks_dir: []const u8,
     req: SlotRequest,
 ) Error!AcquiredSlot {
+    var single_req = req;
+    single_req.acquire_slot = true;
+    single_req.locks = &.{};
+    var res = try acquireBuildSlotAndLocks(allocator, io, db, locks_dir, single_req);
+    defer res.deinit(allocator);
+    return res.slot.?;
+}
+
+fn lockSpecLessThan(_: void, a_item: LockSpec, b_item: LockSpec) bool {
+    return std.mem.order(u8, a_item.name, b_item.name) == .lt;
+}
+
+fn insertResourceLockRow(
+    db: *Db,
+    spec: LockSpec,
+    owner_token: ?[]const u8,
+    holder_pid: i64,
+    pid_start_ms: i64,
+    now_ms: i64,
+) Error!i64 {
+    var ins = try db.prepare(
+        \\INSERT INTO resource_locks (
+        \\    resource_name, count_granted, capacity_hint, owner_token,
+        \\    holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
+        \\    acquired_at_ms, heartbeat_at_ms
+        \\) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?);
+    );
+    defer ins.deinit();
+    try ins.bindText(1, spec.name);
+    try ins.bindInt64(2, @intCast(spec.count));
+    try ins.bindInt64(3, @intCast(spec.capacity));
+    try ins.bindOptText(4, owner_token);
+    try ins.bindInt64(5, holder_pid);
+    try ins.bindInt64(6, pid_start_ms);
+    try ins.bindInt64(7, now_ms);
+    try ins.bindInt64(8, now_ms);
+    try ins.execDone();
+    return db.lastInsertRowId();
+}
+
+/// Deletes all `resource_locks` rows whose holder PID/PGID is dead or recycled.
+pub fn reclaimDeadResourceLocks(allocator: std.mem.Allocator, db: *Db) Error!u64 {
+    if (!try db.hasTable("resource_locks")) return 0;
+    var dead_ids: std.ArrayList(i64) = .empty;
+    defer dead_ids.deinit(allocator);
+
+    {
+        var stmt = try db.prepare(
+            "SELECT lock_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms FROM resource_locks;",
+        );
+        defer stmt.deinit();
+        while (try stmt.step()) {
+            const lock_id = stmt.columnInt64(0);
+            const holder_pid = stmt.columnInt64(1);
+            const start_time_ms = stmt.columnInt64(2);
+            const holder_pgid = stmt.columnInt64(3);
+            const pgid_start_time_ms = stmt.columnInt64(4);
+            if (!isLeaseRecordAlive(holder_pid, start_time_ms, holder_pgid, pgid_start_time_ms)) {
+                try dead_ids.append(allocator, lock_id);
+            }
+        }
+    }
+
+    if (dead_ids.items.len == 0) return 0;
+
+    var del = try db.prepare("DELETE FROM resource_locks WHERE lock_id = ?;");
+    defer del.deinit();
+
+    var reclaimed: u64 = 0;
+    for (dead_ids.items) |lock_id| {
+        try del.reset();
+        try del.clearBindings();
+        try del.bindInt64(1, lock_id);
+        try del.execDone();
+        const changed = db.changes();
+        if (changed > 0) reclaimed += @intCast(changed);
+    }
+    return reclaimed;
+}
+
+pub fn reclaimDeadResourceLocksLocked(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    db: *Db,
+    locks_dir: []const u8,
+) Error!u64 {
+    var guard = try BuildSlotsLock.acquire(io, locks_dir);
+    defer guard.release();
+    try db.beginImmediate();
+    errdefer db.rollback();
+    const reclaimed = try reclaimDeadResourceLocks(allocator, db);
+    try db.commit();
+    return reclaimed;
+}
+
+/// Atomically acquires optional build slot lease AND all requested dynamic resource locks
+/// in one `BuildSlotsLock -> BEGIN IMMEDIATE` transaction (locks sorted alphabetically;
+/// all-or-nothing prevents AB-BA deadlocks and partial acquisition).
+pub fn acquireBuildSlotAndLocks(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    db: *Db,
+    locks_dir: []const u8,
+    req: SlotRequest,
+) Error!AcquiredResources {
     if (req.owner_token) |tok| {
         try core.rv.require(
             std.mem.indexOfScalar(u8, tok, '/') == null and
@@ -509,14 +649,39 @@ pub fn acquireBuildSlot(
             "slot_lease_opaque_owner_token",
         );
     }
+
+    // Canonical alphabetical lock order + eager validation (zero DB traffic on bad requests).
+    const sorted_locks = try allocator.alloc(LockSpec, req.locks.len);
+    defer allocator.free(sorted_locks);
+    if (req.locks.len > 0) {
+        @memcpy(sorted_locks, req.locks);
+        std.mem.sort(LockSpec, sorted_locks, {}, lockSpecLessThan);
+        for (sorted_locks, 0..) |spec, i| {
+            if (!core.validateLockName(spec.name) or spec.count == 0 or spec.capacity == 0) {
+                return error.InvalidInput;
+            }
+            if (spec.count > spec.capacity) return error.LockExceedsCapacity;
+            if (i > 0 and std.mem.eql(u8, sorted_locks[i - 1].name, spec.name)) {
+                return error.InvalidInput;
+            }
+        }
+    }
+
+    if (!req.acquire_slot and sorted_locks.len == 0) {
+        return .{};
+    }
+
     const start_mono_ms: i64 = std.Io.Clock.awake.now(io).toMilliseconds();
     const my_pid = currentPid();
     const my_start_opt = getProcessStartTimeMs(my_pid);
-    var total_reclaimed: u64 = 0;
+    var total_reclaimed_slots: u64 = 0;
+    var total_reclaimed_locks: u64 = 0;
     var backoff_idx: usize = 0;
 
     while (true) {
         const global_max = resolveGlobalMaxJobs(req);
+        var slot_blocked = false;
+        var lock_blocked = false;
 
         {
             const node_locks_dir = req.repo_locks_dir orelse locks_dir;
@@ -537,16 +702,19 @@ pub fn acquireBuildSlot(
             var guard = try BuildSlotsLock.acquire(io, locks_dir);
             defer guard.release();
 
-            const PeerPooled = struct {
-                pid: i64,
-                start_ms: i64,
-                jobs: i64,
-            };
-            var peer_entries: std.ArrayList(PeerPooled) = .empty;
-            defer peer_entries.deinit(allocator);
-            if (req.lease_mode == .pooled) {
-                if (req.peer_db) |pdb| {
-                    if (pdb != db) {
+            const PeerPooled = struct { pid: i64, start_ms: i64, jobs: i64 };
+            var peer_slots: std.ArrayList(PeerPooled) = .empty;
+            defer peer_slots.deinit(allocator);
+            const PeerLock = struct { name: []u8, pid: i64, start_ms: i64, count: i64 };
+            var peer_locks: std.ArrayList(PeerLock) = .empty;
+            defer {
+                for (peer_locks.items) |pl| allocator.free(pl.name);
+                peer_locks.deinit(allocator);
+            }
+
+            if (req.peer_db) |pdb| {
+                if (pdb != db) {
+                    if (req.acquire_slot and req.lease_mode == .pooled) {
                         if (listActiveBuildSlotsReadOnly(allocator, pdb) catch null) |prows| {
                             defer {
                                 for (prows) |*pr| pr.deinit(allocator);
@@ -556,11 +724,30 @@ pub fn acquireBuildSlot(
                                 if (pr.lease_mode == .pooled and
                                     isLeaseRecordAlive(pr.holder_pid, pr.pid_start_time_ms, pr.holder_pgid, pr.pgid_start_time_ms))
                                 {
-                                    peer_entries.append(allocator, .{
+                                    peer_slots.append(allocator, .{
                                         .pid = pr.holder_pid,
                                         .start_ms = pr.pid_start_time_ms,
                                         .jobs = @intCast(pr.jobs_granted),
                                     }) catch {};
+                                }
+                            }
+                        }
+                    }
+                    if (sorted_locks.len > 0) {
+                        if (listActiveResourceLocksReadOnly(allocator, pdb) catch null) |plrows| {
+                            defer {
+                                for (plrows) |*lr| lr.deinit(allocator);
+                                allocator.free(plrows);
+                            }
+                            for (plrows) |lr| {
+                                if (isLeaseRecordAlive(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms)) {
+                                    const nm = allocator.dupe(u8, lr.resource_name) catch continue;
+                                    peer_locks.append(allocator, .{
+                                        .name = nm,
+                                        .pid = lr.holder_pid,
+                                        .start_ms = lr.pid_start_time_ms,
+                                        .count = @intCast(lr.count_granted),
+                                    }) catch allocator.free(nm);
                                 }
                             }
                         }
@@ -572,84 +759,144 @@ pub fn acquireBuildSlot(
             var tx_open = true;
             errdefer if (tx_open) db.rollback();
 
-            total_reclaimed += try reclaimDeadBuildSlots(allocator, db);
+            if (req.acquire_slot) total_reclaimed_slots += try reclaimDeadBuildSlots(allocator, db);
+            total_reclaimed_locks += try reclaimDeadResourceLocks(allocator, db);
 
-            const PrimaryKey = struct { pid: i64, start_ms: i64 };
-            var primary_keys: std.ArrayList(PrimaryKey) = .empty;
-            defer primary_keys.deinit(allocator);
-            var used: i64 = 0;
-            {
-                var p_stmt = try db.prepare(
-                    "SELECT holder_pid, pid_start_time_ms, jobs_granted FROM build_slot_leases WHERE lease_mode = 'pooled';",
-                );
-                defer p_stmt.deinit();
-                while (try p_stmt.step()) {
-                    const pid_v = p_stmt.columnInt64(0);
-                    const start_v = p_stmt.columnInt64(1);
-                    const jobs_v = @max(@as(i64, 0), p_stmt.columnInt64(2));
-                    used += jobs_v;
-                    if (peer_entries.items.len > 0 and start_v > 0) {
-                        primary_keys.append(allocator, .{ .pid = pid_v, .start_ms = start_v }) catch {};
-                    }
-                }
-            }
-            for (peer_entries.items) |pe| {
-                var dup = false;
-                if (pe.start_ms > 0) {
-                    for (primary_keys.items) |pk| {
-                        if (pk.pid == pe.pid and pk.start_ms == pe.start_ms) {
-                            dup = true;
-                            break;
+            var slot_fits = true;
+            var free_jobs: u32 = global_max;
+            if (req.acquire_slot and req.lease_mode == .pooled) {
+                const PrimaryKey = struct { pid: i64, start_ms: i64 };
+                var primary_keys: std.ArrayList(PrimaryKey) = .empty;
+                defer primary_keys.deinit(allocator);
+                var used: i64 = 0;
+                {
+                    var p_stmt = try db.prepare(
+                        "SELECT holder_pid, pid_start_time_ms, jobs_granted FROM build_slot_leases WHERE lease_mode = 'pooled';",
+                    );
+                    defer p_stmt.deinit();
+                    while (try p_stmt.step()) {
+                        const pid_v = p_stmt.columnInt64(0);
+                        const start_v = p_stmt.columnInt64(1);
+                        const jobs_v = @max(@as(i64, 0), p_stmt.columnInt64(2));
+                        used += jobs_v;
+                        if (peer_slots.items.len > 0 and start_v > 0) {
+                            primary_keys.append(allocator, .{ .pid = pid_v, .start_ms = start_v }) catch {};
                         }
                     }
                 }
-                if (!dup) used += pe.jobs;
+                for (peer_slots.items) |pe| {
+                    var dup = false;
+                    if (pe.start_ms > 0) {
+                        for (primary_keys.items) |pk| {
+                            if (pk.pid == pe.pid and pk.start_ms == pe.start_ms) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!dup) used += pe.jobs;
+                }
+                if (used >= @as(i64, global_max)) {
+                    slot_fits = false;
+                    slot_blocked = true;
+                } else {
+                    free_jobs = @intCast(@as(i64, global_max) - used);
+                }
             }
 
-            if (req.lease_mode == .unpooled) {
-                const granted = computeGrantedJobs(.unpooled, global_max, global_max, req.requested_jobs, req.max_jobs_per_ws);
-                const mem_budget_mb: u64 = @as(u64, granted) * @as(u64, req.mem_per_job_mb);
+            var locks_fit = true;
+            if (sorted_locks.len > 0) {
+                const has_tbl = try db.hasTable("resource_locks");
+                if (!has_tbl) return error.PrepareFailed;
+
+                for (sorted_locks) |spec| {
+                    const LockKey = struct { pid: i64, start_ms: i64 };
+                    var pkeys: std.ArrayList(LockKey) = .empty;
+                    defer pkeys.deinit(allocator);
+                    var used_lock: i64 = 0;
+                    {
+                        var lstmt = try db.prepare(
+                            "SELECT holder_pid, pid_start_time_ms, count_granted FROM resource_locks WHERE resource_name = ?;",
+                        );
+                        defer lstmt.deinit();
+                        try lstmt.bindText(1, spec.name);
+                        while (try lstmt.step()) {
+                            const pid_v = lstmt.columnInt64(0);
+                            const start_v = lstmt.columnInt64(1);
+                            used_lock += @max(@as(i64, 0), lstmt.columnInt64(2));
+                            if (peer_locks.items.len > 0 and start_v > 0) {
+                                pkeys.append(allocator, .{ .pid = pid_v, .start_ms = start_v }) catch {};
+                            }
+                        }
+                    }
+                    for (peer_locks.items) |pl| {
+                        if (!std.mem.eql(u8, pl.name, spec.name)) continue;
+                        var dup = false;
+                        if (pl.start_ms > 0) {
+                            for (pkeys.items) |pk| {
+                                if (pk.pid == pl.pid and pk.start_ms == pl.start_ms) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!dup) used_lock += pl.count;
+                    }
+                    if (used_lock + @as(i64, spec.count) > @as(i64, spec.capacity)) {
+                        locks_fit = false;
+                        lock_blocked = true;
+                        break;
+                    }
+                }
+            }
+
+            if (slot_fits and locks_fit) {
                 const now_ms: i64 = std.Io.Clock.real.now(io).toMilliseconds();
                 const pid_start_ms: i64 = my_start_opt orelse 0;
 
-                const slot_id = try insertBuildSlotRow(db, my_pid, pid_start_ms, req, granted, mem_budget_mb, now_ms);
+                var acq_slot: ?AcquiredSlot = null;
+                if (req.acquire_slot) {
+                    const granted = computeGrantedJobs(req.lease_mode, global_max, free_jobs, req.requested_jobs, req.max_jobs_per_ws);
+                    const mem_budget_mb: u64 = @as(u64, granted) * @as(u64, req.mem_per_job_mb);
+                    const slot_id = try insertBuildSlotRow(db, my_pid, pid_start_ms, req, granted, mem_budget_mb, now_ms);
+                    acq_slot = .{
+                        .slot_id = slot_id,
+                        .jobs_granted = granted,
+                        .mem_budget_mb = mem_budget_mb,
+                        .global_max_jobs = global_max,
+                        .reclaimed_zombies = total_reclaimed_slots,
+                    };
+                }
+
+                const lock_ids: []i64 = if (sorted_locks.len > 0) try allocator.alloc(i64, sorted_locks.len) else &.{};
+                errdefer if (lock_ids.len > 0) allocator.free(lock_ids);
+                for (sorted_locks, 0..) |spec, i| {
+                    lock_ids[i] = try insertResourceLockRow(db, spec, req.owner_token, my_pid, pid_start_ms, now_ms);
+                }
+
                 try db.commit();
                 tx_open = false;
-                core.rv.hit(.slot_acquire_unpooled);
-                if (req.owner_token) |tok| ledger_trace.emitLeaseEvent(.ExecAcquireLease, tok, db);
-
+                if (acq_slot != null) {
+                    if (req.lease_mode == .unpooled) {
+                        core.rv.hit(.slot_acquire_unpooled);
+                    } else {
+                        core.rv.hit(.slot_acquire_pooled);
+                    }
+                    if (req.owner_token) |tok| ledger_trace.emitLeaseEvent(.ExecAcquireLease, tok, db);
+                }
                 return .{
-                    .slot_id = slot_id,
-                    .jobs_granted = granted,
-                    .mem_budget_mb = mem_budget_mb,
-                    .global_max_jobs = global_max,
-                    .reclaimed_zombies = total_reclaimed,
+                    .slot = acq_slot,
+                    .lock_ids = lock_ids,
+                    .reclaimed_zombie_locks = total_reclaimed_locks,
                 };
             }
 
-            if (used < @as(i64, global_max)) {
-                const free: u32 = @intCast(@as(i64, global_max) - used);
-                const granted = computeGrantedJobs(.pooled, global_max, free, req.requested_jobs, req.max_jobs_per_ws);
-                const mem_budget_mb: u64 = @as(u64, granted) * @as(u64, req.mem_per_job_mb);
-                const now_ms: i64 = std.Io.Clock.real.now(io).toMilliseconds();
-                const pid_start_ms: i64 = my_start_opt orelse 0;
-
-                const slot_id = try insertBuildSlotRow(db, my_pid, pid_start_ms, req, granted, mem_budget_mb, now_ms);
+            // Persist any zombie reclaims even when retrying.
+            if (total_reclaimed_slots > 0 or total_reclaimed_locks > 0) {
                 try db.commit();
-                tx_open = false;
-                core.rv.hit(.slot_acquire_pooled);
-                if (req.owner_token) |tok| ledger_trace.emitLeaseEvent(.ExecAcquireLease, tok, db);
-
-                return .{
-                    .slot_id = slot_id,
-                    .jobs_granted = granted,
-                    .mem_budget_mb = mem_budget_mb,
-                    .global_max_jobs = global_max,
-                    .reclaimed_zombies = total_reclaimed,
-                };
+            } else {
+                db.rollback();
             }
-
-            db.rollback();
             tx_open = false;
         }
 
@@ -660,9 +907,13 @@ pub fn acquireBuildSlot(
         else
             @intCast(@min(elapsed_i128, std.math.maxInt(u64)));
 
-        if (elapsed_ms >= req.timeout_ms) return error.SlotTimeout;
+        if (slot_blocked and elapsed_ms >= req.timeout_ms) return error.SlotTimeout;
+        if (lock_blocked and elapsed_ms >= req.lock_timeout_ms) return error.LockTimeout;
 
-        const remaining_ms = req.timeout_ms - elapsed_ms;
+        var remaining_ms: u64 = std.math.maxInt(u64);
+        if (slot_blocked) remaining_ms = @min(remaining_ms, req.timeout_ms - elapsed_ms);
+        if (lock_blocked) remaining_ms = @min(remaining_ms, req.lock_timeout_ms - elapsed_ms);
+        if (remaining_ms == std.math.maxInt(u64)) return error.LockTimeout;
         const sleep_ms = @min(backoff_schedule_ms[backoff_idx], remaining_ms);
         if (backoff_idx + 1 < backoff_schedule_ms.len) backoff_idx += 1;
 
@@ -670,6 +921,179 @@ pub fn acquireBuildSlot(
             return error.LockFailed;
         };
     }
+}
+
+pub fn bindChildPgidToLocks(
+    io: std.Io,
+    db: *Db,
+    locks_dir: []const u8,
+    lock_ids: []const i64,
+    child_pgid: i64,
+    pgid_start_time_ms: i64,
+) Error!void {
+    if (lock_ids.len == 0) return;
+    if (child_pgid <= 0 or child_pgid > std.math.maxInt(std.c.pid_t)) {
+        return error.InvalidInput;
+    }
+    var guard = try BuildSlotsLock.acquire(io, locks_dir);
+    defer guard.release();
+    try db.beginImmediate();
+    errdefer db.rollback();
+    const now_ms: i64 = std.Io.Clock.real.now(io).toMilliseconds();
+    var stmt = try db.prepare(
+        \\UPDATE resource_locks
+        \\SET holder_pgid = ?, pgid_start_time_ms = ?, heartbeat_at_ms = ?
+        \\WHERE lock_id = ?;
+    );
+    defer stmt.deinit();
+    for (lock_ids) |lid| {
+        try stmt.reset();
+        try stmt.clearBindings();
+        try stmt.bindInt64(1, child_pgid);
+        try stmt.bindInt64(2, pgid_start_time_ms);
+        try stmt.bindInt64(3, now_ms);
+        try stmt.bindInt64(4, lid);
+        try stmt.execDone();
+    }
+    try db.commit();
+}
+
+pub fn releaseResourceLocks(
+    io: std.Io,
+    db: *Db,
+    locks_dir: []const u8,
+    lock_ids: []const i64,
+) Error!void {
+    if (lock_ids.len == 0) return;
+    var guard = try BuildSlotsLock.acquire(io, locks_dir);
+    defer guard.release();
+    try db.beginImmediate();
+    errdefer db.rollback();
+    var del = try db.prepare("DELETE FROM resource_locks WHERE lock_id = ?;");
+    defer del.deinit();
+    for (lock_ids) |lid| {
+        try del.reset();
+        try del.clearBindings();
+        try del.bindInt64(1, lid);
+        try del.execDone();
+    }
+    try db.commit();
+}
+
+fn readResourceLockRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!ResourceLockRecord {
+    const resource_name = try stmt.columnTextDupe(allocator, 1);
+    errdefer allocator.free(resource_name);
+    const owner_token = try stmt.columnOptTextDupe(allocator, 4);
+    errdefer if (owner_token) |s| allocator.free(s);
+    const count_raw = stmt.columnInt64(2);
+    const cap_raw = stmt.columnInt64(3);
+    return .{
+        .lock_id = stmt.columnInt64(0),
+        .resource_name = resource_name,
+        .count_granted = @intCast(@max(@as(i64, 1), @min(count_raw, std.math.maxInt(u32)))),
+        .capacity_hint = @intCast(@max(@as(i64, 1), @min(cap_raw, std.math.maxInt(u32)))),
+        .owner_token = owner_token,
+        .holder_pid = stmt.columnInt64(5),
+        .pid_start_time_ms = stmt.columnInt64(6),
+        .holder_pgid = stmt.columnInt64(7),
+        .pgid_start_time_ms = stmt.columnInt64(8),
+        .acquired_at_ms = stmt.columnInt64(9),
+        .heartbeat_at_ms = stmt.columnInt64(10),
+    };
+}
+
+pub fn listActiveResourceLocks(
+    allocator: std.mem.Allocator,
+    db: *Db,
+) Error![]ResourceLockRecord {
+    if (!try db.hasTable("resource_locks")) {
+        return try allocator.alloc(ResourceLockRecord, 0);
+    }
+    var stmt = try db.prepare(
+        \\SELECT lock_id, resource_name, count_granted, capacity_hint, owner_token,
+        \\       holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
+        \\       acquired_at_ms, heartbeat_at_ms
+        \\FROM resource_locks
+        \\ORDER BY lock_id ASC;
+    );
+    defer stmt.deinit();
+    var out: std.ArrayList(ResourceLockRecord) = .empty;
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit(allocator);
+    }
+    while (try stmt.step()) {
+        var rec = try readResourceLockRow(allocator, &stmt);
+        errdefer rec.deinit(allocator);
+        try out.append(allocator, rec);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn listActiveResourceLocksReadOnly(
+    allocator: std.mem.Allocator,
+    db: *Db,
+) Error![]ResourceLockRecord {
+    return listActiveResourceLocks(allocator, db);
+}
+
+pub fn hasActiveResourceLocks(db: *Db, owner_token: []const u8) Error!bool {
+    if (!try db.hasTable("resource_locks")) return false;
+    var stmt = try db.prepare(
+        "SELECT holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms FROM resource_locks WHERE owner_token = ?;",
+    );
+    defer stmt.deinit();
+    try stmt.bindText(1, owner_token);
+    while (try stmt.step()) {
+        if (isLeaseRecordAlive(stmt.columnInt64(0), stmt.columnInt64(1), stmt.columnInt64(2), stmt.columnInt64(3))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn revokeResourceLock(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    db: *Db,
+    locks_dir: []const u8,
+    lock_id: i64,
+) Error!?ResourceLockRecord {
+    var guard = try BuildSlotsLock.acquire(io, locks_dir);
+    defer guard.release();
+    try db.beginImmediate();
+    var tx_open = true;
+    errdefer if (tx_open) db.rollback();
+    if (!try db.hasTable("resource_locks")) {
+        db.rollback();
+        tx_open = false;
+        return null;
+    }
+    var rec = blk: {
+        var sel = try db.prepare(
+            \\SELECT lock_id, resource_name, count_granted, capacity_hint, owner_token,
+            \\       holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
+            \\       acquired_at_ms, heartbeat_at_ms
+            \\FROM resource_locks
+            \\WHERE lock_id = ?;
+        );
+        defer sel.deinit();
+        try sel.bindInt64(1, lock_id);
+        if (!try sel.step()) {
+            db.rollback();
+            tx_open = false;
+            return null;
+        }
+        break :blk try readResourceLockRow(allocator, &sel);
+    };
+    errdefer rec.deinit(allocator);
+    var del = try db.prepare("DELETE FROM resource_locks WHERE lock_id = ?;");
+    defer del.deinit();
+    try del.bindInt64(1, lock_id);
+    try del.execDone();
+    try db.commit();
+    tx_open = false;
+    return rec;
 }
 
 /// Binds an acquired build slot lease to a spawned child process group so lease liveness
@@ -1538,4 +1962,143 @@ test "defaultPooledJobsCap prevents single default exec from monopolizing global
     });
     try std.testing.expectEqual(@as(u32, 1), single.jobs_granted);
     try releaseBuildSlot(io, &db, locks_path, single.slot_id);
+}
+
+test "acquireBuildSlotAndLocks: alphabetical AB-BA deadlock freedom, capacity, reclaim, and peer accounting" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const db_plain = try std.Io.Dir.path.join(gpa, &.{ root, "res.db" });
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    const peer_plain = try std.Io.Dir.path.join(gpa, &.{ root, "peer.db" });
+    defer gpa.free(peer_plain);
+    const peer_z = try gpa.dupeZ(u8, peer_plain);
+    defer gpa.free(peer_z);
+    const locks_path = try std.Io.Dir.path.join(gpa, &.{ root, "locks" });
+    defer gpa.free(locks_path);
+
+    var db = try Db.openFile(db_z);
+    defer db.close();
+    try db.initHostResourcesSchema();
+
+    var peer_db = try Db.openFile(peer_z);
+    defer peer_db.close();
+    try peer_db.initHostResourcesSchema();
+
+    // Reject count > capacity immediately and duplicate lock names.
+    try std.testing.expectError(error.LockExceedsCapacity, acquireBuildSlotAndLocks(gpa, io, &db, locks_path, .{
+        .acquire_slot = false,
+        .locks = &.{.{ .name = "gpu", .count = 3, .capacity = 2 }},
+    }));
+    try std.testing.expectError(error.InvalidInput, acquireBuildSlotAndLocks(gpa, io, &db, locks_path, .{
+        .acquire_slot = false,
+        .locks = &.{
+            .{ .name = "gpu", .count = 1, .capacity = 2 },
+            .{ .name = "gpu", .count = 1, .capacity = 2 },
+        },
+    }));
+
+    // Peer DB holds live lock `gpu` (count=1) -> capacity=1 times out cleanly.
+    const my_pid = currentPid();
+    const my_start = getProcessStartTimeMs(my_pid) orelse 1;
+    // Use distinct synthetic live PID = 0? No, spawn a child or use peer with dead check bypassed? Use real self? Wait: peer dedup skips same (pid, start_ms), so spawn a tiny sleep process.
+    var sleeper = try std.process.spawn(io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer {
+        _ = std.c.kill(sleeper.id.?, std.posix.SIG.KILL);
+        _ = sleeper.wait(io) catch {};
+    }
+    const spid: i64 = @intCast(sleeper.id.?);
+    const sstart = getProcessStartTimeMs(spid) orelse return error.TestUnexpectedResult;
+    {
+        var ins = try peer_db.prepare("INSERT INTO resource_locks (resource_name, count_granted, capacity_hint, owner_token, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, acquired_at_ms, heartbeat_at_ms) VALUES ('gpu', 1, 1, 'tok-peer', ?, ?, 0, 0, 1, 1);");
+        defer ins.deinit();
+        try ins.bindInt64(1, spid);
+        try ins.bindInt64(2, sstart);
+        try ins.execDone();
+    }
+    try std.testing.expectError(error.LockTimeout, acquireBuildSlotAndLocks(gpa, io, &db, locks_path, .{
+        .acquire_slot = false,
+        .peer_db = &peer_db,
+        .locks = &.{.{ .name = "gpu", .count = 1, .capacity = 1 }},
+        .lock_timeout_ms = 30,
+    }));
+
+    // Dead PID lock is reclaimed automatically on next acquisition.
+    try db.exec("INSERT INTO resource_locks (resource_name, count_granted, capacity_hint, owner_token, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, acquired_at_ms, heartbeat_at_ms) VALUES ('db', 1, 1, 'tok-dead', 999999997, 1000, 0, 0, 1, 1);");
+    var got_reclaim = try acquireBuildSlotAndLocks(gpa, io, &db, locks_path, .{
+        .acquire_slot = false,
+        .owner_token = "tok-live",
+        .locks = &.{.{ .name = "db", .count = 1, .capacity = 1 }},
+    });
+    defer got_reclaim.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 1), got_reclaim.reclaimed_zombie_locks);
+    try std.testing.expect(try hasActiveResourceLocks(&db, "tok-live"));
+    try releaseResourceLocks(io, &db, locks_path, got_reclaim.lock_ids);
+    try std.testing.expect(!(try hasActiveResourceLocks(&db, "tok-live")));
+    _ = my_start;
+
+    // 4-thread AB-BA stress test: half request (alpha, beta), half request (beta, alpha).
+    const WorkerCtx = struct {
+        io: std.Io,
+        db_z: [:0]const u8,
+        locks_dir: []const u8,
+        reverse: bool,
+        failed: std.atomic.Value(bool),
+    };
+    const workerFn = struct {
+        fn run(ctx: *WorkerCtx) void {
+            const wa = std.heap.c_allocator;
+            var wdb = Db.openFile(ctx.db_z) catch {
+                ctx.failed.store(true, .release);
+                return;
+            };
+            defer wdb.close();
+            const order_a = [_]LockSpec{
+                .{ .name = "alpha", .count = 1, .capacity = 1 },
+                .{ .name = "beta", .count = 1, .capacity = 1 },
+            };
+            const order_b = [_]LockSpec{
+                .{ .name = "beta", .count = 1, .capacity = 1 },
+                .{ .name = "alpha", .count = 1, .capacity = 1 },
+            };
+            var iter: usize = 0;
+            while (iter < 8) : (iter += 1) {
+                var r = acquireBuildSlotAndLocks(wa, ctx.io, &wdb, ctx.locks_dir, .{
+                    .acquire_slot = false,
+                    .locks = if (ctx.reverse) &order_b else &order_a,
+                    .lock_timeout_ms = 5_000,
+                }) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                ctx.io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+                releaseResourceLocks(ctx.io, &wdb, ctx.locks_dir, r.lock_ids) catch {
+                    ctx.failed.store(true, .release);
+                };
+                r.deinit(wa);
+            }
+        }
+    }.run;
+
+    var ctxs: [4]WorkerCtx = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (0..4) |i| {
+        ctxs[i] = .{ .io = io, .db_z = db_z, .locks_dir = locks_path, .reverse = (i % 2 == 1), .failed = .init(false) };
+        threads[i] = try std.Thread.spawn(.{}, workerFn, .{&ctxs[i]});
+    }
+    for (&threads) |*t| t.join();
+    for (&ctxs) |*c| try std.testing.expect(!c.failed.load(.acquire));
+
+    const left = try listActiveResourceLocks(gpa, &db);
+    defer {
+        for (left) |*lr| lr.deinit(gpa);
+        gpa.free(left);
+    }
+    try std.testing.expectEqual(@as(usize, 0), left.len);
 }

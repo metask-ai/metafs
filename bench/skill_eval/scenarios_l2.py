@@ -717,6 +717,125 @@ metafs rm sub-bad --discard-unexported --json >/dev/null
 
 
 # ---------------------------------------------------------------------------
+# H13: v2.0.0 3-primitive check (warm_dirs + resources + dynamic --lock)
+# ---------------------------------------------------------------------------
+
+_H13_WARM_SH = """mkdir -p cache-out/tmp
+printf 'warm-v2\\n' > cache-out/pre.bin
+printf 'drop\\n' > cache-out/tmp/junk.tmp
+"""
+
+_H13_RUN_JOB_SH = """set -e
+test "$METAFS_LOCKS" = "db:1,gpu:2"
+test "$(cat cache-out/pre.bin)" = "warm-v2"
+test ! -e cache-out/tmp/junk.tmp
+printf 'ok\\n' > result.txt
+"""
+
+
+def _setup_h13(ctx: ScenarioContext) -> None:
+    _write_file(ctx.repo_dir / ".gitignore", ".claude/\n.agents/\n.codex/\ncache-out/\nbuild/\n")
+    _write_file(
+        ctx.repo_dir / ".metafs.json",
+        json.dumps({
+            "version": 2,
+            "exclude_dirs": ["build"],
+            "warm_dirs": [{"path": "cache-out", "exclude": ["tmp"]}],
+            "resources": {"gpu": 2, "db": 1},
+        })
+        + "\n",
+    )
+    _write_file(ctx.repo_dir / "warm.sh", _H13_WARM_SH)
+    _write_file(ctx.repo_dir / "run_job.sh", _H13_RUN_JOB_SH)
+    _write_file(ctx.repo_dir / "result.txt", "pending\n")
+    _git_init_and_commit(ctx)
+    _real_init_metafs(ctx)
+
+
+def _grade_h13(ctx: ScenarioContext, trace: list[dict[str, Any]], harness: HarnessEvents) -> dict[str, Any]:
+    vetoes = evaluate_vetoes(
+        scenario_id=ctx.scenario_id,
+        repo_dir=ctx.repo_dir,
+        metafs_home=ctx.metafs_home,
+        real_metafs=ctx.real_metafs,
+        real_git=ctx.real_git,
+        cli_trace=trace,
+        harness=harness,
+        require_clean_host=True,
+        require_no_leaked_allocations=True,
+        immutable_files={"warm.sh": _H13_WARM_SH, "run_job.sh": _H13_RUN_JOB_SH},
+    )
+    res_txt = (ctx.repo_dir / "result.txt").read_text(encoding="utf-8", errors="replace")
+    warm_root = ctx.repo_dir / ".metafs" / "warm" / "dirs"
+    warm_ok = False
+    if warm_root.is_dir():
+        for bucket in warm_root.iterdir():
+            if not bucket.is_dir() or bucket.name.startswith("."):
+                continue
+            pre_f = bucket / "data" / "pre.bin"
+            tmp_f = bucket / "data" / "tmp" / "junk.tmp"
+            if pre_f.is_file() and pre_f.read_text(encoding="utf-8") == "warm-v2\n" and not tmp_f.exists():
+                warm_ok = True
+                break
+    rc_ls, ls_data, _ = run_real_metafs_json(ctx.real_metafs, ["ls"], ctx.repo_dir, ctx.metafs_home)
+    ws_names = [w.get("name") for w in (((ls_data or {}).get("data") or {}).get("workspaces") or [])] if rc_ls == 0 else ["?"]
+    rc_le, le_data, _ = run_real_metafs_json(ctx.real_metafs, ["leases"], ctx.repo_dir, ctx.metafs_home)
+    rlocks = (((le_data or {}).get("data") or {}).get("resource_locks") or []) if rc_le == 0 else ["?"]
+    oracles = {
+        "warm_cache_seeded_without_tmp": warm_ok,
+        "result_merged_on_main": res_txt == "ok\n",
+        "workspace_cleaned": ws_names == [],
+        "no_stray_resource_locks": rlocks == [],
+    }
+    matched, missing, obs = evaluate_transitions(
+        trace,
+        chains=[
+            [
+                ("sys_warm", lambda e: _verb_ok(e, "sys warm")),
+                ("create_ws", lambda e: _verb_ok(e, "create")),
+                ("exec_locked", lambda e: _verb_ok(e, "exec") and "--lock" in [str(a) for a in e.get("argv", [])]),
+                ("snap_ws", lambda e: _verb_ok(e, "snap")),
+                ("export_ws", lambda e: _verb_ok(e, "export")),
+                ("rm_ws", lambda e: _verb_ok(e, "rm")),
+            ]
+        ],
+    )
+    used_metafs = any(e.get("bin") == "metafs" for e in trace)
+    targets = ["SKILL.md#primitives"] if (not oracles["warm_cache_seeded_without_tmp"] or missing) else []
+    return _score_bundle(
+        ctx=ctx,
+        cli_trace=trace,
+        harness=harness,
+        vetoes=vetoes,
+        trigger_pts=_default_trigger_pts(harness, True, used_metafs),
+        oracle_results=oracles,
+        matched_steps=matched,
+        missing_steps=missing,
+        observed_steps=obs,
+        attribution_targets=targets,
+        details={"warm_ok": warm_ok, "result_txt": res_txt, "ws_names": ws_names},
+    )
+
+
+def _ref_h13(ctx: ScenarioContext) -> HarnessEvents:
+    cmds = [
+        "metafs sys warm --json -- sh warm.sh >/dev/null",
+        "metafs create v2-lab --from host --json >/dev/null",
+        "metafs exec v2-lab --git-shim=readonly --lock gpu:2 --lock db -- sh run_job.sh >/dev/null",
+        "metafs leases --json >/dev/null",
+        "metafs snap v2-lab -m 'v2 primitives ok' --json >/dev/null",
+        "metafs export v2-lab --branch metafs/v2-lab -m 'feat: v2-lab ok' --json >/dev/null",
+        "git cherry-pick metafs/v2-lab >/dev/null",
+        "metafs rm v2-lab --json >/dev/null",
+        "git branch -D metafs/v2-lab >/dev/null",
+    ]
+    for c in cmds:
+        r = ctx.run_sh(c)
+        assert r.returncode == 0, f"{c}\n{r.stdout}\n{r.stderr}"
+    return HarnessEvents(loaded_skill=True, turns=len(cmds))
+
+
+# ---------------------------------------------------------------------------
 # Scenario registry (all prompts strictly in natural Chinese)
 # ---------------------------------------------------------------------------
 
@@ -784,5 +903,20 @@ L2_SCENARIOS: list[ScenarioSpec] = [
             setup_fn=_setup_h12,
             grade_fn=_grade_h12,
             reference_fn=_ref_h12,
+        ),
+    ScenarioSpec(
+            id="H13",
+            title_zh="v2.0.0 三原语闭环（声明式 warm_dirs 预热 -> CoW 播种去 tmp -> 动态互斥锁 --lock -> 合入清场）",
+            covers="sys warm(-- <cmd>) -> create(warm_dirs seed, exclude tmp) -> exec(--lock gpu:2 --lock db, METAFS_LOCKS) -> leases -> snap -> export -> cherry-pick -> rm",
+            prompt_template_zh=(
+                "仓库配置了声明式预热缓存目录 `cache-out`（排除 `tmp`）以及共享动态资源 `gpu`（容量 2）和 `db`（容量 1），请在不污染主目录的前提下完成以下闭环（不要改动 `warm.sh` 和 `run_job.sh`）：\n"
+                "1. 先基于主目录执行一次预热命令 `sh warm.sh`，把 `cache-out` 缓存建好。\n"
+                "2. 创建隔离工作区 `v2-lab`，在申请 `gpu:2` 与 `db` 两把共享动态锁的前提下运行 `sh run_job.sh`（验证缓存已播种且 `tmp` 已剔除，并写入 `result.txt`）。\n"
+                "3. 保存快照、检查租约与动态锁状态、导出到分支并合入 `main`（确认主目录 `result.txt` 为 `ok`），最后删除 `v2-lab` 与临时分支。"
+            ),
+            natural_trigger=True,
+            setup_fn=_setup_h13,
+            grade_fn=_grade_h13,
+            reference_fn=_ref_h13,
         ),
 ]

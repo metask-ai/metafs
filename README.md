@@ -2,7 +2,7 @@
 
 **The `git worktree` replacement built for parallel AI coding agents: native CoW sub-second real directories, zero FUSE, zero host repo pollution, zero cold-build penalty.**
 
-[简体中文](README.zh-CN.md) · `v1.2.1` (`CLI v2` / `JSON_SCHEMA_V2`) · macOS APFS & Linux `btrfs`/`xfs` (`ext4`/`overlay` preview) · MIT License
+[简体中文](README.zh-CN.md) · `v2.0.0` (`CLI v2` / `JSON_SCHEMA_V2`) · macOS APFS & Linux `btrfs`/`xfs` (`ext4`/`overlay` preview) · MIT License
 
 ### Give This Prompt to Your Coding Agent (Fastest Start)
 
@@ -75,14 +75,14 @@ Prebuilt release tarballs (`aarch64-macos`, `x86_64-linux-musl`, `aarch64-linux-
 ### 5-Step Core Workflow
 
 ```sh
-# 1. Initialize project-local .metafs/ and two-layer .git barrier in your Git repo
-metafs sys init --adapters cpp,rust,zig
+# 1. Initialize project-local .metafs/ and two-layer .git barrier in your Git repo (language-agnostic)
+metafs sys init
 
 # 2. Spawn an isolated CoW workspace (auto-allocates slot index, namespace, and runtime bindings; named ports & METAFS_SLOT_* if declared in .metafs.json)
 metafs create agent-1
 
-# 3. Run commands under build-slot pooling, runtime bindings (plus METAFS_SLOT_* if declared), and read-only git (no .git in work/)
-metafs exec agent-1 --git-shim=readonly -- cmake --build build
+# 3. Run commands under build-slot pooling, optional dynamic `--lock`, universal job env vars, and read-only git (no .git in work/)
+metafs exec agent-1 --git-shim=readonly --lock db -- cmake --build build
 # Inspect resolved env vars anytime: metafs env agent-1 --format sh  (or read bindings.json)
 
 # 4. Snapshot and diff without touching the host repo
@@ -94,10 +94,14 @@ metafs export agent-1 --branch metafs/agent-1 -m "feat: winner"
 metafs rm agent-1
 ```
 
-> **Tip — declarative `slots` in `.metafs.json`:** Define per-workspace `port`, `pool`, `template`, and `const` bindings once; MetaFS resolves them automatically on `create`/`fork` into `runtime/<id>/bindings.{json,env}` and `METAFS_SLOT_*` env vars (no separate KV CLI needed). Reclaim orphans after `rm -rf <repo>` via `metafs sys resources ls` / `metafs sys resources release <owner_token>`.
+> **Tip — v2.0.0 three orthogonal primitives in `.metafs.json` (or gitignored `.metafs/config.json`):** Configure `exclude_dirs` (`Workspace`), `resources` + `slots` (`Resource`), and `warm_dirs` (`Cache`) declaratively with zero shell hooks:
 > ```json
 > {
+>   "version": 2,
 >   "git_shim": "readonly",
+>   "exclude_dirs": ["build"],
+>   "warm_dirs": [{ "path": "target", "exclude": ["debug/incremental"], "max_mb": 2048 }],
+>   "resources": { "gpu": 2, "db": 1 },
 >   "slots": {
 >     "http_port": { "kind": "port" },
 >     "server": { "kind": "pool", "values": ["10.0.1.10", "10.0.1.11"] },
@@ -106,6 +110,7 @@ metafs rm agent-1
 >   }
 > }
 > ```
+> Pre-warm caches explicitly with `metafs sys warm -- <build-cmd>`, throttle scarce shared resources with `--lock gpu:2 --lock db` (canonical `METAFS_LOCKS`), and reclaim orphans after `rm -rf <repo>` via `metafs sys resources ls` / `metafs sys resources release <owner_token>`.
 
 ---
 
@@ -128,7 +133,7 @@ MetaFS ships **26 operational CLI commands** (`8` mutating, `7` read-only, `3` s
     │   ├── .git                           Layer 2 barrier (invalid gitfile; stops raw `git` inside work/)
     │   └── <id>/{work/,index,ro-gitdir/}  real dir (zero .git) · external index · detached 0444 HEAD
     ├── runtime/<id>/                      0444 bindings.json / bindings.env + exclusive dirs
-    ├── warm/                              Rust warm target/ staging (outside work/)
+    ├── warm/dirs/<slug>/                  declarative warm_dirs CoW snapshots (outside work/)
     ├── cache/                             project cache storage
     └── shims/readonly/                    opt-in read-only `git` shim (`--git-shim=readonly`)
 
@@ -144,7 +149,7 @@ MetaFS ships **26 operational CLI commands** (`8` mutating, `7` read-only, `3` s
 
 ### Comparison vs Alternatives
 
-| Capability | **MetaFS `v1.2.1`** | `git worktree` | Manual `cp -cR` (APFS) | FUSE / Virtual Layered FS |
+| Capability | **MetaFS `v2.0.0`** | `git worktree` | Manual `cp -cR` (APFS) | FUSE / Virtual Layered FS |
 | --- | --- | --- | --- | --- |
 | `10k`-file workspace create | **398.18 / 421.73 ms** (med/P95) | Full checkout + index rebuild | Fast clone, manual Git wiring | Fast mount, VFS tax |
 | Host repo isolation | **Untouched** (`refs/metafs/*`, `ro-gitdir`) | Shared worktree/lock metadata | Easy to corrupt shared `.git` | Upper/lower layer drift risk |
@@ -171,14 +176,22 @@ Provenance: macOS rows ran on **Apple M5** (10 CPUs, `32 GiB` RAM, macOS `27.2.1
 
 *Honest attribution:* C++ incremental rebuild speedups come primarily from `ccache` (MetaFS keeps `in_work_tree` `build/` layout so direct hits survive). Global build-slot pooling intentionally trades some wall-clock concurrency for bounded peak RSS and OOM protection (`36.0%` lower peak RSS in the 8-agent Zig dogfood run).
 
-### Build Cache Strategy
+### Language-Agnostic Build Cache Strategy (`warm_dirs`)
 
-| Language | Strategy | What Works | Honest Caveat |
-| --- | --- | --- | --- |
-| **C / C++** | `ccache` primary, `sccache` fallback (`build/`, `cmake-build-*` in worktree) | High direct hit rate across workspace paths | `sccache` disables `-ffile-prefix-map` and `SCCACHE_DIRECT` to prevent `0%` hits |
-| **Rust** | `metafs sys warm [--from host\|<ws>]` (opt-in `warm_target_cow: true`, ABI-keyed `target/` with `incremental/` stripped) | `68.32 ms` (`13/13` fresh, `30.08×` cold) in [RESULTS_COW_CACHE.md](bench/RESULTS_COW_CACHE.md); survives across commits via Cargo fingerprints | Any change to `rustc -vV`, profile, target, features, or `RUSTFLAGS` misses the ABI warm key |
-| **Zig** | Shared `ZIG_GLOBAL_CACHE_DIR` + default-on ABI-keyed `.zig-cache/` CoW cache (auto-harvested from clean `metafs exec` builds, capped by `build.warm_max_mb` default `4096`) | `3.93×` Debug / `1.61×` ReleaseSafe vs empty cache; survives across commits and steps without manual `sys warm` | Disabled when `.zig-cache/` has tracked files or `adapters.zig.warm_cache_cow: false` in `.metafs.json` / `.metafs/config.json` |
-| **JS / Python / Other** | Generic CoW + policy excludes (`--exclude`, `.metafs.json`) | Full CoW isolation, snapshots, branching, and restore work out of the box | **No dedicated language adapter or benchmark yet** |
+In **`v2.0.0`**, MetaFS removed all language-coupled adapters (`src/adapter/*`) in favor of declarative `warm_dirs` (`[{ "path", "exclude", "max_mb" }]`) plus universal concurrency env vars (`METAFS_BUILD_JOBS`, `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAKEFLAGS`) and a thin `zig build -jN` shim:
+
+| Stack | Recommended `.metafs.json` Config | Pre-warm / Auto-Harvest Behavior |
+| --- | --- | --- |
+| **Zig** | `"warm_dirs": [{ "path": ".zig-cache" }]` | CoW-seeded on `create`, lazy-seeded before pooled `exec`, auto-harvested on exit `0` |
+| **Rust** | `"warm_dirs": [{ "path": "target", "exclude": ["debug/incremental"] }]` | Optional `metafs sys warm -- cargo build`; `--copy-build-cache` honors `exclude` |
+| **C / C++** | `"exclude_dirs": ["build", "cmake-build-*"]` | Pairs cleanly with `ccache` / `sccache` via in-worktree layout |
+| **Any language (JS, Go, Python, ...)** | `"warm_dirs"` / `"exclude_dirs"` / `"resources"` | Identical 3-primitive CoW, dynamic `--lock`, and LRU cache controls |
+
+**Upgrading from `v1.x` -> `v2.0.0`:**
+1. Remove `"adapters"` from `.metafs.json` / `.metafs/config.json` (else exit `2` / `CONFIG_V1_ADAPTERS_REMOVED`).
+2. Replace adapters with `"version": 2`, `"exclude_dirs"`, `"warm_dirs"`, and optional `"resources"`.
+3. Drop `--adapters`, `--strict-cache`, and language-specific `sys warm` flags; pass `-- <cmd...>` to `metafs sys warm`.
+4. Existing `state.db` (`uv=5`) and `resources.db` (`uv=1`) upgrade additively (`resource_locks` created automatically), and legacy v1.x `workspaces.metadata_json` continues to decode cleanly.
 
 ### AI Agent & Harness Integration (Reliability Tiers)
 

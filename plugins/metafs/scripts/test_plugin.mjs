@@ -522,6 +522,8 @@ async function main() {
       assert.equal(ov1.result.isError, false);
       const ov1Data = JSON.parse(ov1.result.content[0].text);
       assert.equal(ov1Data.ok, true);
+      assert.equal(ov1Data.summary.active_locks_count, 0);
+      assert.ok(Array.isArray(ov1Data.leases?.resource_locks), "leases.resource_locks must be an array");
       assert.equal(ov1Data.summary.workspace_count, 0);
       assert.equal(ov1Data.summary.host_dirty_count, 0);
 

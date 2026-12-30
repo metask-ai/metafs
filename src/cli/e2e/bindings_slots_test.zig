@@ -58,8 +58,7 @@ test "E2E Bindings & Slots 1: bindings lifecycle, key:value slot pools, port pro
     try h.writeFile(h.repo_root, "shared_fix/data.txt", "fixture\n");
     const cfg_json = try std.fmt.allocPrint(gpa,
         \\{{
-        \\  "version": 1,
-        \\  "adapters": {{ "enabled": ["zig"] }},
+        \\  "version": 2,
         \\  "bindings": {{
         \\    "port_pool": {{ "base": {d}, "stride": 8 }},
         \\    "ports": ["http", "admin"],
@@ -78,7 +77,7 @@ test "E2E Bindings & Slots 1: bindings lifecycle, key:value slot pools, port pro
         \\      "METAFS_LEASE_ID": "99999",
         \\      "GIT_DIR": "/evil-git",
         \\      "PATH": "/evil-path",
-        \\      "ZIG_GLOBAL_CACHE_DIR": "/evil-zig-cache"
+        \\      "CARGO_BUILD_JOBS": "999"
         \\    }}
         \\  }},
         \\  "slots": {{
@@ -259,7 +258,7 @@ test "E2E Bindings & Slots 1: bindings lifecycle, key:value slot pools, port pro
         try std.testing.expect(env_obj.get("METAFS_LEASE_ID") == null);
         try std.testing.expect(env_obj.get("GIT_DIR") == null);
         try std.testing.expect(!std.mem.eql(u8, "/evil-path", env_obj.get("PATH").?.string));
-        try std.testing.expect(!std.mem.eql(u8, "/evil-zig-cache", env_obj.get("ZIG_GLOBAL_CACHE_DIR").?.string));
+        try std.testing.expect(!std.mem.eql(u8, "999", env_obj.get("CARGO_BUILD_JOBS").?.string));
     }
     {
         var er = try runMetafsSubproc(gpa, io, test_bin, h.repo_root, &h.env_map, &.{

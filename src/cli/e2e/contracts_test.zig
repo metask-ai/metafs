@@ -76,13 +76,14 @@ test "E2E Contracts: frozen JSON_SCHEMA_V2 envelopes, --dry-run effects parity, 
         _ = try assertEffectsObjectKeys(j.value.object.get("effects").?);
     }
     {
-        const r = try h.runCli(&.{ "metafs", "sys", "init", "--adapters", "cpp,zig", "--json" });
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
         _ = try assertV2OkEnvelope(j.value, "sys init");
     }
+    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"version\":2,\"exclude_dirs\":[\"build\"],\"warm_dirs\":[{\"path\":\"build-cache\"}]}");
     {
         const r = try h.runCli(&.{ "metafs", "create", "eff-dry", "--dry-run", "--json" });
         defer gpa.free(r.stdout);
@@ -166,7 +167,7 @@ test "E2E Contracts: frozen JSON_SCHEMA_V2 envelopes, --dry-run effects parity, 
         &.{ "metafs", "exec", "skew-ws", "--no-slot", "--dry-run", "--json", "--", "true" },
         &.{ "metafs", "try", "skew-ws", "--no-slot", "--dry-run", "--json", "--", "true" },
         &.{ "metafs", "sys", "gc", "--dry-run", "--json" },
-        &.{ "metafs", "sys", "warm", "skew-ws", "--dry-run", "--json" },
+        &.{ "metafs", "sys", "warm", "skew-ws", "--dry-run", "--json", "--", "true" },
         &.{ "metafs", "sys", "lease", "revoke", slot_z, "--ack-unsafe", "--dry-run", "--json" },
     };
     for (dry_cmds) |argv| {
@@ -269,13 +270,13 @@ test "E2E Schema Guard: CLI rejects legacy uv<5 and future uv>5 cleanly" {
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "ls", "--json" }, .state_conflict, "UNSUPPORTED_FUTURE_SCHEMA");
 }
 
-test "E2E Warm Dispatch: polyglot rust+zig requires explicit --adapter and rejects cross-adapter flags" {
+test "E2E Warm Dispatch: declarative warm_dirs sys warm, NO_WARM_DIRS_CONFIGURED, and legacy adapters rejection" {
     const gpa = std.testing.allocator;
     var h = try Harness.init(gpa);
     defer h.deinit();
 
     {
-        const r = try h.runCli(&.{ "metafs", "sys", "init", "--adapters", "rust,zig", "--json" });
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
@@ -283,6 +284,12 @@ test "E2E Warm Dispatch: polyglot rust+zig requires explicit --adapter and rejec
         defer j.deinit();
         _ = try assertV2OkEnvelope(j.value, "sys init");
     }
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "--dry-run", "--json", "--", "true" }, .usage_or_config, "NO_WARM_DIRS_CONFIGURED");
+
+    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"adapters\":{\"enabled\":[\"zig\"]}}");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "--dry-run", "--json", "--", "true" }, .usage_or_config, "CONFIG_V1_ADAPTERS_REMOVED");
+
+    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"version\":2,\"warm_dirs\":[{\"path\":\"cache-a\"}]}");
     {
         const r = try h.runCli(&.{ "metafs", "create", "poly", "--json" });
         defer gpa.free(r.stdout);
@@ -292,56 +299,20 @@ test "E2E Warm Dispatch: polyglot rust+zig requires explicit --adapter and rejec
         defer j.deinit();
         _ = try assertV2OkEnvelope(j.value, "create");
     }
-
-    // Default polyglot config has Zig warm enabled and Rust warm disabled -> selects Zig automatically.
     {
-        const r = try h.runCli(&.{ "metafs", "sys", "warm", "poly", "--dry-run", "--json" });
+        const r = try h.runCli(&.{ "metafs", "sys", "warm", "poly", "--dry-run", "--json", "--", "echo", "ok" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
         const data = try assertV2OkEnvelope(j.value, "sys warm");
-        try std.testing.expectEqualStrings("zig", data.get("adapter").?.string);
-        try std.testing.expectEqualStrings("Debug", data.get("optimize").?.string);
-        try std.testing.expectEqualStrings("", data.get("step").?.string);
+        try std.testing.expectEqualStrings("poly", data.get("target").?.string);
+        try std.testing.expectEqual(@as(usize, 1), data.get("warm_dirs").?.array.items.len);
+        try std.testing.expectEqualStrings("cache-a", data.get("warm_dirs").?.array.items[0].string);
     }
-
-    // When both adapters opt in to warm caching, ambiguous `sys warm` requires explicit --adapter.
-    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"adapters\":{\"rust\":{\"warm_target_cow\":true},\"zig\":{\"warm_cache_cow\":true}}}");
-    {
-        const r = try h.runCli(&.{ "metafs", "create", "poly-both", "--json" });
-        defer gpa.free(r.stdout);
-        defer gpa.free(r.stderr);
-        try std.testing.expectEqual(core.ExitCode.ok, r.code);
-    }
-    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "poly-both", "--dry-run", "--json" }, .usage_or_config, "INVALID_ARGUMENT");
-
-    {
-        const r = try h.runCli(&.{ "metafs", "sys", "warm", "poly", "--adapter", "zig", "--dry-run", "--json" });
-        defer gpa.free(r.stdout);
-        defer gpa.free(r.stderr);
-        try std.testing.expectEqual(core.ExitCode.ok, r.code);
-        var j = try parseJsonTree(gpa, r.stdout);
-        defer j.deinit();
-        const data = try assertV2OkEnvelope(j.value, "sys warm");
-        try std.testing.expectEqualStrings("zig", data.get("adapter").?.string);
-        try std.testing.expectEqualStrings("Debug", data.get("optimize").?.string);
-        try std.testing.expectEqualStrings("", data.get("step").?.string);
-    }
-    {
-        const r = try h.runCli(&.{ "metafs", "sys", "warm", "poly", "--adapter", "rust", "--dry-run", "--json" });
-        defer gpa.free(r.stdout);
-        defer gpa.free(r.stderr);
-        try std.testing.expectEqual(core.ExitCode.ok, r.code);
-        var j = try parseJsonTree(gpa, r.stdout);
-        defer j.deinit();
-        const data = try assertV2OkEnvelope(j.value, "sys warm");
-        try std.testing.expectEqualStrings("rust", data.get("adapter").?.string);
-    }
-
-    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "poly", "--adapter", "zig", "--profile", "release", "--dry-run", "--json" }, .usage_or_config, "INVALID_ARGUMENT");
-    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "poly", "--adapter", "rust", "--optimize", "ReleaseSafe", "--dry-run", "--json" }, .usage_or_config, "INVALID_ARGUMENT");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "poly", "--adapter", "zig", "--json", "--", "true" }, .usage_or_config, "INVALID_ARGUMENT");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "poly", "--profile", "release", "--json", "--", "true" }, .usage_or_config, "INVALID_ARGUMENT");
 
     {
         const r = try h.runCli(&.{ "metafs", "sys", "gc", "--purge-warm-cache", "--json" });

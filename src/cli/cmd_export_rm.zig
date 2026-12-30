@@ -649,10 +649,11 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         var r_committed = false;
         defer if (!r_committed) rdb.rollback();
         _ = store.reclaimDeadBuildSlots(a, rdb) catch {};
-        if (store.hasActiveBuildLeases(rdb, ws_token) catch false) {
+        _ = store.reclaimDeadResourceLocks(a, rdb) catch {};
+        if ((store.hasActiveBuildLeases(rdb, ws_token) catch false) or (store.hasActiveResourceLocks(rdb, ws_token) catch false)) {
             store.transitionWorkspaceState(&ctx.db, ws.node_id, .deleting, .corrupted, nowMs(env.io)) catch {};
-            store.finishOp(&ctx.db, op_id, .needs_doctor, "live build lease detected during rm step 2", nowMs(env.io)) catch {};
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for builds and run `metafs sys doctor --repair`");
+            store.finishOp(&ctx.db, op_id, .needs_doctor, "live build lease or resource lock detected during rm step 2", nowMs(env.io)) catch {};
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "ACTIVE_LEASE", "workspace has active build slot leases or resource locks", true, "wait for builds and run `metafs sys doctor --repair`");
         }
         if (ws.host_alloc_token) |tok| {
             _ = store.releaseAllHostAllocations(rdb, tok) catch {

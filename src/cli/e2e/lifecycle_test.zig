@@ -22,7 +22,7 @@ test "E2E Lifecycle 1: core workflow, four-facet staging/restore, symlink/wildca
     var h = try Harness.init(gpa);
     defer h.deinit();
 
-    // Seed repo markers for tracked build/target authority, adapters, keep.txt (inode/mtime), and .claude exclusion.
+    // Seed repo markers for tracked build/target authority, keep.txt (inode/mtime), and .claude exclusion.
     try h.writeFile(h.repo_root, "CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n");
     try h.writeFile(h.repo_root, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
     try h.writeFile(h.repo_root, "build.zig", "");
@@ -60,9 +60,9 @@ test "E2E Lifecycle 1: core workflow, four-facet staging/restore, symlink/wildca
         });
     }
 
-    // sys init --adapters --exclude .claude (persisted, no warning about non-persistence) + idempotent re-init.
+    // sys init --exclude .claude (persisted, no warning about non-persistence) + idempotent re-init.
     {
-        const r = try h.runCli(&.{ "metafs", "sys", "init", "--adapters", "cpp,rust,zig", "--exclude", ".claude", "--json" });
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--exclude", ".claude", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
@@ -92,12 +92,14 @@ test "E2E Lifecycle 1: core workflow, four-facet staging/restore, symlink/wildca
         try std.testing.expect(j.value.object.get("data").?.object.get("already_initialized").?.bool);
     }
 
+    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"version\":2,\"exclude_dirs\":[\".zig-cache\",\"cmake-build-*\"],\"warm_dirs\":[{\"path\":\"target\",\"exclude\":[\"debug/incremental\"]}],\"paths\":{\"ephemeral_exclude\":[\"out/cache/\"]}}");
+
     // External config sets max_jobs_per_ws=1 and ephemeral_exclude out/cache/ (persisted in metadata_json).
     const ext_cfg = try Dir.path.join(gpa, &.{ h.metafs_home, "lc1.json" });
     defer gpa.free(ext_cfg);
     try Dir.cwd().writeFile(h.io, .{
         .sub_path = ext_cfg,
-        .data = "{\"version\":1,\"adapters\":{\"enabled\":[\"cpp\",\"rust\",\"zig\"]},\"build\":{\"max_jobs_per_ws\":1},\"paths\":{\"ephemeral_exclude\":[\"out/cache/\"]}}",
+        .data = "{\"version\":2,\"exclude_dirs\":[\".zig-cache\",\"cmake-build-*\"],\"warm_dirs\":[{\"path\":\"target\",\"exclude\":[\"debug/incremental\"]}],\"build\":{\"max_jobs_per_ws\":1},\"paths\":{\"ephemeral_exclude\":[\"out/cache/\"]}}",
     });
     const ext_cfg_z = try gpa.dupeZ(u8, ext_cfg);
     defer gpa.free(ext_cfg_z);
@@ -114,10 +116,11 @@ test "E2E Lifecycle 1: core workflow, four-facet staging/restore, symlink/wildca
         defer j.deinit();
         const data = j.value.object.get("data").?.object;
         ws_id = try gpa.dupe(u8, data.get("node_id").?.string);
+        errdefer gpa.free(ws_id);
         ws_path = try gpa.dupe(u8, data.get("work_path").?.string);
+        errdefer gpa.free(ws_path);
         try std.testing.expectEqual(@as(i64, 1), data.get("seed_files_count").?.integer);
         try std.testing.expectEqualStrings("clean", data.get("host_dirty_state").?.string);
-        try std.testing.expect(j.value.object.get("warnings").?.array.items.len >= 1);
     }
     defer gpa.free(ws_id);
     defer gpa.free(ws_path);
@@ -448,7 +451,7 @@ test "E2E Lifecycle 1: core workflow, four-facet staging/restore, symlink/wildca
     var n_id: []u8 = undefined;
     var n_work: []u8 = undefined;
     {
-        const r = try h.runCli(&.{ "metafs", "create", "nogi-a", "--json" });
+        const r = try h.runCli(&.{ "metafs", "create", "nogi-a", "--exclude", "build", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
@@ -492,8 +495,9 @@ test "E2E Lifecycle 1: core workflow, four-facet staging/restore, symlink/wildca
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
     try store.putPolicyEntries(&db, n_id, &.{
-        .{ .rel_path = "build", .entry_kind = .dir, .policy = .ephemeral, .placement = .in_work_tree, .seed_mode = .empty, .source_rule = "adapter:cpp" },
+        .{ .rel_path = "build", .entry_kind = .dir, .policy = .ephemeral, .placement = .in_work_tree, .seed_mode = .empty, .source_rule = "config:exclude_dirs" },
     });
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "fork", "nogi-a", "nogi-d", "--exclude", "build", "--json" }, .usage_or_config, "INVALID_CONFIG");
     var d_work: []u8 = undefined;
     {
         const r = try h.runCli(&.{ "metafs", "fork", "nogi-a", "nogi-d", "--json" });
@@ -503,7 +507,6 @@ test "E2E Lifecycle 1: core workflow, four-facet staging/restore, symlink/wildca
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
         d_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
-        try std.testing.expect(j.value.object.get("warnings").?.array.items.len >= 1);
     }
     defer gpa.free(d_work);
     try std.testing.expect(h.fileExists(d_work, "build/new_src.cpp"));
@@ -511,7 +514,7 @@ test "E2E Lifecycle 1: core workflow, four-facet staging/restore, symlink/wildca
         var d_node = (try store.getWorkspaceByName(gpa, &db, repo_rec.repo_id, "nogi-d")).?;
         defer d_node.deinit(gpa);
         try store.putPolicyEntries(&db, d_node.node_id, &.{
-            .{ .rel_path = "build", .entry_kind = .dir, .policy = .ephemeral, .placement = .in_work_tree, .seed_mode = .empty, .source_rule = "adapter:cpp" },
+            .{ .rel_path = "build", .entry_kind = .dir, .policy = .ephemeral, .placement = .in_work_tree, .seed_mode = .empty, .source_rule = "config:exclude_dirs" },
         });
     }
     {

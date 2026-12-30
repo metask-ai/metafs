@@ -8,7 +8,6 @@ const core = @import("core");
 const store = @import("store");
 const cow = @import("cow");
 const git = @import("git");
-const adapter = @import("adapter");
 const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
 const barrier = @import("barrier.zig");
@@ -885,9 +884,11 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         temp_removed = tr.removed;
     } else |_| {}
 
-    // 4. Detect & reclaim zombie `build_slot_leases` in host resource ledger AND distinct repo-local fallback ledger.
+    // 4. Detect & reclaim zombie `build_slot_leases` AND `resource_locks` in host resource ledger AND distinct repo-local fallback ledger.
     var zombie_slots_found: usize = 0;
     var zombie_slots_reclaimed: usize = 0;
+    var zombie_locks_found: usize = 0;
+    var zombie_locks_reclaimed: usize = 0;
     if (store.listActiveBuildSlots(a, ctx.resDb())) |slots_list| {
         defer {
             for (slots_list) |*s| s.deinit(a);
@@ -902,6 +903,20 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         if (do_repair and zombie_slots_found > 0) {
             if (store.reclaimDeadBuildSlotsLocked(a, env.io, ctx.resDb(), ctx.res_locks_dir)) |rec| {
                 zombie_slots_reclaimed += @intCast(rec);
+            } else |_| {}
+        }
+    } else |_| {}
+    if (store.listActiveResourceLocks(a, ctx.resDb())) |locks_list| {
+        defer store.freeRecords(store.ResourceLockRecord, a, locks_list);
+        for (locks_list) |lr| {
+            if (!store.isLeaseRecordAlive(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms)) {
+                zombie_locks_found += 1;
+                appendFmt(a, &issues, "zombie resource lock {d} '{s}' (ledger=primary, pid={d}, pgid={d}, owner_token={s})", .{ lr.lock_id, lr.resource_name, lr.holder_pid, lr.holder_pgid, lr.owner_token orelse "-" });
+            }
+        }
+        if (do_repair and zombie_locks_found > 0) {
+            if (store.reclaimDeadResourceLocksLocked(a, env.io, ctx.resDb(), ctx.res_locks_dir)) |rec| {
+                zombie_locks_reclaimed += @intCast(rec);
             } else |_| {}
         }
     } else |_| {}
@@ -925,6 +940,122 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                 } else |_| {}
             }
         } else |_| {}
+        var local_lock_zombies: usize = 0;
+        if (store.listActiveResourceLocks(a, &ctx.db)) |local_locks| {
+            defer store.freeRecords(store.ResourceLockRecord, a, local_locks);
+            for (local_locks) |lr| {
+                if (!store.isLeaseRecordAlive(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms)) {
+                    local_lock_zombies += 1;
+                    zombie_locks_found += 1;
+                    appendFmt(a, &issues, "zombie resource lock {d} '{s}' (ledger=repo_local, pid={d}, pgid={d}, owner_token={s})", .{ lr.lock_id, lr.resource_name, lr.holder_pid, lr.holder_pgid, lr.owner_token orelse "-" });
+                }
+            }
+            if (do_repair and local_lock_zombies > 0) {
+                if (store.reclaimDeadResourceLocksLocked(a, env.io, &ctx.db, ctx.locks_dir)) |rec| {
+                    zombie_locks_reclaimed += @intCast(rec);
+                } else |_| {}
+            }
+        } else |_| {}
+    }
+
+    // 4b. Scan & clean orphan `.metafs/warm/` staging dirs and `*.metafs-seed.*` dirs.
+    // Skip any dir carrying a live embedded PID; fall back to `!any_live_res` when no PID is encoded.
+    {
+        const any_live_res = (commands.hasActivePeerBuildLeases(a, env.io, &ctx, null, false) catch false) or blk_live: {
+            if (store.listActiveBuildSlotsReadOnly(a, ctx.resDb()) catch null) |rows| {
+                defer store.freeRecords(store.BuildSlotLeaseRecord, a, rows);
+                for (rows) |s| {
+                    if (store.isLeaseRecordAlive(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms)) break :blk_live true;
+                }
+            }
+            if (store.listActiveResourceLocksReadOnly(a, ctx.resDb()) catch null) |lrows| {
+                defer store.freeRecords(store.ResourceLockRecord, a, lrows);
+                for (lrows) |lr| {
+                    if (store.isLeaseRecordAlive(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms)) break :blk_live true;
+                }
+            }
+            break :blk_live false;
+        };
+        const warm_dir_specs = [_]struct { sub: []const u8, p1: []const u8, p2: []const u8 }{
+            .{ .sub = "warm", .p1 = ".tmp-stage-", .p2 = ".tmp-stage-" },
+            .{ .sub = "warm/dirs", .p1 = ".tmp-", .p2 = ".old-" },
+        };
+        for (warm_dir_specs) |spec| {
+            const scan_path = Dir.path.join(a, &.{ ctx.repo_store, spec.sub }) catch continue;
+            defer a.free(scan_path);
+            var sd = Dir.cwd().openDir(env.io, scan_path, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+            defer sd.close(env.io);
+            const canon_scan = commands.realPathOwned(a, env.io, scan_path) catch continue;
+            defer a.free(canon_scan);
+            var it = sd.iterate();
+            while (it.next(env.io) catch null) |entry| {
+                if (!std.mem.startsWith(u8, entry.name, spec.p1) and !std.mem.startsWith(u8, entry.name, spec.p2)) continue;
+                if (extractEmbeddedPid(entry.name)) |pid| {
+                    if (store.isProcessAlive(pid, 0)) continue;
+                } else if (any_live_res) {
+                    continue;
+                }
+                temp_found += 1;
+                appendFmt(a, &issues, "orphan warm staging dir: {s}/{s}", .{ spec.sub, entry.name });
+                if (do_repair) {
+                    if (cow.removeSubtree(canon_scan, entry.name)) |_| {
+                        temp_removed += 1;
+                    } else |_| {}
+                }
+            }
+        }
+        // Scan top-level and configured warm_dir parents in each workspace for `*.metafs-seed.*` (contained inside `work_path`).
+        var host_cfg_opt = exec_env.loadMetafsConfig(a, env.io, ctx.repo.host_root_path, null) catch null;
+        defer if (host_cfg_opt) |*hc| hc.deinit();
+        if (store.listWorkspaces(a, &ctx.db, ctx.repo.repo_id) catch null) |wss| {
+            defer store.freeRecords(store.WorkspaceRecord, a, wss);
+            for (wss) |*w| {
+                commands.hydrateWs(a, ctx.repo_store, w);
+                const canon_work = commands.realPathOwned(a, env.io, w.work_path) catch continue;
+                defer a.free(canon_work);
+                var parents: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (parents.items) |pp| a.free(pp);
+                    parents.deinit(a);
+                }
+                if (a.dupe(u8, canon_work)) |wp| parents.append(a, wp) catch a.free(wp) else |_| {}
+                if (host_cfg_opt) |hc| {
+                    for (hc.value.warm_dirs) |wd| {
+                        const norm = core.normalizeConfigRelPath(wd.path);
+                        if (Dir.path.dirname(norm)) |rel_p| {
+                            if (Dir.path.join(a, &.{ canon_work, rel_p })) |ap| {
+                                parents.append(a, ap) catch a.free(ap);
+                            } else |_| {}
+                        }
+                    }
+                }
+                for (parents.items) |pdir| {
+                    const canon_pdir = commands.realPathOwned(a, env.io, pdir) catch continue;
+                    defer a.free(canon_pdir);
+                    const inside_work = std.mem.eql(u8, canon_pdir, canon_work) or
+                        (canon_pdir.len > canon_work.len and canon_pdir[canon_work.len] == '/' and std.mem.startsWith(u8, canon_pdir, canon_work));
+                    if (!inside_work) continue;
+                    var pd = Dir.cwd().openDir(env.io, canon_pdir, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+                    defer pd.close(env.io);
+                    var pit = pd.iterate();
+                    while (pit.next(env.io) catch null) |pe| {
+                        if (std.mem.indexOf(u8, pe.name, ".metafs-seed.") == null) continue;
+                        if (extractEmbeddedPid(pe.name)) |pid| {
+                            if (store.isProcessAlive(pid, 0)) continue;
+                        } else if (any_live_res) {
+                            continue;
+                        }
+                        temp_found += 1;
+                        appendFmt(a, &issues, "orphan warm seed temp dir: {s}/{s}", .{ canon_pdir, pe.name });
+                        if (do_repair) {
+                            if (cow.removeSubtree(canon_pdir, pe.name)) |_| {
+                                temp_removed += 1;
+                            } else |_| {}
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 5. Check & repair macOS Spotlight `.metadata_never_index`.
@@ -1181,36 +1312,6 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         } else |_| {}
     }
 
-    // 7. Adapter health checks.
-    const AdapterHealthJson = struct {
-        adapter_id: []const u8,
-        ok: bool,
-        summary: []const u8,
-        missing_cache_tool: bool,
-    };
-    var adapter_json_list: std.ArrayList(AdapterHealthJson) = .empty;
-    defer adapter_json_list.deinit(a);
-    var parsed_cfg_opt: ?std.json.Parsed(core.MetafsConfig) = exec_env.loadMetafsConfig(a, env.io, ctx.repo.host_root_path, null) catch null;
-    defer if (parsed_cfg_opt) |*p| p.deinit();
-    const cfg: core.MetafsConfig = if (parsed_cfg_opt) |p| p.value else .{};
-    const enabled_adapters_opt: ?[][]u8 = exec_env.resolveAdaptersForRepo(a, env.io, ctx.repo.host_root_path, ctx.repo.default_adapters_json, &cfg) catch null;
-    defer if (enabled_adapters_opt) |list| adapter.deinitAdapterIds(a, list);
-    const health_reports_opt: ?[]adapter.AdapterHealthReport = if (enabled_adapters_opt) |enabled|
-        adapter.checkAllHealth(a, env.io, enabled, env.environ_map) catch null
-    else
-        null;
-    defer if (health_reports_opt) |reps| adapter.deinitHealthReports(a, reps);
-    if (health_reports_opt) |reps| {
-        for (reps) |r| {
-            adapter_json_list.append(a, .{
-                .adapter_id = r.adapter_id,
-                .ok = r.ok,
-                .summary = r.summary,
-                .missing_cache_tool = r.missing_cache_tool,
-            }) catch {};
-        }
-    }
-
     const healthy = unrepaired_issues == 0 and
         duplicate_seq_conflicts.items.len == 0 and
         cache_trailer_mismatches.items.len == 0 and
@@ -1219,6 +1320,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             stuck_step2_resolved + live_stuck_nodes == stuck.len and
             temp_removed == temp_found and
             zombie_slots_reclaimed == zombie_slots_found and
+            zombie_locks_reclaimed == zombie_locks_found and
             spotlight_repaired == spotlight_missing and
             barrier_repaired == barrier_missing));
 
@@ -1239,13 +1341,14 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             .orphan_temp_dirs_removed = temp_removed,
             .zombie_slots_found = zombie_slots_found,
             .zombie_slots_reclaimed = zombie_slots_reclaimed,
+            .zombie_locks_found = zombie_locks_found,
+            .zombie_locks_reclaimed = zombie_locks_reclaimed,
             .spotlight_markers_missing = spotlight_missing,
             .spotlight_markers_repaired = spotlight_repaired,
             .cache_nodes_rebuilt = cache_nodes_rebuilt,
             .cache_rows_rebuilt = cache_rows_rebuilt,
             .cache_trailer_mismatches = cache_trailer_mismatches.items,
             .duplicate_seq_conflicts = duplicate_seq_conflicts.items,
-            .adapters = adapter_json_list.items,
             .issues = issues.items,
         }, effects.build(), warnings.items);
     }
@@ -1296,6 +1399,98 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
     }
     var effects: core.EffectsBuilder = .empty;
     defer effects.deinit(a);
+
+    if (args.is_resource_lock) {
+        if (env.dry_run) {
+            const locks_list = store.listActiveResourceLocks(a, ctx.resDb()) catch {
+                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to list resource locks", false, "");
+            };
+            defer store.freeRecords(store.ResourceLockRecord, a, locks_list);
+            var matched: ?store.ResourceLockRecord = null;
+            for (locks_list) |lr| {
+                if (lr.lock_id == args.slot_id) {
+                    matched = lr;
+                    break;
+                }
+            }
+            var local_locks_opt: ?[]store.ResourceLockRecord = null;
+            defer if (local_locks_opt) |ll| store.freeRecords(store.ResourceLockRecord, a, ll);
+            if (matched == null and ctx.hasDistinctLocalPeer()) {
+                if (store.listActiveResourceLocks(a, &ctx.db) catch null) |ll| {
+                    local_locks_opt = ll;
+                    for (ll) |lr| {
+                        if (lr.lock_id == args.slot_id) {
+                            matched = lr;
+                            break;
+                        }
+                    }
+                }
+            }
+            const rec = matched orelse {
+                return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, null, true, "LOCK_NOT_FOUND", "resource lock not found", false, "run `metafs leases`", &.{});
+            };
+            const alive_status = store.classifyLeaseLiveness(rec.holder_pid, rec.pid_start_time_ms, rec.holder_pgid, rec.pgid_start_time_ms);
+            appendFmt(a, &warnings, "AUDIT (dry-run): would force-revoke resource lock {d} '{s}' (owner_token={s}, pid={d}, pgid={d}, alive_status={s}, ack_unsafe=true)", .{
+                rec.lock_id, rec.resource_name, rec.owner_token orelse "-", rec.holder_pid, rec.holder_pgid, alive_status.asString(),
+            });
+            effects.addFacet(a, .runtime) catch {};
+            if (env.json) {
+                return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
+                    .lock_id = rec.lock_id,
+                    .resource_name = rec.resource_name,
+                    .owner_token = rec.owner_token,
+                    .holder_pid = rec.holder_pid,
+                    .holder_pgid = rec.holder_pgid,
+                    .alive_status = alive_status.asString(),
+                    .lease_revoked = false,
+                }, effects.build(), warnings.items);
+            }
+            env.stdout.print("dry-run sys lease revoke lock:{d} (resource={s}, alive_status={s})\n", .{ rec.lock_id, rec.resource_name, alive_status.asString() }) catch return .general_error;
+            return .ok;
+        }
+
+        const op_id = store.generateId(a, "op", env.io) catch return .general_error;
+        defer a.free(op_id);
+        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, null, .doctor, .revoke_lease, "{}", commands.currentPid(), commands.nowMs(env.io)) catch {};
+        var op_done = false;
+        defer if (!op_done) store.finishOp(&ctx.db, op_id, .aborted, "resource lock revoke failed", commands.nowMs(env.io)) catch {};
+
+        var revoked_opt = store.revokeResourceLock(a, env.io, ctx.resDb(), ctx.res_locks_dir, args.slot_id) catch {
+            return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, op_id, false, "DB_QUERY_FAILED", "failed to revoke resource lock", true, "retry", &.{});
+        };
+        if (revoked_opt == null and ctx.hasDistinctLocalPeer()) {
+            revoked_opt = store.revokeResourceLock(a, env.io, &ctx.db, ctx.locks_dir, args.slot_id) catch {
+                return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, op_id, false, "DB_QUERY_FAILED", "failed to revoke resource lock", true, "retry", &.{});
+            };
+        }
+        var rec = revoked_opt orelse {
+            return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, op_id, false, "LOCK_NOT_FOUND", "resource lock not found", false, "run `metafs leases`", &.{});
+        };
+        defer rec.deinit(a);
+
+        store.finishOp(&ctx.db, op_id, .committed, null, commands.nowMs(env.io)) catch {};
+        op_done = true;
+
+        const alive_status = store.classifyLeaseLiveness(rec.holder_pid, rec.pid_start_time_ms, rec.holder_pgid, rec.pgid_start_time_ms);
+        appendFmt(a, &warnings, "AUDIT: force-revoked resource lock {d} '{s}' (owner_token={s}, pid={d}, pgid={d}, alive_status={s}, ack_unsafe=true); revoking a live lock may race with running commands", .{
+            rec.lock_id, rec.resource_name, rec.owner_token orelse "-", rec.holder_pid, rec.holder_pgid, alive_status.asString(),
+        });
+        effects.addFacet(a, .runtime) catch {};
+        if (env.json) {
+            return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id, false, .{
+                .lock_id = rec.lock_id,
+                .resource_name = rec.resource_name,
+                .owner_token = rec.owner_token,
+                .holder_pid = rec.holder_pid,
+                .holder_pgid = rec.holder_pgid,
+                .alive_status = alive_status.asString(),
+                .lease_revoked = true,
+            }, effects.build(), warnings.items);
+        }
+        for (warnings.items) |w| env.stderr.print("warning: {s}\n", .{w}) catch {};
+        env.stdout.print("revoked lock:{d} (resource={s}, alive_status={s})\n", .{ rec.lock_id, rec.resource_name, alive_status.asString() }) catch return .general_error;
+        return .ok;
+    }
 
     if (env.dry_run) {
         const slots_list = store.listActiveBuildSlots(a, ctx.resDb()) catch {
@@ -1385,4 +1580,57 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
     for (warnings.items) |w| env.stderr.print("warning: {s}\n", .{w}) catch {};
     env.stdout.print("revoked lease {d} (alive_status={s})\n", .{ rec.slot_id, alive_status.asString() }) catch return .general_error;
     return .ok;
+}
+
+fn parseStrictPositiveI64(raw: []const u8) ?i64 {
+    if (raw.len == 0) return null;
+    for (raw) |ch| {
+        if (ch < '0' or ch > '9') return null;
+    }
+    const v = std.fmt.parseInt(i64, raw, 10) catch return null;
+    return if (v > 0) v else null;
+}
+
+fn parseStrictNonNegU64(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    for (raw) |ch| {
+        if (ch < '0' or ch > '9') return false;
+    }
+    _ = std.fmt.parseInt(u64, raw, 10) catch return false;
+    return true;
+}
+
+/// Extracts `<pid>` from `.tmp-stage-<pid>-<seq>`, `.tmp-<slug>-<pid>-<seq>`,
+/// `.old-<slug>-<pid>-<seq>`, or `<base>.metafs-seed.<pid>.<seq>`.
+fn extractEmbeddedPid(name: []const u8) ?i64 {
+    if (std.mem.startsWith(u8, name, ".tmp-stage-") or
+        std.mem.startsWith(u8, name, ".tmp-") or
+        std.mem.startsWith(u8, name, ".old-"))
+    {
+        const last_dash = std.mem.lastIndexOfScalar(u8, name, '-') orelse return null;
+        if (!parseStrictNonNegU64(name[last_dash + 1 ..])) return null;
+        const head = name[0..last_dash];
+        const prev_dash = std.mem.lastIndexOfScalar(u8, head, '-') orelse return null;
+        return parseStrictPositiveI64(head[prev_dash + 1 ..]);
+    }
+    const marker = ".metafs-seed.";
+    const idx = std.mem.indexOf(u8, name, marker) orelse return null;
+    const tail = name[idx + marker.len ..];
+    const dot = std.mem.indexOfScalar(u8, tail, '.') orelse return null;
+    if (!parseStrictNonNegU64(tail[dot + 1 ..])) return null;
+    return parseStrictPositiveI64(tail[0..dot]);
+}
+
+test "extractEmbeddedPid parses warm staging/seed dir names and rejects malformed names" {
+    try std.testing.expectEqual(@as(?i64, 12345), extractEmbeddedPid(".tmp-stage-12345-0"));
+    try std.testing.expectEqual(@as(?i64, 9876), extractEmbeddedPid(".tmp-apps-tui-target-abcdef012345-9876-3"));
+    try std.testing.expectEqual(@as(?i64, 42), extractEmbeddedPid(".old-zig-cache-0123456789ab-42-1"));
+    try std.testing.expectEqual(@as(?i64, 54321), extractEmbeddedPid("target.metafs-seed.54321.7"));
+    try std.testing.expectEqual(@as(?i64, 99), extractEmbeddedPid("my.dir.metafs-seed.99.0"));
+    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid(".tmp-live"));
+    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid(".tmp-stage-0-1"));
+    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid(".tmp-stage-abc-1"));
+    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid(".old-foo-123-xyz"));
+    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid("target.metafs-seed.123"));
+    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid("target.metafs-seed.-5.0"));
 }

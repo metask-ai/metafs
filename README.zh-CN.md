@@ -2,7 +2,7 @@
 
 **专为多 AI Coding Agent 打造的 `git worktree` 替代品：原生 CoW 秒级真实目录，零 FUSE、零宿主污染、零冷构建惩罚。**
 
-[English](README.md) · `v1.2.1`（`CLI v2` / `JSON_SCHEMA_V2`）· macOS APFS 与 Linux `btrfs`/`xfs`（`ext4`/`overlay` 预览）· MIT 许可证
+[English](README.md) · `v2.0.0`（`CLI v2` / `JSON_SCHEMA_V2`）· macOS APFS 与 Linux `btrfs`/`xfs`（`ext4`/`overlay` 预览）· MIT 许可证
 
 ### 一句话发给你的 Coding Agent（最快上手）
 
@@ -75,14 +75,14 @@ zig build -Doptimize=ReleaseSafe && ./zig-out/bin/metafs --version --json
 ### 5 步核心工作流
 
 ```sh
-# 1. 在 Git 仓库内初始化项目级 .metafs/ 与两层 .git 屏障
-metafs sys init --adapters cpp,rust,zig
+# 1. 在 Git 仓库内初始化项目级 .metafs/ 与两层 .git 屏障（语言无关）
+metafs sys init
 
 # 2. 创建隔离的 CoW 工作区（自动分配 slot 索引、命名空间与运行时绑定；命名端口与 METAFS_SLOT_* 仅在 .metafs.json 声明时生效）
 metafs create agent-1
 
-# 3. 在构建槽池、运行时绑定（声明后注入 METAFS_SLOT_*）与只读 git 下运行命令（work/ 内无 .git）
-metafs exec agent-1 --git-shim=readonly -- cmake --build build
+# 3. 在构建槽池、可选动态 `--lock`、通用并发环境变量与只读 git 下运行命令（work/ 内无 .git）
+metafs exec agent-1 --git-shim=readonly --lock db -- cmake --build build
 # 随时查看已解析的环境变量：metafs env agent-1 --format sh（或直接读 bindings.json）
 
 # 4. 在不触碰宿主仓库的前提下打快照并对比差异
@@ -94,10 +94,14 @@ metafs export agent-1 --branch metafs/agent-1 -m "feat: winner"
 metafs rm agent-1
 ```
 
-> **提示 — 在 `.metafs.json` 中声明 `slots`：** 一次定义按工作区自动解析的 `port`、`pool`、`template` 与 `const` 绑定；MetaFS 会在 `create`/`fork` 时写入 `runtime/<id>/bindings.{json,env}` 并注入 `METAFS_SLOT_*` 环境变量（无需单独的 KV 子命令）。仓库被 `rm -rf <repo>` 删除后，可用 `metafs sys resources ls` / `metafs sys resources release <owner_token>` 回收孤儿分配。
+> **提示 — v2.0.0 三大正交原语配置（`.metafs.json` 或 gitignored `.metafs/config.json`）：** 声明式配置 `exclude_dirs`（`Workspace`）、`resources` + `slots`（`Resource`）与 `warm_dirs`（`Cache`），零 Shell Hook：
 > ```json
 > {
+>   "version": 2,
 >   "git_shim": "readonly",
+>   "exclude_dirs": ["build"],
+>   "warm_dirs": [{ "path": "target", "exclude": ["debug/incremental"], "max_mb": 2048 }],
+>   "resources": { "gpu": 2, "db": 1 },
 >   "slots": {
 >     "http_port": { "kind": "port" },
 >     "server": { "kind": "pool", "values": ["10.0.1.10", "10.0.1.11"] },
@@ -106,6 +110,7 @@ metafs rm agent-1
 >   }
 > }
 > ```
+> 可用 `metafs sys warm -- <构建命令>` 显式预热，用 `--lock gpu:2 --lock db` 互斥稀缺共享资源（规范字典序 `METAFS_LOCKS`）；仓库被 `rm -rf <repo>` 删除后，用 `metafs sys resources ls` / `metafs sys resources release <owner_token>` 回收孤儿分配。
 
 ---
 
@@ -128,7 +133,7 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
     │   ├── .git                           第 2 层屏障（无效 gitfile；拦截 work/ 内原生 `git`）
     │   └── <id>/{work/,index,ro-gitdir/}  真实目录（无 .git）· 外部 index · 游离 0444 HEAD
     ├── runtime/<id>/                      0444 bindings.json / bindings.env 与独占目录
-    ├── warm/                              Rust warm target/ 暂存区（位于 work/ 外）
+    ├── warm/dirs/<slug>/                  声明式 warm_dirs CoW 快照（位于 work/ 外）
     ├── cache/                             项目级缓存目录
     └── shims/readonly/                    按需启用的只读 `git` shim（`--git-shim=readonly`）
 
@@ -144,7 +149,7 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 
 ### 与替代方案对比
 
-| 能力 | **MetaFS `v1.2.1`** | `git worktree` | 手动 `cp -cR`（APFS） | FUSE / 虚拟分层文件系统 |
+| 能力 | **MetaFS `v2.0.0`** | `git worktree` | 手动 `cp -cR`（APFS） | FUSE / 虚拟分层文件系统 |
 | --- | --- | --- | --- | --- |
 | `10k` 文件工作区创建 | **398.18 / 421.73 ms**（中位/P95） | 全量 checkout + 重建索引 | 克隆快，Git 接线靠手写 | 挂载快，带 VFS 税 |
 | 宿主仓库隔离 | **零污染**（`refs/metafs/*`、`ro-gitdir`） | 共享 worktree 与锁元数据 | 容易写坏共享 `.git` | 上下层状态易漂移 |
@@ -171,14 +176,22 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 
 *诚实归因：* C++ 增量构建加速主要源于 `ccache`（MetaFS 保持工作树内 `build/` 布局，从而保住 direct hit 命中率）。全局构建槽池有意用部分墙钟并发度换取有界峰值 RSS 与 OOM 防护（8 Agent Zig dogfood 中峰值 RSS 降低 `36.0%`）。
 
-### 构建缓存策略
+### 语言无关构建缓存策略（`warm_dirs`）
 
-| 语言 | 策略 | 有效之处 | 诚实限制 |
-| --- | --- | --- | --- |
-| **C / C++** | `ccache` 为主，`sccache` 兜底（工作树内 `build/`、`cmake-build-*`） | 跨工作区路径维持高 direct hit 命中率 | `sccache` 禁用 `-ffile-prefix-map` 与 `SCCACHE_DIRECT` 以防 `0%` 命中 |
-| **Rust** | `metafs sys warm [--from host\|<ws>]`（显式开启 `warm_target_cow: true`，按 ABI 键缓存剥离 `incremental/` 的 `target/`） | 在 [RESULTS_COW_CACHE.md](bench/RESULTS_COW_CACHE.md) 中 `68.32 ms`（`13/13` fresh，较冷构建提速 `30.08×`）；依赖 Cargo 指纹跨提交复用 | `rustc -vV`、profile、target、features 或 `RUSTFLAGS` 任一变化会未命中 ABI warm key |
-| **Zig** | 共享 `ZIG_GLOBAL_CACHE_DIR` + 默认开启的 ABI 键 `.zig-cache/` CoW 缓存（在干净 `metafs exec` 构建后自动收割，受 `build.warm_max_mb` 默认 `4096` 上限 LRU 管控） | 较空缓存：Debug `3.93×` / ReleaseSafe `1.61×`；无需手动预热即可跨提交与跨 step 增量复用 | 当 `.zig-cache/` 含 tracked 文件或在 `.metafs.json` / `.metafs/config.json` 设为 `warm_cache_cow: false` 时关闭 |
-| **JS / Python / 其他** | 通用 CoW + 排除策略（`--exclude`、`.metafs.json`） | CoW 隔离、快照、分支与恢复开箱即用 | **尚无专用语言适配器与基准数据** |
+**`v2.0.0`** 删除了全部语言耦合适配器（`src/adapter/*`），收敛为声明式 `warm_dirs`（`[{ "path", "exclude", "max_mb" }]`）、通用并发环境变量（`METAFS_BUILD_JOBS`、`CARGO_BUILD_JOBS`、`CMAKE_BUILD_PARALLEL_LEVEL`、`MAKEFLAGS`）以及与适配器解耦的轻量 `zig build -jN` shim：
+
+| 技术栈 | 推荐 `.metafs.json` 配置 | 预热 / 自动收割行为 |
+| --- | --- | --- |
+| **Zig** | `"warm_dirs": [{ "path": ".zig-cache" }]` | `create` 时 CoW 播种、池化 `exec` 前惰性补种、exit `0` 自动收割 |
+| **Rust** | `"warm_dirs": [{ "path": "target", "exclude": ["debug/incremental"] }]` | 按需执行 `metafs sys warm -- cargo build`；`--copy-build-cache` 遵循 `exclude` |
+| **C / C++** | `"exclude_dirs": ["build", "cmake-build-*"]` | 保留工作树内布局，配合 `ccache` / `sccache` 命中率不变 |
+| **任意语言（JS、Go、Python 等）** | `"warm_dirs"` / `"exclude_dirs"` / `"resources"` | 统一享受 CoW 隔离、动态 `--lock` 与 LRU 缓存 |
+
+**`v1.x` -> `v2.0.0` 迁移步骤：**
+1. 删除 `.metafs.json` / `.metafs/config.json` 中的 `"adapters"`（否则退出码 `2` / `CONFIG_V1_ADAPTERS_REMOVED`）。
+2. 改用 `"version": 2`、`"exclude_dirs"`、`"warm_dirs"` 与可选 `"resources"`。
+3. 移除 `--adapters`、`--strict-cache` 及语言专用 `sys warm` 参数；改为 `metafs sys warm -- <cmd...>`。
+4. 现有 `state.db`（`uv=5`）与 `resources.db`（`uv=1`）会平滑补齐 `resource_locks` 表；旧版 `workspaces.metadata_json` 仍可兼容读取。
 
 ### AI Agent 与三大宿主集成（可靠性分级）
 

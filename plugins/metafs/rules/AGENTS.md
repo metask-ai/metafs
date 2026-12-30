@@ -8,4 +8,4 @@
   1. **Path-Remapping Guardrail (Recommended)**: `invoke_subagent(TypeName: "self", Workspace: "inherit")` with `worker_brief` — `PreToolUse` auto-remaps host paths to `work_path`, guards write-root/symlinks and `.git`/`.metafs` internals, blocks nested spawns/control-plane tools, and wraps shell commands in `metafs exec` (harness-layer guardrail, not a kernel sandbox).
   2. **Scoped Process Env + Read-Only Git Shim (External CLI)**: `metafs exec <ws> --no-slot --git-shim=readonly -- agy|claude` — sets `cwd = work_path`, scrubs `GIT_*`, and attaches detached `ro-gitdir` (guardrail, not a kernel sandbox).
   3. **Cooperative `/swarm`**: `swarm(action: "add", workspace: "inherit")` — brief-guided file edits + `metafs exec` for shell (`/swarm` workers do not execute `PreToolUse` hooks).
-- Before landing worker changes, call `metafs_overview` to verify host `git status` stayed clean and no `Lease` or pending `Op` is blocking the node.
+- Before landing worker changes, call `metafs_overview` to verify host `git status` stayed clean and no `Lease`, dynamic `--lock`, or pending `Op` is blocking the node.

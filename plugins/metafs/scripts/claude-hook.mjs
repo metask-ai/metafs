@@ -79,7 +79,9 @@ function handleSessionStart(input) {
   const opsRes = runMetafsJsonSync(["ops"], probe.gitRoot, 1500);
 
   const leases = Array.isArray(leasesRes.json?.data?.leases) ? leasesRes.json.data.leases : [];
-  const activeLeases = leases.filter((l) => l.alive_status === "alive" || l.alive_status === "indeterminate");
+  const activeLeases = leases.filter((l) => l && (l.alive_status === "alive" || l.alive_status === "indeterminate"));
+  const resourceLocks = Array.isArray(leasesRes.json?.data?.resource_locks) ? leasesRes.json.data.resource_locks : [];
+  const activeLocks = resourceLocks.filter((l) => l && (l.alive_status === "alive" || l.alive_status === "indeterminate"));
   const ops = Array.isArray(opsRes.json?.data?.ops) ? opsRes.json.data.ops : [];
   const blockingOps = ops.filter((o) => o.status === "needs_doctor" || o.status === "in_progress" || o.status === "pending");
 
@@ -92,7 +94,7 @@ function handleSessionStart(input) {
           .join(", ") + (workspaces.length > 8 ? ` (+${workspaces.length - 8} more)` : "");
 
   const lines = [
-    `[metafs] Repo initialized (${probe.gitRoot}): workspaces=${workspaces.length} [${wsSummary}], active_leases=${activeLeases.length}, blocking_ops=${blockingOps.length}`,
+    `[metafs] Repo initialized (${probe.gitRoot}): workspaces=${workspaces.length} [${wsSummary}], active_leases=${activeLeases.length}, active_locks=${activeLocks.length}, blocking_ops=${blockingOps.length}`,
     blockingOps.length > 0
       ? `[metafs] WARNING: ${blockingOps.length} blocking op(s) present; inspect via metafs_overview or run \`metafs sys doctor --repair\`.`
       : null,
