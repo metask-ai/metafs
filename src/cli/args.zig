@@ -407,6 +407,7 @@ pub const usage = struct {
     pub const sys_resources_ls = "usage: metafs sys resources ls [--json]";
     pub const sys_resources_release = "usage: metafs sys resources release <owner_token> [--dry-run] [--json]";
     pub const update = "usage: metafs update [--version <ver>] [--check] [--binary-only] [--dry-run] [--json]";
+    pub const help_config = "usage: metafs help config [--json]";
 };
 
 fn isHelpFlag(tok: []const u8) bool {
@@ -540,6 +541,7 @@ fn subcommandUsage(cmd_name: []const u8, rest: []const []const u8) ?HelpArgs {
     if (std.mem.eql(u8, cmd_name, "try")) return if (rest.len == 0) .{ .topic = "try", .usage = usage.try_cmd } else null;
     if (std.mem.eql(u8, cmd_name, "status")) return if (rest.len == 0) .{ .topic = "status", .usage = usage.status } else null;
     if (std.mem.eql(u8, cmd_name, "update")) return if (rest.len == 0) .{ .topic = "update", .usage = usage.update } else null;
+    if (std.mem.eql(u8, cmd_name, "config")) return if (rest.len == 0) .{ .topic = "config", .usage = usage.help_config } else null;
     if (std.mem.eql(u8, cmd_name, "sys")) {
         if (rest.len == 0) return .{ .topic = "sys", .usage = usage.sys };
         const sub = rest[0];
@@ -2555,5 +2557,21 @@ test "update command parses flags, validates --version, and supports help" {
         const r = parse(&.{ "metafs", "help", "update" });
         try std.testing.expect(r == .ok and r.ok.command == .help);
         try std.testing.expectEqualStrings("update", r.ok.command.help.topic.?);
+    }
+    {
+        const r = parse(&.{ "metafs", "help", "config" });
+        try std.testing.expect(r == .ok and r.ok.command == .help);
+        try std.testing.expectEqualStrings("config", r.ok.command.help.topic.?);
+        try std.testing.expect(!r.ok.json);
+    }
+    {
+        const r = parse(&.{ "metafs", "help", "config", "--json" });
+        try std.testing.expect(r == .ok and r.ok.command == .help and r.ok.json);
+        try std.testing.expectEqualStrings("config", r.ok.command.help.topic.?);
+    }
+    {
+        const r = parse(&.{ "metafs", "help", "config", "bogus" });
+        try std.testing.expect(r == .err);
+        try std.testing.expectEqualStrings("INVALID_ARGUMENT", r.err.error_code);
     }
 }

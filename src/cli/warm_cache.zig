@@ -16,6 +16,7 @@ const json_mod = @import("json.zig");
 const commands = @import("commands.zig");
 const cmd_ctx = @import("cmd_ctx.zig");
 const exec_env = @import("exec_env.zig");
+const git_shim = @import("git_shim.zig");
 const zig_shim = @import("zig_shim.zig");
 
 const Io = std.Io;
@@ -1116,9 +1117,12 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     const seq = seed_tmp_counter.fetchAdd(1, .monotonic);
     const stage_name = std.fmt.allocPrint(a, ".tmp-stage-{d}-{d}", .{ pid, seq }) catch return .general_error;
     defer a.free(stage_name);
-    const stage_dir = Dir.path.join(a, &.{ canon_warm_parent, stage_name }) catch return .general_error;
-    defer a.free(stage_dir);
+    const stage_root = Dir.path.join(a, &.{ canon_warm_parent, stage_name }) catch return .general_error;
+    defer a.free(stage_root);
+    Dir.cwd().createDirPath(env.io, stage_root) catch return .general_error;
     defer cow.removeSubtree(canon_warm_parent, stage_name) catch {};
+    const stage_work = Dir.path.join(a, &.{ stage_root, "work" }) catch return .general_error;
+    defer a.free(stage_work);
 
     // Build exclusion policy from repo default_excludes + warm_dirs + exclude_dirs + ephemeral_exclude (never clone `.git`/`.metafs` or stale warm dirs).
     const default_excludes = exec_env.decodeStringListJson(a, ctx.repo.default_excludes_json) catch return .general_error;
@@ -1142,22 +1146,58 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         if (n.len > 0) rules.append(a, .{ .rel_pattern = n, .policy = .ephemeral, .source_rule = "config:warm_dirs" }) catch return .general_error;
     }
     const clone_pol: core.CompiledPolicy = .{ .rules = rules.items };
-    _ = backend.cloneTree(a, ctx.repo.host_root_path, stage_dir, &clone_pol) catch {
+    _ = backend.cloneTree(a, ctx.repo.host_root_path, stage_work, &clone_pol) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to clone host tree for warm staging", false, "");
     };
 
     // Pre-seed existing warm dirs into staging for incremental warming.
-    lazySeedWarmDirs(a, env.io, ctx.repo_store, stage_dir, cfg.warm_dirs, backend);
+    lazySeedWarmDirs(a, env.io, ctx.repo_store, stage_work, cfg.warm_dirs, backend);
 
-    const head_sha_opt = git.readHeadSha(a, env.io, ctx.repo.host_root_path, ctx.repo.git_dir_path, env.environ_map) catch null;
+    const head_sha_opt = git.readHeadSha(a, env.io, ctx.repo.host_root_path, ctx.repo.git_dir_path, env.environ_map) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to read host HEAD for warm staging", false, "verify host repository HEAD is readable");
+    };
+    var stage_ro_gitdir: ?[]u8 = null;
+    defer if (stage_ro_gitdir) |p| a.free(p);
+    var stage_index: ?[]u8 = null;
+    defer if (stage_index) |p| a.free(p);
+    if (head_sha_opt) |*head_sha| {
+        const common_git_dir = git.resolveCommonGitDir(a, env.io, ctx.repo.git_dir_path, env.environ_map) catch {
+            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to resolve common git dir for host warm staging ro-gitdir", false, "run `metafs sys doctor`");
+        };
+        defer a.free(common_git_dir);
+        switch (git_shim.ensureRoGitDir(a, env.io, stage_root, head_sha[0..], common_git_dir)) {
+            .ok => |canon_ro| stage_ro_gitdir = canon_ro,
+            .stale, .unavailable => {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "ro-gitdir unavailable for host warm staging (fail closed; never falls back to host .git)", false, "run `metafs sys doctor`");
+            },
+        }
+        const host_index = Dir.path.join(a, &.{ ctx.repo.git_dir_path, "index" }) catch return .general_error;
+        defer a.free(host_index);
+        stage_index = Dir.path.join(a, &.{ stage_root, "index" }) catch return .general_error;
+        if (Dir.cwd().statFile(env.io, host_index, .{ .follow_symlinks = false })) |st| {
+            if (st.kind != .file) {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "host git index is not a regular file (refusing symlink/non-file for warm staging)", false, "");
+            }
+            cow.cloneFilePreserveMtime(host_index, stage_index.?) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to clone host git index for warm staging", false, "");
+            };
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CLONE_FAILED", "failed to inspect host git index for warm staging", false, "");
+            },
+        }
+    }
 
-    const res = exec_env.runCommandInStagingDir(env, &ctx, stage_dir, cfg, .{
+    const res = exec_env.runCommandInStagingDir(env, &ctx, stage_work, cfg, .{
         .jobs = args.jobs,
         .no_slot = args.no_slot,
         .locks = args.locks,
         .slot_wait_timeout_s = args.lock_wait_timeout_s,
         .lock_wait_timeout_s = args.lock_wait_timeout_s,
         .redirect_stdout_to_stderr = env.json,
+        .ro_gitdir = stage_ro_gitdir,
+        .index_path = stage_index,
         .cmd = args.cmd,
         .t_cmd = t_cmd,
     });
@@ -1171,7 +1211,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             env.io,
             ctx.repo_store,
             ctx.locks_dir,
-            stage_dir,
+            stage_work,
             if (head_sha_opt) |*s| s[0..] else null,
             wd,
             cfg.build.warm_max_mb,

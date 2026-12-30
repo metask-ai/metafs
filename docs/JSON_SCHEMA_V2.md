@@ -503,7 +503,7 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 - `next_steps`: `string[]`
 
 #### 23. `sys warm` (`metafs sys warm [<ws>|--from host|<ws>] [--jobs N] [--no-slot] [--lock <name>[:count]] [--lock-wait-timeout S] [--dry-run] [--json] -- <cmd...>`)
-`command: "sys warm"`. Language-agnostic; requires `warm_dirs` in `.metafs.json` / `.metafs/config.json` (else `NO_WARM_DIRS_CONFIGURED`). Defaults to `host` staging under `.metafs/warm/.tmp-stage-<pid>-<seq>`. Warm manifests under `.metafs/warm/dirs/<slug>/manifest.json` use `schema_version: 4`. When `--json` is passed, child stdout is redirected to stderr so stdout remains a valid single-line JSON envelope.
+`command: "sys warm"`. Language-agnostic; requires `warm_dirs` in `.metafs.json` / `.metafs/config.json` (else `NO_WARM_DIRS_CONFIGURED`). Defaults to `host` staging under `.metafs/warm/.tmp-stage-<pid>-<seq>/{work,ro-gitdir,index}` and runs under the read-only `git` shim (matching workspace mode). Warm manifests under `.metafs/warm/dirs/<slug>/manifest.json` use `schema_version: 4`. When `--json` is passed, child stdout is redirected to stderr so stdout remains a valid single-line JSON envelope.
 - `target`: `string` (`"host"` or workspace name)
 - `warm_dirs`: `string[]`
 - `command`: `string[]` *(on `--dry-run`)*

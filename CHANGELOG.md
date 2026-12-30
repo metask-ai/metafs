@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.0.2 (2026-12-30)
+
+Read-only `git` parity for host `sys warm`, two-tier progressive CLI help (`metafs help config` + rich subcommand `--help`), and a 58% smaller three-primitive `SKILL.md` (`4.5 KB`, zero comprehension regression on `H11–H14`). Keeps SQLite schemas unchanged (`state.db` `user_version = 5`, `resources.db` `user_version = 1`).
+
+### Fixed
+- **`sys warm --from host` read-only `git` shim parity (`src/cli/git_shim.zig`, `src/cli/exec_env.zig`, `src/cli/warm_cache.zig`)**: extracted `prepareReadonlyEnvForPaths`; host staging now uses `.tmp-stage-<pid>-<seq>/{work,ro-gitdir,index}` (preserving crash-cleanup prefix) and runs under the read-only `git` shim so read-only `git rev-parse` works while mutating `git` exits `126` and host `HEAD`/index stay untouched. Added paired fail-closed check on `ro_gitdir`/`index_path`, strict `readHeadSha` error handling, regular-file check (`st.kind == .file`) rejecting symlinked `.git/index` with `CLONE_FAILED`, and `defer` cleanup for `stage_index`.
+- **Three-primitive plugin metadata & worker briefs (`plugins/metafs/`)**: replaced legacy `"four-surface"` prompts in `plugin.json` and `.codex-plugin/plugin.json`, aligned descriptions across AGY/Claude/Codex manifests, exposed `warm_cache` in `metafs_prepare_worker` schema description, and added `--lock` + `- Warm cache:` lines to `buildWorkerBrief`.
+
+### Added
+- **Rich `--help` & `metafs help config` (`src/cli/help.zig`, `src/cli/args.zig`, `src/cli/root.zig`)**: reorganized `metafs --help` by primitive (`Isolation`, `Resource`, `Cache`, `Observe & Repair`, `Other`) with addressing reference and added full version-locked config schema + per-command reference docs (`details` field added to `--help --json`).
+- **Slim 3-primitive skills (`skills/metafs/SKILL.md`, `plugins/metafs/skills/metafs-{workspace,swarm}/SKILL.md`)**: cut `SKILL.md` from `10.7 KB` to `4.5 KB` (`51` lines) and `metafs-swarm/SKILL.md` from `9.9 KB` to `4.6 KB` (`53` lines) by removing v1 `adapters` baggage, clarifying relocatable vs path-pinned cache placement and `warm_dirs` pitfalls (array replacement, relative `exclude`, cold host `miss`, `hit` != compiler hit), and offloading flag lists and full schema to `metafs help`.
+- **Zero-config `H14` eval scenario (`bench/skill_eval/scenarios_l2.py`)**: tests autonomous `.metafs/config.json` creation (`dist` in `exclude_dirs`, `apps/svc/build-cache` in `warm_dirs` excluding relative `tmp`) + host `sys warm` read-only `git rev-parse`.
+
 ## v2.0.1 (2026-12-30)
 
 Linus-level hardening and performance release preparing `v2.0.x` for large real-world Zig/Rust monorepos (such as `metacodes`). Keeps SQLite schemas unchanged (`state.db` `user_version = 5`, `resources.db` `user_version = 1`).

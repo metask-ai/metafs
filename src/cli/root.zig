@@ -9,6 +9,7 @@ const cow = @import("cow");
 const git = @import("git");
 
 pub const args_mod = @import("args.zig");
+pub const help = @import("help.zig");
 pub const json_mod = @import("json.zig");
 pub const commands = @import("commands.zig");
 pub const exec_env = @import("exec_env.zig");
@@ -30,50 +31,6 @@ pub const VersionData = struct {
 pub const ErrorPayload = json_mod.ErrorPayload;
 pub const VersionEnvelope = json_mod.SuccessEnvelope;
 pub const ErrorEnvelope = json_mod.ErrorEnvelope;
-
-fn stripUsagePrefix(comptime s: []const u8) []const u8 {
-    const prefix = "usage: ";
-    return if (std.mem.startsWith(u8, s, prefix)) s[prefix.len..] else s;
-}
-
-const usage_text =
-    "metafs - Language-agnostic CoW workspace, resource, and cache orchestrator (CLI v2)\n\n" ++
-    "Usage:\n" ++
-    "  metafs version [--json]\n" ++
-    "  metafs --version [--json]\n" ++
-    "  metafs --help\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.update) ++ "\n\n" ++
-    "Mutating:\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.create) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.snap) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.restore) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.export_cmd) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.rm) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.pin) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.unpin) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.exec) ++ "\n\n" ++
-    "Read-only:\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.ls) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.show) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.diff) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.refs) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.leases) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.ops) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.env) ++ "\n\n" ++
-    "Sugar:\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.fork) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.try_cmd) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.status) ++ "\n\n" ++
-    "Operations (sys):\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.sys_init) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.sys_doctor) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.sys_gc) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.sys_pool_init) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.sys_warm) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.sys_lease_revoke) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.sys_resources_ls) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.sys_resources_release) ++ "\n\n" ++
-    "Warning: `metafs sys lease revoke <slot_id|lock:<lock_id>> --ack-unsafe` force-removes a lease or resource lock and may race with live processes.\n";
 
 pub fn zigVersionString() []const u8 {
     return comptime std.fmt.comptimePrint(
@@ -270,17 +227,22 @@ pub fn runWithEnv(
 
 fn writeHelp(stdout: *std.Io.Writer, json_mode: bool, h: args_mod.HelpArgs) core.ExitCode {
     const topic = h.topic orelse "metafs";
-    const usage = h.usage orelse usage_text;
+    const usage = h.usage orelse help.root_usage;
+    const details_opt: ?[]const u8 = if (h.topic) |t| help.detailsForTopic(t) else null;
     if (json_mode) {
         return json_mod.emitReadOnly(stdout, true, h.topic orelse "help", .{
             .topic = topic,
             .usage = usage,
+            .details = details_opt,
         }, &.{});
     }
     if (h.usage) |u| {
         stdout.print("{s}\n", .{u}) catch return .general_error;
+        if (details_opt) |d| {
+            stdout.print("\n{s}", .{d}) catch return .general_error;
+        }
     } else {
-        stdout.writeAll(usage_text) catch return .general_error;
+        stdout.writeAll(help.root_usage) catch return .general_error;
     }
     return .ok;
 }
@@ -387,6 +349,68 @@ test "v1 command emits CLI_V1_REMOVED with JSON v2 error envelope" {
     try std.testing.expect(!parsed.value.ok);
     try std.testing.expectEqual(@as(u32, 2), parsed.value.schema_version);
     try std.testing.expectEqualStrings("CLI_V1_REMOVED", parsed.value.@"error".code);
+}
+
+test "root --help, help config, sys warm --help, and create --help emit rich 3-primitive docs" {
+    const gpa = std.testing.allocator;
+    {
+        var out_buf: [8192]u8 = undefined;
+        var err_buf: [128]u8 = undefined;
+        var out_w: std.Io.Writer = .fixed(&out_buf);
+        var err_w: std.Io.Writer = .fixed(&err_buf);
+        const argv = [_][:0]const u8{ "metafs", "--help" };
+        try std.testing.expectEqual(core.ExitCode.ok, run(&argv, &out_w, &err_w));
+        const txt = out_w.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, txt, "Isolation:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "Resource:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "Cache:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "metafs help config") != null);
+    }
+    {
+        var out_buf: [8192]u8 = undefined;
+        var err_buf: [128]u8 = undefined;
+        var out_w: std.Io.Writer = .fixed(&out_buf);
+        var err_w: std.Io.Writer = .fixed(&err_buf);
+        const argv = [_][:0]const u8{ "metafs", "help", "config" };
+        try std.testing.expectEqual(core.ExitCode.ok, run(&argv, &out_w, &err_w));
+        const txt = out_w.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, txt, "warm_dirs") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "exclude_dirs") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "slots") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "bindings") != null);
+    }
+    {
+        var out_buf: [16384]u8 = undefined;
+        var err_buf: [128]u8 = undefined;
+        var out_w: std.Io.Writer = .fixed(&out_buf);
+        var err_w: std.Io.Writer = .fixed(&err_buf);
+        const argv = [_][:0]const u8{ "metafs", "help", "config", "--json" };
+        try std.testing.expectEqual(core.ExitCode.ok, run(&argv, &out_w, &err_w));
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, out_w.buffered(), "\n"), .{});
+        defer parsed.deinit();
+        const data = parsed.value.object.get("data").?.object;
+        try std.testing.expectEqualStrings("config", data.get("topic").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, data.get("details").?.string, "warm_dirs") != null);
+    }
+    {
+        var out_buf: [4096]u8 = undefined;
+        var err_buf: [128]u8 = undefined;
+        var out_w: std.Io.Writer = .fixed(&out_buf);
+        var err_w: std.Io.Writer = .fixed(&err_buf);
+        const argv = [_][:0]const u8{ "metafs", "sys", "warm", "--help" };
+        try std.testing.expectEqual(core.ExitCode.ok, run(&argv, &out_w, &err_w));
+        try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), "ro-gitdir") != null);
+    }
+    {
+        var out_buf: [4096]u8 = undefined;
+        var err_buf: [128]u8 = undefined;
+        var out_w: std.Io.Writer = .fixed(&out_buf);
+        var err_w: std.Io.Writer = .fixed(&err_buf);
+        const argv = [_][:0]const u8{ "metafs", "create", "--help" };
+        try std.testing.expectEqual(core.ExitCode.ok, run(&argv, &out_w, &err_w));
+        try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), "--seeds") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), "warm_cache") != null);
+    }
 }
 
 test {

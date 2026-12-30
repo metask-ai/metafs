@@ -1334,12 +1334,15 @@ async function main() {
               bindings_file: path.join(wihRuntimeOwn, "bindings.json"),
               slots: { region: "us-east", "server.ip": "10.0.1.10" },
             },
+            warmCache: [{ path: "target", status: "hit", reason: "seeded_from_warm" }],
             ownerScope: "src/",
             doneCriteria: "pass tests",
             mode: "subagent",
           });
           assert.ok(slotBrief.includes("region=us-east"), "worker_brief missing slot KV region");
           assert.ok(slotBrief.includes("server.ip=10.0.1.10"), "worker_brief missing flattened slot KV server.ip");
+          assert.ok(slotBrief.includes("--lock <name>[:count]"), "worker_brief missing --lock guidance");
+          assert.ok(slotBrief.includes("- Warm cache: target=hit(seeded_from_warm)"), "worker_brief missing warm cache status line");
           assert.ok(slotBrief.includes("Reply directly to the caller"), "subagent handoff missing");
         } finally {
           fs.rmSync(wihTmpDir, { recursive: true, force: true });

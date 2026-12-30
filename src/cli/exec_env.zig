@@ -1622,6 +1622,8 @@ pub const RunWarmCmdOpts = struct {
     lock_wait_timeout_s: u64 = 300,
     git_shim_override: ?core.GitShimMode = null,
     redirect_stdout_to_stderr: bool = false,
+    ro_gitdir: ?[]const u8 = null,
+    index_path: ?[]const u8 = null,
     cmd: []const [:0]const u8,
     t_cmd: []const u8,
 };
@@ -1732,11 +1734,48 @@ pub fn runCommandInStagingDir(
     }) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
     defer plan.deinit(a);
 
+    var shim_plan_opt: ?git_shim.ReadonlyEnvPlan = null;
+    defer if (shim_plan_opt) |*sp| sp.deinit(a);
+    if ((opts.ro_gitdir != null) != (opts.index_path != null)) {
+        return .{ .exit_code = @intFromEnum(json_mod.emitError(
+            env.stdout,
+            env.stderr,
+            env.json,
+            .general_error,
+            opts.t_cmd,
+            "INTERNAL_ERROR",
+            "host warm staging requires both ro_gitdir and index_path together (fail closed)",
+            false,
+            "",
+        )) };
+    }
+    if (opts.ro_gitdir) |ro_dir| {
+        const idx_path = opts.index_path.?;
+        shim_plan_opt = git_shim.prepareReadonlyEnvForPaths(
+            a,
+            env.io,
+            ctx.repo_store,
+            env.environ_map,
+            stage_dir,
+            idx_path,
+            ro_dir,
+            "sys-warm-host",
+            "host",
+        ) catch |err| {
+            const msg = std.fmt.allocPrint(a, "failed to prepare read-only git shim: {s}", .{@errorName(err)}) catch "failed to prepare read-only git shim";
+            defer if (!std.mem.eql(u8, msg, "failed to prepare read-only git shim")) a.free(msg);
+            return .{ .exit_code = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, opts.t_cmd, "INTERNAL_ERROR", msg, false, "ensure real git is installed and present in PATH")) };
+        };
+    }
+
     var child_env = env.environ_map.clone(a) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
     defer child_env.deinit();
     const trimmed_stage = if (stage_dir.len > 1) std.mem.trimEnd(u8, stage_dir, "/") else stage_dir;
     scrubGitEnvAndSetCeiling(&child_env, Dir.path.dirname(trimmed_stage)) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
     for (plan.entries) |entry| child_env.put(entry.key, entry.value) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
+    if (shim_plan_opt) |sp| {
+        for (sp.entries) |se| child_env.put(se.key, se.value) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
+    }
 
     var zig_shim_plan_opt: ?zig_shim.ZigShimEnvPlan = null;
     defer if (zig_shim_plan_opt) |*zp| zp.deinit(a);

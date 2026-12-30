@@ -389,7 +389,35 @@ pub fn prepareReadonlyEnv(
     ro_git_dir: []const u8,
 ) !ReadonlyEnvPlan {
     _ = repo;
-    if (ws.index_path.len == 0) return error.MissingIndex;
+    return prepareReadonlyEnvForPaths(
+        allocator,
+        io,
+        metafs_home,
+        environ_map,
+        ws.work_path,
+        ws.index_path,
+        ro_git_dir,
+        ws.node_id,
+        ws.name,
+    );
+}
+
+/// Ensures the readonly shim symlink exists, resolves real `git`, and returns the
+/// env entries to inject for any workspace or host-staging tree backed by a
+/// verified `ro-gitdir` and isolated `index_path`. Never emits `GIT_DIR`,
+/// `GIT_WORK_TREE`, or `GIT_INDEX_FILE`, and never falls back to `repo.git_dir_path`.
+pub fn prepareReadonlyEnvForPaths(
+    allocator: std.mem.Allocator,
+    io: Io,
+    metafs_home: []const u8,
+    environ_map: *const std.process.Environ.Map,
+    work_path: []const u8,
+    index_path: []const u8,
+    ro_git_dir: []const u8,
+    node_id: []const u8,
+    ws_name: []const u8,
+) !ReadonlyEnvPlan {
+    if (index_path.len == 0) return error.MissingIndex;
     if (ro_git_dir.len == 0 or !Dir.path.isAbsolute(ro_git_dir)) return error.MissingRoGitDir;
 
     if (verifyRoGitDirFiles(allocator, io, ro_git_dir) != null) {
@@ -435,15 +463,15 @@ pub fn prepareReadonlyEnv(
     owned_values[3] = canon_ro_git_dir;
     filled = 4;
     // ownership transferred into owned_values[3]
-    owned_values[4] = try allocator.dupe(u8, ws.work_path);
+    owned_values[4] = try allocator.dupe(u8, work_path);
     filled = 5;
-    owned_values[5] = try allocator.dupe(u8, ws.index_path);
+    owned_values[5] = try allocator.dupe(u8, index_path);
     filled = 6;
     owned_values[6] = try allocator.dupe(u8, real_git);
     filled = 7;
-    owned_values[7] = try allocator.dupe(u8, ws.node_id);
+    owned_values[7] = try allocator.dupe(u8, node_id);
     filled = 8;
-    owned_values[8] = try allocator.dupe(u8, ws.name);
+    owned_values[8] = try allocator.dupe(u8, ws_name);
     filled = 9;
 
     const entries = try allocator.alloc(core.EnvEntry, 9);

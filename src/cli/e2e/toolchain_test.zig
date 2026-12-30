@@ -53,9 +53,31 @@ test "E2E v2 Primitives: declarative warm_dirs, universal env, dual-layer config
     // Warm via host staging without touching host tree:
     // - noisy stdout must NOT corrupt `--json` single-line envelope (redirected to stderr)
     // - repo default_excludes (`.claude`) must NOT be cloned into staging dir
+    // - read-only git (e.g. `git rev-parse --short HEAD`) works via temporary ro-gitdir + shim
+    // - mutating git (e.g. `git commit`) fails closed with exit 126 and never changes host HEAD
+    var host_short_rev: []u8 = undefined;
+    var host_head_before: []u8 = undefined;
     {
+        var gr_short = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "rev-parse", "--short", "HEAD" }, false);
+        defer gr_short.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), gr_short.exit_code);
+        host_short_rev = try gpa.dupe(u8, std.mem.trim(u8, gr_short.stdout, " \t\r\n"));
+        var gr_head = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "rev-parse", "HEAD" }, false);
+        defer gr_head.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), gr_head.exit_code);
+        host_head_before = try gpa.dupe(u8, std.mem.trim(u8, gr_head.stdout, " \t\r\n"));
+    }
+    defer gpa.free(host_short_rev);
+    defer gpa.free(host_head_before);
+    {
+        const warm_script = try std.fmt.allocPrint(
+            gpa,
+            "test ! -e .claude/secret.txt && test \"$(git rev-parse --short HEAD)\" = \"{s}\" && (git commit --allow-empty -m nope; test $? -eq 126) && echo NOISY_STDOUT && mkdir -p build-cache/tmp && printf warm-v1 > build-cache/art.bin && printf junk > build-cache/tmp/junk.tmp",
+            .{host_short_rev},
+        );
+        defer gpa.free(warm_script);
         var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
-            "sys", "warm", "--json", "--", "sh", "-c", "test ! -e .claude/secret.txt && echo NOISY_STDOUT && mkdir -p build-cache/tmp && printf warm-v1 > build-cache/art.bin && printf junk > build-cache/tmp/junk.tmp",
+            "sys", "warm", "--json", "--", "sh", "-c", warm_script,
         });
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), r.exit_code);
@@ -65,6 +87,11 @@ test "E2E v2 Primitives: declarative warm_dirs, universal env, dual-layer config
         try std.testing.expectEqual(@as(usize, 1), j.value.object.get("data").?.object.get("harvested").?.array.items.len);
     }
     try std.testing.expect(!h.fileExists(h.repo_root, "build-cache"));
+    {
+        var gr_after = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "rev-parse", "HEAD" }, false);
+        defer gr_after.deinit(gpa);
+        try std.testing.expectEqualStrings(host_head_before, std.mem.trim(u8, gr_after.stdout, " \t\r\n"));
+    }
 
     // Create workspace -> seeded from warm cache (exclude `tmp/` applied, `.claude` excluded, `.env.local` seeded).
     var ws1_path: []u8 = undefined;
@@ -155,6 +182,33 @@ test "E2E v2 Primitives: declarative warm_dirs, universal env, dual-layer config
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
         try std.testing.expectEqualStrings("2", j.value.object.get("data").?.object.get("env").?.object.get("METAFS_BUILD_JOBS").?.string);
+    }
+
+    // Symlinked host `.git/index` (pointing at a valid index file so repo discovery succeeds)
+    // genuinely exercises `warm_cache.zig`'s `st.kind != .file` guard and fails closed with CLONE_FAILED.
+    {
+        const git_index = try std.Io.Dir.path.join(gpa, &.{ h.repo_root, ".git", "index" });
+        defer gpa.free(git_index);
+        const git_index_real = try std.Io.Dir.path.join(gpa, &.{ h.repo_root, ".git", "index.real" });
+        defer gpa.free(git_index_real);
+        try std.Io.Dir.renameAbsolute(git_index, git_index_real, h.io);
+        var restored = false;
+        defer if (!restored) {
+            std.Io.Dir.cwd().deleteFile(h.io, git_index) catch {};
+            std.Io.Dir.renameAbsolute(git_index_real, git_index, h.io) catch {};
+        };
+        try std.Io.Dir.cwd().symLink(h.io, "index.real", git_index, .{});
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "sys", "warm", "--json", "--", "true",
+        });
+        defer r.deinit(gpa);
+        try std.testing.expect(r.exit_code != 0);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expectEqualStrings("CLONE_FAILED", j.value.object.get("error").?.object.get("code").?.string);
+        try std.Io.Dir.cwd().deleteFile(h.io, git_index);
+        try std.Io.Dir.renameAbsolute(git_index_real, git_index, h.io);
+        restored = true;
     }
 
     // Verify local `.metafs/config.json` rejects legacy `adapters` cleanly (fail-closed across create/env/exec).

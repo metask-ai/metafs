@@ -1,8 +1,8 @@
 {
   "name": "metafs",
   "displayName": "MetaFS",
-  "version": "2.0.1",
-  "description": "Replace slow cold git worktrees for parallel AI agents and swarms with sub-second CoW MetaFS workspaces, dynamic port/dir bindings, pooled build leases, and safe host isolation.",
+  "version": "2.0.2",
+  "description": "Replace slow cold git worktrees for parallel AI agents and swarms with MetaFS's three primitives — Isolation (sub-second CoW workspaces and clean branch export), Resource (dynamic port/slot bindings, pooled build leases, and --lock mutexes), and Cache (declarative warm_dirs CoW caching).",
   "logo": "assets/logo.svg",
   "author": {
     "name": "MetaFS"
@@ -11,6 +11,6 @@
   "suggestedPrompts": [
     "Show MetaFS workspace overview, active leases, and host cleanliness",
     "Prepare isolated MetaFS workspaces for parallel swarm workers without git worktrees",
-    "Initialize MetaFS in this repository and explain the four-surface isolation workflow"
+    "Initialize MetaFS in this repository and explain the three-primitive workflow (Isolation, Resource, Cache)"
   ]
 }

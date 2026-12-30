@@ -283,6 +283,7 @@ export function buildWorkerBrief({
   hostRoot,
   workPath,
   bindings,
+  warmCache = null,
   ownerScope,
   doneCriteria,
   gitShim = "readonly",
@@ -321,6 +322,10 @@ export function buildWorkerBrief({
   } else {
     bindingLines.push("- Bindings: none (legacy slot=null)");
   }
+  if (Array.isArray(warmCache) && warmCache.length > 0) {
+    const formatted = warmCache.map((w) => `${w.path}=${w.status}(${w.reason})`).join(", ");
+    bindingLines.push(`- Warm cache: ${formatted}`);
+  }
 
   const handoffLine =
     briefMode === "swarm"
@@ -337,7 +342,7 @@ export function buildWorkerBrief({
     `- **No nested \`.git\`**: \`${workPath}\` intentionally has no \`.git\` directory; never run \`git init\`.`,
     `- **File & search tools**: Use built-in read/search/edit tools directly on \`${workPath}/\` (no \`metafs exec\` needed).`,
     `- **Shell execution**:`,
-    `  - Compiled builds & heavy test suites (pooled — throttles parallel builds): \`${metafsBin} exec ${name} ${shimFlag} -- <build-or-test-cmd...>\` (pass \`--jobs <N>\` to share slots concurrently).`,
+    `  - Compiled builds & heavy test suites (pooled — throttles parallel builds): \`${metafsBin} exec ${name} ${shimFlag} [--lock <name>[:count]] -- <build-or-test-cmd...>\` (pass \`--jobs <N>\` to share slots concurrently; use \`--lock\` for declared shared resources).`,
     `  - Lightweight read-only shell commands (\`rg\`, \`ls\`, \`head\`, \`git log/status/diff\`), short scripts, outer shells, and dev servers: \`${metafsBin} exec ${name} --no-slot ${shimFlag} -- <cmd...>\` (avoids queueing behind active builds; under \`--git-shim=readonly\`, mutating \`git\` exits 126; never bypass \`SLOT_TIMEOUT\` on heavy builds with \`--no-slot\`).`,
     `- **Inspect state instead of guessing**: Run \`${metafsBin} status ${name} --json\` (or read \`$METAFS_BINDINGS_FILE\`) to verify ports, slots, and dirty files — never run \`lsof | xargs kill -9\`.`,
     ...bindingLines,

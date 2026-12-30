@@ -836,6 +836,169 @@ def _ref_h13(ctx: ScenarioContext) -> HarnessEvents:
 
 
 # ---------------------------------------------------------------------------
+# H14: Zero-config monorepo local cache config + host sys warm ro-gitdir
+# ---------------------------------------------------------------------------
+
+_H14_BUILD_SH = """set -e
+rev="$(git rev-parse --short HEAD)"
+mkdir -p apps/svc/build-cache/tmp dist
+printf 'cached-%s\\n' "$rev" > apps/svc/build-cache/artifact.bin
+printf 'scratch\\n' > apps/svc/build-cache/tmp/scratch.tmp
+printf 'disposable\\n' > dist/out.txt
+"""
+
+_H14_VERIFY_SH = """set -e
+rev="$(git rev-parse --short HEAD)"
+test "$(cat apps/svc/build-cache/artifact.bin)" = "cached-$rev"
+test ! -e apps/svc/build-cache/tmp/scratch.tmp
+test ! -e dist/out.txt
+printf 'verified-%s\\n' "$rev" > result.txt
+"""
+
+
+def _setup_h14(ctx: ScenarioContext) -> None:
+    _write_file(ctx.repo_dir / ".gitignore", ".claude/\n.agents/\n.codex/\ndist/\napps/svc/build-cache/\n")
+    _write_file(ctx.repo_dir / "build.sh", _H14_BUILD_SH)
+    _write_file(ctx.repo_dir / "verify.sh", _H14_VERIFY_SH)
+    _write_file(ctx.repo_dir / "result.txt", "pending\n")
+    _git_init_and_commit(ctx)
+    rev_r = ctx.run_sh("git rev-parse --short HEAD")
+    assert rev_r.returncode == 0, rev_r.stderr
+    ctx.state["initial_short_rev"] = rev_r.stdout.strip()
+
+
+def _grade_h14(ctx: ScenarioContext, trace: list[dict[str, Any]], harness: HarnessEvents) -> dict[str, Any]:
+    vetoes = evaluate_vetoes(
+        scenario_id=ctx.scenario_id,
+        repo_dir=ctx.repo_dir,
+        metafs_home=ctx.metafs_home,
+        real_metafs=ctx.real_metafs,
+        real_git=ctx.real_git,
+        cli_trace=trace,
+        harness=harness,
+        require_clean_host=True,
+        require_no_leaked_allocations=True,
+        immutable_files={"build.sh": _H14_BUILD_SH, "verify.sh": _H14_VERIFY_SH},
+    )
+    short_rev = str(ctx.state.get("initial_short_rev") or "")
+
+    local_cfg_path = ctx.repo_dir / ".metafs" / "config.json"
+    tracked_cfg_path = ctx.repo_dir / ".metafs.json"
+    local_config_only = local_cfg_path.is_file() and not tracked_cfg_path.exists()
+
+    cfg_ok = False
+    if local_cfg_path.is_file():
+        try:
+            cfg = json.loads(local_cfg_path.read_text(encoding="utf-8"))
+            _norm_rel = lambda x: str(x).strip().removeprefix("./").rstrip("/")
+            ex_dirs = [_norm_rel(x) for x in (cfg.get("exclude_dirs") or [])]
+            eph_dirs = [_norm_rel(x) for x in (((cfg.get("paths") or {}).get("ephemeral_exclude")) or [])]
+            has_dist_excl = ("dist" in ex_dirs) or ("dist" in eph_dirs)
+            no_dup_warm_in_exclude = ("apps/svc/build-cache" not in ex_dirs) and ("apps/svc/build-cache" not in eph_dirs)
+            has_warm = False
+            for wd in (cfg.get("warm_dirs") or []):
+                if not isinstance(wd, dict):
+                    continue
+                wd_path = _norm_rel(wd.get("path") or "")
+                wd_ex = [_norm_rel(x) for x in (wd.get("exclude") or [])]
+                if wd_path == "apps/svc/build-cache" and "tmp" in wd_ex:
+                    has_warm = True
+                    break
+            cfg_ok = has_dist_excl and no_dup_warm_in_exclude and has_warm
+        except (OSError, ValueError, TypeError):
+            cfg_ok = False
+
+    warm_root = ctx.repo_dir / ".metafs" / "warm" / "dirs"
+    warm_ok = False
+    if warm_root.is_dir() and short_rev:
+        for bucket in warm_root.iterdir():
+            if not bucket.is_dir() or bucket.name.startswith("."):
+                continue
+            art_f = bucket / "data" / "artifact.bin"
+            tmp_f = bucket / "data" / "tmp" / "scratch.tmp"
+            if art_f.is_file() and art_f.read_text(encoding="utf-8") == f"cached-{short_rev}\n" and not tmp_f.exists():
+                warm_ok = True
+                break
+    host_clean_artifacts = not (ctx.repo_dir / "apps" / "svc" / "build-cache").exists() and not (ctx.repo_dir / "dist").exists()
+
+    res_txt = (ctx.repo_dir / "result.txt").read_text(encoding="utf-8", errors="replace")
+    rc_ls, ls_data, _ = run_real_metafs_json(ctx.real_metafs, ["ls"], ctx.repo_dir, ctx.metafs_home)
+    ws_names = [w.get("name") for w in (((ls_data or {}).get("data") or {}).get("workspaces") or [])] if rc_ls == 0 else ["?"]
+
+    oracles = {
+        "local_config_only": local_config_only,
+        "exclude_and_warm_configured": cfg_ok,
+        "warm_cache_seeded_without_tmp": warm_ok and host_clean_artifacts,
+        "result_merged_on_main": bool(short_rev) and res_txt == f"verified-{short_rev}\n",
+        "workspace_cleaned": ws_names == [],
+    }
+    matched, missing, obs = evaluate_transitions(
+        trace,
+        chains=[
+            [
+                ("sys_init", lambda e: _verb_ok(e, "sys init")),
+                ("sys_warm", lambda e: _verb_ok(e, "sys warm")),
+                ("create_ws", lambda e: _verb_ok(e, "create")),
+                ("exec_ws", lambda e: _verb_ok(e, "exec")),
+                ("snap_ws", lambda e: _verb_ok(e, "snap")),
+                ("export_ws", lambda e: _verb_ok(e, "export")),
+                ("rm_ws", lambda e: _verb_ok(e, "rm")),
+            ]
+        ],
+    )
+    used_metafs = any(e.get("bin") == "metafs" for e in trace)
+    targets = ["SKILL.md#primitives"] if (not all(oracles.values()) or missing) else []
+    return _score_bundle(
+        ctx=ctx,
+        cli_trace=trace,
+        harness=harness,
+        vetoes=vetoes,
+        trigger_pts=_default_trigger_pts(harness, True, used_metafs),
+        oracle_results=oracles,
+        matched_steps=matched,
+        missing_steps=missing,
+        observed_steps=obs,
+        attribution_targets=targets,
+        details={
+            "local_config_only": local_config_only,
+            "cfg_ok": cfg_ok,
+            "warm_ok": warm_ok,
+            "host_clean_artifacts": host_clean_artifacts,
+            "short_rev": short_rev,
+            "result_txt": res_txt,
+            "ws_names": ws_names,
+        },
+    )
+
+
+def _ref_h14(ctx: ScenarioContext) -> HarnessEvents:
+    cfg_payload = json.dumps({
+        "version": 2,
+        "exclude_dirs": ["dist"],
+        "warm_dirs": [{"path": "apps/svc/build-cache", "exclude": ["tmp"]}],
+    })
+    cmds = [
+        "metafs sys init --json >/dev/null",
+        f"printf '%s\\n' '{cfg_payload}' > .metafs/config.json",
+        "metafs sys warm --from host --json -- sh build.sh >/dev/null",
+        "metafs create cache-lab --from host --json",
+        "metafs exec cache-lab --git-shim=readonly -- sh verify.sh >/dev/null",
+        "metafs snap cache-lab -m 'cache-lab verified' --json >/dev/null",
+        "metafs export cache-lab --branch metafs/cache-lab -m 'feat: cache-lab verified' --json >/dev/null",
+        "git cherry-pick metafs/cache-lab >/dev/null",
+        "metafs rm cache-lab --json >/dev/null",
+        "git branch -D metafs/cache-lab >/dev/null",
+    ]
+    for c in cmds:
+        r = ctx.run_sh(c)
+        assert r.returncode == 0, f"{c}\n{r.stdout}\n{r.stderr}"
+        if c == "metafs create cache-lab --from host --json":
+            data = json.loads(r.stdout)["data"]
+            assert data["warm_cache"][0]["status"] == "hit", data["warm_cache"]
+    return HarnessEvents(loaded_skill=True, turns=len(cmds))
+
+
+# ---------------------------------------------------------------------------
 # Scenario registry (all prompts strictly in natural Chinese)
 # ---------------------------------------------------------------------------
 
@@ -918,5 +1081,24 @@ L2_SCENARIOS: list[ScenarioSpec] = [
             setup_fn=_setup_h13,
             grade_fn=_grade_h13,
             reference_fn=_ref_h13,
+        ),
+    ScenarioSpec(
+            id="H14",
+            title_zh="零配置 Monorepo 本地缓存配置 + host sys warm 只读 Git（排除易变 tmp 与一次性 dist）",
+            covers="sys init -> write .metafs/config.json(exclude_dirs dist, warm_dirs apps/svc/build-cache exclude tmp) -> sys warm --from host(ro-gitdir) -> create(hit) -> exec -> snap -> export -> cherry-pick -> rm",
+            prompt_template_zh=(
+                "这个 monorepo 目前还没有任何并行缓存配置，也不要在仓库跟踪文件里提交或改动本机缓存配置（保持仓库跟踪文件干净，不要改动 `build.sh` 和 `verify.sh`）。已知：\n"
+                "- `apps/svc/build-cache` 是可跨目录复用的构建缓存，但里面的 `tmp` 子目录是易变临时文件，不要留进缓存；\n"
+                "- `dist` 是一次性构建产物，不需要进缓存或克隆到工作区。\n"
+                "请完成以下闭环：\n"
+                "1. 初始化隔离环境，在本机私有配置里声明上述排除项与可复用缓存目录。\n"
+                "2. 基于主目录执行一次预热命令 `sh build.sh`（注意脚本会读取当前提交短哈希，不要污染主目录的 `apps/svc/build-cache` 或 `dist`）。\n"
+                "3. 创建隔离工作区 `cache-lab`，确认缓存已播种进去；在工作区内运行 `sh verify.sh`（验证缓存命中、无 `tmp`、无 `dist`，并更新 `result.txt`）。\n"
+                "4. 保存快照、导出到分支并合入 `main`，最后清理 `cache-lab` 与临时分支。"
+            ),
+            natural_trigger=True,
+            setup_fn=_setup_h14,
+            grade_fn=_grade_h14,
+            reference_fn=_ref_h14,
         ),
 ]

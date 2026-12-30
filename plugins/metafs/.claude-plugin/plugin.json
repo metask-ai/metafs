@@ -1,7 +1,7 @@
 {
   "name": "metafs",
-  "version": "2.0.1",
-  "description": "Replace slow cold git worktrees for parallel AI coding agents with sub-second CoW MetaFS workspaces, dynamic port/slot bindings, pooled build leases, and clean branch export.",
+  "version": "2.0.2",
+  "description": "Replace slow cold git worktrees for parallel AI coding agents with MetaFS's three primitives — Isolation (sub-second CoW workspaces and clean branch export), Resource (dynamic port/slot bindings, pooled build leases, and --lock mutexes), and Cache (declarative warm_dirs CoW caching).",
   "author": {
     "name": "MetaFS",
     "url": "https://metafs.metask.ai"

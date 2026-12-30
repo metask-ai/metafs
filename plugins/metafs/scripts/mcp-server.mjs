@@ -14,7 +14,7 @@ import {
 
 const SERVER_INFO = {
   name: "metafs-core",
-  version: "2.0.1",
+  version: "2.0.2",
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
@@ -64,7 +64,7 @@ const TOOLS = [
   {
     name: "metafs_prepare_worker",
     description:
-      "Provision an isolated MetaFS CoW workspace for a parallel agent or `/swarm` worker (replacing `git worktree` / `workspace: \"share\"`). Runs `metafs create <name> --from <from> --json` and returns `work_path`, `bindings`, `effects`, `recommended_subagent_call`, `recommended_swarm_call`, and a guardrail-marked `worker_brief`.",
+      "Provision an isolated MetaFS CoW workspace for a parallel agent or `/swarm` worker (replacing `git worktree` / `workspace: \"share\"`). Runs `metafs create <name> --from <from> --json` and returns `work_path`, `bindings`, `warm_cache`, `effects`, `recommended_subagent_call`, `recommended_swarm_call`, and a guardrail-marked `worker_brief`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -849,6 +849,7 @@ async function handlePrepareWorker(args) {
     hostRoot: gitRoot,
     workPath,
     bindings: data.bindings || null,
+    warmCache: data.warm_cache ?? null,
     ownerScope,
     doneCriteria,
     gitShim,
