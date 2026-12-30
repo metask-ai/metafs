@@ -118,4 +118,34 @@ test "E2E Adapters & Env: config, env formats, --strict-cache, and doctor adapte
         try std.testing.expectEqualStrings("cpp", adapters.items[0].object.get("adapter_id").?.string);
         try std.testing.expectEqualStrings("zig", adapters.items[1].object.get("adapter_id").?.string);
     }
+
+    // Dual-layer config: `.metafs/config.json` overrides `.metafs.json` without dirtying host git status.
+    try h.writeFile(h.repo_root, ".metafs.json", "{\"version\":1,\"adapters\":{\"enabled\":[\"zig\"],\"zig\":{\"warm_cache_cow\":true}}}");
+    {
+        var r_add = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", ".metafs.json" }, false);
+        defer r_add.deinit(gpa);
+        var r_ci = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "add shared metafs config",
+        }, false);
+        defer r_ci.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_ci.exit_code);
+    }
+    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"adapters\":{\"zig\":{\"warm_cache_cow\":false}}}");
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "local-override", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const wc = j.value.object.get("data").?.object.get("warm_cache").?.object;
+        try std.testing.expectEqualStrings("disabled", wc.get("zig").?.object.get("status").?.string);
+        try std.testing.expectEqualStrings("config_disabled", wc.get("zig").?.object.get("reason").?.string);
+    }
+    {
+        var gs = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "status", "--porcelain" }, false);
+        defer gs.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), gs.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, gs.stdout, ".metafs") == null);
+    }
 }

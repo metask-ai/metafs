@@ -293,7 +293,29 @@ test "E2E Warm Dispatch: polyglot rust+zig requires explicit --adapter and rejec
         _ = try assertV2OkEnvelope(j.value, "create");
     }
 
-    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "poly", "--dry-run", "--json" }, .usage_or_config, "INVALID_ARGUMENT");
+    // Default polyglot config has Zig warm enabled and Rust warm disabled -> selects Zig automatically.
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "warm", "poly", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV2OkEnvelope(j.value, "sys warm");
+        try std.testing.expectEqualStrings("zig", data.get("adapter").?.string);
+        try std.testing.expectEqualStrings("Debug", data.get("optimize").?.string);
+        try std.testing.expectEqualStrings("", data.get("step").?.string);
+    }
+
+    // When both adapters opt in to warm caching, ambiguous `sys warm` requires explicit --adapter.
+    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"adapters\":{\"rust\":{\"warm_target_cow\":true},\"zig\":{\"warm_cache_cow\":true}}}");
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "poly-both", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "sys", "warm", "poly-both", "--dry-run", "--json" }, .usage_or_config, "INVALID_ARGUMENT");
 
     {
         const r = try h.runCli(&.{ "metafs", "sys", "warm", "poly", "--adapter", "zig", "--dry-run", "--json" });
@@ -304,7 +326,7 @@ test "E2E Warm Dispatch: polyglot rust+zig requires explicit --adapter and rejec
         defer j.deinit();
         const data = try assertV2OkEnvelope(j.value, "sys warm");
         try std.testing.expectEqualStrings("zig", data.get("adapter").?.string);
-        try std.testing.expectEqualStrings("", data.get("optimize").?.string);
+        try std.testing.expectEqualStrings("Debug", data.get("optimize").?.string);
         try std.testing.expectEqualStrings("", data.get("step").?.string);
     }
     {

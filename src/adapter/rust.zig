@@ -100,6 +100,39 @@ pub const RustWarmKeyInput = struct {
     effective_rustflags: []const u8 = "",
 };
 
+pub const RustWarmAbiKeyInput = struct {
+    rustc_vv: []const u8,
+    profile: []const u8 = "dev",
+    target_triple: ?[]const u8 = null,
+    features: []const u8 = "",
+    effective_rustflags: []const u8 = "",
+};
+
+/// Compute a collision-free SHA-256 hex key (v3) scoped to Rust toolchain ABI.
+/// Omits `b0_tree_sha` and `Cargo.lock` so Cargo's own fingerprint checks allow incremental cross-commit reuse.
+pub fn computeRustWarmKeyV3(input: RustWarmAbiKeyInput) [64]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("metafs:rust-warm-key:v3\x00");
+    updateLenPrefixed(&hasher, input.rustc_vv);
+    updateLenPrefixed(&hasher, input.profile);
+    if (input.target_triple) |triple| {
+        if (triple.len > 0) {
+            hasher.update(&.{1});
+            updateLenPrefixed(&hasher, triple);
+        } else {
+            hasher.update(&.{0});
+        }
+    } else {
+        hasher.update(&.{0});
+    }
+    updateLenPrefixed(&hasher, input.features);
+    updateLenPrefixed(&hasher, input.effective_rustflags);
+
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
 /// Compute a collision-free SHA-256 hex key (v2) for Rust `warm_target_cow` base validation.
 /// Uses length-prefixed framing over every field plus explicit presence bytes for optional
 /// `cargo_lock_bytes` and `target_triple`.
@@ -579,4 +612,38 @@ test "computeRustWarmKey changes on every input field and distinguishes null vs 
     for (base) |ch| {
         try std.testing.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
     }
+}
+
+test "computeRustWarmKeyV3 keys strictly on ABI and normalizes null/empty target" {
+    const base_in: RustWarmAbiKeyInput = .{
+        .rustc_vv = "rustc 1.95.0\nhost: x86_64",
+        .profile = "dev",
+        .target_triple = null,
+        .features = "default,serde",
+        .effective_rustflags = "-C\x1ftarget-cpu=native",
+    };
+    const base = computeRustWarmKeyV3(base_in);
+    var mod = base_in;
+    mod.target_triple = "";
+    try std.testing.expectEqualStrings(&base, &computeRustWarmKeyV3(mod));
+
+    mod = base_in;
+    mod.rustc_vv = "rustc 1.96.0\nhost: x86_64";
+    try std.testing.expect(!std.mem.eql(u8, &base, &computeRustWarmKeyV3(mod)));
+
+    mod = base_in;
+    mod.profile = "release";
+    try std.testing.expect(!std.mem.eql(u8, &base, &computeRustWarmKeyV3(mod)));
+
+    mod = base_in;
+    mod.target_triple = "aarch64-unknown-linux-musl";
+    try std.testing.expect(!std.mem.eql(u8, &base, &computeRustWarmKeyV3(mod)));
+
+    mod = base_in;
+    mod.features = "default";
+    try std.testing.expect(!std.mem.eql(u8, &base, &computeRustWarmKeyV3(mod)));
+
+    mod = base_in;
+    mod.effective_rustflags = "-D\x1fwarnings";
+    try std.testing.expect(!std.mem.eql(u8, &base, &computeRustWarmKeyV3(mod)));
 }

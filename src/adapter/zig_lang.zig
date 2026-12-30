@@ -61,6 +61,37 @@ fn updateLenPrefixed(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8) vo
     hasher.update(bytes);
 }
 
+pub const ZigWarmAbiKeyInput = struct {
+    zig_version: []const u8,
+    optimize: []const u8 = "",
+    target_triple: ?[]const u8 = null,
+};
+
+fn updateOptionalNonEmpty(hasher: *std.crypto.hash.sha2.Sha256, opt: ?[]const u8) void {
+    if (opt) |val| {
+        if (val.len > 0) {
+            hasher.update(&.{1});
+            updateLenPrefixed(hasher, val);
+            return;
+        }
+    }
+    hasher.update(&.{0});
+}
+
+/// Compute a collision-free SHA-256 hex key (v2) scoped to Zig toolchain ABI.
+/// Omits `b0_tree_sha` and `step` so content-addressed `.zig-cache/` entries survive across commits and steps.
+pub fn computeZigWarmKeyV2(input: ZigWarmAbiKeyInput) [64]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("metafs:zig-warm-key:v2\x00");
+    updateLenPrefixed(&hasher, input.zig_version);
+    updateLenPrefixed(&hasher, core.effectiveZigOptimize(input.optimize));
+    updateOptionalNonEmpty(&hasher, input.target_triple);
+
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
 /// Compute a collision-free SHA-256 hex key (v1) for Zig `warm_cache_cow` base validation.
 /// Uses length-prefixed framing over every field plus an explicit presence byte for optional
 /// `target_triple`.
@@ -142,7 +173,7 @@ test "zig detect, policyRules, and in-work-tree cache env" {
         try std.testing.expect(detect(io, root_abs));
     }
 
-    const cfg_empty: core.AdapterConfig = .{};
+    const cfg_empty: core.AdapterConfig = .{ .zig = .{ .warm_cache_cow = false } };
     const r_empty = policyRules(&cfg_empty);
     try std.testing.expectEqual(@as(usize, 2), r_empty.len);
     try std.testing.expectEqualStrings(".zig-cache/", r_empty[0].rel_pattern);
@@ -153,6 +184,12 @@ test "zig detect, policyRules, and in-work-tree cache env" {
         try std.testing.expectEqual(core.SeedMode.empty, rule.seed_mode);
         try std.testing.expectEqualStrings("adapter:zig", rule.source_rule);
     }
+
+    const cfg_default: core.AdapterConfig = .{};
+    const r_default = policyRules(&cfg_default);
+    try std.testing.expectEqual(@as(usize, 2), r_default.len);
+    try std.testing.expectEqual(core.SeedMode.cow_from_warm_base, r_default[0].seed_mode);
+    try std.testing.expectEqual(core.SeedMode.empty, r_default[1].seed_mode);
 
     const cfg_warm: core.AdapterConfig = .{ .zig = .{ .warm_cache_cow = true } };
     const r_warm = policyRules(&cfg_warm);
@@ -211,4 +248,19 @@ test "computeZigWarmKeyV1 is deterministic and sensitive to every field" {
     mod = base_in;
     mod.target_triple = "x86_64-linux-musl";
     try std.testing.expect(!std.mem.eql(u8, &k_base, &computeZigWarmKeyV1(mod)));
+}
+
+test "computeZigWarmKeyV2 normalizes default Debug and null/empty target while isolating ABI axes" {
+    const k_default = computeZigWarmKeyV2(.{ .zig_version = "0.16.0" });
+    const k_debug = computeZigWarmKeyV2(.{ .zig_version = "0.16.0", .optimize = "Debug", .target_triple = "" });
+    try std.testing.expectEqualStrings(&k_default, &k_debug);
+
+    const k_rel = computeZigWarmKeyV2(.{ .zig_version = "0.16.0", .optimize = "ReleaseSafe" });
+    try std.testing.expect(!std.mem.eql(u8, &k_default, &k_rel));
+
+    const k_ver = computeZigWarmKeyV2(.{ .zig_version = "0.16.1", .optimize = "Debug" });
+    try std.testing.expect(!std.mem.eql(u8, &k_default, &k_ver));
+
+    const k_tgt = computeZigWarmKeyV2(.{ .zig_version = "0.16.0", .optimize = "Debug", .target_triple = "x86_64-linux-musl" });
+    try std.testing.expect(!std.mem.eql(u8, &k_default, &k_tgt));
 }

@@ -176,8 +176,8 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 | 语言 | 策略 | 有效之处 | 诚实限制 |
 | --- | --- | --- | --- |
 | **C / C++** | `ccache` 为主，`sccache` 兜底（工作树内 `build/`、`cmake-build-*`） | 跨工作区路径维持高 direct hit 命中率 | `sccache` 禁用 `-ffile-prefix-map` 与 `SCCACHE_DIRECT` 以防 `0%` 命中 |
-| **Rust** | `metafs sys warm <ws>` + `create --copy-build-cache`（剥离 `incremental/`，工作树内 `target/`） | 在 [RESULTS_COW_CACHE.md](bench/RESULTS_COW_CACHE.md) 中 `68.32 ms`（`13/13` fresh，较冷构建提速 `30.08×`） | `b0_tree_sha`、`Cargo.lock`、`rustc -vV`、profile、target、features 或 `RUSTFLAGS` 任一变化都会导致 warm key 未命中 |
-| **Zig** | 共享 `ZIG_GLOBAL_CACHE_DIR` + CoW `.zig-cache` | 较空缓存：Debug `3.93×` / ReleaseSafe `1.61×` | Zig `0.16.0` `.zig-cache` 内嵌绝对路径，跨工作区会触发部分重编 |
+| **Rust** | `metafs sys warm [--from host\|<ws>]`（显式开启 `warm_target_cow: true`，按 ABI 键缓存剥离 `incremental/` 的 `target/`） | 在 [RESULTS_COW_CACHE.md](bench/RESULTS_COW_CACHE.md) 中 `68.32 ms`（`13/13` fresh，较冷构建提速 `30.08×`）；依赖 Cargo 指纹跨提交复用 | `rustc -vV`、profile、target、features 或 `RUSTFLAGS` 任一变化会未命中 ABI warm key |
+| **Zig** | 共享 `ZIG_GLOBAL_CACHE_DIR` + 默认开启的 ABI 键 `.zig-cache/` CoW 缓存（在干净 `metafs exec` 构建后自动收割，受 `build.warm_max_mb` 默认 `4096` 上限 LRU 管控） | 较空缓存：Debug `3.93×` / ReleaseSafe `1.61×`；无需手动预热即可跨提交与跨 step 增量复用 | 当 `.zig-cache/` 含 tracked 文件或在 `.metafs.json` / `.metafs/config.json` 设为 `warm_cache_cow: false` 时关闭 |
 | **JS / Python / 其他** | 通用 CoW + 排除策略（`--exclude`、`.metafs.json`） | CoW 隔离、快照、分支与恢复开箱即用 | **尚无专用语言适配器与基准数据** |
 
 ### AI Agent 与三大宿主集成（可靠性分级）

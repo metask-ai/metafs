@@ -200,7 +200,7 @@ pub const PoolInitArgs = struct {
 };
 
 pub const WarmArgs = struct {
-    ws: []const u8,
+    ws: ?[]const u8 = null,
     adapter: ?[]const u8 = null,
     profile: ?[]const u8 = null,
     optimize: ?[]const u8 = null,
@@ -364,7 +364,7 @@ pub const usage = struct {
     pub const sys_doctor = "usage: metafs sys doctor [--repair] [--rebuild-cache] [--dry-run] [--json]";
     pub const sys_gc = "usage: metafs sys gc [--purge-warm-cache] [--dry-run] [--json]";
     pub const sys_pool_init = "usage: metafs sys pool init [--size <N><M|G|T>] [--fs btrfs|xfs] [--path <dir>] [--dry-run] [--json]";
-    pub const sys_warm = "usage: metafs sys warm <ws> [--adapter rust|zig] [--profile dev|release] [--optimize Debug|ReleaseSafe|ReleaseFast|ReleaseSmall] [--step <step>] [--target triple] [--features csv] [--offline] [--jobs N] [--no-slot] [--dry-run] [--json]";
+    pub const sys_warm = "usage: metafs sys warm [<ws>|--from host|<ws>] [--adapter rust|zig] [--profile dev|release] [--optimize Debug|ReleaseSafe|ReleaseFast|ReleaseSmall] [--step <step>] [--target triple] [--features csv] [--offline] [--jobs N] [--no-slot] [--dry-run] [--json]";
     pub const sys_lease_revoke = "usage: metafs sys lease revoke <slot_id> --ack-unsafe [--dry-run] [--json]";
     pub const sys_resources = "usage: metafs sys resources <ls|release <owner_token>> [--json]";
     pub const sys_resources_ls = "usage: metafs sys resources ls [--json]";
@@ -1729,6 +1729,7 @@ fn parseSysWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
     var json = json_in;
     var dry_run = dry_in;
     var ws: ?[]const u8 = null;
+    var from_src: ?[]const u8 = null;
     var warm_adapter: ?[]const u8 = null;
     var profile: ?[]const u8 = null;
     var optimize: ?[]const u8 = null;
@@ -1799,6 +1800,15 @@ fn parseSysWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
             }
             i += 1;
             target_triple = rest[i];
+        } else if (std.mem.eql(u8, a, "--from")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("sys warm", "missing value for --from", "pass --from host|<ws>");
+            }
+            i += 1;
+            if (from_src != null) {
+                return fail("sys warm", a, "duplicate --from option");
+            }
+            from_src = rest[i];
         } else if (std.mem.eql(u8, a, "--features")) {
             if (i + 1 >= rest.len) {
                 return fail("sys warm", "missing value for --features", "pass --features <csv>");
@@ -1813,7 +1823,10 @@ fn parseSysWarm(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRe
             return fail("sys warm", a, "unexpected extra positional argument");
         }
     }
-    const target_ws = ws orelse return fail("sys warm", "missing <ws> argument", u);
+    if (ws != null and from_src != null) {
+        return fail("sys warm", "conflicting positional <ws> and --from", u);
+    }
+    const target_ws: ?[]const u8 = from_src orelse ws;
     const has_rust_flags = (profile != null or features_csv != null or offline);
     const has_zig_flags = (optimize != null or step != null);
     if (has_rust_flags and has_zig_flags) {
@@ -2238,7 +2251,7 @@ test "all 26 canonical CLI v2 commands parse accurately" {
         try std.testing.expect(r == .ok);
         try std.testing.expectEqualStrings("sys warm", commandName(r.ok.command));
         const w = r.ok.command.sys_warm;
-        try std.testing.expectEqualStrings("w1", w.ws);
+        try std.testing.expectEqualStrings("w1", w.ws.?);
         try std.testing.expect(w.adapter == null);
         try std.testing.expectEqualStrings("release", w.profile.?);
         try std.testing.expectEqualStrings("x86_64-unknown-linux-musl", w.target_triple.?);
@@ -2247,10 +2260,26 @@ test "all 26 canonical CLI v2 commands parse accurately" {
         try std.testing.expectEqual(@as(?u32, 8), w.jobs);
         try std.testing.expect(w.no_slot);
 
+        const r_host_default = parse(&.{ "metafs", "sys", "warm" });
+        try std.testing.expect(r_host_default == .ok);
+        try std.testing.expect(r_host_default.ok.command.sys_warm.ws == null);
+
+        const r_from_host = parse(&.{ "metafs", "sys", "warm", "--from", "host", "--adapter", "zig" });
+        try std.testing.expect(r_from_host == .ok);
+        try std.testing.expectEqualStrings("host", r_from_host.ok.command.sys_warm.ws.?);
+        try std.testing.expectEqualStrings("zig", r_from_host.ok.command.sys_warm.adapter.?);
+
+        const r_from_ws = parse(&.{ "metafs", "sys", "warm", "--from", "w1" });
+        try std.testing.expect(r_from_ws == .ok);
+        try std.testing.expectEqualStrings("w1", r_from_ws.ok.command.sys_warm.ws.?);
+
+        const r_dup_src = parse(&.{ "metafs", "sys", "warm", "w1", "--from", "host" });
+        try std.testing.expect(r_dup_src == .err);
+
         const rz = parse(&.{ "metafs", "sys", "warm", "z1", "--adapter", "zig", "--optimize", "ReleaseSafe", "--step", "check", "--target", "x86_64-linux-musl", "--jobs", "4" });
         try std.testing.expect(rz == .ok);
         const wz = rz.ok.command.sys_warm;
-        try std.testing.expectEqualStrings("z1", wz.ws);
+        try std.testing.expectEqualStrings("z1", wz.ws.?);
         try std.testing.expectEqualStrings("zig", wz.adapter.?);
         try std.testing.expectEqualStrings("ReleaseSafe", wz.optimize.?);
         try std.testing.expectEqualStrings("check", wz.step.?);

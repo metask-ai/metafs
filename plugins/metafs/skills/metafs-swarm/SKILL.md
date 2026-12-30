@@ -9,7 +9,7 @@ Use this runbook whenever you coordinate parallel coding agents or isolated risk
 
 ## Why MetaFS Replaces `git worktree`
 - **Project-local `<repo>/.metafs/` storage**: zero writes outside the repo for code copies (`nodes/`), `state.db`, `runtime/`, `ephemeral/`, `warm/`, or `shims/`; `mv <repo>` works with zero migration; two-layer Git barrier shields `.metafs/` from `git clean -fdx` and blocks raw `git` inside `work/` with exit `128`.
-- **Sub-second CoW with seeds & warm build cache**: avoids cold `target/` / `node_modules/` / `.zig-cache/` rebuilds across every worker.
+- **Sub-second CoW with seeds & ABI-keyed warm cache**: Zig repos default to self-populating `.zig-cache/` CoW caching bounded by `build.warm_max_mb` (auto-harvested from clean `metafs exec` builds across commits); Rust `warm_target_cow` is opt-in and `metafs sys warm` defaults to `host` `HEAD`.
 - **Deterministic runtime isolation (`Binding` + `slots`)**: each workspace gets its own `slot`, `namespace`, safe non-ephemeral TCP ports (`20000–29999` by default via pure host-global `~/.metafs/resources.db` with zero project metadata), `dirs`, and lifecycle-bound free KV variables (`slots` / `METAFS_SLOT_*`) wiped on `rm`.
 - **Global build concurrency control (`Lease`)**: `metafs exec <ws> -- <cmd>` throttles parallel heavy builds automatically instead of OOM-thrashing the host.
 - **Zero `.git/worktrees/` or host branch pollution**: O(1) `snap`, `restore`, `diff`, `export`, and `rm`.
@@ -36,7 +36,7 @@ Keep write commands minimal (`create`, `exec`, `snap`, `export`, `rm`, `restore`
 ### Step 0: Check State
 - Ensure `git` is installed and the target directory is a Git repository with at least one commit (run `git init` and make an initial commit first if needed).
 - Call `metafs_overview` (or `metafs ls --json`).
-- If the repo is not initialized yet, run `metafs sys init --json` once. (Declare dynamic `slots` in `.metafs.json`; there is no `metafs slot` subcommand.)
+- If the repo is not initialized yet, run `metafs sys init --json` once. (Declare shared `slots`/config in `.metafs.json` or machine-local overrides in gitignored `.metafs/config.json`; there is no `metafs slot` subcommand.)
 - If `ops` shows any `needs_doctor` item, run `metafs sys doctor --repair --json` before spawning workers.
 
 ### Step 1: Provision Worker Workspaces (NEVER `workspace: "share"` / `"branch"`)

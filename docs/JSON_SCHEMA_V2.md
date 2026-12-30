@@ -131,8 +131,14 @@ Emitted on `create`, `fork`, `show <ws>`, and `status` (`null` for legacy `slot 
 
 `"creating" | "ready" | "deleting" | "corrupted"` (no `"pruned"` tombstone state; deleted workspaces move to `deleted_workspaces` audit rows and become `"absent"`).
 
-## `.metafs.json`, `min_free_disk_mb`, and `git_shim`
+## `.metafs.json`, `.metafs/config.json`, `min_free_disk_mb`, `build.warm_max_mb`, and `git_shim`
 
+Configuration loads in two layers unless `--config <path>` is passed explicitly:
+1. `<repo>/.metafs.json` (optional, committed, team-shared).
+2. `<repo>/.metafs/config.json` (optional, gitignored, machine-local private overrides merged onto `.metafs.json`; object sections `adapters`, `paths`, `build`, `bindings`, and `slots` merge cleanly while individual `slots.<name>` and `bindings.shared.<name>` entries replace atomically).
+
+- `build.warm_max_mb`: `integer` (default `4096`; `0` disables warm cache pruning and LRU bucket eviction under `.metafs/warm/*`).
+- `adapters.zig.warm_cache_cow`: `boolean` (default `true`; auto-harvests `.zig-cache/` into an ABI-keyed `.metafs/warm/zig-warm-cache/<key>` after clean `metafs exec` builds unless disabled or `.zig-cache/` contains tracked files).
 - `min_free_disk_mb`: `integer` (default `512`; `0` disables the `statfs` floor check on `create` / `fork`; below floor returns exit `5` / `DISK_SPACE_LOW`).
 - `git_shim`: `"off" | "readonly"` (default `"off"`; overridable per invocation with `--git-shim=readonly|off`).
   - Under `"readonly"`, `env`/`exec` prepend `<repo>/.metafs/shims/readonly` to `PATH`, scrub ambient `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `PAGER` / `MANPAGER` / `BROWSER` / `LESSOPEN` / `LESSCLOSE`, pin `--no-pager` / `-c core.pager=cat` / `-c diff.autoRefreshIndex=false` / `GIT_OPTIONAL_LOCKS=0`, and point `METAFS_GIT_SHIM_GIT_DIR` at canonical `<node_dir>/ro-gitdir` (dir `0755`, detached `HEAD` + canonical `commondir` files `0444`, **never** a GC root, **never** registered in `.git/worktrees/`).
@@ -254,6 +260,7 @@ Read-only (`op_id: null`, `effects: null`).
 - `adapters`: `string[]`
 - `rust_warm_seeded`: `boolean`
 - `zig_warm_seeded`: `boolean`
+- `warm_cache`: `{ zig: WarmCacheAdapterStatus | null, rust: WarmCacheAdapterStatus | null }` where each status is `{ status: "hit" | "miss" | "disabled" | "skipped", reason: string | null, provenance: string | null, warm_key: string | null, size_bytes: integer | null, age_ms: integer | null }` (populated identically on `--dry-run`)
 - `bindings`: `BindingsObject`
 - `duration_ms`: `integer`
 
@@ -495,16 +502,18 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 - `commands`: `string[]`
 - `next_steps`: `string[]`
 
-#### 23. `sys warm` (`metafs sys warm <ws> [--adapter rust|zig] [--profile dev|release] [--optimize Debug|ReleaseSafe|ReleaseFast|ReleaseSmall] [--step <step>] [--target triple] [--features csv] [--offline] [--jobs N] [--no-slot] [--dry-run] --json`)
-`command: "sys warm"`.
+#### 23. `sys warm` (`metafs sys warm [<ws>|--from host|<ws>] [--adapter rust|zig] [--profile dev|release] [--optimize Debug|ReleaseSafe|ReleaseFast|ReleaseSmall] [--step <step>] [--target triple] [--features csv] [--offline] [--jobs N] [--no-slot] [--dry-run] --json`)
+`command: "sys warm"`. Defaults to `host` `HEAD` when no `<ws>` or `--from` is provided. Warm keys are scoped strictly to toolchain ABI (no `b0_tree_sha`), and manifests use `schema_version: 3` with `size_bytes`.
 Common fields:
 - `adapter`: `"rust" | "zig"` *(additive under `schema_version = 2`)*
-- `node_id`: `string`
+- `source`: `string` (`"host"` or workspace name)
+- `node_id`: `string | null` (`null` when warming from `host`)
 - `warm_key`: `string`
-- `b0_tree_sha`: `string`
+- `source_commit_sha`: `string`
 - `cache_dir`: `string`
 - `target_triple`: `string | null`
-- `provenance`: `string`
+- `provenance`: `string` (`"metafs_warm_clean_b0_build"` or `"metafs_auto_harvest"`)
+- `size_bytes`: `integer` (omitted on `--dry-run`)
 
 Rust-only fields:
 - `profile`: `string`

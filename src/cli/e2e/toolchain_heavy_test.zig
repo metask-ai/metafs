@@ -299,6 +299,68 @@ test "E2E Toolchain Rust: unified offline Rust warm_target_cow, release anti-poi
         try std.testing.expect(!j.value.object.get("data").?.object.get("rust_warm_seeded").?.bool);
     }
 
+    // Cross-commit ABI reuse: committing a source change on main must still hit the ABI-keyed Rust warm cache.
+    try h.writeFile(h.repo_root, "src/main.rs", "fn main() { println!(\"V2_MAIN\"); }\n");
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", "src/main.rs" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "v2 main rust",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+    var w4_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w4", "--config", cfg_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("rust_warm_seeded").?.bool);
+        try std.testing.expectEqualStrings("hit", data.get("warm_cache").?.object.get("rust").?.object.get("status").?.string);
+        w4_path = try gpa.dupe(u8, data.get("work_path").?.string);
+    }
+    defer gpa.free(w4_path);
+    {
+        const cargo_res = try std.process.run(gpa, h.io, .{
+            .argv = &.{ test_bin, "exec", "w4", "--", "cargo", "build", "--offline", "--profile", "release" },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+        });
+        defer gpa.free(cargo_res.stdout);
+        defer gpa.free(cargo_res.stderr);
+        try std.testing.expectEqual(@as(u8, 0), cargo_res.term.exited);
+        const bin_path = try Dir.path.join(gpa, &.{ w4_path, "target/release/warmunified" });
+        defer gpa.free(bin_path);
+        const run_res = try std.process.run(gpa, h.io, .{ .argv = &.{bin_path} });
+        defer gpa.free(run_res.stdout);
+        defer gpa.free(run_res.stderr);
+        try std.testing.expectEqual(@as(u8, 0), run_res.term.exited);
+        try std.testing.expectEqualStrings("V2_MAIN\n", run_res.stdout);
+    }
+
+    // Creating with --copy-build-cache must skip warm seeding with already_present and preserve copied target/.
+    var wcopy_path: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w-copy", "--from", "w2", "--copy-build-cache", "--config", cfg_z, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(!data.get("rust_warm_seeded").?.bool);
+        const rw = data.get("warm_cache").?.object.get("rust").?.object;
+        try std.testing.expectEqualStrings("skipped", rw.get("status").?.string);
+        try std.testing.expectEqualStrings("already_present", rw.get("reason").?.string);
+        wcopy_path = try gpa.dupe(u8, data.get("work_path").?.string);
+    }
+    defer gpa.free(wcopy_path);
+    try std.testing.expect(h.fileExists(wcopy_path, "target/release/warmunified"));
+
     const tmp_sentinel_rel = "warm/rust-warm-target/.tmp-active-test/sentinel.txt";
     try h.writeFile(repo_store, tmp_sentinel_rel, "live-warm\n");
     const db_plain = try h.projectDbPath(gpa);
@@ -515,11 +577,6 @@ test "E2E Toolchain Zig: sys warm zig-warm-cache CoW seeding, cross-path o/ reus
         try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
     }
 
-    try h.writeFile(
-        h.repo_root,
-        ".metafs.json",
-        "{\"version\":1,\"adapters\":{\"enabled\":[\"zig\"],\"zig\":{\"warm_cache_cow\":true,\"warm_optimize\":\"Debug\"}}}",
-    );
     {
         const r = try h.runCli(&.{ "metafs", "sys", "init", "--adapters", "zig", "--json" });
         defer gpa.free(r.stdout);
@@ -527,7 +584,8 @@ test "E2E Toolchain Zig: sys warm zig-warm-cache CoW seeding, cross-path o/ reus
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
 
-    // Before warming, zig_warm_seeded must be false.
+    // Zero-config default: zig warm_cache_cow is ON with no .metafs.json; before any build, status is miss(no_warm_cache).
+    var z1_work: []u8 = undefined;
     {
         const r = try h.runCli(&.{ "metafs", "create", "zbase", "--json" });
         defer gpa.free(r.stdout);
@@ -537,12 +595,74 @@ test "E2E Toolchain Zig: sys warm zig-warm-cache CoW seeding, cross-path o/ reus
         defer j.deinit();
         const data = try assertV2OkEnvelope(j.value, "create");
         try std.testing.expect(!data.get("zig_warm_seeded").?.bool);
+        const zw = data.get("warm_cache").?.object.get("zig").?.object;
+        try std.testing.expectEqualStrings("miss", zw.get("status").?.string);
+        try std.testing.expectEqualStrings("no_warm_cache", zw.get("reason").?.string);
+        z1_work = try gpa.dupe(u8, data.get("work_path").?.string);
+    }
+    defer gpa.free(z1_work);
+
+    // 1. Auto-harvest from zero-config `metafs exec zbase -- sh -c "zig build"`.
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "zbase", "--", "sh", "-c", "zig build" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
 
-    // Dry-run must return adapter="zig", zig_version=null, and leave warm dir absent.
+    // 2. Cross-commit incremental reuse: edit README.md + src/msg.zig on main (new b0_tree_sha), create z_auto with NO sys warm!
+    try h.writeFile(h.repo_root, "README.md", "docs bump\n");
+    try h.writeFile(h.repo_root, "src/msg.zig", "pub const label = \"V3_NEW_MAIN\";\n");
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", "README.md", "src/msg.zig" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "v3 new main",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    var z_auto_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "z-auto", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV2OkEnvelope(j.value, "create");
+        try std.testing.expect(data.get("zig_warm_seeded").?.bool);
+        const zw = data.get("warm_cache").?.object.get("zig").?.object;
+        try std.testing.expectEqualStrings("hit", zw.get("status").?.string);
+        try std.testing.expectEqualStrings("metafs_auto_harvest", zw.get("provenance").?.string);
+        z_auto_work = try gpa.dupe(u8, data.get("work_path").?.string);
+    }
+    defer gpa.free(z_auto_work);
+
+    const z_auto_o_dir = try Dir.path.join(gpa, &.{ z_auto_work, ".zig-cache", "o" });
+    defer gpa.free(z_auto_o_dir);
+    const auto_pre = try countZigCacheArtifacts(gpa, h.io, z_auto_o_dir);
+    try std.testing.expectEqual(@as(usize, 1), auto_pre.helper_objs);
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "z-auto", "--", "zig", "build" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        const bin_path = try Dir.path.join(gpa, &.{ z_auto_work, "zig-out/bin/demo" });
+        defer gpa.free(bin_path);
+        const run_res = try std.process.run(gpa, h.io, .{ .argv = &.{bin_path} });
+        defer gpa.free(run_res.stdout);
+        defer gpa.free(run_res.stderr);
+        try std.testing.expectEqualStrings("V3_NEW_MAIN:42:git=false\n", run_res.stdout);
+    }
+    const auto_post = try countZigCacheArtifacts(gpa, h.io, z_auto_o_dir);
+    try std.testing.expectEqual(@as(usize, 1), auto_post.helper_objs);
+
+    // 3. Frictionless host-default `metafs sys warm --json` (no <ws> positional arg).
     var dry_cache_dir: []u8 = undefined;
     {
-        const r = try h.runCli(&.{ "metafs", "sys", "warm", "zbase", "--dry-run", "--json" });
+        const r = try h.runCli(&.{ "metafs", "sys", "warm", "--dry-run", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
@@ -550,16 +670,16 @@ test "E2E Toolchain Zig: sys warm zig-warm-cache CoW seeding, cross-path o/ reus
         defer j.deinit();
         const data = try assertV2OkEnvelope(j.value, "sys warm");
         try std.testing.expectEqualStrings("zig", data.get("adapter").?.string);
+        try std.testing.expectEqualStrings("host", data.get("source").?.string);
+        try std.testing.expect(data.get("node_id").? == .null);
         try std.testing.expect(data.get("zig_version").? == .null);
         dry_cache_dir = try gpa.dupe(u8, data.get("cache_dir").?.string);
-        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(h.io, dry_cache_dir, .{ .follow_symlinks = false }));
     }
     defer gpa.free(dry_cache_dir);
 
-    // Live warm must populate manifest.json and .zig-cache without .zig-cache/tmp.
     var live_cache_dir: []u8 = undefined;
     {
-        const r = try h.runCli(&.{ "metafs", "sys", "warm", "zbase", "--json" });
+        const r = try h.runCli(&.{ "metafs", "sys", "warm", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
@@ -567,6 +687,8 @@ test "E2E Toolchain Zig: sys warm zig-warm-cache CoW seeding, cross-path o/ reus
         defer j.deinit();
         const data = try assertV2OkEnvelope(j.value, "sys warm");
         try std.testing.expectEqualStrings("zig", data.get("adapter").?.string);
+        try std.testing.expectEqualStrings("host", data.get("source").?.string);
+        try std.testing.expect(data.get("node_id").? == .null);
         try std.testing.expectEqualStrings("metafs_warm_clean_b0_build", data.get("provenance").?.string);
         try std.testing.expectEqualStrings("Debug", data.get("optimize").?.string);
         try std.testing.expect(data.get("zig_version").? == .string);
@@ -580,6 +702,7 @@ test "E2E Toolchain Zig: sys warm zig-warm-cache CoW seeding, cross-path o/ reus
         var mj = try parseJsonTree(gpa, mb);
         defer mj.deinit();
         try std.testing.expectEqualStrings("zig", mj.value.object.get("adapter").?.string);
+        try std.testing.expectEqual(@as(i64, 3), mj.value.object.get("schema_version").?.integer);
 
         const tmp_sub = try Dir.path.join(gpa, &.{ live_cache_dir, ".zig-cache", "tmp" });
         defer gpa.free(tmp_sub);
@@ -598,6 +721,7 @@ test "E2E Toolchain Zig: sys warm zig-warm-cache CoW seeding, cross-path o/ reus
         defer j.deinit();
         const data = try assertV2OkEnvelope(j.value, "create");
         try std.testing.expect(data.get("zig_warm_seeded").?.bool);
+        try std.testing.expectEqualStrings("hit", data.get("warm_cache").?.object.get("zig").?.object.get("status").?.string);
         z2_work = try gpa.dupe(u8, data.get("work_path").?.string);
     }
     defer gpa.free(z2_work);
@@ -618,7 +742,7 @@ test "E2E Toolchain Zig: sys warm zig-warm-cache CoW seeding, cross-path o/ reus
         const run_res = try std.process.run(gpa, h.io, .{ .argv = &.{bin_path} });
         defer gpa.free(run_res.stdout);
         defer gpa.free(run_res.stderr);
-        try std.testing.expectEqualStrings("V1_CLEAN:42:git=false\n", run_res.stdout);
+        try std.testing.expectEqualStrings("V3_NEW_MAIN:42:git=false\n", run_res.stdout);
     }
     const post = try countZigCacheArtifacts(gpa, h.io, z2_o_dir);
     try std.testing.expectEqual(pre.o_dirs, post.o_dirs);
@@ -641,12 +765,16 @@ test "E2E Toolchain Zig: sys warm zig-warm-cache CoW seeding, cross-path o/ reus
     const after_edit = try countZigCacheArtifacts(gpa, h.io, z2_o_dir);
     try std.testing.expectEqual(@as(usize, 1), after_edit.helper_objs);
 
-    // Anti-poisoning: switching warm_optimize to ReleaseSafe must NOT seed the Debug cache.
-    try h.writeFile(
-        h.repo_root,
-        ".metafs.json",
-        "{\"version\":1,\"adapters\":{\"enabled\":[\"zig\"],\"zig\":{\"warm_cache_cow\":true,\"warm_optimize\":\"ReleaseSafe\"}}}",
-    );
+    // Ad-hoc -Doptimize=ReleaseSafe build on a default-Debug workspace must NOT cross-pollute ReleaseSafe bucket.
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "z2", "--", "zig", "build", "-Doptimize=ReleaseSafe" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // 4. Local `.metafs/config.json` switching warm_optimize to ReleaseSafe must NOT seed Debug cache or cross-harvested cache.
+    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"adapters\":{\"zig\":{\"warm_optimize\":\"ReleaseSafe\"}}}");
     {
         const r = try h.runCli(&.{ "metafs", "create", "z3", "--json" });
         defer gpa.free(r.stdout);
@@ -656,6 +784,25 @@ test "E2E Toolchain Zig: sys warm zig-warm-cache CoW seeding, cross-path o/ reus
         defer j.deinit();
         const data = try assertV2OkEnvelope(j.value, "create");
         try std.testing.expect(!data.get("zig_warm_seeded").?.bool);
+        try std.testing.expectEqualStrings("miss", data.get("warm_cache").?.object.get("zig").?.object.get("status").?.string);
+    }
+    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"adapters\":{\"zig\":{\"warm_cache_cow\":false}}}");
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "z4-off", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV2OkEnvelope(j.value, "create");
+        try std.testing.expect(!data.get("zig_warm_seeded").?.bool);
+        try std.testing.expectEqualStrings("disabled", data.get("warm_cache").?.object.get("zig").?.object.get("status").?.string);
+    }
+    {
+        var gs = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "status", "--porcelain" }, false);
+        defer gs.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), gs.exit_code);
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, gs.stdout, " \t\r\n"));
     }
 
     // sys gc --purge-warm-cache must remove zig-warm-cache entries.
@@ -668,6 +815,15 @@ test "E2E Toolchain Zig: sys warm zig-warm-cache CoW seeding, cross-path o/ reus
         defer j.deinit();
         const data = try assertV2OkEnvelope(j.value, "sys gc");
         try std.testing.expect(data.get("warm_caches_purged").?.integer >= 1);
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(h.io, live_cache_dir, .{ .follow_symlinks = false }));
+    }
+
+    // Non-Zig command after gc must NEVER resurrect purged warm cache.
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "z2", "--", "true" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
         try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(h.io, live_cache_dir, .{ .follow_symlinks = false }));
     }
 }

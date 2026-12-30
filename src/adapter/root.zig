@@ -33,9 +33,13 @@ pub const findToolInPath = tool_discovery.findToolInPath;
 pub const computeRustWarmKey = rust.computeRustWarmKey;
 pub const RustWarmKeyInput = rust.RustWarmKeyInput;
 pub const computeRustWarmKeyV2 = rust.computeRustWarmKeyV2;
+pub const RustWarmAbiKeyInput = rust.RustWarmAbiKeyInput;
+pub const computeRustWarmKeyV3 = rust.computeRustWarmKeyV3;
 pub const extractEffectiveRustflags = rust.extractEffectiveRustflags;
 pub const ZigWarmKeyInput = zig_lang.ZigWarmKeyInput;
 pub const computeZigWarmKeyV1 = zig_lang.computeZigWarmKeyV1;
+pub const ZigWarmAbiKeyInput = zig_lang.ZigWarmAbiKeyInput;
+pub const computeZigWarmKeyV2 = zig_lang.computeZigWarmKeyV2;
 
 pub const known_adapter_ids = registry.known_adapter_ids;
 pub const isKnownAdapter = registry.isKnownAdapter;

@@ -13,6 +13,7 @@ pub const args_mod = @import("args.zig");
 pub const json_mod = @import("json.zig");
 pub const commands = @import("commands.zig");
 pub const exec_env = @import("exec_env.zig");
+pub const warm_cache = @import("warm_cache.zig");
 pub const doctor = @import("doctor.zig");
 pub const pool = @import("pool.zig");
 pub const git_shim = @import("git_shim.zig");
@@ -234,7 +235,7 @@ pub fn runWithEnvCode(
                 .sys_doctor => |a| @intFromEnum(doctor.cmdDoctor(env, a)),
                 .sys_gc => |a| @intFromEnum(commands.cmdGc(env, a)),
                 .sys_pool_init => |a| @intFromEnum(pool.cmdPoolInit(env, a)),
-                .sys_warm => |a| @intFromEnum(exec_env.cmdWarm(env, a)),
+                .sys_warm => |a| @intFromEnum(warm_cache.cmdWarm(env, a)),
                 .sys_lease_revoke => |a| @intFromEnum(doctor.cmdLeaseRevoke(env, a)),
                 .sys_resources_ls => @intFromEnum(commands.cmdSysResourcesLs(env)),
                 .sys_resources_release => |a| @intFromEnum(commands.cmdSysResourcesRelease(env, a)),
@@ -397,4 +398,5 @@ test {
     _ = bindings;
     _ = commands.cmd_create;
     _ = cmd_update;
+    _ = warm_cache;
 }

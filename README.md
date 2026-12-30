@@ -176,8 +176,8 @@ Provenance: macOS rows ran on **Apple M5** (10 CPUs, `32 GiB` RAM, macOS `27.2.1
 | Language | Strategy | What Works | Honest Caveat |
 | --- | --- | --- | --- |
 | **C / C++** | `ccache` primary, `sccache` fallback (`build/`, `cmake-build-*` in worktree) | High direct hit rate across workspace paths | `sccache` disables `-ffile-prefix-map` and `SCCACHE_DIRECT` to prevent `0%` hits |
-| **Rust** | `metafs sys warm <ws>` + `create --copy-build-cache` (`incremental/` stripped, in-tree `target/`) | `68.32 ms` (`13/13` fresh, `30.08×` cold) in [RESULTS_COW_CACHE.md](bench/RESULTS_COW_CACHE.md) | Any change to `b0_tree_sha`, `Cargo.lock`, `rustc -vV`, profile, target, features, or `RUSTFLAGS` misses the warm key |
-| **Zig** | Shared `ZIG_GLOBAL_CACHE_DIR` + CoW `.zig-cache` | `3.93×` Debug / `1.61×` ReleaseSafe vs empty cache | Zig `0.16.0` `.zig-cache` embeds absolute paths, causing partial rebuilds across workspaces |
+| **Rust** | `metafs sys warm [--from host\|<ws>]` (opt-in `warm_target_cow: true`, ABI-keyed `target/` with `incremental/` stripped) | `68.32 ms` (`13/13` fresh, `30.08×` cold) in [RESULTS_COW_CACHE.md](bench/RESULTS_COW_CACHE.md); survives across commits via Cargo fingerprints | Any change to `rustc -vV`, profile, target, features, or `RUSTFLAGS` misses the ABI warm key |
+| **Zig** | Shared `ZIG_GLOBAL_CACHE_DIR` + default-on ABI-keyed `.zig-cache/` CoW cache (auto-harvested from clean `metafs exec` builds, capped by `build.warm_max_mb` default `4096`) | `3.93×` Debug / `1.61×` ReleaseSafe vs empty cache; survives across commits and steps without manual `sys warm` | Disabled when `.zig-cache/` has tracked files or `adapters.zig.warm_cache_cow: false` in `.metafs.json` / `.metafs/config.json` |
 | **JS / Python / Other** | Generic CoW + policy excludes (`--exclude`, `.metafs.json`) | Full CoW isolation, snapshots, branching, and restore work out of the box | **No dedicated language adapter or benchmark yet** |
 
 ### AI Agent & Harness Integration (Reliability Tiers)

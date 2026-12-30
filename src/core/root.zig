@@ -261,11 +261,15 @@ pub const RustAdapterConfig = struct {
 };
 
 pub const ZigAdapterConfig = struct {
-    warm_cache_cow: bool = false,
+    warm_cache_cow: bool = true,
     warm_step: []const u8 = "",
     warm_optimize: []const u8 = "",
     warm_target: ?[]const u8 = null,
 };
+
+pub fn effectiveZigOptimize(opt: []const u8) []const u8 {
+    return if (opt.len == 0) "Debug" else opt;
+}
 
 pub fn isValidZigOptimize(opt: []const u8) bool {
     return opt.len == 0 or
@@ -289,6 +293,8 @@ pub const PathsConfig = struct {
 pub const BuildConfig = struct {
     mem_per_job_mb: u32 = 900,
     max_jobs_per_ws: u32 = 0,
+    /// Total warm cache budget across `.metafs/warm/*` in MiB (`0` disables pruning/eviction).
+    warm_max_mb: u64 = 4096,
 };
 
 /// Declarative `.metafs.json` repository override schema (DESIGN.md §6.1).
@@ -350,7 +356,8 @@ test "parse minimal and full MetafsConfig" {
         \\  },
         \\  "build": {
         \\    "mem_per_job_mb": 900,
-        \\    "max_jobs_per_ws": 8
+        \\    "max_jobs_per_ws": 8,
+        \\    "warm_max_mb": 2048
         \\  }
         \\}
     ;
@@ -369,6 +376,7 @@ test "parse minimal and full MetafsConfig" {
     try std.testing.expectEqual(@as(usize, 2), parsed.value.paths.seed_include.len);
     try std.testing.expectEqual(@as(u32, 900), parsed.value.build.mem_per_job_mb);
     try std.testing.expectEqual(@as(u32, 8), parsed.value.build.max_jobs_per_ws);
+    try std.testing.expectEqual(@as(u64, 2048), parsed.value.build.warm_max_mb);
 
     var defaults = try parseConfig(gpa, "{}");
     defer defaults.deinit();
@@ -378,10 +386,13 @@ test "parse minimal and full MetafsConfig" {
     try std.testing.expectEqualStrings("dev", defaults.value.adapters.rust.warm_profile);
     try std.testing.expect(defaults.value.adapters.rust.warm_target == null);
     try std.testing.expectEqualStrings("", defaults.value.adapters.rust.warm_features);
-    try std.testing.expect(!defaults.value.adapters.zig.warm_cache_cow);
+    try std.testing.expect(defaults.value.adapters.zig.warm_cache_cow);
+    try std.testing.expectEqualStrings("Debug", effectiveZigOptimize(""));
+    try std.testing.expectEqualStrings("ReleaseSafe", effectiveZigOptimize("ReleaseSafe"));
     try std.testing.expectEqualStrings("", defaults.value.adapters.zig.warm_step);
     try std.testing.expectEqualStrings("", defaults.value.adapters.zig.warm_optimize);
     try std.testing.expect(defaults.value.adapters.zig.warm_target == null);
+    try std.testing.expectEqual(@as(u64, 4096), defaults.value.build.warm_max_mb);
     try std.testing.expect(isValidZigOptimize(""));
     try std.testing.expect(isValidZigOptimize("Debug"));
     try std.testing.expect(isValidZigOptimize("ReleaseSafe"));

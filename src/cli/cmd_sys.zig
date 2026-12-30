@@ -9,6 +9,7 @@ const adapter = @import("adapter");
 const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
 const exec_env = @import("exec_env.zig");
+const warm_cache = @import("warm_cache.zig");
 const barrier = @import("barrier.zig");
 
 const Io = std.Io;
@@ -161,8 +162,8 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     }
 
     var parsed_cfg = exec_env.loadMetafsConfig(a, env.io, host_root, null) catch |err| switch (err) {
-        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json configuration", false, "fix syntax or unknown fields in .metafs.json"),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CONFIG_READ_FAILED", "failed to read .metafs.json", false, ""),
+        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json / .metafs/config.json configuration", false, "fix syntax or unknown fields in .metafs.json or .metafs/config.json"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CONFIG_READ_FAILED", "failed to read .metafs.json / .metafs/config.json", false, ""),
     };
     defer if (parsed_cfg) |*pc| pc.deinit();
     const cfg_enabled: ?[]const []const u8 = if (parsed_cfg) |pc| pc.value.adapters.enabled else null;
@@ -176,7 +177,7 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     } else null;
 
     const resolved_adapters = adapter.resolveAdapters(a, env.io, host_root, cfg_enabled, cli_adapters_opt) catch |err| switch (err) {
-        error.UnknownAdapter => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNKNOWN_ADAPTER", "unknown adapter id in --adapters or .metafs.json", false, "supported adapters: cpp, rust, zig"),
+        error.UnknownAdapter => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "UNKNOWN_ADAPTER", "unknown adapter id in --adapters or config", false, "supported adapters: cpp, rust, zig"),
         else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "OOM", "failed to resolve adapters", false, ""),
     };
     defer adapter.deinitAdapterIds(a, resolved_adapters);
@@ -388,7 +389,8 @@ fn purgeWarmCaches(
     io: Io,
     db: *store.Db,
     repo_store: []const u8,
-    locks_dir: []const u8,
+    repo_locks_dir: []const u8,
+    res_locks_dir: []const u8,
     dry_run: bool,
     warnings: *std.ArrayList([]u8),
 ) !usize {
@@ -408,7 +410,7 @@ fn purgeWarmCaches(
     }
     if (!any_bucket_exists) return 0;
 
-    var slock = try store.BuildSlotsLock.acquire(io, locks_dir);
+    var slock = try store.BuildSlotsLock.acquire(io, res_locks_dir);
     defer slock.release();
 
     var has_active_lease = false;
@@ -426,6 +428,10 @@ fn purgeWarmCaches(
 
     var purged: usize = 0;
     for (buckets) |bucket| {
+        var plock_opt = store.NodeLock.tryAcquire(io, repo_locks_dir, warm_cache.warmLockName(bucket)) catch null;
+        defer if (plock_opt) |*pl| pl.release();
+        const bucket_active = has_active_lease or (plock_opt == null);
+
         const warm_root = try Dir.path.join(allocator, &.{ repo_store, "warm", bucket });
         defer allocator.free(warm_root);
 
@@ -446,8 +452,8 @@ fn purgeWarmCaches(
         var it = warm_dir.iterate();
         while (try it.next(io)) |entry| {
             if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-            if (has_active_lease and (std.mem.startsWith(u8, entry.name, ".tmp-") or std.mem.startsWith(u8, entry.name, ".old-"))) {
-                const msg = std.fmt.allocPrint(allocator, "skipped warm cache staging entry '{s}/{s}' while build lease is active", .{ bucket, entry.name }) catch continue;
+            if (bucket_active and (std.mem.startsWith(u8, entry.name, ".tmp-") or std.mem.startsWith(u8, entry.name, ".old-"))) {
+                const msg = std.fmt.allocPrint(allocator, "skipped warm cache staging entry '{s}/{s}' while build lease or warm promote is active", .{ bucket, entry.name }) catch continue;
                 warnings.append(allocator, msg) catch allocator.free(msg);
                 continue;
             }
@@ -509,7 +515,7 @@ pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
 
     var warm_caches_purged: usize = 0;
     if (args.purge_warm_cache) {
-        warm_caches_purged = purgeWarmCaches(a, env.io, ctx.resDb(), ctx.repo_store, ctx.res_locks_dir, env.dry_run, &gc_warnings) catch {
+        warm_caches_purged = purgeWarmCaches(a, env.io, ctx.resDb(), ctx.repo_store, ctx.locks_dir, ctx.res_locks_dir, env.dry_run, &gc_warnings) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REMOVE_FAILED", "failed to purge warm build caches", false, "");
         };
         if (warm_caches_purged > 0) effects.addFacet(a, .ephemeral) catch {};
