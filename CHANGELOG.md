@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.2.0 (2026-12-30)
+
+Dual-layer configuration, ABI-keyed warm build caches, default-on self-populating Zig auto-harvest with true file-level LRU caps, and concurrency-hardened `warm_cache.zig` extraction (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2`; `state.db` `user_version = 5` and `resources.db` `user_version = 1` unchanged).
+
+### Added
+- **Dual-layer config (`.metafs.json` + `.metafs/config.json`) (`src/cli/exec_env.zig`, `src/cli/cmd_sys.zig`, `src/cli/cmd_create.zig`)**: supports optional gitignored `<repo>/.metafs/config.json` local overrides merged cleanly onto optional committed `<repo>/.metafs.json` (object sections deep-merge; individual `slots.<name>` and `bindings.shared.<name>` entries replace atomically; unknown or invalid fields in either layer fail closed).
+- **Default-on self-populating Zig auto-harvest & budget/LRU controls (`src/cli/warm_cache.zig`, `src/core/root.zig`)**: enabled `adapters.zig.warm_cache_cow` by default, added `build.warm_max_mb` (default `4096`; `0` disables pruning/eviction), auto-harvested clean `metafs exec` Zig builds after lease release using non-blocking promote locks, relativized `.zig-cache/h/*.txt` manifests, and added `pruneZigCacheToBudget` (single-pass file-level `max(mtime, atime)` LRU on `o/` without bogus `h/<o_name>.txt` deletion) plus cross-bucket `evictWarmBucketsToBudget`.
+- **`create` warm-cache observability & dry-run parity (`src/cli/cmd_create.zig`, `docs/JSON_SCHEMA_V2.md`)**: added `data.warm_cache.{zig,rust}` (`status`, `reason`, `provenance`, `warm_key`, `size_bytes`, `age_ms`) shared across `--dry-run` and live `create`, concise `warm=...` human summary output, and explicit `policy_map` `.empty` reset on miss/disabled/skipped.
+- **Host-default `metafs sys warm` (`src/cli/args.zig`, `src/cli/warm_cache.zig`)**: accepts `metafs sys warm [<ws>|--from host|<ws>]`, defaulting directly to host `HEAD` without requiring a temporary workspace.
+
+### Changed
+- **ABI-keyed warm caches (`src/adapter/zig_lang.zig`, `src/adapter/rust.zig`, `src/cli/warm_cache.zig`)**: added `computeZigWarmKeyV2` (`zig_version`, `effectiveZigOptimize`, `target_triple`) and `computeRustWarmKeyV3` (`rustc_vv`, `profile`, `target_triple`, `features`, `effective_rustflags`), dropping `b0_tree_sha` (and `step` / `Cargo.lock`) from warm keys so caches survive across commits and steps; bumped warm manifests to `schema_version = 3` with `size_bytes` and `source_commit_sha`.
+- **Modular extraction & honest docs/skills (`src/cli/warm_cache.zig`, `src/cli/exec_env.zig`, `plugins/metafs/skills/metafs-swarm/SKILL.md`, `README.md`, `README.zh-CN.md`)**: extracted the warm-cache subsystem into `src/cli/warm_cache.zig` (shrinking `src/cli/exec_env.zig` by `1520` lines) and updated docs/swarm skill text to match actual behavior.
+
+### Fixed
+- **Warm-cache race & poisoning hardening (`src/cli/warm_cache.zig`, `src/cli/cmd_sys.zig`, `src/cli/cmd_create.zig`)**: added `warmLockName` locking across `WarmStaging.promoteAtomic`, `maybeAutoHarvestZigWarmCache`, and `purgeWarmCaches`; skipped auto-harvest when ad-hoc `-Doptimize`/`-Dtarget` diverges from workspace ABI; added `ZigCacheMtimes` (`h/` + `o/`) and command-position `argvInvokesZig` so non-Zig commands never resurrect purged caches; added `already_present` check in `probeRustWarmTarget` to protect `--copy-build-cache` `target/`; removed dead array keys from `mergeJsonObjectKeys` and skipped `git.resolveTreeSha` on host `sys warm`.
+
 ## v1.1.7 (2026-12-30)
 
 Self-update release adding the pure-Zig `metafs update` subcommand with SHA-256 verification and pre-swap binary validation (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2`; `state.db` `user_version = 5` and `resources.db` `user_version = 1` unchanged).
