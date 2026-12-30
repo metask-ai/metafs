@@ -94,16 +94,20 @@ pub fn statSubtreeSizeAndLastUse(
     root_path: []const u8,
 ) !SubtreeStats {
     var out: SubtreeStats = .{};
-    var saw_any = false;
+    var saw_file = false;
+    var fallback_dir_mtime_ns: i96 = 0;
 
     if (Dir.cwd().statFile(io, root_path, .{ .follow_symlinks = false })) |root_st| {
-        out.last_used_ns = statLastUsedNs(root_st);
-        saw_any = true;
         if (root_st.kind == .file) {
             out.size_bytes = root_st.size;
+            out.last_used_ns = statLastUsedNs(root_st);
             return out;
         }
-        if (root_st.kind != .directory) return out;
+        if (root_st.kind != .directory) {
+            out.last_used_ns = root_st.mtime.nanoseconds;
+            return out;
+        }
+        fallback_dir_mtime_ns = root_st.mtime.nanoseconds;
     } else |err| switch (err) {
         error.FileNotFound, error.NotDir => return out,
         else => return err,
@@ -128,25 +132,20 @@ pub fn statSubtreeSizeAndLastUse(
             if (entry.kind == .directory) {
                 const child_path = Dir.path.join(allocator, &.{ dir_path, entry.name }) catch continue;
                 errdefer allocator.free(child_path);
-                if (d.statFile(io, entry.name, .{ .follow_symlinks = false })) |st| {
-                    const lu = statLastUsedNs(st);
-                    if (!saw_any or lu > out.last_used_ns) {
-                        out.last_used_ns = lu;
-                        saw_any = true;
-                    }
-                } else |_| {}
+                // Do not mix directory atime into LRU: readdir() bumps directory atime on Linux relatime.
                 try stack.append(allocator, child_path);
             } else if (entry.kind == .file) {
                 const st = d.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
                 out.size_bytes +|= st.size;
                 const lu = statLastUsedNs(st);
-                if (!saw_any or lu > out.last_used_ns) {
+                if (!saw_file or lu > out.last_used_ns) {
                     out.last_used_ns = lu;
-                    saw_any = true;
+                    saw_file = true;
                 }
             }
         }
     }
+    if (!saw_file) out.last_used_ns = fallback_dir_mtime_ns;
     return out;
 }
 
