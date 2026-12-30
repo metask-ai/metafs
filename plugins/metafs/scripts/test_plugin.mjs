@@ -853,6 +853,9 @@ async function main() {
       const denyChainedRm = runJailed({ name: "run_command", args: { CommandLine: `echo ok && metafs rm ${jailWs}` } });
       assert.equal(denyChainedRm.decision, "deny", "jailed chained metafs rm must deny");
 
+      const denyUpdate = runJailed({ name: "run_command", args: { CommandLine: "metafs update" } });
+      assert.equal(denyUpdate.decision, "deny", "jailed metafs update must deny");
+
       // 8c. Adversarial Path-Jail Suite (1:1 with MetaFSPreToolJail.tla)
       const advTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "metafs-jail-adv-"));
       try {

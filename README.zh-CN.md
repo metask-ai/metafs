@@ -60,8 +60,9 @@ curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
 # 极简：仅安装 CLI 二进制 -> ~/.local/bin/metafs
 curl -fsSL https://metafs.metask.ai/install.sh | sh
 
-# 按需指定宿主与一键干净卸载
+# 按需指定宿主、自动更新与一键干净卸载
 curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --with-skill --with-antigravity --with-claude --with-codex
+metafs update           # 或: metafs update --check | --binary-only | --version <ver>
 curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --uninstall
 
 # 或从源码构建（要求严格匹配 Zig 0.16.0）

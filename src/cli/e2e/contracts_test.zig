@@ -4,6 +4,7 @@
 const std = @import("std");
 const core = @import("core");
 const store = @import("store");
+const cli = @import("cli");
 const hmod = @import("harness.zig");
 const Harness = hmod.Harness;
 const parseJsonTree = hmod.parseJsonTree;
@@ -329,5 +330,280 @@ test "E2E Warm Dispatch: polyglot rust+zig requires explicit --adapter and rejec
         defer j.deinit();
         const data = try assertV2OkEnvelope(j.value, "sys gc");
         try std.testing.expectEqual(@as(i64, 0), data.get("warm_caches_purged").?.integer);
+    }
+}
+
+test "E2E Update: check, dry-run, SHA-256 verified update, binary-only, already-latest, tamper reject, and dev-build guard" {
+    const gpa = std.testing.allocator;
+    const target_triple = cli.cmd_update.detectReleaseTarget() orelse return error.SkipZigTest;
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    const base_dir = Dir.path.dirname(h.metafs_home).?;
+    const cdn_dir = try Dir.path.join(gpa, &.{ base_dir, "cdn" });
+    defer gpa.free(cdn_dir);
+    const ver_dir = try Dir.path.join(gpa, &.{ cdn_dir, "latest" });
+    defer gpa.free(ver_dir);
+    const rel_dir = try Dir.path.join(gpa, &.{ cdn_dir, "v9.9.9" });
+    defer gpa.free(rel_dir);
+    const stage_root = try Dir.path.join(gpa, &.{ base_dir, "stage" });
+    defer gpa.free(stage_root);
+    const pkg_name = try std.fmt.allocPrint(gpa, "metafs-9.9.9-{s}", .{target_triple});
+    defer gpa.free(pkg_name);
+    const pkg_dir = try Dir.path.join(gpa, &.{ stage_root, pkg_name });
+    defer gpa.free(pkg_dir);
+
+    try Dir.cwd().createDirPath(h.io, ver_dir);
+    try Dir.cwd().createDirPath(h.io, rel_dir);
+    try Dir.cwd().createDirPath(h.io, pkg_dir);
+
+    try h.writeFile(ver_dir, "VERSION", "9.9.9\n");
+    try h.writeFile(pkg_dir, "metafs", "#!/bin/sh\necho \"metafs 9.9.9 (test)\"\n");
+    const fake_bin = try Dir.path.join(gpa, &.{ pkg_dir, "metafs" });
+    defer gpa.free(fake_bin);
+    {
+        const f = try Dir.cwd().openFile(h.io, fake_bin, .{ .mode = .read_only });
+        defer f.close(h.io);
+        try f.setPermissions(h.io, .fromMode(0o755));
+    }
+    try h.writeFile(pkg_dir, "skills/metafs/SKILL.md", "# Fake Skill 9.9.9\n");
+    try h.writeFile(pkg_dir, "plugins/metafs/plugin.json", "{\"name\":\"metafs\",\"version\":\"9.9.9\"}\n");
+
+    const archive_name = try std.fmt.allocPrint(gpa, "{s}.tar.gz", .{pkg_name});
+    defer gpa.free(archive_name);
+    const archive_abs = try Dir.path.join(gpa, &.{ rel_dir, archive_name });
+    defer gpa.free(archive_abs);
+    {
+        const tar_res = try std.process.run(gpa, h.io, .{
+            .argv = &.{ "tar", "-czf", archive_abs, "-C", stage_root, pkg_name },
+            .environ_map = &h.env_map,
+        });
+        defer gpa.free(tar_res.stdout);
+        defer gpa.free(tar_res.stderr);
+        try std.testing.expect(tar_res.term == .exited and tar_res.term.exited == 0);
+    }
+
+    const digest = try cli.cmd_update.computeFileSha256Hex(h.io, archive_abs);
+    const sums_txt = try std.fmt.allocPrint(gpa, "{s}  {s}\n", .{ &digest, archive_name });
+    defer gpa.free(sums_txt);
+    try h.writeFile(rel_dir, "SHA256SUMS.txt", sums_txt);
+
+    const home1 = try Dir.path.join(gpa, &.{ base_dir, "home1" });
+    defer gpa.free(home1);
+    const home1_gemini = try Dir.path.join(gpa, &.{ home1, ".gemini" });
+    defer gpa.free(home1_gemini);
+    const bin1 = try Dir.path.join(gpa, &.{ base_dir, "bin1" });
+    defer gpa.free(bin1);
+    const bin1_exe = try Dir.path.join(gpa, &.{ bin1, "metafs" });
+    defer gpa.free(bin1_exe);
+    try Dir.cwd().createDirPath(h.io, home1_gemini);
+
+    const base_url = try std.fmt.allocPrint(gpa, "file://{s}", .{cdn_dir});
+    defer gpa.free(base_url);
+    try h.env_map.put("METAFS_BASE_URL", base_url);
+    try h.env_map.put("METAFS_INSTALL_DIR", bin1);
+    try h.env_map.put("HOME", home1);
+    try h.env_map.put("PATH", "/usr/bin:/bin");
+
+    // 1. --check is read-only and leaves install dir absent.
+    {
+        const r = try h.runCli(&.{ "metafs", "update", "--check", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("dry_run").?.bool);
+        try std.testing.expect(j.value.object.get("op_id").? == .null);
+        try std.testing.expect(j.value.object.get("effects").? == .null);
+        const data = try assertV2OkEnvelope(j.value, "update");
+        try std.testing.expect(data.get("update_available").?.bool);
+        try std.testing.expect(!data.get("updated").?.bool);
+        try std.testing.expect(!data.get("already_latest").?.bool);
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(h.io, bin1_exe, .{ .follow_symlinks = false }));
+    }
+
+    // 2. --dry-run emits valid effects and leaves install dir absent.
+    {
+        const r = try h.runCli(&.{ "metafs", "update", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(j.value.object.get("dry_run").?.bool);
+        _ = try assertEffectsObjectKeys(j.value.object.get("effects").?);
+        const data = try assertV2OkEnvelope(j.value, "update");
+        try std.testing.expect(data.get("update_available").?.bool);
+        try std.testing.expect(!data.get("updated").?.bool);
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(h.io, bin1_exe, .{ .follow_symlinks = false }));
+    }
+
+    // 3. Live update verifies SHA-256 and syncs binary + skill + Antigravity plugin.
+    {
+        const r = try h.runCli(&.{ "metafs", "update", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV2OkEnvelope(j.value, "update");
+        try std.testing.expect(data.get("updated").?.bool);
+        try std.testing.expect(!data.get("already_latest").?.bool);
+        try std.testing.expectEqualStrings("metafs 9.9.9 (test)", data.get("verified_version").?.string);
+        try std.testing.expectEqualStrings(&digest, data.get("sha256").?.string);
+
+        const synced = data.get("synced_components").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), synced.len);
+        try std.testing.expectEqualStrings("binary", synced[0].string);
+        try std.testing.expectEqualStrings("skill", synced[1].string);
+        try std.testing.expectEqualStrings("antigravity", synced[2].string);
+
+        const skill_dst = try Dir.path.join(gpa, &.{ home1, ".agents/skills/metafs/SKILL.md" });
+        defer gpa.free(skill_dst);
+        const skill_bytes = try Dir.cwd().readFileAlloc(h.io, skill_dst, gpa, .limited(1024 * 1024));
+        defer gpa.free(skill_bytes);
+        try std.testing.expectEqualStrings("# Fake Skill 9.9.9\n", skill_bytes);
+
+        const plug_dst = try Dir.path.join(gpa, &.{ home1, ".gemini/config/plugins/metafs/plugin.json" });
+        defer gpa.free(plug_dst);
+        const plug_bytes = try Dir.cwd().readFileAlloc(h.io, plug_dst, gpa, .limited(1024 * 1024));
+        defer gpa.free(plug_bytes);
+        try std.testing.expectEqualStrings("{\"name\":\"metafs\",\"version\":\"9.9.9\"}\n", plug_bytes);
+    }
+
+    // 4. --binary-only skips skill and plugin directories.
+    const home2 = try Dir.path.join(gpa, &.{ base_dir, "home2" });
+    defer gpa.free(home2);
+    const home2_gemini = try Dir.path.join(gpa, &.{ home2, ".gemini" });
+    defer gpa.free(home2_gemini);
+    const bin2 = try Dir.path.join(gpa, &.{ base_dir, "bin2" });
+    defer gpa.free(bin2);
+    const bin2_exe = try Dir.path.join(gpa, &.{ bin2, "metafs" });
+    defer gpa.free(bin2_exe);
+    try Dir.cwd().createDirPath(h.io, home2_gemini);
+    try h.env_map.put("HOME", home2);
+    try h.env_map.put("METAFS_INSTALL_DIR", bin2);
+    {
+        const r = try h.runCli(&.{ "metafs", "update", "--binary-only", "--version", "9.9.9", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV2OkEnvelope(j.value, "update");
+        try std.testing.expect(data.get("updated").?.bool);
+        try std.testing.expect(data.get("binary_only").?.bool);
+        try std.testing.expectEqual(@as(usize, 1), data.get("synced_components").?.array.items.len);
+        const h2_agents = try Dir.path.join(gpa, &.{ home2, ".agents" });
+        defer gpa.free(h2_agents);
+        const h2_cfg = try Dir.path.join(gpa, &.{ home2, ".gemini/config" });
+        defer gpa.free(h2_cfg);
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(h.io, h2_agents, .{ .follow_symlinks = false }));
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(h.io, h2_cfg, .{ .follow_symlinks = false }));
+    }
+
+    // 5. already_latest succeeds without fetching any archive.
+    const cur_ver_line = try std.fmt.allocPrint(gpa, "{s}\n", .{core.app_version});
+    defer gpa.free(cur_ver_line);
+    try h.writeFile(ver_dir, "VERSION", cur_ver_line);
+    {
+        const r = try h.runCli(&.{ "metafs", "update", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV2OkEnvelope(j.value, "update");
+        try std.testing.expect(data.get("already_latest").?.bool);
+        try std.testing.expect(!data.get("updated").?.bool);
+        try std.testing.expect(!data.get("update_available").?.bool);
+    }
+
+    // 6. Corrupted archive fails with CHECKSUM_MISMATCH and leaves existing binary untouched.
+    try h.writeFile(bin2, "metafs", "SENTINEL\n");
+    {
+        const orig = try Dir.cwd().readFileAlloc(h.io, archive_abs, gpa, .limited(4 * 1024 * 1024));
+        defer gpa.free(orig);
+        orig[0] ^= 0xff;
+        try Dir.cwd().writeFile(h.io, .{ .sub_path = archive_abs, .data = orig });
+    }
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "update", "--version", "9.9.9", "--json" }, .general_error, "CHECKSUM_MISMATCH");
+    {
+        const after_bytes = try Dir.cwd().readFileAlloc(h.io, bin2_exe, gpa, .limited(4096));
+        defer gpa.free(after_bytes);
+        try std.testing.expectEqualStrings("SENTINEL\n", after_bytes);
+    }
+
+    // 7. Dev-build guard refuses overwriting zig-out/bin/metafs when METAFS_INSTALL_DIR is unset.
+    if (std.c.getenv("METAFS_TEST_BIN")) |tb_ptr| {
+        const test_bin = std.mem.span(tb_ptr);
+        if (std.mem.endsWith(u8, test_bin, "/zig-out/bin/metafs")) {
+            _ = h.env_map.swapRemove("METAFS_INSTALL_DIR");
+            var sr = try hmod.runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "update", "--version", "9.9.9", "--json" });
+            defer sr.deinit(gpa);
+            try std.testing.expectEqual(@as(u8, @intFromEnum(core.ExitCode.state_conflict)), sr.exit_code);
+            var j = try parseJsonTree(gpa, sr.stdout);
+            defer j.deinit();
+            try std.testing.expectEqualStrings("DEV_BUILD_SELF_UPDATE", j.value.object.get("error").?.object.get("code").?.string);
+        }
+    }
+
+    // 8. Pre-swap verification: a broken staged binary (exit 1 on --version) rejects with VERIFY_FAILED and keeps existing binary intact.
+    try h.env_map.put("METAFS_INSTALL_DIR", bin2);
+    {
+        const cur_ver_z = try gpa.dupeZ(u8, core.app_version);
+        defer gpa.free(cur_ver_z);
+        const r = try h.runCli(&.{ "metafs", "update", "--version", cur_ver_z, "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = try assertV2OkEnvelope(j.value, "update");
+        try std.testing.expect(!data.get("update_available").?.bool);
+        try std.testing.expect(!data.get("already_latest").?.bool);
+    }
+    const rel_bad_dir = try Dir.path.join(gpa, &.{ cdn_dir, "v9.9.8" });
+    defer gpa.free(rel_bad_dir);
+    const bad_pkg_name = try std.fmt.allocPrint(gpa, "metafs-9.9.8-{s}", .{target_triple});
+    defer gpa.free(bad_pkg_name);
+    const bad_pkg_dir = try Dir.path.join(gpa, &.{ stage_root, bad_pkg_name });
+    defer gpa.free(bad_pkg_dir);
+    try Dir.cwd().createDirPath(h.io, rel_bad_dir);
+    try Dir.cwd().createDirPath(h.io, bad_pkg_dir);
+    try h.writeFile(bad_pkg_dir, "metafs", "#!/bin/sh\nexit 1\n");
+    const bad_bin = try Dir.path.join(gpa, &.{ bad_pkg_dir, "metafs" });
+    defer gpa.free(bad_bin);
+    {
+        const f = try Dir.cwd().openFile(h.io, bad_bin, .{ .mode = .read_only });
+        defer f.close(h.io);
+        try f.setPermissions(h.io, .fromMode(0o755));
+    }
+    const bad_archive_name = try std.fmt.allocPrint(gpa, "{s}.tar.gz", .{bad_pkg_name});
+    defer gpa.free(bad_archive_name);
+    const bad_archive_abs = try Dir.path.join(gpa, &.{ rel_bad_dir, bad_archive_name });
+    defer gpa.free(bad_archive_abs);
+    {
+        const tar_res = try std.process.run(gpa, h.io, .{
+            .argv = &.{ "tar", "-czf", bad_archive_abs, "-C", stage_root, bad_pkg_name },
+            .environ_map = &h.env_map,
+        });
+        defer gpa.free(tar_res.stdout);
+        defer gpa.free(tar_res.stderr);
+        try std.testing.expect(tar_res.term == .exited and tar_res.term.exited == 0);
+    }
+    const bad_digest = try cli.cmd_update.computeFileSha256Hex(h.io, bad_archive_abs);
+    const bad_sums_txt = try std.fmt.allocPrint(gpa, "{s}  {s}\n", .{ &bad_digest, bad_archive_name });
+    defer gpa.free(bad_sums_txt);
+    try h.writeFile(rel_bad_dir, "SHA256SUMS.txt", bad_sums_txt);
+
+    try h.writeFile(bin2, "metafs", "SENTINEL_KEEP\n");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "update", "--version", "9.9.8", "--json" }, .general_error, "VERIFY_FAILED");
+    {
+        const after_bad = try Dir.cwd().readFileAlloc(h.io, bin2_exe, gpa, .limited(4096));
+        defer gpa.free(after_bad);
+        try std.testing.expectEqualStrings("SENTINEL_KEEP\n", after_bad);
     }
 }

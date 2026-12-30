@@ -60,8 +60,9 @@ curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
 # Minimal: CLI binary only -> ~/.local/bin/metafs (no plugins or skills)
 curl -fsSL https://metafs.metask.ai/install.sh | sh
 
-# Explicit harness flags & clean uninstall
+# Explicit harness flags, self-update & clean uninstall
 curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --with-skill --with-antigravity --with-claude --with-codex
+metafs update           # or: metafs update --check | --binary-only | --version <ver>
 curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --uninstall
 
 # Or build from source (requires exact Zig 0.16.0)

@@ -536,3 +536,20 @@ Zig-only fields:
 `command: "sys resources release"`. Releases orphan host allocations keyed by opaque `owner_token` in `~/.metafs/resources.db` (`op_id: null`, `effects.facets_touched: ["runtime"]`).
 - `owner_token`: `string`
 - `released_count`: `integer`
+
+#### 27. `update` (`metafs update [--version <ver>] [--check] [--binary-only] [--dry-run] --json`)
+`command: "update"`. Pure-Zig SHA-256-verified self-updater (`op_id: null`). Does not require a Git repository or `.metafs/`, and never runs remote shell scripts. Uses `METAFS_BASE_URL` (default `https://metafs.metask.ai`; supports GitHub Releases `.../releases` and `file://` for offline testing) and `METAFS_INSTALL_DIR` (defaults to the running executable's directory; refuses live self-update of `.../zig-out/bin/metafs` with `DEV_BUILD_SELF_UPDATE`).
+- `effects`: `null` on `--check`; otherwise `facets_touched: ["runtime"]` with `runtime_paths: [<install_path>]`.
+- `current_version`: `string`
+- `target_version`: `string`
+- `target_triple`: `string` (`"aarch64-macos" | "x86_64-linux-musl" | "aarch64-linux-musl"`)
+- `base_url`: `string`
+- `install_path`: `string`
+- `update_available`: `boolean`
+- `updated`: `boolean`
+- `already_latest`: `boolean`
+- `binary_only`: `boolean`
+- `sha256`: `string | null` (`null` on `--check`, `--dry-run`, or `already_latest`)
+- `verified_version`: `string | null` (`<target_bin> --version` stdout when `updated: true`)
+- `synced_components`: `string[]` (subset of `["binary", "skill", "antigravity", "claude", "codex"]`; optional plugin CLI sync warnings are reported in `warnings[]`)
+- Error codes: `UNSUPPORTED_PLATFORM`, `INVALID_CONFIG`, `INVALID_ARGUMENT`, `DEV_BUILD_SELF_UPDATE`, `DOWNLOAD_FAILED`, `INVALID_VERSION`, `INVALID_CHECKSUM`, `CHECKSUM_MISMATCH`, `EXTRACT_FAILED`, `INVALID_ARCHIVE`, `VERIFY_FAILED`, `INTERNAL_ERROR`.

@@ -18,6 +18,7 @@ pub const pool = @import("pool.zig");
 pub const git_shim = @import("git_shim.zig");
 pub const zig_shim = @import("zig_shim.zig");
 pub const bindings = @import("bindings.zig");
+pub const cmd_update = @import("cmd_update.zig");
 
 pub const VersionData = struct {
     version: []const u8,
@@ -38,8 +39,10 @@ fn stripUsagePrefix(comptime s: []const u8) []const u8 {
 const usage_text =
     "metafs - CoW multi-workspace orchestrator for compiled-language AI agents (CLI v2)\n\n" ++
     "Usage:\n" ++
+    "  metafs version [--json]\n" ++
     "  metafs --version [--json]\n" ++
-    "  metafs --help\n\n" ++
+    "  metafs --help\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.update) ++ "\n\n" ++
     "Mutating:\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.create) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.snap) ++ "\n" ++
@@ -204,6 +207,7 @@ pub fn runWithEnvCode(
             const code: u8 = switch (parsed.command) {
                 .version => @intFromEnum(writeVersion(&cw.writer, parsed.json)),
                 .help => |h| @intFromEnum(writeHelp(&cw.writer, parsed.json, h)),
+                .update => |a| @intFromEnum(cmd_update.cmdUpdate(env, a)),
                 // Mutating (8)
                 .create => |a| @intFromEnum(commands.cmdCreate(env, a)),
                 .snap => |a| @intFromEnum(commands.cmdSnap(env, a)),
@@ -392,4 +396,5 @@ test {
     _ = zig_shim;
     _ = bindings;
     _ = commands.cmd_create;
+    _ = cmd_update;
 }

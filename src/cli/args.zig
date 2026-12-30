@@ -226,9 +226,16 @@ pub const HelpArgs = struct {
     usage: ?[]const u8 = null,
 };
 
+pub const UpdateArgs = struct {
+    version: ?[]const u8 = null,
+    check: bool = false,
+    binary_only: bool = false,
+};
+
 pub const Command = union(enum) {
     version,
     help: HelpArgs,
+    update: UpdateArgs,
     // Mutating (8)
     create: CreateArgs,
     snap: SnapArgs,
@@ -265,6 +272,7 @@ pub fn commandName(cmd: Command) []const u8 {
     return switch (cmd) {
         .version => "version",
         .help => "help",
+        .update => "update",
         .create => "create",
         .snap => "snap",
         .restore => "restore",
@@ -361,6 +369,7 @@ pub const usage = struct {
     pub const sys_resources = "usage: metafs sys resources <ls|release <owner_token>> [--json]";
     pub const sys_resources_ls = "usage: metafs sys resources ls [--json]";
     pub const sys_resources_release = "usage: metafs sys resources release <owner_token> [--dry-run] [--json]";
+    pub const update = "usage: metafs update [--version <ver>] [--check] [--binary-only] [--dry-run] [--json]";
 };
 
 fn isHelpFlag(tok: []const u8) bool {
@@ -456,6 +465,9 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     // Ops `sys` (8)
     if (std.mem.eql(u8, cmd_name, "sys")) return parseSys(rest, json, dry_run);
 
+    // Self-update
+    if (std.mem.eql(u8, cmd_name, "update")) return parseUpdate(rest, json, dry_run);
+
     // Explicit `version` subcommand
     if (std.mem.eql(u8, cmd_name, "version")) return parseVersionOrHelp(rest, .version, json, dry_run);
 
@@ -490,6 +502,7 @@ fn subcommandUsage(cmd_name: []const u8, rest: []const []const u8) ?HelpArgs {
     if (std.mem.eql(u8, cmd_name, "fork")) return if (rest.len == 0) .{ .topic = "fork", .usage = usage.fork } else null;
     if (std.mem.eql(u8, cmd_name, "try")) return if (rest.len == 0) .{ .topic = "try", .usage = usage.try_cmd } else null;
     if (std.mem.eql(u8, cmd_name, "status")) return if (rest.len == 0) .{ .topic = "status", .usage = usage.status } else null;
+    if (std.mem.eql(u8, cmd_name, "update")) return if (rest.len == 0) .{ .topic = "update", .usage = usage.update } else null;
     if (std.mem.eql(u8, cmd_name, "sys")) {
         if (rest.len == 0) return .{ .topic = "sys", .usage = usage.sys };
         const sub = rest[0];
@@ -1895,6 +1908,68 @@ fn parseSysLeaseRevoke(rest: []const [:0]const u8, json_in: bool, dry_in: bool) 
     } }, .json = json, .dry_run = dry_run } };
 }
 
+pub fn normalizeReleaseVersion(raw: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const ver = if (trimmed.len > 0 and trimmed[0] == 'v') trimmed[1..] else trimmed;
+    if (ver.len == 0 or ver.len > 64) return null;
+    if (ver[0] == '.') return null;
+    if (std.mem.indexOf(u8, ver, "..") != null) return null;
+    for (ver) |ch| {
+        const ok = (ch >= '0' and ch <= '9') or
+            (ch >= 'A' and ch <= 'Z') or
+            (ch >= 'a' and ch <= 'z') or
+            ch == '.' or ch == '_' or ch == '+' or ch == '-';
+        if (!ok) return null;
+    }
+    return ver;
+}
+
+fn parseUpdate(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
+    const u = usage.update;
+    var json = json_in;
+    var dry_run = dry_in;
+    var version: ?[]const u8 = null;
+    var check = false;
+    var binary_only = false;
+
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const a = rest[i];
+        if (isHelpFlag(a)) {
+            return helpResult("update", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, a, "--dry-run")) {
+            dry_run = true;
+        } else if (isForceFlag(a)) {
+            return failForceRemoved("update", "use --version <ver> to pin or reinstall a specific release");
+        } else if (std.mem.eql(u8, a, "--check")) {
+            check = true;
+        } else if (std.mem.eql(u8, a, "--binary-only")) {
+            binary_only = true;
+        } else if (std.mem.eql(u8, a, "--version")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1]) or std.mem.startsWith(u8, rest[i + 1], "-")) {
+                return fail("update", "missing value for --version", "pass --version <ver> (e.g. 1.1.6 or v1.1.6)");
+            }
+            i += 1;
+            if (normalizeReleaseVersion(rest[i]) == null) {
+                return fail("update", rest[i], "expected a version like 1.1.6 or v1.1.6");
+            }
+            version = rest[i];
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return fail("update", a, u);
+        } else {
+            return fail("update", a, "unexpected positional argument");
+        }
+    }
+
+    return .{ .ok = .{ .command = .{ .update = .{
+        .version = version,
+        .check = check,
+        .binary_only = binary_only,
+    } }, .json = json, .dry_run = dry_run } };
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -2385,5 +2460,47 @@ test "subcommand --help/-h and help <topic> return .help while exec -- --help pa
         const r = parse(&.{ "metafs", "sys", "init", "--help", "--json" });
         try std.testing.expect(r == .ok and r.ok.command == .help and r.ok.json);
         try std.testing.expectEqualStrings("sys init", r.ok.command.help.topic.?);
+    }
+}
+
+test "update command parses flags, validates --version, and supports help" {
+    {
+        const r = parse(&.{ "metafs", "update" });
+        try std.testing.expect(r == .ok and r.ok.command == .update);
+        try std.testing.expectEqualStrings("update", commandName(r.ok.command));
+        try std.testing.expect(r.ok.command.update.version == null);
+        try std.testing.expect(!r.ok.command.update.check);
+        try std.testing.expect(!r.ok.command.update.binary_only);
+    }
+    {
+        const r = parse(&.{ "metafs", "update", "--check", "--json" });
+        try std.testing.expect(r == .ok and r.ok.command == .update and r.ok.json);
+        try std.testing.expect(r.ok.command.update.check);
+    }
+    {
+        const r = parse(&.{ "metafs", "update", "--version", "v1.2.3", "--binary-only", "--dry-run" });
+        try std.testing.expect(r == .ok and r.ok.command == .update and r.ok.dry_run);
+        try std.testing.expectEqualStrings("v1.2.3", r.ok.command.update.version.?);
+        try std.testing.expect(r.ok.command.update.binary_only);
+    }
+    {
+        const r = parse(&.{ "metafs", "update", "--version", "../bad" });
+        try std.testing.expect(r == .err);
+        try std.testing.expectEqualStrings("INVALID_ARGUMENT", r.err.error_code);
+    }
+    {
+        const r = parse(&.{ "metafs", "update", "--force" });
+        try std.testing.expect(r == .err);
+        try std.testing.expectEqualStrings("FORCE_FLAG_REMOVED", r.err.error_code);
+    }
+    {
+        const r = parse(&.{ "metafs", "update", "--help", "--json" });
+        try std.testing.expect(r == .ok and r.ok.command == .help and r.ok.json);
+        try std.testing.expectEqualStrings("update", r.ok.command.help.topic.?);
+    }
+    {
+        const r = parse(&.{ "metafs", "help", "update" });
+        try std.testing.expect(r == .ok and r.ok.command == .help);
+        try std.testing.expectEqualStrings("update", r.ok.command.help.topic.?);
     }
 }

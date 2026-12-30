@@ -56,4 +56,5 @@ Use MetaFS in a project whenever a workflow calls for `git worktree`, multiple p
   curl -fsSL https://raw.githubusercontent.com/metask-ai/metafs/main/install.sh | METAFS_BASE_URL=https://github.com/metask-ai/metafs/releases sh -s -- --auto
   ```
 - **Claude Code requests interactive confirmation**: run `/plugin install metafs --marketplace ~/.local/share/metafs/marketplace`.
+- **Upgrade later**: run `metafs update` (checks SHA-256 and syncs skill/plugins; supports `--check`, `--binary-only`, `--version <ver>`, `--dry-run`, `--json`).
 - **Uninstall**: `curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --uninstall`.
