@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.0.1 (2026-12-30)
+
+Linus-level hardening and performance release preparing `v2.0.x` for large real-world Zig/Rust monorepos (such as `metacodes`). Keeps SQLite schemas unchanged (`state.db` `user_version = 5`, `resources.db` `user_version = 1`).
+
+### Fixed
+- **FD-relative, `DT_UNKNOWN`-safe `warm_dirs` traversal (`src/cli/warm_cache.zig`)**: rewrote `snapshotWarmDirStats` and `pruneDirToBudget` to use depth-capped (`128`), FD-relative `openDir(..., .iterate = true, .follow_symlinks = false)` stacks with `entry.kind == .unknown` fallback (`statFile` no-follow), fixing Linux XFS `DT_UNKNOWN` skips and eliminating repeated path re-walks.
+- **Avoid redundant harvest walk & zero-alloc `max_bytes == 0` path (`src/cli/warm_cache.zig`)**: `autoHarvestWarmDirs` passes `post.size_bytes` into `harvestOneWarmDir` to skip redundant size scans (and skips `pruneDirToBudget` when `wd.exclude.len == 0` and within budget); `pruneDirToBudget(..., 0)` delegates directly to `snapshotWarmDirStats`.
+- **Concurrent warm target races (`src/cli/warm_cache.zig`)**: `resolveContainedWorkTarget(create_parents=true)` tolerates `PathAlreadyExists` with no-follow re-stat (rejecting symlinks/non-dirs); `cloneWarmDataAtomically` handles `NotDir` / `PathAlreadyExists` on atomic rename races.
+- **Partial `--copy-build-cache` warm backfill (`src/cli/warm_cache.zig`, `src/cli/cmd_create.zig`)**: only skips `warm_dirs` actually copied from the source tree (`copied_build_dirs` live / source presence on `--dry-run`), allowing absent configured `warm_dirs` to still seed from warm cache.
+- **`sys warm --json` stdout purity & host `default_excludes` (`src/cli/warm_cache.zig`, `src/cli/exec_env.zig`)**: added `redirect_stdout_to_stderr` on `BarrierSpawnOptions` / `RunWarmCmdOpts` (enabled only for `sys warm --json`) so noisy child stdout never corrupts the single-line JSON envelope; host `sys warm` staging now honors `repo.default_excludes_json`; `runCommandInStagingDir` gains `NESTED_POOLED_EXEC` check and `METAFS_LEASE_ID` parity.
+- **`purgeWarmCaches` lock scope & live-PID safety (`src/cli/cmd_sys.zig`, `src/cli/warm_cache.zig`)**: moved `extractEmbeddedPid` to `warm_cache.zig`; released `BuildSlotsLock` (now also checking `resource_locks`) before scanning/deleting; skipped live-PID `.tmp-stage-*` / `.tmp-*` / `.old-*` entries and locked each `dirs/<slug>` entry individually via `warmDirLockName` before deletion.
+- **Retry-loop commit waste (`src/store/slots.zig`)**: `acquireBuildSlotAndLocks` now commits on blocked retry iterations only when zombie slots or locks were reclaimed in *that* iteration.
+- **Live `build.warm_max_mb` overlay & exact `MAKEFLAGS` (`src/cli/exec_env.zig`)**: `loadEffectiveNodeState` overlays live host `build.warm_max_mb`; `buildMakeflagsWithJobs` matches `-j`, `-j<digits>`, `--jobs`, `--jobs=`, and `--jobserver-` without false-matching `-jfoo`.
+- **Doctor Step 4b dedup & v1→v2 migration warnings (`src/cli/doctor.zig`, `src/cli/cmd_create.zig`)**: scans nested `warm_dirs` parents from both host config and workspace `metadata_json`, deduplicating canonical parent directories; emits non-fatal warnings when legacy `.metafs/warm/{zig-warm-cache,rust-warm-target}` or v1 `default_adapters` remain without v2 config.
+- **Plugin jail, Studio UI & docs parity (`plugins/metafs/`, `docs/JSON_SCHEMA_V2.md`, `README*.md`, `CONTRIBUTING.md`)**: allowed `--lock` and `--lock-wait-timeout` while dropping dead `--strict-cache` in `metafs-lib.mjs`; updated Studio UI `Active Build-Slot Leases` table to display `workspace_name`/`owner_token` and `ledger`; fixed command count (`27`), Layer-1 barrier wording (`non-bare; bare = false`), and `test_plugin.mjs` count (`9/9`).
+
 ## v2.0.0 (2026-12-30)
 
 Language-agnostic 3-primitive architecture refactor (`Workspace`, `Resource`, `Cache`) deleting `src/adapter/` (`~4,000+` lines of compiler-coupled code removed; net `-2,400+` lines across Phase A) while preserving SQLite backward compatibility (`state.db` `PRAGMA user_version = 5`, `resources.db` `PRAGMA user_version = 1`, tolerant decoding for legacy v1.x `metadata_json`).

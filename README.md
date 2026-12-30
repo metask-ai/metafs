@@ -118,7 +118,7 @@ metafs rm agent-1
 
 ### Two-Plane Storage Architecture
 
-MetaFS ships **26 operational CLI commands** (`8` mutating, `7` read-only, `3` sugar, `8` `sys`) over a single two-plane layout with five orthogonal objects (`Snapshot`, `Workspace`, `Root`, `Lease`, `Op`):
+MetaFS ships **27 operational CLI commands** (`8` mutating, `7` read-only, `3` sugar, `8` `sys`, `1` `update`) over a single two-plane layout with five orthogonal objects (`Snapshot`, `Workspace`, `Root`, `Lease`, `Op`):
 
 ```text
 <repo>/                                    Host Git Repo (working tree, HEAD, branches untouched)
@@ -126,7 +126,7 @@ MetaFS ships **26 operational CLI commands** (`8` mutating, `7` read-only, `3` s
 │   ├── nodes/<id>/                        private base/head/branch/cursor survival roots
 │   └── pins/<name>                        lifecycle-independent pinned snapshots
 └── .metafs/                               project-local, relocatable via `mv <repo>`
-    ├── .git/                              Layer 1 barrier (bare; shields .metafs/ from `git clean -fdx`)
+    ├── .git/                              Layer 1 barrier (non-bare; bare = false; shields .metafs/ from `git clean -fdx`)
     ├── state.db                           workspace state, snapshots, project slots, op journal
     ├── locks/                             store.lock + nodes/<id>.lock
     ├── nodes/

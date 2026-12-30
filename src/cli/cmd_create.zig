@@ -813,6 +813,7 @@ fn emitCreateDryRun(
     t_cmd: []const u8,
     t_start: i64,
     from_raw: []const u8,
+    dry_run_copy_src: ?[]const u8,
     origin_kind_internal: CreateOriginKind,
     db_origin_kind: core.OriginKind,
     origin_commit_sha_opt: ?[40]u8,
@@ -897,7 +898,8 @@ fn emitCreateDryRun(
         cfg_val.warm_dirs,
         cow.nativeBackend(),
         true,
-        args.copy_build_cache,
+        &.{},
+        if (args.copy_build_cache) dry_run_copy_src else null,
         owned_strs,
     ) catch &.{};
     defer if (warm_cache_dry.len > 0) a.free(warm_cache_dry);
@@ -1825,6 +1827,16 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     for (policy.warnings.items) |pw| {
         if (a.dupe(u8, pw)) |w| create_warnings.append(a, w) catch a.free(w) else |_| {}
     }
+    if (policy.parsed_cfg == null) {
+        if (exec_env.decodeStringListJson(a, ctx.repo.default_adapters_json) catch null) |legacy_adapters| {
+            defer exec_env.freeStringList(a, legacy_adapters);
+            if (legacy_adapters.len > 0) {
+                if (a.dupe(u8, "legacy v1 repo default_adapters are ignored in v2; declare exclude_dirs / warm_dirs in .metafs.json or .metafs/config.json (and run `metafs sys gc --purge-warm-cache` to reclaim legacy warm caches)")) |w| {
+                    create_warnings.append(a, w) catch a.free(w);
+                } else |_| {}
+            }
+        }
+    }
 
     // Dry-run path: allocate predicted slot/bindings, emit isomorphic Effects, zero writes!
     if (env.dry_run) {
@@ -1836,6 +1848,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
             t_cmd,
             t_start,
             from_raw,
+            if (origin_kind_internal == .snapshot) null else probe_src,
             origin_kind_internal,
             db_origin_kind,
             origin_commit_sha_opt,
@@ -2184,7 +2197,8 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         cfg_val.warm_dirs,
         backend,
         false,
-        args.copy_build_cache,
+        copied_build_dirs.items,
+        null,
         &owned_strs,
     ) catch &.{};
     defer if (warm_cache_live.len > 0) a.free(warm_cache_live);

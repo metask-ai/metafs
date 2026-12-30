@@ -759,8 +759,10 @@ pub fn acquireBuildSlotAndLocks(
             var tx_open = true;
             errdefer if (tx_open) db.rollback();
 
-            if (req.acquire_slot) total_reclaimed_slots += try reclaimDeadBuildSlots(allocator, db);
-            total_reclaimed_locks += try reclaimDeadResourceLocks(allocator, db);
+            const reclaimed_slots_iter = if (req.acquire_slot) try reclaimDeadBuildSlots(allocator, db) else 0;
+            const reclaimed_locks_iter = try reclaimDeadResourceLocks(allocator, db);
+            total_reclaimed_slots += reclaimed_slots_iter;
+            total_reclaimed_locks += reclaimed_locks_iter;
 
             var slot_fits = true;
             var free_jobs: u32 = global_max;
@@ -891,8 +893,8 @@ pub fn acquireBuildSlotAndLocks(
                 };
             }
 
-            // Persist any zombie reclaims even when retrying.
-            if (total_reclaimed_slots > 0 or total_reclaimed_locks > 0) {
+            // Persist any zombie reclaims from this iteration only (avoid needless commits on blocked retries).
+            if (reclaimed_slots_iter > 0 or reclaimed_locks_iter > 0) {
                 try db.commit();
             } else {
                 db.rollback();

@@ -50,13 +50,16 @@ test "E2E v2 Primitives: declarative warm_dirs, universal env, dual-layer config
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
 
-    // Warm via host staging without touching host tree.
+    // Warm via host staging without touching host tree:
+    // - noisy stdout must NOT corrupt `--json` single-line envelope (redirected to stderr)
+    // - repo default_excludes (`.claude`) must NOT be cloned into staging dir
     {
         var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
-            "sys", "warm", "--json", "--", "sh", "-c", "mkdir -p build-cache/tmp && printf warm-v1 > build-cache/art.bin && printf junk > build-cache/tmp/junk.tmp",
+            "sys", "warm", "--json", "--", "sh", "-c", "test ! -e .claude/secret.txt && echo NOISY_STDOUT && mkdir -p build-cache/tmp && printf warm-v1 > build-cache/art.bin && printf junk > build-cache/tmp/junk.tmp",
         });
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stderr, "NOISY_STDOUT") != null);
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
         try std.testing.expectEqual(@as(usize, 1), j.value.object.get("data").?.object.get("harvested").?.array.items.len);
@@ -159,4 +162,99 @@ test "E2E v2 Primitives: declarative warm_dirs, universal env, dual-layer config
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "create", "bad-cfg", "--dry-run", "--json" }, .usage_or_config, "CONFIG_V1_ADAPTERS_REMOVED");
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "env", "w1", "--json" }, .usage_or_config, "CONFIG_V1_ADAPTERS_REMOVED");
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "exec", "w1", "--no-slot", "--json", "--", "true" }, .usage_or_config, "CONFIG_V1_ADAPTERS_REMOVED");
+}
+
+test "E2E v2.0.1: partial --copy-build-cache warm backfill and live-PID purgeWarmCaches safety" {
+    const gpa = std.testing.allocator;
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    try h.writeFile(h.repo_root, ".metafs.json",
+        \\{
+        \\  "version": 2,
+        \\  "warm_dirs": [{ "path": "cache-a" }, { "path": "cache-b" }]
+        \\}
+    );
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", ".metafs.json" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "two warm dirs",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    {
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "sys", "warm", "--json", "--", "sh", "-c", "mkdir -p cache-a cache-b && printf wa > cache-a/a.bin && printf wb > cache-b/b.bin",
+        });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    // Only `cache-a` exists on host; `--copy-build-cache` should skip `cache-a` (copied from host)
+    // and still seed absent `cache-b` from warm cache!
+    try h.writeFile(h.repo_root, "cache-a/host.bin", "from-host");
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w-partial", "--copy-build-cache", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        const wc = data.get("warm_cache").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), wc.len);
+        try std.testing.expectEqualStrings("skipped", wc[0].object.get("status").?.string);
+        try std.testing.expectEqualStrings("copy_build_cache", wc[0].object.get("reason").?.string);
+        try std.testing.expectEqualStrings("hit", wc[1].object.get("status").?.string);
+        try std.testing.expectEqualStrings("seeded_from_warm", wc[1].object.get("reason").?.string);
+        const wp = data.get("work_path").?.string;
+        try std.testing.expect(h.fileExists(wp, "cache-a/host.bin"));
+        try std.testing.expect(h.fileExists(wp, "cache-b/b.bin"));
+    }
+
+    // purgeWarmCaches preserves live-PID `.tmp-*` / `.tmp-stage-*` and deletes dead-PID ones.
+    const repo_store = try h.repoStorePath(gpa);
+    defer gpa.free(repo_store);
+    const my_pid = std.c.getpid();
+    const live_stage = try std.fmt.allocPrint(gpa, ".tmp-stage-{d}-0", .{my_pid});
+    defer gpa.free(live_stage);
+    const dead_stage = ".tmp-stage-99999999-0";
+    const live_dir_tmp = try std.fmt.allocPrint(gpa, ".tmp-cache-a-000000000000-{d}-0", .{my_pid});
+    defer gpa.free(live_dir_tmp);
+    const dead_dir_tmp = ".tmp-cache-a-000000000000-99999999-0";
+
+    const p1 = try std.fmt.allocPrint(gpa, "warm/{s}/x", .{live_stage});
+    defer gpa.free(p1);
+    const p2 = try std.fmt.allocPrint(gpa, "warm/{s}/x", .{dead_stage});
+    defer gpa.free(p2);
+    const p3 = try std.fmt.allocPrint(gpa, "warm/dirs/{s}/x", .{live_dir_tmp});
+    defer gpa.free(p3);
+    const p4 = try std.fmt.allocPrint(gpa, "warm/dirs/{s}/x", .{dead_dir_tmp});
+    defer gpa.free(p4);
+    try h.writeFile(repo_store, p1, "live");
+    try h.writeFile(repo_store, p2, "dead");
+    try h.writeFile(repo_store, p3, "live");
+    try h.writeFile(repo_store, p4, "dead");
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "gc", "--purge-warm-cache", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    try std.testing.expect(h.fileExists(repo_store, p1));
+    try std.testing.expect(!h.fileExists(repo_store, p2));
+    try std.testing.expect(h.fileExists(repo_store, p3));
+    try std.testing.expect(!h.fileExists(repo_store, p4));
 }

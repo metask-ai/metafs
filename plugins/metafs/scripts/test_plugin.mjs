@@ -1118,6 +1118,8 @@ async function main() {
           ["nohup wrapper rm", `nohup metafs rm ${advWs}`],
           ["--dry-run rm", `metafs --dry-run rm ${advWs} --discard-unexported`],
           ["env other-ws", "metafs env other-ws --format json"],
+          ["exec strict-cache removed", `metafs exec --strict-cache --slot-wait-timeout 60 ${advWs} --git-shim=readonly -- echo ok`],
+          ["exec other-ws with --lock", `metafs exec other-ws --lock gpu --git-shim=readonly -- echo ok`],
           ["tilde host ref", "cat ~/prj/repo/hello.txt"],
           ["$HOME host ref", "cat $HOME/prj/repo/hello.txt"],
           ["${HOME} host ref", "cat ${HOME}/prj/repo/hello.txt"],
@@ -1133,7 +1135,7 @@ async function main() {
         }
         for (const [label, cmd] of [
           ["--dry-run snap", `metafs --dry-run snap ${advWs} -m ok --json`],
-          ["exec strict-cache", `metafs exec --strict-cache --slot-wait-timeout 60 ${advWs} --git-shim=readonly -- echo ok`],
+          ["exec --lock", `metafs exec --lock gpu:2 --lock-wait-timeout 30 --slot-wait-timeout 60 ${advWs} --git-shim=readonly -- echo ok`],
           ["env own ws", `metafs env ${advWs} --format json`],
         ]) {
           const okRes = runAdv({ name: "run_command", args: { CommandLine: cmd } });

@@ -117,7 +117,7 @@ def main():
         ver_ok = (
             ver["ok"] is True
             and ver["schema_version"] == 2
-            and ver["data"]["version"] == "2.0.0"
+            and ver["data"]["version"] == "2.0.1"
             and ver["data"]["zig_version"] == "0.16.0"
             and ver["data"]["sqlite_version"] == "3.55.0"
             and bool(re.fullmatch(r"[0-9a-f]{12}|unknown", git_commit))

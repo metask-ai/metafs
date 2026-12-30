@@ -781,3 +781,72 @@ test "E2E Doctor: migrates legacy bare=true .metafs/.git and wildcard .metafs/.g
         try std.testing.expect(j.value.object.get("data").?.object.get("healthy").?.bool);
     }
 }
+
+test "E2E Doctor: Step 4b deduplicates shared warm_dir parents and warns on legacy v1 leftovers" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    try h.writeFile(h.repo_root, ".metafs.json",
+        \\{"version":2,"warm_dirs":[{"path":"apps/a/target"},{"path":"apps/a/cache"}]}
+    );
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", ".metafs.json" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "shared parent warm dirs",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    var ws_work: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "ws-dup", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ws_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(ws_work);
+
+    try h.writeFile(ws_work, "apps/a/target.metafs-seed.99999999.0/junk", "x");
+    const repo_store = try h.repoStorePath(gpa);
+    defer gpa.free(repo_store);
+    try h.writeFile(repo_store, "warm/zig-warm-cache/old.bin", "legacy");
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(!data.get("healthy").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), data.get("orphan_temp_dirs_found").?.integer);
+        var saw_legacy = false;
+        for (j.value.object.get("warnings").?.array.items) |w| {
+            if (std.mem.indexOf(u8, w.string, "zig-warm-cache") != null) saw_legacy = true;
+        }
+        try std.testing.expect(saw_legacy);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("healthy").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), data.get("orphan_temp_dirs_removed").?.integer);
+    }
+}

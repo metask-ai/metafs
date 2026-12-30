@@ -14,6 +14,7 @@ const barrier = @import("barrier.zig");
 const bindings_cli = @import("bindings.zig");
 const commands = @import("commands.zig");
 const exec_env = @import("exec_env.zig");
+const warm_cache = @import("warm_cache.zig");
 
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -990,7 +991,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             var it = sd.iterate();
             while (it.next(env.io) catch null) |entry| {
                 if (!std.mem.startsWith(u8, entry.name, spec.p1) and !std.mem.startsWith(u8, entry.name, spec.p2)) continue;
-                if (extractEmbeddedPid(entry.name)) |pid| {
+                if (warm_cache.extractEmbeddedPid(entry.name)) |pid| {
                     if (store.isProcessAlive(pid, 0)) continue;
                 } else if (any_live_res) {
                     continue;
@@ -1004,9 +1005,27 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                 }
             }
         }
-        // Scan top-level and configured warm_dir parents in each workspace for `*.metafs-seed.*` (contained inside `work_path`).
+        // Scan top-level and configured warm_dir parents (host + workspace metadata, deduped) for `*.metafs-seed.*`.
         var host_cfg_opt = exec_env.loadMetafsConfig(a, env.io, ctx.repo.host_root_path, null) catch null;
         defer if (host_cfg_opt) |*hc| hc.deinit();
+
+        // Non-fatal v1->v2 migration warnings (do not affect `healthy`).
+        for ([_][]const u8{ "zig-warm-cache", "rust-warm-target" }) |legacy_name| {
+            const legacy_p = Dir.path.join(a, &.{ ctx.repo_store, "warm", legacy_name }) catch continue;
+            defer a.free(legacy_p);
+            if (Dir.cwd().statFile(env.io, legacy_p, .{ .follow_symlinks = false })) |_| {
+                appendFmt(a, &warnings, "legacy v1 warm cache '{s}' found; run `metafs sys gc --purge-warm-cache` to reclaim disk space", .{legacy_name});
+            } else |_| {}
+        }
+        if (host_cfg_opt == null) {
+            if (exec_env.decodeStringListJson(a, ctx.repo.default_adapters_json) catch null) |legacy_adapters| {
+                defer exec_env.freeStringList(a, legacy_adapters);
+                if (legacy_adapters.len > 0) {
+                    appendFmt(a, &warnings, "legacy v1 repo default_adapters are ignored in v2; declare exclude_dirs / warm_dirs in .metafs.json or .metafs/config.json", .{});
+                }
+            }
+        }
+
         if (store.listWorkspaces(a, &ctx.db, ctx.repo.repo_id) catch null) |wss| {
             defer store.freeRecords(store.WorkspaceRecord, a, wss);
             for (wss) |*w| {
@@ -1029,18 +1048,46 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                         }
                     }
                 }
+                if (exec_env.decodeNodeEffectiveConfig(a, w.metadata_json) catch null) |node_cfg_val| {
+                    var node_cfg = node_cfg_val;
+                    defer node_cfg.deinit();
+                    for (node_cfg.value.warm_dirs) |wd| {
+                        const norm = core.normalizeConfigRelPath(wd.path);
+                        if (Dir.path.dirname(norm)) |rel_p| {
+                            if (Dir.path.join(a, &.{ canon_work, rel_p })) |ap| {
+                                parents.append(a, ap) catch a.free(ap);
+                            } else |_| {}
+                        }
+                    }
+                }
+                var seen_parents: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (seen_parents.items) |sp| a.free(sp);
+                    seen_parents.deinit(a);
+                }
                 for (parents.items) |pdir| {
                     const canon_pdir = commands.realPathOwned(a, env.io, pdir) catch continue;
                     defer a.free(canon_pdir);
                     const inside_work = std.mem.eql(u8, canon_pdir, canon_work) or
                         (canon_pdir.len > canon_work.len and canon_pdir[canon_work.len] == '/' and std.mem.startsWith(u8, canon_pdir, canon_work));
                     if (!inside_work) continue;
+                    var dup_parent = false;
+                    for (seen_parents.items) |sp| {
+                        if (std.mem.eql(u8, sp, canon_pdir)) {
+                            dup_parent = true;
+                            break;
+                        }
+                    }
+                    if (dup_parent) continue;
+                    if (a.dupe(u8, canon_pdir)) |sp_dup| {
+                        seen_parents.append(a, sp_dup) catch a.free(sp_dup);
+                    } else |_| {}
                     var pd = Dir.cwd().openDir(env.io, canon_pdir, .{ .iterate = true, .follow_symlinks = false }) catch continue;
                     defer pd.close(env.io);
                     var pit = pd.iterate();
                     while (pit.next(env.io) catch null) |pe| {
                         if (std.mem.indexOf(u8, pe.name, ".metafs-seed.") == null) continue;
-                        if (extractEmbeddedPid(pe.name)) |pid| {
+                        if (warm_cache.extractEmbeddedPid(pe.name)) |pid| {
                             if (store.isProcessAlive(pid, 0)) continue;
                         } else if (any_live_res) {
                             continue;
@@ -1580,57 +1627,4 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
     for (warnings.items) |w| env.stderr.print("warning: {s}\n", .{w}) catch {};
     env.stdout.print("revoked lease {d} (alive_status={s})\n", .{ rec.slot_id, alive_status.asString() }) catch return .general_error;
     return .ok;
-}
-
-fn parseStrictPositiveI64(raw: []const u8) ?i64 {
-    if (raw.len == 0) return null;
-    for (raw) |ch| {
-        if (ch < '0' or ch > '9') return null;
-    }
-    const v = std.fmt.parseInt(i64, raw, 10) catch return null;
-    return if (v > 0) v else null;
-}
-
-fn parseStrictNonNegU64(raw: []const u8) bool {
-    if (raw.len == 0) return false;
-    for (raw) |ch| {
-        if (ch < '0' or ch > '9') return false;
-    }
-    _ = std.fmt.parseInt(u64, raw, 10) catch return false;
-    return true;
-}
-
-/// Extracts `<pid>` from `.tmp-stage-<pid>-<seq>`, `.tmp-<slug>-<pid>-<seq>`,
-/// `.old-<slug>-<pid>-<seq>`, or `<base>.metafs-seed.<pid>.<seq>`.
-fn extractEmbeddedPid(name: []const u8) ?i64 {
-    if (std.mem.startsWith(u8, name, ".tmp-stage-") or
-        std.mem.startsWith(u8, name, ".tmp-") or
-        std.mem.startsWith(u8, name, ".old-"))
-    {
-        const last_dash = std.mem.lastIndexOfScalar(u8, name, '-') orelse return null;
-        if (!parseStrictNonNegU64(name[last_dash + 1 ..])) return null;
-        const head = name[0..last_dash];
-        const prev_dash = std.mem.lastIndexOfScalar(u8, head, '-') orelse return null;
-        return parseStrictPositiveI64(head[prev_dash + 1 ..]);
-    }
-    const marker = ".metafs-seed.";
-    const idx = std.mem.indexOf(u8, name, marker) orelse return null;
-    const tail = name[idx + marker.len ..];
-    const dot = std.mem.indexOfScalar(u8, tail, '.') orelse return null;
-    if (!parseStrictNonNegU64(tail[dot + 1 ..])) return null;
-    return parseStrictPositiveI64(tail[0..dot]);
-}
-
-test "extractEmbeddedPid parses warm staging/seed dir names and rejects malformed names" {
-    try std.testing.expectEqual(@as(?i64, 12345), extractEmbeddedPid(".tmp-stage-12345-0"));
-    try std.testing.expectEqual(@as(?i64, 9876), extractEmbeddedPid(".tmp-apps-tui-target-abcdef012345-9876-3"));
-    try std.testing.expectEqual(@as(?i64, 42), extractEmbeddedPid(".old-zig-cache-0123456789ab-42-1"));
-    try std.testing.expectEqual(@as(?i64, 54321), extractEmbeddedPid("target.metafs-seed.54321.7"));
-    try std.testing.expectEqual(@as(?i64, 99), extractEmbeddedPid("my.dir.metafs-seed.99.0"));
-    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid(".tmp-live"));
-    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid(".tmp-stage-0-1"));
-    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid(".tmp-stage-abc-1"));
-    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid(".old-foo-123-xyz"));
-    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid("target.metafs-seed.123"));
-    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid("target.metafs-seed.-5.0"));
 }

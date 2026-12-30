@@ -152,7 +152,7 @@ Configuration loads in two layers unless `--config <path>` is passed explicitly 
   - `ports`: `string[]` (`ports.len <= stride`; allocated ports `port_base + i <= 65535`).
   - `dirs`: `string[]` (exclusive dirs under `runtime/<node_id>/<name>`, deleted on `rm`; `"bindings.json"` and `"bindings.env"` forbidden).
   - `shared`: `Record<string, { path: string, mode?: "ro" | "rw" }>` (default `"ro"`; never touched on `rm`).
-  - `env`: `Record<string, string>` (allowed placeholders only: `${slot}`, `${namespace}`, `${ws_name}`, `${node_id}`, `${work_dir}`, `${ports.<name>}`, `${dirs.<name>}`, `${shared.<name>}`; keys starting with `METAFS_` / `GIT_`, equal to `PATH`, or owned by adapters/git-shim are skipped with a warning).
+  - `env`: `Record<string, string>` (allowed placeholders only: `${slot}`, `${namespace}`, `${ws_name}`, `${node_id}`, `${work_dir}`, `${ports.<name>}`, `${dirs.<name>}`, `${shared.<name>}`; keys starting with `METAFS_` / `GIT_`, equal to `PATH`, or owned by MetaFS or git-shim are skipped with a warning).
 - `slots`: optional declarative `key:value` map (`pool`, `port`, `template`, `const`; resolved into `BindingsObject.slots`, `runtime/<node_id>/bindings.{json,env}`, and `METAFS_SLOT_<UPPER_KEY>` env vars; see [`RFC_LOCAL_STORAGE_AND_SLOTS.md`](RFC_LOCAL_STORAGE_AND_SLOTS.md)).
 
 ## Hard Cut: Removed `CLI v1` Commands & Flags
@@ -503,7 +503,7 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 - `next_steps`: `string[]`
 
 #### 23. `sys warm` (`metafs sys warm [<ws>|--from host|<ws>] [--jobs N] [--no-slot] [--lock <name>[:count]] [--lock-wait-timeout S] [--dry-run] [--json] -- <cmd...>`)
-`command: "sys warm"`. Language-agnostic; requires `warm_dirs` in `.metafs.json` / `.metafs/config.json` (else `NO_WARM_DIRS_CONFIGURED`). Defaults to `host` staging under `.metafs/warm/.tmp-stage-<pid>-<seq>`. Warm manifests under `.metafs/warm/dirs/<slug>/manifest.json` use `schema_version: 4`.
+`command: "sys warm"`. Language-agnostic; requires `warm_dirs` in `.metafs.json` / `.metafs/config.json` (else `NO_WARM_DIRS_CONFIGURED`). Defaults to `host` staging under `.metafs/warm/.tmp-stage-<pid>-<seq>`. Warm manifests under `.metafs/warm/dirs/<slug>/manifest.json` use `schema_version: 4`. When `--json` is passed, child stdout is redirected to stderr so stdout remains a valid single-line JSON envelope.
 - `target`: `string` (`"host"` or workspace name)
 - `warm_dirs`: `string[]`
 - `command`: `string[]` *(on `--dry-run`)*

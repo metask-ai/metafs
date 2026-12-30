@@ -24,8 +24,48 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const mib_bytes: u64 = 1024 * 1024;
 const warm_manifest_schema: u32 = 4;
+const max_warm_walk_depth: usize = 128;
 
 var seed_tmp_counter: std.atomic.Value(u64) = .init(0);
+
+fn parseStrictPositiveI64(raw: []const u8) ?i64 {
+    if (raw.len == 0) return null;
+    for (raw) |ch| {
+        if (ch < '0' or ch > '9') return null;
+    }
+    const v = std.fmt.parseInt(i64, raw, 10) catch return null;
+    return if (v > 0) v else null;
+}
+
+fn parseStrictNonNegU64(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    for (raw) |ch| {
+        if (ch < '0' or ch > '9') return false;
+    }
+    _ = std.fmt.parseInt(u64, raw, 10) catch return false;
+    return true;
+}
+
+/// Extracts `<pid>` from `.tmp-stage-<pid>-<seq>`, `.tmp-<slug>-<pid>-<seq>`,
+/// `.old-<slug>-<pid>-<seq>`, or `<base>.metafs-seed.<pid>.<seq>`.
+pub fn extractEmbeddedPid(name: []const u8) ?i64 {
+    if (std.mem.startsWith(u8, name, ".tmp-stage-") or
+        std.mem.startsWith(u8, name, ".tmp-") or
+        std.mem.startsWith(u8, name, ".old-"))
+    {
+        const last_dash = std.mem.lastIndexOfScalar(u8, name, '-') orelse return null;
+        if (!parseStrictNonNegU64(name[last_dash + 1 ..])) return null;
+        const head = name[0..last_dash];
+        const prev_dash = std.mem.lastIndexOfScalar(u8, head, '-') orelse return null;
+        return parseStrictPositiveI64(head[prev_dash + 1 ..]);
+    }
+    const marker = ".metafs-seed.";
+    const idx = std.mem.indexOf(u8, name, marker) orelse return null;
+    const tail = name[idx + marker.len ..];
+    const dot = std.mem.indexOfScalar(u8, tail, '.') orelse return null;
+    if (!parseStrictNonNegU64(tail[dot + 1 ..])) return null;
+    return parseStrictPositiveI64(tail[0..dot]);
+}
 
 pub const WarmDirManifest = struct {
     schema_version: u32 = warm_manifest_schema,
@@ -105,45 +145,84 @@ fn statLastUsedNs(st: Io.File.Stat) i96 {
     return st.mtime.nanoseconds;
 }
 
-/// Walks regular files beneath `root_path` and records count, total size, and max `mtime`.
-/// Never uses directory timestamps or file `atime` so reads never trigger spurious re-harvests.
+/// Walks regular files beneath `root_path` using FD-relative handles (depth-capped, `DT_UNKNOWN`-safe)
+/// and records count, total size, and max `mtime`.
+/// Never uses directory timestamps, symlinks, or file `atime` so reads never trigger spurious re-harvests.
 pub fn snapshotWarmDirStats(
     allocator: std.mem.Allocator,
     io: Io,
     root_path: []const u8,
 ) WarmDirFingerprint {
     var out: WarmDirFingerprint = .{};
-    const root_st = Dir.cwd().statFile(io, root_path, .{ .follow_symlinks = false }) catch return out;
-    if (root_st.kind != .directory) return out;
+    var root_dir = Dir.cwd().openDir(io, root_path, .{ .iterate = true, .follow_symlinks = false }) catch return out;
+    defer root_dir.close(io);
     out.exists = true;
 
-    var stack: std.ArrayList([]u8) = .empty;
+    const Frame = struct {
+        dir: Dir,
+        owned: bool,
+        iter: Dir.Iterator,
+        depth: usize,
+    };
+    var stack: std.ArrayList(Frame) = .empty;
     defer {
-        for (stack.items) |p| allocator.free(p);
+        for (stack.items) |*f| {
+            if (f.owned) f.dir.close(io);
+        }
         stack.deinit(allocator);
     }
-    const root_dup = allocator.dupe(u8, root_path) catch return out;
-    stack.append(allocator, root_dup) catch {
-        allocator.free(root_dup);
-        return out;
-    };
+    stack.append(allocator, .{
+        .dir = root_dir,
+        .owned = false,
+        .iter = root_dir.iterate(),
+        .depth = 0,
+    }) catch return out;
 
-    while (stack.pop()) |dir_path| {
-        defer allocator.free(dir_path);
-        var d = Dir.cwd().openDir(io, dir_path, .{ .iterate = true, .follow_symlinks = false }) catch continue;
-        defer d.close(io);
-        var it = d.iterate();
-        while (it.next(io) catch continue) |entry| {
-            if (entry.kind == .directory) {
-                const cp = Dir.path.join(allocator, &.{ dir_path, entry.name }) catch continue;
-                stack.append(allocator, cp) catch allocator.free(cp);
-            } else if (entry.kind == .file) {
-                const st = d.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
-                out.file_count +|= 1;
-                out.size_bytes +|= st.size;
-                if (out.file_count == 1 or st.mtime.nanoseconds > out.max_file_mtime_ns) {
-                    out.max_file_mtime_ns = st.mtime.nanoseconds;
-                }
+    while (stack.items.len > 0) {
+        const idx = stack.items.len - 1;
+        const entry_opt = stack.items[idx].iter.next(io) catch {
+            var popped = stack.pop().?;
+            if (popped.owned) popped.dir.close(io);
+            continue;
+        };
+        const entry = entry_opt orelse {
+            var popped = stack.pop().?;
+            if (popped.owned) popped.dir.close(io);
+            continue;
+        };
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+
+        const parent_dir = stack.items[idx].dir;
+        const cur_depth = stack.items[idx].depth;
+        var kind = entry.kind;
+        var st_opt: ?Io.File.Stat = null;
+        if (kind == .unknown) {
+            const st = parent_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            kind = st.kind;
+            st_opt = st;
+        }
+        if (kind == .sym_link) continue;
+
+        if (kind == .directory) {
+            if (cur_depth >= max_warm_walk_depth) continue;
+            const child_dir = parent_dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+            stack.append(allocator, .{
+                .dir = child_dir,
+                .owned = true,
+                .iter = child_dir.iterate(),
+                .depth = cur_depth + 1,
+            }) catch {
+                var cd = child_dir;
+                cd.close(io);
+                continue;
+            };
+        } else if (kind == .file) {
+            const st = st_opt orelse (parent_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue);
+            if (st.kind != .file) continue;
+            out.file_count +|= 1;
+            out.size_bytes +|= st.size;
+            if (out.file_count == 1 or st.mtime.nanoseconds > out.max_file_mtime_ns) {
+                out.max_file_mtime_ns = st.mtime.nanoseconds;
             }
         }
     }
@@ -168,12 +247,23 @@ fn freeFileLruEntries(allocator: std.mem.Allocator, list: *std.ArrayList(FileLru
 
 /// Evicts oldest regular files (using file `max(mtime, atime)` — NEVER directory `atime`)
 /// until `root_dir` is `<= 75%` of `max_bytes`, then prunes empty subdirectories.
+/// Uses zero-alloc `snapshotWarmDirStats` fast path when `max_bytes == 0`.
 pub fn pruneDirToBudget(
     allocator: std.mem.Allocator,
     io: Io,
     root_dir: []const u8,
     max_bytes: u64,
 ) !u64 {
+    if (max_bytes == 0) {
+        return snapshotWarmDirStats(allocator, io, root_dir).size_bytes;
+    }
+
+    var root_handle = Dir.cwd().openDir(io, root_dir, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return 0,
+        else => return err,
+    };
+    defer root_handle.close(io);
+
     var files: std.ArrayList(FileLruEntry) = .empty;
     defer freeFileLruEntries(allocator, &files);
     var all_dirs: std.ArrayList([]u8) = .empty;
@@ -182,57 +272,100 @@ pub fn pruneDirToBudget(
         all_dirs.deinit(allocator);
     }
 
+    const Frame = struct {
+        dir: Dir,
+        owned: bool,
+        rel: []u8,
+        iter: Dir.Iterator,
+        depth: usize,
+    };
     var total: u64 = 0;
-    var stack: std.ArrayList([]u8) = .empty;
+    var stack: std.ArrayList(Frame) = .empty;
     defer {
-        for (stack.items) |p| allocator.free(p);
+        for (stack.items) |*f| {
+            if (f.owned) f.dir.close(io);
+            allocator.free(f.rel);
+        }
         stack.deinit(allocator);
     }
-    try stack.append(allocator, try allocator.dupe(u8, ""));
+    try stack.append(allocator, .{
+        .dir = root_handle,
+        .owned = false,
+        .rel = try allocator.dupe(u8, ""),
+        .iter = root_handle.iterate(),
+        .depth = 0,
+    });
 
-    while (stack.pop()) |rel_dir| {
-        defer allocator.free(rel_dir);
-        const abs_dir = if (rel_dir.len == 0)
-            try allocator.dupe(u8, root_dir)
-        else
-            try Dir.path.join(allocator, &.{ root_dir, rel_dir });
-        defer allocator.free(abs_dir);
-
-        var d = Dir.cwd().openDir(io, abs_dir, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => continue,
-            else => return err,
+    while (stack.items.len > 0) {
+        const idx = stack.items.len - 1;
+        const entry_opt = stack.items[idx].iter.next(io) catch {
+            var popped = stack.pop().?;
+            if (popped.owned) popped.dir.close(io);
+            allocator.free(popped.rel);
+            continue;
         };
-        defer d.close(io);
+        const entry = entry_opt orelse {
+            var popped = stack.pop().?;
+            if (popped.owned) popped.dir.close(io);
+            allocator.free(popped.rel);
+            continue;
+        };
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
 
-        var it = d.iterate();
-        while (it.next(io) catch continue) |entry| {
-            const rel_child = if (rel_dir.len == 0)
+        const parent_dir = stack.items[idx].dir;
+        const cur_depth = stack.items[idx].depth;
+        var kind = entry.kind;
+        var st_opt: ?Io.File.Stat = null;
+        if (kind == .unknown) {
+            const st = parent_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            kind = st.kind;
+            st_opt = st;
+        }
+        if (kind == .sym_link) continue;
+
+        if (kind == .directory) {
+            if (cur_depth >= max_warm_walk_depth) continue;
+            const rel_child = if (stack.items[idx].rel.len == 0)
                 try allocator.dupe(u8, entry.name)
             else
-                try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_dir, entry.name });
+                try std.fmt.allocPrint(allocator, "{s}/{s}", .{ stack.items[idx].rel, entry.name });
             errdefer allocator.free(rel_child);
-
-            if (entry.kind == .directory) {
-                try all_dirs.append(allocator, try allocator.dupe(u8, rel_child));
-                try stack.append(allocator, rel_child);
-            } else if (entry.kind == .file) {
-                const st = d.statFile(io, entry.name, .{ .follow_symlinks = false }) catch {
-                    allocator.free(rel_child);
-                    continue;
-                };
-                total +|= st.size;
-                try files.append(allocator, .{
-                    .rel_path = rel_child,
-                    .last_used_ns = statLastUsedNs(st),
-                    .size_bytes = st.size,
-                });
-            } else {
+            const child_dir = parent_dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch {
                 allocator.free(rel_child);
-            }
+                continue;
+            };
+            var child_owned_by_stack = false;
+            errdefer if (!child_owned_by_stack) {
+                var cd = child_dir;
+                cd.close(io);
+            };
+            try all_dirs.append(allocator, try allocator.dupe(u8, rel_child));
+            try stack.append(allocator, .{
+                .dir = child_dir,
+                .owned = true,
+                .rel = rel_child,
+                .iter = child_dir.iterate(),
+                .depth = cur_depth + 1,
+            });
+            child_owned_by_stack = true;
+        } else if (kind == .file) {
+            const st = st_opt orelse (parent_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue);
+            if (st.kind != .file) continue;
+            const rel_child = if (stack.items[idx].rel.len == 0)
+                try allocator.dupe(u8, entry.name)
+            else
+                try std.fmt.allocPrint(allocator, "{s}/{s}", .{ stack.items[idx].rel, entry.name });
+            errdefer allocator.free(rel_child);
+            total +|= st.size;
+            try files.append(allocator, .{
+                .rel_path = rel_child,
+                .last_used_ns = statLastUsedNs(st),
+                .size_bytes = st.size,
+            });
         }
     }
 
-    if (max_bytes == 0 or total <= max_bytes) return total;
+    if (total <= max_bytes) return total;
     const target_bytes = (max_bytes / 4) * 3;
 
     std.mem.sort(FileLruEntry, files.items, {}, fileLruLessThan);
@@ -244,7 +377,7 @@ pub fn pruneDirToBudget(
         total -|= f.size_bytes;
     }
 
-    // Prune empty subdirectories deepest-first (stack push order is shallow->deep, reverse is deep->shallow).
+    // Prune empty subdirectories deepest-first (DFS discovery pushes parents before children).
     var i: usize = all_dirs.items.len;
     while (i > 0) {
         i -= 1;
@@ -432,7 +565,14 @@ fn resolveContainedWorkTarget(
         } else |err| switch (err) {
             error.FileNotFound => {
                 if (!create_parents) return error.FileNotFound;
-                try Dir.cwd().createDir(io, next, .default_dir);
+                Dir.cwd().createDir(io, next, .default_dir) catch |cerr| switch (cerr) {
+                    error.PathAlreadyExists => {
+                        const st2 = try Dir.cwd().statFile(io, next, .{ .follow_symlinks = false });
+                        if (st2.kind == .sym_link) return error.SymlinkEscape;
+                        if (st2.kind != .directory) return error.NotDir;
+                    },
+                    else => return cerr,
+                };
             },
             else => return err,
         }
@@ -491,7 +631,7 @@ fn cloneWarmDataAtomically(
 
     // Atomic rename: if another process raced and created target first, drop temp dir cleanly.
     Dir.rename(Dir.cwd(), tmp_path, Dir.cwd(), target.full_path, io) catch |err| switch (err) {
-        error.DirNotEmpty, error.IsDir => {
+        error.DirNotEmpty, error.IsDir, error.NotDir => {
             cow.removeSubtree(target.canon_parent, tmp_name) catch {};
             return false;
         },
@@ -499,6 +639,13 @@ fn cloneWarmDataAtomically(
     };
     moved = true;
     return true;
+}
+
+fn containsNormPath(list: []const []const u8, norm_target: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, core.normalizeConfigRelPath(item), norm_target)) return true;
+    }
+    return false;
 }
 
 /// Probes and seeds all configured `warm_dirs` during `create` (with `--dry-run` parity).
@@ -511,7 +658,8 @@ pub fn probeAndSeedWarmDirs(
     warm_dirs: []const core.WarmDirConfig,
     backend: cow.CowBackend,
     dry_run: bool,
-    skip_copy_build_cache: bool,
+    copied_build_dirs: []const []const u8,
+    dry_run_copy_src: ?[]const u8,
     owned_strs: *std.ArrayList([]u8),
 ) ![]WarmDirSeedStatus {
     if (warm_dirs.len == 0) return &.{};
@@ -527,9 +675,20 @@ pub fn probeAndSeedWarmDirs(
         errdefer allocator.free(path_owned);
         try owned_strs.append(allocator, path_owned);
 
-        if (skip_copy_build_cache) {
-            out[i] = .{ .path = path_owned, .status = "skipped", .reason = "copy_build_cache" };
-            continue;
+        if (!dry_run) {
+            if (containsNormPath(copied_build_dirs, norm)) {
+                out[i] = .{ .path = path_owned, .status = "skipped", .reason = "copy_build_cache" };
+                continue;
+            }
+        } else if (dry_run_copy_src) |copy_src| {
+            var src_check_opt: ?ContainedWorkTarget = resolveContainedWorkTarget(allocator, io, copy_src, norm, false) catch null;
+            defer if (src_check_opt) |*sc| sc.deinit(allocator);
+            if (src_check_opt) |sc| {
+                if (Dir.cwd().statFile(io, sc.full_path, .{ .follow_symlinks = false })) |_| {
+                    out[i] = .{ .path = path_owned, .status = "skipped", .reason = "copy_build_cache" };
+                    continue;
+                } else |_| {}
+            }
         }
 
         const slug = try warmDirSlug(allocator, norm);
@@ -682,6 +841,7 @@ fn harvestOneWarmDir(
     global_max_mb: u64,
     backend: cow.CowBackend,
     blocking_lock: bool,
+    known_src_size_bytes: ?u64,
 ) !bool {
     const norm = core.normalizeConfigRelPath(wd.path);
     var target = resolveContainedWorkTarget(allocator, io, work_path, norm, false) catch |err| switch (err) {
@@ -716,7 +876,7 @@ fn harvestOneWarmDir(
 
     const fs_probe = try backend.probeSameFs(src_dir, canon_warm_root);
     if (!fs_probe.same_fs or fs_probe.cow_capability == .copy_fallback) {
-        const src_size = snapshotWarmDirStats(allocator, io, src_dir).size_bytes;
+        const src_size = known_src_size_bytes orelse snapshotWarmDirStats(allocator, io, src_dir).size_bytes;
         if (src_size > 256 * mib_bytes) return false;
     }
 
@@ -752,7 +912,13 @@ fn harvestOneWarmDir(
 
     const effective_max_mb: u64 = if (wd.max_mb > 0) wd.max_mb else global_max_mb;
     const max_bytes = std.math.mul(u64, effective_max_mb, mib_bytes) catch std.math.maxInt(u64);
-    const final_size = try pruneDirToBudget(allocator, io, staged_data, max_bytes);
+    const final_size: u64 = if (known_src_size_bytes) |ks| blk: {
+        if (max_bytes == 0 or ks <= max_bytes) {
+            if (wd.exclude.len == 0) break :blk ks;
+            break :blk snapshotWarmDirStats(allocator, io, staged_data).size_bytes;
+        }
+        break :blk try pruneDirToBudget(allocator, io, staged_data, max_bytes);
+    } else try pruneDirToBudget(allocator, io, staged_data, max_bytes);
 
     const manifest: WarmDirManifest = .{
         .schema_version = warm_manifest_schema,
@@ -820,7 +986,7 @@ pub fn autoHarvestWarmDirs(
         const post = snapshotWarmDirStats(allocator, io, target.full_path);
         if (!post.exists or post.file_count == 0) continue;
         if (i < pre_stats.len and post.eql(pre_stats[i])) continue;
-        _ = harvestOneWarmDir(allocator, io, repo_store, locks_dir, work_path, source_commit_sha, wd, global_max_mb, backend, false) catch {};
+        _ = harvestOneWarmDir(allocator, io, repo_store, locks_dir, work_path, source_commit_sha, wd, global_max_mb, backend, false, post.size_bytes) catch {};
     }
 }
 
@@ -903,6 +1069,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             .slot_wait_timeout_s = args.lock_wait_timeout_s,
             .lock_wait_timeout_s = args.lock_wait_timeout_s,
             .git_shim_override = .readonly,
+            .redirect_stdout_to_stderr = env.json,
             .cmd = args.cmd,
             .t_cmd = t_cmd,
         });
@@ -922,6 +1089,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
                 cfg.build.warm_max_mb,
                 backend,
                 true,
+                null,
             ) catch false;
             if (did) harvested.append(a, core.normalizeConfigRelPath(wd.path)) catch {};
         }
@@ -952,9 +1120,15 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
     defer a.free(stage_dir);
     defer cow.removeSubtree(canon_warm_parent, stage_name) catch {};
 
-    // Build exclusion policy from warm_dirs + exclude_dirs + ephemeral_exclude (never clone `.git`/`.metafs` or stale warm dirs).
+    // Build exclusion policy from repo default_excludes + warm_dirs + exclude_dirs + ephemeral_exclude (never clone `.git`/`.metafs` or stale warm dirs).
+    const default_excludes = exec_env.decodeStringListJson(a, ctx.repo.default_excludes_json) catch return .general_error;
+    defer exec_env.freeStringList(a, default_excludes);
     var rules: std.ArrayList(core.PolicyRule) = .empty;
     defer rules.deinit(a);
+    for (default_excludes) |ex| {
+        const n = core.normalizeConfigRelPath(ex);
+        if (n.len > 0) rules.append(a, .{ .rel_pattern = n, .policy = .ephemeral, .source_rule = "repo:default_exclude" }) catch return .general_error;
+    }
     for (cfg.exclude_dirs) |ex| {
         const n = core.normalizeConfigRelPath(ex);
         if (n.len > 0) rules.append(a, .{ .rel_pattern = n, .policy = .ephemeral, .source_rule = "config:exclude_dirs" }) catch return .general_error;
@@ -983,6 +1157,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         .locks = args.locks,
         .slot_wait_timeout_s = args.lock_wait_timeout_s,
         .lock_wait_timeout_s = args.lock_wait_timeout_s,
+        .redirect_stdout_to_stderr = env.json,
         .cmd = args.cmd,
         .t_cmd = t_cmd,
     });
@@ -1002,6 +1177,7 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             cfg.build.warm_max_mb,
             backend,
             true,
+            null,
         ) catch false;
         if (did) harvested.append(a, core.normalizeConfigRelPath(wd.path)) catch {};
     }
@@ -1142,7 +1318,7 @@ test "warm_dirs lifecycle: harvest -> seed on create -> lazy seed -> skip unchan
         for (owned_strs.items) |s| gpa.free(s);
         owned_strs.deinit(gpa);
     }
-    const seeded = try probeAndSeedWarmDirs(gpa, io, repo_store, ws2, &wds, backend, false, false, &owned_strs);
+    const seeded = try probeAndSeedWarmDirs(gpa, io, repo_store, ws2, &wds, backend, false, &.{}, null, &owned_strs);
     defer gpa.free(seeded);
     try std.testing.expectEqual(@as(usize, 1), seeded.len);
     try std.testing.expectEqualStrings("hit", seeded[0].status);
@@ -1218,7 +1394,7 @@ test "warm_dirs symlink containment blocks escaping ancestors and leaves" {
     try Dir.cwd().writeFile(io, .{ .sub_path = seed_file, .data = "warm-ok" });
     const wds = [_]core.WarmDirConfig{.{ .path = "apps/tui/target" }};
     const backend = cow.nativeBackend();
-    try std.testing.expect(try harvestOneWarmDir(gpa, io, repo_store, locks_dir, seed_src, "sha1", wds[0], 1024, backend, true));
+    try std.testing.expect(try harvestOneWarmDir(gpa, io, repo_store, locks_dir, seed_src, "sha1", wds[0], 1024, backend, true, null));
 
     // Symlink ws/apps/tui -> outside.
     const tui_link = try Dir.path.join(gpa, &.{ ws_apps, "tui" });
@@ -1231,7 +1407,7 @@ test "warm_dirs symlink containment blocks escaping ancestors and leaves" {
         for (owned.items) |s| gpa.free(s);
         owned.deinit(gpa);
     }
-    const probed = try probeAndSeedWarmDirs(gpa, io, repo_store, ws, &wds, backend, false, false, &owned);
+    const probed = try probeAndSeedWarmDirs(gpa, io, repo_store, ws, &wds, backend, false, &.{}, null, &owned);
     defer gpa.free(probed);
     try std.testing.expectEqual(@as(usize, 1), probed.len);
     try std.testing.expectEqualStrings("error", probed[0].status);
@@ -1246,9 +1422,68 @@ test "warm_dirs symlink containment blocks escaping ancestors and leaves" {
     // harvestOneWarmDir refuses with SymlinkEscape.
     try std.testing.expectError(
         error.SymlinkEscape,
-        harvestOneWarmDir(gpa, io, repo_store, locks_dir, ws, "sha2", wds[0], 1024, backend, true),
+        harvestOneWarmDir(gpa, io, repo_store, locks_dir, ws, "sha2", wds[0], 1024, backend, true, null),
     );
     const still_there = try Dir.cwd().readFileAlloc(io, out_file, gpa, .limited(64));
     defer gpa.free(still_there);
     try std.testing.expectEqualStrings("outside-secret", still_there);
+}
+
+test "extractEmbeddedPid parses warm staging/seed dir names and rejects malformed names" {
+    try std.testing.expectEqual(@as(?i64, 12345), extractEmbeddedPid(".tmp-stage-12345-0"));
+    try std.testing.expectEqual(@as(?i64, 9876), extractEmbeddedPid(".tmp-apps-tui-target-abcdef012345-9876-3"));
+    try std.testing.expectEqual(@as(?i64, 42), extractEmbeddedPid(".old-zig-cache-0123456789ab-42-1"));
+    try std.testing.expectEqual(@as(?i64, 54321), extractEmbeddedPid("target.metafs-seed.54321.7"));
+    try std.testing.expectEqual(@as(?i64, 99), extractEmbeddedPid("my.dir.metafs-seed.99.0"));
+    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid(".tmp-live"));
+    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid(".tmp-stage-0-1"));
+    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid(".tmp-stage-abc-1"));
+    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid(".old-foo-123-xyz"));
+    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid("target.metafs-seed.123"));
+    try std.testing.expectEqual(@as(?i64, null), extractEmbeddedPid("target.metafs-seed.-5.0"));
+}
+
+test "resolveContainedWorkTarget handles existing parents, rejects symlink parents, and pruneDirToBudget zero cap" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const ws = try Dir.path.join(gpa, &.{ root, "ws" });
+    defer gpa.free(ws);
+    const outside = try Dir.path.join(gpa, &.{ root, "outside" });
+    defer gpa.free(outside);
+    try Dir.cwd().createDirPath(io, ws);
+    try Dir.cwd().createDirPath(io, outside);
+
+    var t1 = try resolveContainedWorkTarget(gpa, io, ws, "apps/sub/target", true);
+    defer t1.deinit(gpa);
+    var t2 = try resolveContainedWorkTarget(gpa, io, ws, "apps/sub/target", true);
+    defer t2.deinit(gpa);
+    try std.testing.expectEqualStrings(t1.full_path, t2.full_path);
+
+    const link_p = try Dir.path.join(gpa, &.{ ws, "link" });
+    defer gpa.free(link_p);
+    try Dir.cwd().symLink(io, outside, link_p, .{ .is_directory = true });
+    try std.testing.expectError(error.SymlinkEscape, resolveContainedWorkTarget(gpa, io, ws, "link/target", true));
+
+    // Zero budget keeps all regular files and returns exact byte sum.
+    const cache = try Dir.path.join(gpa, &.{ root, "zero-cap" });
+    defer gpa.free(cache);
+    const nested = try Dir.path.join(gpa, &.{ cache, "sub" });
+    defer gpa.free(nested);
+    try Dir.cwd().createDirPath(io, nested);
+    const f1 = try Dir.path.join(gpa, &.{ cache, "a.bin" });
+    defer gpa.free(f1);
+    const f2 = try Dir.path.join(gpa, &.{ nested, "b.bin" });
+    defer gpa.free(f2);
+    try Dir.cwd().writeFile(io, .{ .sub_path = f1, .data = "12345" });
+    try Dir.cwd().writeFile(io, .{ .sub_path = f2, .data = "6789" });
+    const sz = try pruneDirToBudget(gpa, io, cache, 0);
+    try std.testing.expectEqual(@as(u64, 9), sz);
+    _ = try Dir.cwd().statFile(io, f1, .{});
+    _ = try Dir.cwd().statFile(io, f2, .{});
 }

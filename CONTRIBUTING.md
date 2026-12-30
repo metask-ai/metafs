@@ -58,7 +58,7 @@ Do not introduce reverse or sideways imports across `store`, `cow`, and `git`.
 2. `zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe` and `zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe` compile cleanly.
 3. `./scripts/check_tla.sh` passes all `6/6` active specs (`0` errors, 100% action coverage) and `./scripts/check_tla_trace.sh` passes Layer 3 delta trace validation (`12/12` actions, `3/3` Red-Phase rejections).
 4. `python3 bench/test_track3_ref_stress.py --bin zig-out/bin/metafs` passes with clean `git fsck --strict --full`.
-5. `METAFS_BIN="$PWD/zig-out/bin/metafs" node plugins/metafs/scripts/test_plugin.mjs` passes `8/8` (and `skills/metafs/SKILL.md` stays in exact parity with `plugins/metafs/skills/metafs-workspace/SKILL.md`).
+5. `METAFS_BIN="$PWD/zig-out/bin/metafs" node plugins/metafs/scripts/test_plugin.mjs` passes `9/9` (and `skills/metafs/SKILL.md` stays in exact parity with `plugins/metafs/skills/metafs-workspace/SKILL.md`).
 6. No unrelated edits to `vendor/sqlite3/` or `bench/` datasets.
 7. Any new CLI flag, error code, or `--json` field is updated in `docs/JSON_SCHEMA_V2.md` and covered by unit/E2E tests.
 8. Any change affecting safety invariants (`sys pool init`, symlink handling, `ro-gitdir` `0755`/`0444` fail-closed exit `126`, lease liveness / `sys lease revoke <slot_id> --ack-unsafe`, `restore`/`export`/`rm --discard-unexported` guards, `sys warm` provenance) includes a regression test.

@@ -43,12 +43,15 @@ type RefItem = {
 type LeaseItem = {
   slot_id?: number;
   node_id?: string | null;
+  owner_token?: string | null;
+  workspace_name?: string | null;
   holder_pid?: number;
   holder_pgid?: number;
   jobs_granted?: number;
   lease_mode?: string;
   acquired_at_ms?: number;
   alive_status?: string;
+  ledger?: string;
   command?: string;
 };
 
@@ -223,7 +226,7 @@ type ToolResultLike = {
   isError?: boolean;
 };
 
-const app = new App({ name: "MetaFS Studio", version: "2.0.0" }, {});
+const app = new App({ name: "MetaFS Studio", version: "2.0.1" }, {});
 
 let state: StudioState | null = null;
 let lastCwd: string | undefined;
@@ -1338,13 +1341,13 @@ function renderLeasesTab(): HTMLElement {
                 "tr",
                 null,
                 h("th", null, "Slot"),
-                h("th", null, "Node"),
+                h("th", null, "Workspace / Owner"),
                 h("th", null, "PID / PGID"),
                 h("th", null, "Jobs"),
                 h("th", null, "Mode"),
                 h("th", null, "Status"),
                 h("th", null, "Acquired"),
-                h("th", null, "Command")
+                h("th", null, "Ledger")
               )
             ),
             h(
@@ -1352,11 +1355,12 @@ function renderLeasesTab(): HTMLElement {
               null,
               ...leases.map((l) => {
                 const dead = l.alive_status && l.alive_status !== "alive";
+                const ownerLabel = l.workspace_name || (l.owner_token ? shortId(l.owner_token, 7, 4) : (l.node_id ? shortId(l.node_id, 7, 4) : "—"));
                 return h(
                   "tr",
                   { className: dead ? "row-warn" : "" },
                   h("td", { className: "mono" }, String(l.slot_id ?? "—")),
-                  h("td", { className: "mono", title: l.node_id || "" }, l.node_id ? shortId(l.node_id, 7, 4) : "—"),
+                  h("td", { className: "mono", title: l.owner_token || l.workspace_name || l.node_id || "" }, ownerLabel),
                   h("td", { className: "mono" }, `${l.holder_pid ?? "?"} / ${l.holder_pgid ?? "?"}`),
                   h("td", { className: "mono" }, String(l.jobs_granted ?? 0)),
                   h("td", { className: "mono" }, l.lease_mode || "—"),
@@ -1366,7 +1370,7 @@ function renderLeasesTab(): HTMLElement {
                     h("span", { className: dead ? "pill pill-warn" : "pill pill-ok" }, l.alive_status || "unknown")
                   ),
                   h("td", { className: "mono" }, formatTime(l.acquired_at_ms)),
-                  h("td", { className: "mono cell-trunc", title: l.command || "" }, l.command || "—")
+                  h("td", { className: "mono cell-trunc", title: l.ledger || "" }, l.ledger || "—")
                 );
               })
             )

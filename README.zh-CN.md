@@ -118,7 +118,7 @@ metafs rm agent-1
 
 ### 双平面存储架构
 
-MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读、`3` 个语法糖、`8` 个 `sys`），底层建立在单一双平面布局与五个正交对象（`Snapshot`、`Workspace`、`Root`、`Lease`、`Op`）之上：
+MetaFS 提供 **27 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读、`3` 个语法糖、`8` 个 `sys`、`1` 个 `update`），底层建立在单一双平面布局与五个正交对象（`Snapshot`、`Workspace`、`Root`、`Lease`、`Op`）之上：
 
 ```text
 <repo>/                                    宿主 Git 仓库（工作区、HEAD、分支分毫不动）
@@ -126,7 +126,7 @@ MetaFS 提供 **26 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 │   ├── nodes/<id>/                        私有 base/head/branch/cursor 存活根
 │   └── pins/<name>                        脱离生命周期的固定快照
 └── .metafs/                               项目本地，随 `mv <repo>` 整体迁移
-    ├── .git/                              第 1 层屏障（bare；阻止 `git clean -fdx` 误删 .metafs/）
+    ├── .git/                              第 1 层屏障（non-bare，bare = false；阻止 `git clean -fdx` 误删 .metafs/）
     ├── state.db                           工作区状态、快照、项目级 slot 与操作日志
     ├── locks/                             store.lock 与 nodes/<id>.lock
     ├── nodes/

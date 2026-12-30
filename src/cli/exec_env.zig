@@ -49,6 +49,7 @@ pub const BarrierSpawnOptions = struct {
     cwd: []const u8,
     env_map: *const std.process.Environ.Map,
     install_signals: bool = false,
+    redirect_stdout_to_stderr: bool = false,
     bind_ctx: ?*anyopaque = null,
     bind_cb: ?BindChildFn = null,
     diag_errno: ?*c_int = null,
@@ -272,6 +273,15 @@ pub fn spawnWithLaunchBarrier(
             break;
         }
         _ = std.c.close(go_pipe[0]);
+
+        if (opts.redirect_stdout_to_stderr) {
+            const dup_rc = std.c.dup2(std.posix.STDERR_FILENO, std.posix.STDOUT_FILENO);
+            if (dup_rc < 0) {
+                writeExecErrno(exec_err_pipe[1], @intFromEnum(std.c.errno(dup_rc)));
+                _ = std.c.close(exec_err_pipe[1]);
+                std.c._exit(127);
+            }
+        }
 
         const chdir_rc = std.c.chdir(cwd_z.ptr);
         if (chdir_rc != 0) {
@@ -630,6 +640,7 @@ pub fn loadEffectiveNodeState(
         if (parsed_host) |ph| {
             if (ph.value.warm_dirs.len > 0) eff_cfg.warm_dirs = ph.value.warm_dirs;
             if (ph.value.resources != null) eff_cfg.resources = ph.value.resources;
+            eff_cfg.build.warm_max_mb = ph.value.build.warm_max_mb;
         }
         return .{
             .parsed_node_cfg = parsed_node,
@@ -673,6 +684,18 @@ fn putOwnedEnv(
     try list.append(allocator, .{ .key = k, .value = v });
 }
 
+fn isMakeJobsFlag(tok: []const u8) bool {
+    if (std.mem.eql(u8, tok, "-j") or std.mem.eql(u8, tok, "--jobs")) return true;
+    if (std.mem.startsWith(u8, tok, "--jobs=") or std.mem.startsWith(u8, tok, "--jobserver-")) return true;
+    if (tok.len > 2 and tok[0] == '-' and tok[1] == 'j') {
+        for (tok[2..]) |ch| {
+            if (ch < '0' or ch > '9') return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 fn buildMakeflagsWithJobs(
     allocator: std.mem.Allocator,
     caller_makeflags: ?[]const u8,
@@ -684,10 +707,7 @@ fn buildMakeflagsWithJobs(
     if (caller_makeflags) |raw| {
         var it = std.mem.tokenizeAny(u8, raw, " \t");
         while (it.next()) |tok| {
-            if (std.mem.eql(u8, tok, "-j") or
-                std.mem.startsWith(u8, tok, "-j") or
-                std.mem.startsWith(u8, tok, "--jobs"))
-            {
+            if (isMakeJobsFlag(tok)) {
                 saw_j = true;
             }
             if (out.items.len > 0) try out.append(allocator, ' ');
@@ -1254,6 +1274,7 @@ fn runExecCore(
     t_cmd: []const u8,
     dry_run_only: bool,
     skip_auto_harvest: bool,
+    redirect_stdout_to_stderr: bool,
 ) RunExecCoreResult {
     const a = env.allocator;
 
@@ -1552,6 +1573,7 @@ fn runExecCore(
         .cwd = ws.work_path,
         .env_map = &child_env,
         .install_signals = !builtin.is_test,
+        .redirect_stdout_to_stderr = redirect_stdout_to_stderr,
         .bind_ctx = if (bind_cb != null) &bind_ctx else null,
         .bind_cb = bind_cb,
         .diag_errno = &diag_errno,
@@ -1599,6 +1621,7 @@ pub const RunWarmCmdOpts = struct {
     slot_wait_timeout_s: u64 = 300,
     lock_wait_timeout_s: u64 = 300,
     git_shim_override: ?core.GitShimMode = null,
+    redirect_stdout_to_stderr: bool = false,
     cmd: []const [:0]const u8,
     t_cmd: []const u8,
 };
@@ -1623,6 +1646,7 @@ pub fn runCommandInWorkspace(
         opts.t_cmd,
         false,
         true,
+        opts.redirect_stdout_to_stderr,
     )) {
         .ok => |o| o,
         .err_exit => |code| .{ .exit_code = code },
@@ -1638,6 +1662,23 @@ pub fn runCommandInStagingDir(
 ) ExecOutcome {
     const a = env.allocator;
     const lease_mode: store.LeaseMode = if (opts.no_slot) .unpooled else .pooled;
+    if (lease_mode == .pooled) {
+        if (env.environ_map.get("METAFS_LEASE_MODE")) |parent_mode| {
+            if (std.mem.eql(u8, parent_mode, "pooled")) {
+                return .{ .exit_code = @intFromEnum(json_mod.emitError(
+                    env.stdout,
+                    env.stderr,
+                    env.json,
+                    .state_conflict,
+                    opts.t_cmd,
+                    "NESTED_POOLED_EXEC",
+                    "refusing nested pooled `metafs sys warm` inside an active pooled lease",
+                    false,
+                    "use `metafs exec --no-slot` for outer long-lived sessions",
+                )) };
+            }
+        }
+    }
     const res_cfg_ptr: ?*const core.ResourcesConfig = if (cfg.resources) |*rc| rc else null;
     const lock_specs = resolveLockSpecs(a, opts.locks, res_cfg_ptr) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
     defer if (lock_specs.len > 0) a.free(lock_specs);
@@ -1707,6 +1748,12 @@ pub fn runCommandInStagingDir(
         }
     }
     child_env.put("METAFS_LEASE_MODE", lease_mode.dbName()) catch {};
+    if (acq.slot) |slot| {
+        var slot_id_buf: [32]u8 = undefined;
+        if (std.fmt.bufPrint(&slot_id_buf, "{d}", .{slot.slot_id})) |slot_id_str| {
+            child_env.put("METAFS_LEASE_ID", slot_id_str) catch {};
+        } else |_| {}
+    }
 
     var bind_ctx: SlotBindCtx = .{
         .io = env.io,
@@ -1721,6 +1768,7 @@ pub fn runCommandInStagingDir(
         .cwd = stage_dir,
         .env_map = &child_env,
         .install_signals = !builtin.is_test,
+        .redirect_stdout_to_stderr = opts.redirect_stdout_to_stderr,
         .bind_ctx = &bind_ctx,
         .bind_cb = bindSlotCb,
     }) catch {
@@ -1769,6 +1817,7 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
         args.cmd,
         t_cmd,
         env.dry_run,
+        false,
         false,
     )) {
         .ok => |o| o,
@@ -1900,6 +1949,7 @@ pub fn cmdTry(env: commands.ExecEnv, args: args_mod.TryArgs) u8 {
         args.git_shim,
         args.cmd,
         t_cmd,
+        false,
         false,
         false,
     )) {
@@ -2676,5 +2726,85 @@ test "composeBaseEnvPlan and formatEnv emit universal concurrency vars and prese
     try std.testing.expectEqualStrings("3", obj.get("CMAKE_BUILD_PARALLEL_LEVEL").?.string);
     try std.testing.expectEqualStrings("--no-print-directory -j3", obj.get("MAKEFLAGS").?.string);
     try std.testing.expectEqualStrings("db:1,gpu:2", obj.get("METAFS_LOCKS").?.string);
+
+    // Exact MAKEFLAGS job flag detection.
+    const cases = [_]struct { in: ?[]const u8, want: []const u8 }{
+        .{ .in = "-j", .want = "-j" },
+        .{ .in = "-j4", .want = "-j4" },
+        .{ .in = "--jobs=2", .want = "--jobs=2" },
+        .{ .in = "--jobserver-auth=r,w", .want = "--jobserver-auth=r,w" },
+        .{ .in = "-jfoo", .want = "-jfoo -j3" },
+        .{ .in = null, .want = "-j3" },
+    };
+    for (cases) |c| {
+        const got = try buildMakeflagsWithJobs(gpa, c.in, 3);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(c.want, got);
+    }
+}
+
+test "spawnWithLaunchBarrier redirect_stdout_to_stderr keeps FD 1 clean" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    var out_pipe: [2]std.c.fd_t = .{ -1, -1 };
+    var err_pipe: [2]std.c.fd_t = .{ -1, -1 };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&out_pipe));
+    defer {
+        closeFd(&out_pipe[0]);
+        closeFd(&out_pipe[1]);
+    }
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&err_pipe));
+    defer {
+        closeFd(&err_pipe[0]);
+        closeFd(&err_pipe[1]);
+    }
+
+    const saved_out = std.c.dup(std.posix.STDOUT_FILENO);
+    const saved_err = std.c.dup(std.posix.STDERR_FILENO);
+    try std.testing.expect(saved_out >= 0 and saved_err >= 0);
+    defer {
+        _ = std.c.dup2(saved_out, std.posix.STDOUT_FILENO);
+        _ = std.c.dup2(saved_err, std.posix.STDERR_FILENO);
+        _ = std.c.close(saved_out);
+        _ = std.c.close(saved_err);
+    }
+    _ = std.c.dup2(out_pipe[1], std.posix.STDOUT_FILENO);
+    _ = std.c.dup2(err_pipe[1], std.posix.STDERR_FILENO);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("PATH", "/usr/bin:/bin");
+
+    const res = try spawnWithLaunchBarrier(gpa, io, .{
+        .argv = &.{ "sh", "-c", "printf NOISY_OUT; printf NOISY_ERR >&2" },
+        .cwd = tmp_abs,
+        .env_map = &env_map,
+        .install_signals = false,
+        .redirect_stdout_to_stderr = true,
+    });
+    _ = std.c.dup2(saved_out, std.posix.STDOUT_FILENO);
+    _ = std.c.dup2(saved_err, std.posix.STDERR_FILENO);
+    closeFd(&out_pipe[1]);
+    closeFd(&err_pipe[1]);
+
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    var out_buf: [128]u8 = undefined;
+    const out_n = std.c.read(out_pipe[0], &out_buf, out_buf.len);
+    try std.testing.expectEqual(@as(isize, 0), out_n);
+
+    var err_buf: [256]u8 = undefined;
+    var err_len: usize = 0;
+    while (err_len < err_buf.len) {
+        const n = std.c.read(err_pipe[0], err_buf[err_len..].ptr, err_buf.len - err_len);
+        if (n <= 0) break;
+        err_len += @intCast(n);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, err_buf[0..err_len], "NOISY_OUT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_buf[0..err_len], "NOISY_ERR") != null);
 }
 
