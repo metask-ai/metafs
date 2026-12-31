@@ -805,6 +805,347 @@ fn checkSourceNestedGit(
     return null;
 }
 
+fn loadUsedPoolSetReadOnly(
+    allocator: std.mem.Allocator,
+    db_opt: ?*store.Db,
+    table_name: []const u8,
+    select_sql: [:0]const u8,
+    pool_name: []const u8,
+    used_keys: *std.StringHashMap(void),
+    used_vals: *std.StringHashMap(void),
+) !void {
+    const db = db_opt orelse return;
+    if (!(try db.hasTable(table_name))) return;
+    var stmt = try db.prepare(select_sql);
+    defer stmt.deinit();
+    try stmt.bindText(1, pool_name);
+    while (try stmt.step()) {
+        if (!used_keys.contains(stmt.columnText(0))) {
+            const k = try stmt.columnTextDupe(allocator, 0);
+            errdefer allocator.free(k);
+            try used_keys.put(k, {});
+        }
+        if (!used_vals.contains(stmt.columnText(1))) {
+            const v = try stmt.columnTextDupe(allocator, 1);
+            errdefer allocator.free(v);
+            try used_vals.put(v, {});
+        }
+    }
+}
+
+fn loadUsedPortsReadOnly(
+    db_opt: ?*store.Db,
+    table_name: []const u8,
+    select_sql: [:0]const u8,
+    pool_name: []const u8,
+    used_ports: *std.AutoHashMap(u16, void),
+) !void {
+    const db = db_opt orelse return;
+    if (!(try db.hasTable(table_name))) return;
+    var stmt = try db.prepare(select_sql);
+    defer stmt.deinit();
+    try stmt.bindText(1, pool_name);
+    while (try stmt.step()) {
+        const p = std.fmt.parseInt(u16, stmt.columnText(0), 10) catch continue;
+        try used_ports.put(p, {});
+    }
+}
+
+fn appendUsedPortsSliceReadOnly(
+    allocator: std.mem.Allocator,
+    db_opt: ?*store.Db,
+    table_name: []const u8,
+    select_sql: [:0]const u8,
+    pool_name: []const u8,
+    out: *std.ArrayList(u16),
+) !void {
+    const db = db_opt orelse return;
+    if (!(try db.hasTable(table_name))) return;
+    var stmt = try db.prepare(select_sql);
+    defer stmt.deinit();
+    try stmt.bindText(1, pool_name);
+    while (try stmt.step()) {
+        const p = std.fmt.parseInt(u16, stmt.columnText(0), 10) catch continue;
+        try out.append(allocator, p);
+    }
+}
+
+fn previewDryRunResources(
+    a: std.mem.Allocator,
+    env: ExecEnv,
+    ctx: *RepoCtx,
+    t_cmd: []const u8,
+    ws_name: []const u8,
+    new_node_id: []const u8,
+    work_path: []const u8,
+    rt_dir: []const u8,
+    cfg_val: core.MetafsConfig,
+    host_res_cfg_opt: ?std.json.Parsed(store.HostResourcesConfig),
+    port_range: store.PortRangeConfig,
+    pred_slot: i64,
+    host_ports_override: *?[]core.FrozenPort,
+    slot_kvs: *std.ArrayList(core.SlotKv),
+) ?core.ExitCode {
+    const host_ro_db: ?*store.Db = if (ctx.res_fallback_local)
+        &ctx.db
+    else if (ctx.res_db_opt != null)
+        &ctx.res_db_opt.?
+    else
+        null;
+
+    // 1. Pre-load existing host & project port allocations + simulate deterministic `bindings.ports`
+    //    so project-scoped and host-scoped `kind: "port"` slots cross-exclude cleanly.
+    const bports_len: usize = if (cfg_val.bindings) |b| b.ports.len else 0;
+    var used_host_ports = std.AutoHashMap(u16, void).init(a);
+    defer used_host_ports.deinit();
+    loadUsedPortsReadOnly(host_ro_db, "host_resource_allocations", "SELECT item_key FROM host_resource_allocations WHERE pool_name = ?;", "__ports__", &used_host_ports) catch return .general_error;
+
+    if (bports_len > 0) {
+        const bcfg = cfg_val.bindings.?;
+        const eff_max: u16 = if (host_res_cfg_opt == null and bcfg.port_pool.base > port_range.max)
+            65535
+        else
+            port_range.max;
+        const eff_min: u16 = blk: {
+            const slot_u64: u64 = @intCast(@max(@as(i64, 0), pred_slot));
+            const off = std.math.mul(u64, slot_u64, @as(u64, bcfg.port_pool.stride)) catch break :blk port_range.min;
+            const cand = std.math.add(u64, @as(u64, bcfg.port_pool.base), off) catch break :blk port_range.min;
+            if (cand <= eff_max) break :blk @intCast(cand);
+            break :blk port_range.min;
+        };
+        const fp = a.alloc(core.FrozenPort, bports_len) catch return .general_error;
+        var filled: usize = 0;
+        errdefer {
+            for (fp[0..filled]) |p| a.free(p.name);
+            a.free(fp);
+        }
+        var cur: u32 = eff_min;
+        while (filled < bports_len and cur <= eff_max) : (cur += 1) {
+            const port: u16 = @intCast(cur);
+            if (used_host_ports.contains(port)) continue;
+            used_host_ports.put(port, {}) catch return .general_error;
+            fp[filled] = .{ .name = a.dupe(u8, bcfg.ports[filled]) catch return .general_error, .value = port };
+            filled += 1;
+        }
+        if (filled < bports_len) {
+            for (fp[0..filled]) |p| a.free(p.name);
+            a.free(fp);
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", "host port range is exhausted", false, "remove unused workspaces or widen port_range in ~/.metafs/resources.json");
+        }
+        host_ports_override.* = fp;
+    }
+
+    var all_used_ports = std.AutoHashMap(u16, void).init(a);
+    defer all_used_ports.deinit();
+    {
+        var hit = used_host_ports.keyIterator();
+        while (hit.next()) |p| all_used_ports.put(p.*, {}) catch return .general_error;
+    }
+    loadUsedPortsReadOnly(&ctx.db, "project_slot_allocations", "SELECT item_key FROM project_slot_allocations WHERE pool_name = ?;", "__ports__", &all_used_ports) catch return .general_error;
+
+    // 2. Project-scoped pools & ports (against state.db read-only + cross-plane port exclusion).
+    if (cfg_val.slots) |*scfg| {
+        var sim_proj_pool_keys = std.StringHashMap(void).init(a);
+        defer {
+            var it = sim_proj_pool_keys.keyIterator();
+            while (it.next()) |k| a.free(k.*);
+            sim_proj_pool_keys.deinit();
+        }
+
+        const skeys = scfg.map.keys();
+        const svals = scfg.map.values();
+        for (skeys, svals) |sname, sdef| {
+            if (sdef.effectiveScope() != .project) continue;
+            switch (sdef.kind) {
+                .pool => {
+                    const pool_name = if (sdef.pool) |p| (if (p.len > 0) p else sname) else sname;
+                    var used_keys = std.StringHashMap(void).init(a);
+                    defer {
+                        var it = used_keys.keyIterator();
+                        while (it.next()) |k| a.free(k.*);
+                        used_keys.deinit();
+                    }
+                    var used_vals = std.StringHashMap(void).init(a);
+                    defer {
+                        var it = used_vals.keyIterator();
+                        while (it.next()) |v| a.free(v.*);
+                        used_vals.deinit();
+                    }
+                    loadUsedPoolSetReadOnly(a, &ctx.db, "project_slot_allocations", "SELECT item_key, value_json FROM project_slot_allocations WHERE pool_name = ?;", pool_name, &used_keys, &used_vals) catch return .general_error;
+
+                    var matched_item: ?core.SlotPoolItem = null;
+                    for (sdef.values) |item| {
+                        const val_json = store.serializePoolItem(a, item) catch return .general_error;
+                        defer a.free(val_json);
+                        var sha_buf: [71]u8 = undefined;
+                        const item_key = store.computePoolItemKey(val_json, &sha_buf);
+                        if (used_keys.contains(item_key) or used_vals.contains(val_json)) continue;
+                        const sim_tag = std.fmt.allocPrint(a, "{s}\x00{s}", .{ pool_name, item_key }) catch return .general_error;
+                        if (sim_proj_pool_keys.contains(sim_tag)) {
+                            a.free(sim_tag);
+                            continue;
+                        }
+                        sim_proj_pool_keys.put(sim_tag, {}) catch {
+                            a.free(sim_tag);
+                            return .general_error;
+                        };
+                        matched_item = item;
+                        break;
+                    }
+                    const chosen = matched_item orelse {
+                        const msg = std.fmt.allocPrint(a, "project slot pool '{s}' is exhausted", .{pool_name}) catch "project slot pool exhausted";
+                        defer if (!std.mem.eql(u8, msg, "project slot pool exhausted")) a.free(msg);
+                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm` or expand values in .metafs.json");
+                    };
+                    flattenPoolItemToSlots(a, sname, chosen, slot_kvs) catch return .general_error;
+                },
+                .port => {
+                    var chosen_port: ?u16 = null;
+                    var cur: u32 = port_range.min;
+                    while (cur <= port_range.max) : (cur += 1) {
+                        const port: u16 = @intCast(cur);
+                        if (all_used_ports.contains(port)) continue;
+                        if (!store.isLoopbackPortFree(port)) continue;
+                        all_used_ports.put(port, {}) catch return .general_error;
+                        chosen_port = port;
+                        break;
+                    }
+                    const port = chosen_port orelse {
+                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", "project port range is exhausted", false, "remove an unused workspace with `metafs rm` or widen port_range in ~/.metafs/resources.json");
+                    };
+                    const k = a.dupe(u8, sname) catch return .general_error;
+                    errdefer a.free(k);
+                    const v = std.fmt.allocPrint(a, "{d}", .{port}) catch return .general_error;
+                    errdefer a.free(v);
+                    slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+                },
+                .@"const", .template => {},
+            }
+        }
+    }
+
+    // 3. Host-scoped slots (read-only against resources.db if present, cross-excluding project ports, zero DB creation!).
+    if (cfg_val.slots) |*scfg| {
+        var sim_host_pool_keys = std.StringHashMap(void).init(a);
+        defer {
+            var it = sim_host_pool_keys.keyIterator();
+            while (it.next()) |k| a.free(k.*);
+            sim_host_pool_keys.deinit();
+        }
+        const skeys = scfg.map.keys();
+        const svals = scfg.map.values();
+        for (skeys, svals) |sname, sdef| {
+            if (sdef.effectiveScope() != .host) continue;
+            switch (sdef.kind) {
+                .port => {
+                    var chosen_port: ?u16 = null;
+                    var cur: u32 = port_range.min;
+                    while (cur <= port_range.max) : (cur += 1) {
+                        const port: u16 = @intCast(cur);
+                        if (all_used_ports.contains(port)) continue;
+                        if (!store.isLoopbackPortFree(port)) continue;
+                        all_used_ports.put(port, {}) catch return .general_error;
+                        chosen_port = port;
+                        break;
+                    }
+                    const port = chosen_port orelse {
+                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", "host port range is exhausted", false, "remove unused workspaces or widen port_range in ~/.metafs/resources.json");
+                    };
+                    const k = a.dupe(u8, sname) catch return .general_error;
+                    errdefer a.free(k);
+                    const v = std.fmt.allocPrint(a, "{d}", .{port}) catch return .general_error;
+                    errdefer a.free(v);
+                    slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+                },
+                .pool => {
+                    const pool_name = if (sdef.pool) |p| (if (p.len > 0) p else sname) else sname;
+                    const pool_items: []const core.SlotPoolItem = if (sdef.pool) |pn| blk: {
+                        if (pn.len == 0) break :blk sdef.values;
+                        if (host_res_cfg_opt) |hc| {
+                            if (hc.value.pools.map.get(pn)) |items| break :blk items;
+                        }
+                        if (sdef.values.len > 0) break :blk sdef.values;
+                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, true, "INVALID_CONFIG", "host slot pool not defined in ~/.metafs/resources.json", false, "define the pool in ~/.metafs/resources.json or provide inline values");
+                    } else sdef.values;
+
+                    var used_keys = std.StringHashMap(void).init(a);
+                    defer {
+                        var it = used_keys.keyIterator();
+                        while (it.next()) |k| a.free(k.*);
+                        used_keys.deinit();
+                    }
+                    var used_vals = std.StringHashMap(void).init(a);
+                    defer {
+                        var it = used_vals.keyIterator();
+                        while (it.next()) |v| a.free(v.*);
+                        used_vals.deinit();
+                    }
+                    loadUsedPoolSetReadOnly(a, host_ro_db, "host_resource_allocations", "SELECT item_key, value_json FROM host_resource_allocations WHERE pool_name = ?;", pool_name, &used_keys, &used_vals) catch return .general_error;
+
+                    var matched_item: ?core.SlotPoolItem = null;
+                    for (pool_items) |item| {
+                        const val_json = store.serializePoolItem(a, item) catch return .general_error;
+                        defer a.free(val_json);
+                        var sha_buf: [71]u8 = undefined;
+                        const item_key = store.computePoolItemKey(val_json, &sha_buf);
+                        if (used_keys.contains(item_key) or used_vals.contains(val_json)) continue;
+                        const sim_tag = std.fmt.allocPrint(a, "{s}\x00{s}", .{ pool_name, item_key }) catch return .general_error;
+                        if (sim_host_pool_keys.contains(sim_tag)) {
+                            a.free(sim_tag);
+                            continue;
+                        }
+                        sim_host_pool_keys.put(sim_tag, {}) catch {
+                            a.free(sim_tag);
+                            return .general_error;
+                        };
+                        matched_item = item;
+                        break;
+                    }
+                    const chosen = matched_item orelse {
+                        const msg = std.fmt.allocPrint(a, "host slot pool '{s}' is exhausted", .{pool_name}) catch "host slot pool exhausted";
+                        defer if (!std.mem.eql(u8, msg, "host slot pool exhausted")) a.free(msg);
+                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", msg, false, "release unused resources via `metafs rm` or `metafs sys resources release`");
+                    };
+                    flattenPoolItemToSlots(a, sname, chosen, slot_kvs) catch return .general_error;
+                },
+                .@"const", .template => {},
+            }
+        }
+    }
+
+    // 3. Expand const & template slots for accurate dry-run validation & preview.
+    if (cfg_val.slots) |*scfg| {
+        const skeys = scfg.map.keys();
+        const svals = scfg.map.values();
+        for (skeys, svals) |sname, sdef| {
+            if (sdef.kind == .@"const") {
+                const k = a.dupe(u8, sname) catch return .general_error;
+                errdefer a.free(k);
+                const v = a.dupe(u8, sdef.value.?) catch return .general_error;
+                errdefer a.free(v);
+                slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+            }
+        }
+        const slot_str = std.fmt.allocPrint(a, "{d}", .{pred_slot}) catch return .general_error;
+        defer a.free(slot_str);
+        const ns_str = std.fmt.allocPrint(a, "ws_{d}", .{pred_slot}) catch return .general_error;
+        defer a.free(ns_str);
+        for (skeys, svals) |sname, sdef| {
+            if (sdef.kind == .template) {
+                const k = a.dupe(u8, sname) catch return .general_error;
+                errdefer a.free(k);
+                const v = core.expandSlotTemplate(a, sdef.effectiveTemplate().?, slot_str, ns_str, ws_name, new_node_id, work_path, rt_dir, slot_kvs.items) catch {
+                    return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, true, "INVALID_CONFIG", "failed to expand slot template", false, "check ${slots.<key>} references in .metafs.json");
+                };
+                errdefer a.free(v);
+                slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+            }
+        }
+    }
+
+    return null;
+}
+
 fn emitCreateDryRun(
     a: std.mem.Allocator,
     env: ExecEnv,
@@ -826,7 +1167,8 @@ fn emitCreateDryRun(
     seed_spec: *const ResolvedSeedSpec,
     _: *const LoadedPolicy,
     cfg_val: core.MetafsConfig,
-    port_range_min_override: ?u16,
+    host_res_cfg_opt: ?std.json.Parsed(store.HostResourcesConfig),
+    port_range: store.PortRangeConfig,
     new_node_id: []const u8,
     node_dir: []const u8,
     work_path: []const u8,
@@ -845,9 +1187,40 @@ fn emitCreateDryRun(
     defer a.free(bindings_file);
     const env_file = store.projectNodeBindingsEnvPath(a, ctx.repo_store, new_node_id) catch return .general_error;
     defer a.free(env_file);
+
+    var dry_slot_kvs: std.ArrayList(core.SlotKv) = .empty;
+    defer {
+        for (dry_slot_kvs.items) |kv| {
+            a.free(kv.key);
+            a.free(kv.value);
+        }
+        dry_slot_kvs.deinit(a);
+    }
+    var dry_host_ports_override: ?[]core.FrozenPort = null;
+    defer if (dry_host_ports_override) |hp| {
+        for (hp) |p| a.free(p.name);
+        a.free(hp);
+    };
+    if (previewDryRunResources(
+        a,
+        env,
+        ctx,
+        t_cmd,
+        args.name,
+        new_node_id,
+        work_path,
+        rt_dir,
+        cfg_val,
+        host_res_cfg_opt,
+        port_range,
+        pred_slot,
+        &dry_host_ports_override,
+        &dry_slot_kvs,
+    )) |code| return code;
+
     var bindings_spec_eff: core.BindingsConfig = cfg_val.bindings orelse .{};
-    if (cfg_val.bindings == null) {
-        if (port_range_min_override) |pmin| bindings_spec_eff.port_pool.base = pmin;
+    if (cfg_val.bindings == null and host_res_cfg_opt != null) {
+        bindings_spec_eff.port_pool.base = port_range.min;
     }
     var norm_shared = bindings_cli.normalizeSharedBindings(a, env.io, ctx.repo.host_root_path, &bindings_spec_eff) catch return .general_error;
     defer norm_shared.deinit(a);
@@ -860,7 +1233,12 @@ fn emitCreateDryRun(
         .bindings_file = bindings_file,
         .env_file = env_file,
         .resolved_shared = norm_shared.items,
-    }) catch return .general_error;
+        .allocated_ports = dry_host_ports_override,
+        .allocated_slots = dry_slot_kvs.items,
+    }) catch |err| switch (err) {
+        error.InvalidConfig => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, true, "INVALID_CONFIG", "invalid bindings configuration for allocated slot", false, "adjust bindings port_pool base/stride"),
+        else => return .general_error,
+    };
     defer eval_b.deinit(a);
     var probes = bindings_cli.probePorts(a, env.io, eval_b.frozen.ports) catch return .general_error;
     defer probes.deinit(a);
@@ -995,6 +1373,14 @@ fn claimCreateHostResources(
             }
         }
         if (needs_host_tx) {
+            // Collect project-scoped ports from `state.db` BEFORE acquiring HostResourceLock
+            // (zero lock/tx nesting, zero project metadata written to `resources.db`!).
+            var proj_used_ports: std.ArrayList(u16) = .empty;
+            defer proj_used_ports.deinit(a);
+            if (host_slot_port_count > 0) {
+                appendUsedPortsSliceReadOnly(a, &ctx.db, "project_slot_allocations", "SELECT item_key FROM project_slot_allocations WHERE pool_name = ?;", "__ports__", &proj_used_ports) catch return .general_error;
+            }
+
             var hlock = store.HostResourceLock.acquire(env.io, ctx.res_locks_dir) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire host resource lock", true, "retry");
             };
@@ -1008,32 +1394,25 @@ fn claimCreateHostResources(
             defer if (!r_committed) rdb.rollback();
             const now_r = nowMs(env.io);
 
-            const total_host_ports = bports_len + host_slot_port_count;
-            var claimed_all_ports: []u16 = &.{};
-            defer if (claimed_all_ports.len > 0) a.free(claimed_all_ports);
-            if (total_host_ports > 0) {
-                const eff_max: u16 = if (bports_len > 0 and host_res_cfg_opt == null and cfg_val.bindings.?.port_pool.base > port_range.max)
+            if (bports_len > 0) {
+                const bcfg = cfg_val.bindings.?;
+                const eff_max: u16 = if (host_res_cfg_opt == null and bcfg.port_pool.base > port_range.max)
                     65535
                 else
                     port_range.max;
                 const eff_min: u16 = blk: {
-                    if (bports_len > 0) {
-                        const bcfg = cfg_val.bindings.?;
-                        const slot_u64: u64 = @intCast(@max(@as(i64, 0), allocated_slot));
-                        const off = std.math.mul(u64, slot_u64, @as(u64, bcfg.port_pool.stride)) catch break :blk port_range.min;
-                        const cand = std.math.add(u64, @as(u64, bcfg.port_pool.base), off) catch break :blk port_range.min;
-                        if (cand <= eff_max) break :blk @intCast(cand);
-                    }
+                    const slot_u64: u64 = @intCast(@max(@as(i64, 0), allocated_slot));
+                    const off = std.math.mul(u64, slot_u64, @as(u64, bcfg.port_pool.stride)) catch break :blk port_range.min;
+                    const cand = std.math.add(u64, @as(u64, bcfg.port_pool.base), off) catch break :blk port_range.min;
+                    if (cand <= eff_max) break :blk @intCast(cand);
                     break :blk port_range.min;
                 };
-                claimed_all_ports = store.claimHostPorts(a, rdb, host_alloc_token, "__ports__", "ports", total_host_ports, eff_min, eff_max, now_r) catch |err| switch (err) {
+                const claimed_bports = store.claimHostPortsUnprobed(a, rdb, host_alloc_token, "__ports__", "ports", bports_len, eff_min, eff_max, now_r) catch |err| switch (err) {
                     error.SlotResourceExhausted => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", "host port range is exhausted", false, "remove unused workspaces or widen port_range in ~/.metafs/resources.json"),
                     else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim host ports", false, ""),
                 };
-            }
+                defer a.free(claimed_bports);
 
-            if (bports_len > 0) {
-                const bcfg = cfg_val.bindings.?;
                 const fp = a.alloc(core.FrozenPort, bports_len) catch return .general_error;
                 var filled: usize = 0;
                 errdefer {
@@ -1041,7 +1420,7 @@ fn claimCreateHostResources(
                     a.free(fp);
                 }
                 for (bcfg.ports, 0..) |pname, pidx| {
-                    fp[pidx] = .{ .name = a.dupe(u8, pname) catch return .general_error, .value = claimed_all_ports[pidx] };
+                    fp[pidx] = .{ .name = a.dupe(u8, pname) catch return .general_error, .value = claimed_bports[pidx] };
                     filled += 1;
                 }
                 host_ports_override.* = fp;
@@ -1050,28 +1429,32 @@ fn claimCreateHostResources(
             if (cfg_val.slots) |*scfg| {
                 const skeys = scfg.map.keys();
                 const svals = scfg.map.values();
-                const claimed_slot_ports: []u16 = claimed_all_ports[bports_len..];
-                var sp_idx: usize = 0;
                 for (skeys, svals) |sname, sdef| {
                     if (sdef.effectiveScope() != .host) continue;
                     switch (sdef.kind) {
                         .port => {
+                            const claimed_sp = store.claimHostPortsExcluding(a, rdb, host_alloc_token, "__ports__", sname, 1, port_range.min, port_range.max, now_r, proj_used_ports.items) catch |err| switch (err) {
+                                error.SlotResourceExhausted => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", "host port range is exhausted", false, "remove unused workspaces or widen port_range in ~/.metafs/resources.json"),
+                                else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim host port slot", false, ""),
+                            };
+                            defer a.free(claimed_sp);
                             const k = a.dupe(u8, sname) catch return .general_error;
                             errdefer a.free(k);
-                            const v = std.fmt.allocPrint(a, "{d}", .{claimed_slot_ports[sp_idx]}) catch return .general_error;
+                            const v = std.fmt.allocPrint(a, "{d}", .{claimed_sp[0]}) catch return .general_error;
                             errdefer a.free(v);
                             slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
-                            sp_idx += 1;
                         },
                         .pool => {
-                            const pool_name = sdef.pool orelse sname;
+                            const pool_name = if (sdef.pool) |p| (if (p.len > 0) p else sname) else sname;
                             const pool_items: []const core.SlotPoolItem = if (sdef.pool) |pn| blk: {
+                                if (pn.len == 0) break :blk sdef.values;
                                 if (host_res_cfg_opt) |hc| {
                                     if (hc.value.pools.map.get(pn)) |items| break :blk items;
                                 }
+                                if (sdef.values.len > 0) break :blk sdef.values;
                                 return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "host slot pool not defined in ~/.metafs/resources.json", false, "define the pool in ~/.metafs/resources.json or provide inline values");
                             } else sdef.values;
-                            const item = store.claimHostPoolItem(a, rdb, pool_name, pool_items, host_alloc_token, now_r) catch |err| switch (err) {
+                            const item = store.claimHostPoolItem(a, rdb, pool_name, sname, pool_items, host_alloc_token, now_r) catch |err| switch (err) {
                                 error.SlotResourceExhausted => {
                                     const msg = std.fmt.allocPrint(a, "host slot pool '{s}' is exhausted", .{pool_name}) catch "host slot pool exhausted";
                                     defer if (!std.mem.eql(u8, msg, "host slot pool exhausted")) a.free(msg);
@@ -1838,7 +2221,9 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         }
     }
 
-    // Dry-run path: allocate predicted slot/bindings, emit isomorphic Effects, zero writes!
+    const port_range: store.PortRangeConfig = if (host_res_cfg_opt) |hc| hc.value.port_range else .{};
+
+    // Dry-run path: validate pool/port capacity read-only, allocate predicted slot/bindings, emit isomorphic Effects, zero writes!
     if (env.dry_run) {
         return emitCreateDryRun(
             a,
@@ -1861,7 +2246,8 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
             &seed_spec,
             &policy,
             cfg_val,
-            if (host_res_cfg_opt) |hc| hc.value.port_range.min else null,
+            host_res_cfg_opt,
+            port_range,
             new_node_id,
             node_dir,
             work_path,
@@ -1904,11 +2290,26 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         a.free(hp);
     };
 
-    const port_range: store.PortRangeConfig = if (host_res_cfg_opt) |hc| hc.value.port_range else .{};
     var allocated_slot: i64 = 0;
 
     // Step 1 (`state.db` tx): reserve workspace + pending op_journal + claim project-scoped slot pools.
     {
+        var has_proj_port_slot = false;
+        if (cfg_val.slots) |*scfg| {
+            for (scfg.map.values()) |sdef| {
+                if (sdef.effectiveScope() == .project and sdef.kind == .port) {
+                    has_proj_port_slot = true;
+                    break;
+                }
+            }
+        }
+        // Snapshot active host ports BEFORE starting `state.db` transaction (zero dual-DB tx).
+        var step1_exclude_ports: std.ArrayList(u16) = .empty;
+        defer step1_exclude_ports.deinit(a);
+        if (has_proj_port_slot) {
+            appendUsedPortsSliceReadOnly(a, ctx.resDb(), "host_resource_allocations", "SELECT item_key FROM host_resource_allocations WHERE pool_name = ?;", "__ports__", &step1_exclude_ports) catch return .general_error;
+        }
+
         ctx.db.beginImmediate() catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin create reservation", true, "retry");
         };
@@ -1923,6 +2324,35 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         allocated_slot = store.allocateSmallestFreeSlot(&ctx.db, ctx.repo.repo_id) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to allocate workspace slot", true, "retry");
         };
+        if (has_proj_port_slot) {
+            if (cfg_val.bindings) |bcfg| {
+                if (bcfg.ports.len > 0) {
+                    const eff_max: u16 = if (host_res_cfg_opt == null and bcfg.port_pool.base > port_range.max) 65535 else port_range.max;
+                    const eff_min: u16 = blk_bmin: {
+                        const slot_u64: u64 = @intCast(@max(@as(i64, 0), allocated_slot));
+                        const off = std.math.mul(u64, slot_u64, @as(u64, bcfg.port_pool.stride)) catch break :blk_bmin port_range.min;
+                        const cand = std.math.add(u64, @as(u64, bcfg.port_pool.base), off) catch break :blk_bmin port_range.min;
+                        if (cand <= eff_max) break :blk_bmin @intCast(cand);
+                        break :blk_bmin port_range.min;
+                    };
+                    var cur: u32 = eff_min;
+                    var reserved_bports: usize = 0;
+                    while (reserved_bports < bcfg.ports.len and cur <= eff_max) : (cur += 1) {
+                        const p: u16 = @intCast(cur);
+                        var already = false;
+                        for (step1_exclude_ports.items) |ep| {
+                            if (ep == p) {
+                                already = true;
+                                break;
+                            }
+                        }
+                        if (already) continue;
+                        step1_exclude_ports.append(a, p) catch return .general_error;
+                        reserved_bports += 1;
+                    }
+                }
+            }
+        }
         const now = nowMs(env.io);
         store.insertWorkspace(&ctx.db, .{
             .node_id = new_node_id,
@@ -1950,9 +2380,10 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
                 if (sdef.effectiveScope() != .project) continue;
                 switch (sdef.kind) {
                     .pool => {
-                        const item = store.claimProjectPoolItem(a, &ctx.db, sname, sdef.values, new_node_id, now) catch |err| switch (err) {
+                        const pool_name = if (sdef.pool) |p| (if (p.len > 0) p else sname) else sname;
+                        const item = store.claimProjectPoolItem(a, &ctx.db, pool_name, sname, sdef.values, new_node_id, now) catch |err| switch (err) {
                             error.SlotResourceExhausted => {
-                                const msg = std.fmt.allocPrint(a, "project slot pool '{s}' is exhausted", .{sname}) catch "project slot pool exhausted";
+                                const msg = std.fmt.allocPrint(a, "project slot pool '{s}' is exhausted", .{pool_name}) catch "project slot pool exhausted";
                                 defer if (!std.mem.eql(u8, msg, "project slot pool exhausted")) a.free(msg);
                                 return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm` or expand values in .metafs.json");
                             },
@@ -1962,7 +2393,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
                         flattenPoolItemToSlots(a, sname, item, &slot_kvs) catch return .general_error;
                     },
                     .port => {
-                        const port = store.claimProjectPort(a, &ctx.db, "__ports__", new_node_id, port_range.min, port_range.max, now) catch |err| switch (err) {
+                        const port = store.claimProjectPortExcluding(a, &ctx.db, "__ports__", sname, new_node_id, port_range.min, port_range.max, now, step1_exclude_ports.items) catch |err| switch (err) {
                             error.SlotResourceExhausted => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", "project port range is exhausted", false, "remove an unused workspace with `metafs rm` or widen port_range in ~/.metafs/resources.json"),
                             else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim project port", false, ""),
                         };
@@ -2000,13 +2431,35 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     var finalized = false;
     var base_ref_sha_written: ?[40]u8 = null;
     defer if (!finalized) {
+        // Record `CrashPendingCreate` transition BEFORE releasing allocations or deleting/mutating
+        // the `.creating` workspace row so ground-truth `METAFS_LEDGER_TRACE` satisfies TLA+
+        // `CrashPendingCreate` (`wsState \in {"creating_s1", "creating_s2"}`, `opState' = "dead_create"`).
+        const pre_fail_ts = nowMs(env.io);
+        store.finishOp(&ctx.db, op_id, .needs_doctor, "create failed; rolling back", pre_fail_ts) catch {};
+        store.ledger_trace.emitRepoPlaneEvent(a, .CrashPendingCreate, ctx.repo.repo_id, new_node_id, host_alloc_token, &ctx.db, ctx.resDb());
+
+        var host_release_ok = true;
         {
-            var hlock = store.HostResourceLock.acquire(env.io, ctx.res_locks_dir) catch null;
-            defer if (hlock) |*hl| hl.release();
-            const rdb = ctx.resDb();
-            rdb.beginImmediate() catch {};
-            _ = store.releaseAllHostAllocations(rdb, host_alloc_token) catch {};
-            rdb.commit() catch rdb.rollback();
+            if (store.HostResourceLock.acquire(env.io, ctx.res_locks_dir)) |hlock_val| {
+                var hlock = hlock_val;
+                defer hlock.release();
+                const rdb = ctx.resDb();
+                if (rdb.beginImmediate()) |_| {
+                    if (store.releaseAllHostAllocations(rdb, host_alloc_token)) |_| {
+                        rdb.commit() catch {
+                            rdb.rollback();
+                            host_release_ok = false;
+                        };
+                    } else |_| {
+                        rdb.rollback();
+                        host_release_ok = false;
+                    }
+                } else |_| {
+                    host_release_ok = false;
+                }
+            } else |_| {
+                host_release_ok = false;
+            }
         }
         var ref_cleanup_failed = false;
         if (base_ref_sha_written) |bsha| {
@@ -2015,16 +2468,34 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
                 if (still != null) ref_cleanup_failed = true;
             };
         }
+        const work_exists = blk_w: {
+            _ = Dir.cwd().statFile(env.io, work_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => break :blk_w false,
+                else => break :blk_w true,
+            };
+            break :blk_w true;
+        };
         const fail_ts = nowMs(env.io);
         _ = store.releaseProjectAllocationsForNode(&ctx.db, new_node_id) catch {};
-        store.transitionWorkspaceState(&ctx.db, new_node_id, .creating, .corrupted, fail_ts) catch {};
-        store.finishOp(
-            &ctx.db,
-            op_id,
-            if (ref_cleanup_failed) .needs_doctor else .aborted,
-            if (ref_cleanup_failed) "create failed; orphan base ref cleanup failed" else "create failed",
-            fail_ts,
-        ) catch {};
+        if (!work_exists and !ref_cleanup_failed and host_release_ok) {
+            store.deleteAbortedCreatingWorkspace(&ctx.db, new_node_id) catch {
+                store.transitionWorkspaceState(&ctx.db, new_node_id, .creating, .corrupted, fail_ts) catch {};
+            };
+        } else {
+            store.transitionWorkspaceState(&ctx.db, new_node_id, .creating, .corrupted, fail_ts) catch {};
+        }
+        if (!ref_cleanup_failed and host_release_ok) {
+            store.finishOp(&ctx.db, op_id, .aborted, "create failed", fail_ts) catch {};
+            store.ledger_trace.emitRepoPlaneEvent(a, .DoctorRepairCreate, ctx.repo.repo_id, new_node_id, host_alloc_token, &ctx.db, ctx.resDb());
+        } else {
+            store.markOpStatus(
+                &ctx.db,
+                op_id,
+                .needs_doctor,
+                if (ref_cleanup_failed) "create failed; orphan base ref cleanup failed" else "create failed; host resource release failed",
+                fail_ts,
+            ) catch {};
+        }
         cleanupPartialNodeDir(a, canon_ws_root, new_node_id);
         bindings_cli.cleanupRuntimeNodeDir(a, env.io, ctx.repo_store, new_node_id);
     };

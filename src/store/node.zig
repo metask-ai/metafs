@@ -636,6 +636,29 @@ pub fn completeWorkspaceDeletion(
     try db.releaseSavepoint("RELEASE SAVEPOINT metafs_complete_delete;");
 }
 
+/// Deletes an embryonic `creating` workspace row that failed synchronously before
+/// any `work/` tree or uncleaned Git ref existed (`ON DELETE CASCADE` cleans any
+/// child rows without inserting a bogus `deleted_workspaces` audit entry).
+pub fn deleteAbortedCreatingWorkspace(db: *Db, node_id: []const u8) Error!void {
+    if (node_id.len == 0) return error.InvalidInput;
+    var del = try db.prepare("DELETE FROM workspaces WHERE node_id = ? AND state = 'creating';");
+    defer del.deinit();
+    try del.bindText(1, node_id);
+    try del.execDone();
+    if (db.changes() != 1) return error.StateConflict;
+}
+
+/// Deletes a `.corrupted` ghost workspace row (verified by caller to have no on-disk
+/// `work/` directory and no live Git refs) without inserting a bogus `deleted_workspaces` entry.
+pub fn deleteCorruptedGhostWorkspace(db: *Db, node_id: []const u8) Error!void {
+    if (node_id.len == 0) return error.InvalidInput;
+    var del = try db.prepare("DELETE FROM workspaces WHERE node_id = ? AND state = 'corrupted';");
+    defer del.deinit();
+    try del.bindText(1, node_id);
+    try del.execDone();
+    if (db.changes() != 1) return error.StateConflict;
+}
+
 pub fn listDeletedWorkspaces(
     allocator: std.mem.Allocator,
     db: *Db,

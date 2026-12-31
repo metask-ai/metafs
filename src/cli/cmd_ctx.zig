@@ -345,7 +345,7 @@ fn isHostLedgerWriteCmd(cmd: []const u8) bool {
         std.mem.eql(u8, cmd, "sys gc");
 }
 
-fn canCreatePathWithoutMutating(io: Io, raw_path: []const u8) bool {
+pub fn canCreatePathWithoutMutating(io: Io, raw_path: []const u8) bool {
     var cur: []const u8 = raw_path;
     while (true) {
         if (Dir.cwd().statFile(io, cur, .{ .follow_symlinks = true })) |st| {
@@ -359,6 +359,33 @@ fn canCreatePathWithoutMutating(io: Io, raw_path: []const u8) bool {
     }
 }
 
+/// Read-only probe of whether the host resource ledger (`$METAFS_HOME/resources.db`)
+/// is writable/creatable without creating any directories or SQLite files on disk.
+pub fn isHostResourceLedgerAvailableReadOnly(
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+) bool {
+    const mode = environ_map.get("METAFS_HOST_RESOURCES") orelse "";
+    if (std.mem.eql(u8, mode, "local")) return false;
+    const raw_home = store.resolveMetafsHome(allocator, environ_map) catch return false;
+    defer allocator.free(raw_home);
+    if (!canCreatePathWithoutMutating(io, raw_home)) return false;
+    const locks_cand = store.hostResourcesLocksDir(allocator, raw_home) catch return false;
+    defer allocator.free(locks_cand);
+    if (!canCreatePathWithoutMutating(io, locks_cand)) return false;
+    const rdb_plain = store.hostResourcesDbPath(allocator, raw_home) catch return false;
+    defer allocator.free(rdb_plain);
+    if (Dir.cwd().statFile(io, rdb_plain, .{ .follow_symlinks = true })) |st| {
+        if (st.kind != .file) return false;
+        Dir.cwd().access(io, rdb_plain, .{ .write = true }) catch return false;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return false,
+    }
+    return true;
+}
+
 pub fn openHostResourceLedger(
     allocator: std.mem.Allocator,
     io: Io,
@@ -367,6 +394,28 @@ pub fn openHostResourceLedger(
     repo_locks_dir: []const u8,
     repo_db_path: [:0]const u8,
     create_if_missing: bool,
+) !HostLedgerOpen {
+    return openHostResourceLedgerWithOptions(
+        allocator,
+        io,
+        environ_map,
+        repo_store,
+        repo_locks_dir,
+        repo_db_path,
+        create_if_missing,
+        false,
+    );
+}
+
+pub fn openHostResourceLedgerWithOptions(
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    repo_store: []const u8,
+    repo_locks_dir: []const u8,
+    repo_db_path: [:0]const u8,
+    create_if_missing: bool,
+    read_only_existing: bool,
 ) !HostLedgerOpen {
     const mode = environ_map.get("METAFS_HOST_RESOURCES") orelse "";
     if (std.mem.eql(u8, mode, "local")) {
@@ -393,12 +442,19 @@ pub fn openHostResourceLedger(
     if (!create_if_missing) {
         const existing_rdb = store.hostResourcesDbPath(allocator, raw_home) catch null;
         defer if (existing_rdb) |p| allocator.free(p);
+        const locks_cand = store.hostResourcesLocksDir(allocator, raw_home) catch null;
+        defer if (locks_cand) |p| allocator.free(p);
+
         const rdb_exists = if (existing_rdb) |p| blk: {
             _ = Dir.cwd().statFile(io, p, .{ .follow_symlinks = true }) catch break :blk false;
             break :blk true;
         } else false;
+
+        const home_writable = canCreatePathWithoutMutating(io, raw_home) and
+            (if (locks_cand) |lc| canCreatePathWithoutMutating(io, lc) else false);
+
         if (!rdb_exists) {
-            if (canCreatePathWithoutMutating(io, raw_home)) {
+            if (home_writable) {
                 return .{
                     .host_home = try allocator.dupe(u8, raw_home),
                     .res_locks_dir = try allocator.dupe(u8, repo_locks_dir),
@@ -412,6 +468,54 @@ pub fn openHostResourceLedger(
                 .res_locks_dir = try allocator.dupe(u8, repo_locks_dir),
                 .res_db_path = try allocator.dupeZ(u8, repo_db_path),
                 .res_db_opt = null,
+                .fallback_local = true,
+            };
+        }
+
+        if (read_only_existing) {
+            const rdb_plain = existing_rdb.?;
+            const rdb_writable = home_writable and blk_w: {
+                Dir.cwd().access(io, rdb_plain, .{ .write = true }) catch break :blk_w false;
+                break :blk_w true;
+            };
+            if (rdb_writable) {
+                if (blk_ro: {
+                    const host_home = realPathOwned(allocator, io, raw_home) catch break :blk_ro null;
+                    errdefer allocator.free(host_home);
+                    const locks = store.hostResourcesLocksDir(allocator, host_home) catch {
+                        allocator.free(host_home);
+                        break :blk_ro null;
+                    };
+                    errdefer allocator.free(locks);
+                    const rdb_path = allocator.dupeZ(u8, rdb_plain) catch {
+                        allocator.free(locks);
+                        allocator.free(host_home);
+                        break :blk_ro null;
+                    };
+                    errdefer allocator.free(rdb_path);
+                    const rdb = (store.Db.openFileReadOnly(rdb_path) catch null) orelse
+                        (store.Db.openFileReadOnlyImmutable(allocator, rdb_plain) catch {
+                            allocator.free(rdb_path);
+                            allocator.free(locks);
+                            allocator.free(host_home);
+                            break :blk_ro null;
+                        });
+                    break :blk_ro @as(?HostLedgerOpen, .{
+                        .host_home = host_home,
+                        .res_locks_dir = locks,
+                        .res_db_path = rdb_path,
+                        .res_db_opt = rdb,
+                        .fallback_local = false,
+                    });
+                }) |hl_ro| return hl_ro;
+            }
+
+            return .{
+                .host_home = try allocator.dupe(u8, repo_store),
+                .res_locks_dir = try allocator.dupe(u8, repo_locks_dir),
+                .res_db_path = try allocator.dupeZ(u8, repo_db_path),
+                .res_db_opt = null,
+                .peer_ro_res_db_opt = tryOpenHostDbReadOnlyPeer(allocator, io, raw_home, repo_store),
                 .fallback_local = true,
             };
         }
@@ -679,6 +783,7 @@ pub fn discoverHostRepoWithEnv(
     // Strategy A: project-local structural walk `<host>/.metafs/.../<node_id>/work[/...]`.
     var cur: []const u8 = canon_cwd;
     while (cur.len > 0) {
+        if (std.mem.eql(u8, Dir.path.basename(cur), ".metafs")) break;
         if (std.mem.eql(u8, Dir.path.basename(cur), "work")) {
             if (Dir.path.dirname(cur)) |node_dir| {
                 const node_base = Dir.path.basename(node_dir);
@@ -823,7 +928,7 @@ pub fn openRepoContextWithMode(env: ExecEnv, cmd: []const u8, mode: LedgerOpenMo
         .fallback_local = true,
     } else blk: {
         const create_host_ledger = !env.dry_run and isHostLedgerWriteCmd(cmd);
-        break :blk openHostResourceLedger(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path, create_host_ledger) catch {
+        break :blk openHostResourceLedgerWithOptions(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path, create_host_ledger, env.dry_run) catch {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_OPEN_FAILED", "failed to open host resource ledger", false, "") };
         };
     };

@@ -114,8 +114,50 @@ pub const ProjectAllocationRecord = struct {
     }
 };
 
-fn serializePoolItem(allocator: std.mem.Allocator, item: core.SlotPoolItem) ![]u8 {
+pub fn serializePoolItem(allocator: std.mem.Allocator, item: core.SlotPoolItem) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, item, .{});
+}
+
+/// Computes a deterministic, content-addressed `item_key` for `val_json`:
+/// returns `val_json` directly when `<= 128` bytes, or `"sha256:<64hex>"` (71 bytes)
+/// when `> 128` bytes so prepending/reordering items never shifts active keys.
+pub fn computePoolItemKey(val_json: []const u8, sha_buf: *[71]u8) []const u8 {
+    if (val_json.len <= 128) return val_json;
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(val_json, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    @memcpy(sha_buf[0..7], "sha256:");
+    @memcpy(sha_buf[7..71], &hex);
+    return sha_buf[0..71];
+}
+
+/// Probes loopback TCP availability on `127.0.0.1:<port>` via `socket(AF_INET, SOCK_STREAM, 0)`
+/// + `bind(127.0.0.1, port)` (without `SO_REUSEADDR`) + `close(fd)`.
+/// Returns `false` if the port is currently bound or restricted (`EADDRINUSE` / `EACCES`).
+pub fn isLoopbackPortFree(port: u16) bool {
+    const posix = std.posix;
+    const fd: posix.fd_t = while (true) {
+        const rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        switch (posix.errno(rc)) {
+            .SUCCESS => break @intCast(rc),
+            .INTR => continue,
+            else => return true,
+        }
+    };
+    defer _ = posix.system.close(fd);
+
+    const addr_in: posix.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    while (true) {
+        switch (posix.errno(posix.system.bind(fd, @ptrCast(&addr_in), @sizeOf(posix.sockaddr.in)))) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            .ADDRINUSE, .ACCES => return false,
+            else => return true,
+        }
+    }
 }
 
 fn parseStoredPoolItem(allocator: std.mem.Allocator, value_json: []const u8) !core.SlotPoolItem {
@@ -168,9 +210,17 @@ fn validateOpaqueOwnerToken(owner_token: []const u8) Error!void {
     );
 }
 
+fn validateOpaqueSlotKey(slot_key: []const u8) Error!void {
+    try core.rv.require(
+        std.mem.indexOfScalar(u8, slot_key, '/') == null and
+            std.mem.indexOfScalar(u8, slot_key, '\\') == null,
+        "host_ledger_opaque_slot_key",
+    );
+}
+
 /// Claims `count` distinct TCP ports inside `[min_port, max_port]` from `host_resource_allocations`
-/// under pool `"__ports__"` keyed by opaque `owner_token`. Call inside a `BEGIN IMMEDIATE` tx on `res_db`.
-/// Idempotent if `owner_token` already holds ports for `slot_key` prefix.
+/// under pool `"__ports__"` keyed by opaque `(owner_token, slot_key)`, skipping ports currently
+/// bound on `127.0.0.1`. Call inside a `BEGIN IMMEDIATE` tx on `res_db`.
 pub fn claimHostPorts(
     allocator: std.mem.Allocator,
     res_db: *Db,
@@ -182,20 +232,72 @@ pub fn claimHostPorts(
     max_port: u16,
     now_ms: i64,
 ) Error![]u16 {
-    if (count == 0) return try allocator.alloc(u16, 0);
-    if (owner_token.len == 0 or min_port > max_port) return error.InvalidInput;
-    try validateOpaqueOwnerToken(owner_token);
+    return claimHostPortsWithOptions(allocator, res_db, owner_token, pool_name, slot_key, count, min_port, max_port, now_ms, true, &.{});
+}
 
-    // 1. Check existing claims for idempotent retry.
+/// Claims `count` distinct TCP ports skipping both `host_resource_allocations`, OS-bound loopback
+/// ports, and `exclude_ports` (e.g. project-scoped ports already assigned in `<repo>/.metafs/state.db`)
+/// without recording any project metadata in `resources.db`.
+pub fn claimHostPortsExcluding(
+    allocator: std.mem.Allocator,
+    res_db: *Db,
+    owner_token: []const u8,
+    pool_name: []const u8,
+    slot_key: []const u8,
+    count: usize,
+    min_port: u16,
+    max_port: u16,
+    now_ms: i64,
+    exclude_ports: []const u16,
+) Error![]u16 {
+    return claimHostPortsWithOptions(allocator, res_db, owner_token, pool_name, slot_key, count, min_port, max_port, now_ms, true, exclude_ports);
+}
+
+/// Claims `count` distinct TCP ports for deterministic `bindings.ports` (`port_pool`) where
+/// loopback in-use conflicts are surfaced via post-allocation `probe: "in_use"` warnings.
+pub fn claimHostPortsUnprobed(
+    allocator: std.mem.Allocator,
+    res_db: *Db,
+    owner_token: []const u8,
+    pool_name: []const u8,
+    slot_key: []const u8,
+    count: usize,
+    min_port: u16,
+    max_port: u16,
+    now_ms: i64,
+) Error![]u16 {
+    return claimHostPortsWithOptions(allocator, res_db, owner_token, pool_name, slot_key, count, min_port, max_port, now_ms, false, &.{});
+}
+
+fn claimHostPortsWithOptions(
+    allocator: std.mem.Allocator,
+    res_db: *Db,
+    owner_token: []const u8,
+    pool_name: []const u8,
+    slot_key: []const u8,
+    count: usize,
+    min_port: u16,
+    max_port: u16,
+    now_ms: i64,
+    probe_loopback: bool,
+    exclude_ports: []const u16,
+) Error![]u16 {
+    if (count == 0) return try allocator.alloc(u16, 0);
+    if (owner_token.len == 0 or slot_key.len == 0 or min_port > max_port) return error.InvalidInput;
+    try validateOpaqueOwnerToken(owner_token);
+    try validateOpaqueSlotKey(slot_key);
+
+    // 1. Check existing claims for idempotent retry scoped to (pool_name, owner_token, slot_key).
     var existing: std.ArrayList(u16) = .empty;
     defer existing.deinit(allocator);
     {
         var stmt = try res_db.prepare(
-            "SELECT item_key FROM host_resource_allocations WHERE pool_name = ? AND owner_token = ? ORDER BY CAST(item_key AS INTEGER) ASC;",
+            "SELECT item_key FROM host_resource_allocations WHERE pool_name = ? AND owner_token = ? AND slot_key = ? ORDER BY CAST(item_key AS INTEGER) ASC;",
         );
         defer stmt.deinit();
         try stmt.bindText(1, pool_name);
         try stmt.bindText(2, owner_token);
+        try stmt.bindText(3, slot_key);
         while (try stmt.step()) {
             const p = std.fmt.parseInt(u16, stmt.columnText(0), 10) catch continue;
             try existing.append(allocator, p);
@@ -219,14 +321,17 @@ pub fn claimHostPorts(
             try used.put(p, {});
         }
     }
+    for (exclude_ports) |ep| {
+        try used.put(ep, {});
+    }
 
     var claimed: std.ArrayList(u16) = .empty;
     errdefer claimed.deinit(allocator);
     for (existing.items) |p| try claimed.append(allocator, p);
 
     var ins = try res_db.prepare(
-        \\INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, allocated_at_ms)
-        \\VALUES (?, ?, ?, ?, ?);
+        \\INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, slot_key, allocated_at_ms)
+        \\VALUES (?, ?, ?, ?, ?, ?);
     );
     defer ins.deinit();
 
@@ -234,10 +339,11 @@ pub fn claimHostPorts(
     while (claimed.items.len < count and cur <= max_port) : (cur += 1) {
         const port: u16 = @intCast(cur);
         if (used.contains(port)) continue;
+        if (probe_loopback and !isLoopbackPortFree(port)) continue;
         var key_buf: [16]u8 = undefined;
         const key_str = std.fmt.bufPrint(&key_buf, "{d}", .{port}) catch return error.InvalidInput;
-        var val_buf: [128]u8 = undefined;
-        const val_json = std.fmt.bufPrint(&val_buf, "{{\"port\":{d},\"key\":\"{s}\"}}", .{ port, slot_key }) catch return error.InvalidInput;
+        var val_buf: [64]u8 = undefined;
+        const val_json = std.fmt.bufPrint(&val_buf, "{{\"port\":{d}}}", .{port}) catch return error.InvalidInput;
 
         try ins.reset();
         try ins.clearBindings();
@@ -245,7 +351,8 @@ pub fn claimHostPorts(
         try ins.bindText(2, key_str);
         try ins.bindText(3, val_json);
         try ins.bindText(4, owner_token);
-        try ins.bindInt64(5, now_ms);
+        try ins.bindText(5, slot_key);
+        try ins.bindInt64(6, now_ms);
         try ins.execDone();
 
         try claimed.append(allocator, port);
@@ -258,69 +365,85 @@ pub fn claimHostPorts(
     return try claimed.toOwnedSlice(allocator);
 }
 
-/// Claims a single exclusive item from `items` in `host_resource_allocations` for `owner_token`.
-/// Idempotent if `owner_token` already owns an entry in `pool_name`. Call inside a `BEGIN IMMEDIATE` tx.
+/// Claims a single exclusive item from `items` in `host_resource_allocations` for `(owner_token, slot_key)`.
+/// Idempotent if `(owner_token, slot_key)` already owns an entry in `pool_name`. Call inside a `BEGIN IMMEDIATE` tx.
 pub fn claimHostPoolItem(
     allocator: std.mem.Allocator,
     res_db: *Db,
     pool_name: []const u8,
+    slot_key: []const u8,
     items: []const core.SlotPoolItem,
     owner_token: []const u8,
     now_ms: i64,
 ) Error!core.SlotPoolItem {
-    if (pool_name.len == 0 or owner_token.len == 0 or items.len == 0) return error.InvalidInput;
+    if (pool_name.len == 0 or slot_key.len == 0 or owner_token.len == 0 or items.len == 0) return error.InvalidInput;
     try validateOpaqueOwnerToken(owner_token);
+    try validateOpaqueSlotKey(slot_key);
 
-    // Idempotent retry check.
+    // Idempotent retry check scoped by (pool_name, owner_token, slot_key).
     {
         var sel = try res_db.prepare(
-            "SELECT value_json FROM host_resource_allocations WHERE pool_name = ? AND owner_token = ? LIMIT 1;",
+            "SELECT value_json FROM host_resource_allocations WHERE pool_name = ? AND owner_token = ? AND slot_key = ? LIMIT 1;",
         );
         defer sel.deinit();
         try sel.bindText(1, pool_name);
         try sel.bindText(2, owner_token);
+        try sel.bindText(3, slot_key);
         if (try sel.step()) {
             return parseStoredPoolItem(allocator, sel.columnText(0)) catch return error.InvalidInput;
         }
     }
 
-    var used = std.StringHashMap(void).init(allocator);
+    var used_keys = std.StringHashMap(void).init(allocator);
     defer {
-        var it = used.keyIterator();
+        var it = used_keys.keyIterator();
         while (it.next()) |k| allocator.free(k.*);
-        used.deinit();
+        used_keys.deinit();
+    }
+    var used_vals = std.StringHashMap(void).init(allocator);
+    defer {
+        var it = used_vals.keyIterator();
+        while (it.next()) |v| allocator.free(v.*);
+        used_vals.deinit();
     }
     {
         var stmt = try res_db.prepare(
-            "SELECT item_key FROM host_resource_allocations WHERE pool_name = ?;",
+            "SELECT item_key, value_json FROM host_resource_allocations WHERE pool_name = ?;",
         );
         defer stmt.deinit();
         try stmt.bindText(1, pool_name);
         while (try stmt.step()) {
-            const k = try stmt.columnTextDupe(allocator, 0);
-            errdefer allocator.free(k);
-            try used.put(k, {});
+            if (!used_keys.contains(stmt.columnText(0))) {
+                const k = try stmt.columnTextDupe(allocator, 0);
+                errdefer allocator.free(k);
+                try used_keys.put(k, {});
+            }
+            if (!used_vals.contains(stmt.columnText(1))) {
+                const v = try stmt.columnTextDupe(allocator, 1);
+                errdefer allocator.free(v);
+                try used_vals.put(v, {});
+            }
         }
     }
 
-    for (items, 0..) |item, idx| {
+    for (items) |item| {
         const val_json = serializePoolItem(allocator, item) catch return error.OutOfMemory;
         defer allocator.free(val_json);
-        // Key by canonical item JSON so pool reordering never collides with live claims.
-        var key_buf: [32]u8 = undefined;
-        const item_key = if (val_json.len <= 128) val_json else std.fmt.bufPrint(&key_buf, "idx_{d}", .{idx}) catch return error.InvalidInput;
-        if (used.contains(item_key)) continue;
+        var sha_buf: [71]u8 = undefined;
+        const item_key = computePoolItemKey(val_json, &sha_buf);
+        if (used_keys.contains(item_key) or used_vals.contains(val_json)) continue;
 
         var ins = try res_db.prepare(
-            \\INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, allocated_at_ms)
-            \\VALUES (?, ?, ?, ?, ?);
+            \\INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, slot_key, allocated_at_ms)
+            \\VALUES (?, ?, ?, ?, ?, ?);
         );
         defer ins.deinit();
         try ins.bindText(1, pool_name);
         try ins.bindText(2, item_key);
         try ins.bindText(3, val_json);
         try ins.bindText(4, owner_token);
-        try ins.bindInt64(5, now_ms);
+        try ins.bindText(5, slot_key);
+        try ins.bindInt64(6, now_ms);
         try ins.execDone();
 
         return parseStoredPoolItem(allocator, val_json) catch return error.InvalidInput;
@@ -388,47 +511,67 @@ pub fn claimProjectPort(
     allocator: std.mem.Allocator,
     db: *Db,
     pool_name: []const u8,
+    slot_key: []const u8,
     node_id: []const u8,
     min_port: u16,
     max_port: u16,
     now_ms: i64,
 ) Error!u16 {
-    if (pool_name.len == 0 or node_id.len == 0 or min_port > max_port) return error.InvalidInput;
+    return claimProjectPortExcluding(allocator, db, pool_name, slot_key, node_id, min_port, max_port, now_ms, &.{});
+}
+
+pub fn claimProjectPortExcluding(
+    allocator: std.mem.Allocator,
+    db: *Db,
+    pool_name: []const u8,
+    slot_key: []const u8,
+    node_id: []const u8,
+    min_port: u16,
+    max_port: u16,
+    now_ms: i64,
+    exclude_ports: []const u16,
+) Error!u16 {
+    if (pool_name.len == 0 or slot_key.len == 0 or node_id.len == 0 or min_port > max_port) return error.InvalidInput;
 
     var used = std.AutoHashMap(u16, void).init(allocator);
     defer used.deinit();
     {
         var stmt = try db.prepare(
-            "SELECT item_key, node_id FROM project_slot_allocations WHERE pool_name = ?;",
+            "SELECT item_key, node_id, slot_key FROM project_slot_allocations WHERE pool_name = ?;",
         );
         defer stmt.deinit();
         try stmt.bindText(1, pool_name);
         while (try stmt.step()) {
             const p = std.fmt.parseInt(u16, stmt.columnText(0), 10) catch continue;
-            if (std.mem.eql(u8, stmt.columnText(1), node_id)) return p;
+            if (std.mem.eql(u8, stmt.columnText(1), node_id) and std.mem.eql(u8, stmt.columnText(2), slot_key)) return p;
             try used.put(p, {});
         }
+    }
+    for (exclude_ports) |ep| {
+        try used.put(ep, {});
     }
 
     var cur: u32 = min_port;
     while (cur <= max_port) : (cur += 1) {
         const port: u16 = @intCast(cur);
         if (used.contains(port)) continue;
+        if (!isLoopbackPortFree(port)) continue;
         var key_buf: [16]u8 = undefined;
         const key_str = std.fmt.bufPrint(&key_buf, "{d}", .{port}) catch return error.InvalidInput;
         var val_buf: [64]u8 = undefined;
         const val_json = std.fmt.bufPrint(&val_buf, "\"{d}\"", .{port}) catch return error.InvalidInput;
 
         var ins = try db.prepare(
-            \\INSERT INTO project_slot_allocations (pool_name, item_key, value_json, node_id, allocated_at_ms)
-            \\VALUES (?, ?, ?, ?, ?);
+            \\INSERT INTO project_slot_allocations (pool_name, item_key, value_json, node_id, slot_key, allocated_at_ms)
+            \\VALUES (?, ?, ?, ?, ?, ?);
         );
         defer ins.deinit();
         try ins.bindText(1, pool_name);
         try ins.bindText(2, key_str);
         try ins.bindText(3, val_json);
         try ins.bindText(4, node_id);
-        try ins.bindInt64(5, now_ms);
+        try ins.bindText(5, slot_key);
+        try ins.bindInt64(6, now_ms);
         try ins.execDone();
         return port;
     }
@@ -440,61 +583,77 @@ pub fn claimProjectPoolItem(
     allocator: std.mem.Allocator,
     db: *Db,
     pool_name: []const u8,
+    slot_key: []const u8,
     items: []const core.SlotPoolItem,
     node_id: []const u8,
     now_ms: i64,
 ) Error!core.SlotPoolItem {
-    if (pool_name.len == 0 or node_id.len == 0 or items.len == 0) return error.InvalidInput;
+    if (pool_name.len == 0 or slot_key.len == 0 or node_id.len == 0 or items.len == 0) return error.InvalidInput;
 
-    // Idempotent retry check.
+    // Idempotent retry check scoped by (pool_name, node_id, slot_key).
     {
         var sel = try db.prepare(
-            "SELECT value_json FROM project_slot_allocations WHERE pool_name = ? AND node_id = ? LIMIT 1;",
+            "SELECT value_json FROM project_slot_allocations WHERE pool_name = ? AND node_id = ? AND slot_key = ? LIMIT 1;",
         );
         defer sel.deinit();
         try sel.bindText(1, pool_name);
         try sel.bindText(2, node_id);
+        try sel.bindText(3, slot_key);
         if (try sel.step()) {
             return parseStoredPoolItem(allocator, sel.columnText(0)) catch return error.InvalidInput;
         }
     }
 
-    var used = std.StringHashMap(void).init(allocator);
+    var used_keys = std.StringHashMap(void).init(allocator);
     defer {
-        var it = used.keyIterator();
+        var it = used_keys.keyIterator();
         while (it.next()) |k| allocator.free(k.*);
-        used.deinit();
+        used_keys.deinit();
+    }
+    var used_vals = std.StringHashMap(void).init(allocator);
+    defer {
+        var it = used_vals.keyIterator();
+        while (it.next()) |v| allocator.free(v.*);
+        used_vals.deinit();
     }
     {
         var stmt = try db.prepare(
-            "SELECT item_key FROM project_slot_allocations WHERE pool_name = ?;",
+            "SELECT item_key, value_json FROM project_slot_allocations WHERE pool_name = ?;",
         );
         defer stmt.deinit();
         try stmt.bindText(1, pool_name);
         while (try stmt.step()) {
-            const k = try stmt.columnTextDupe(allocator, 0);
-            errdefer allocator.free(k);
-            try used.put(k, {});
+            if (!used_keys.contains(stmt.columnText(0))) {
+                const k = try stmt.columnTextDupe(allocator, 0);
+                errdefer allocator.free(k);
+                try used_keys.put(k, {});
+            }
+            if (!used_vals.contains(stmt.columnText(1))) {
+                const v = try stmt.columnTextDupe(allocator, 1);
+                errdefer allocator.free(v);
+                try used_vals.put(v, {});
+            }
         }
     }
 
-    for (items, 0..) |item, idx| {
+    for (items) |item| {
         const val_json = serializePoolItem(allocator, item) catch return error.OutOfMemory;
         defer allocator.free(val_json);
-        var key_buf: [32]u8 = undefined;
-        const item_key = if (val_json.len <= 128) val_json else std.fmt.bufPrint(&key_buf, "idx_{d}", .{idx}) catch return error.InvalidInput;
-        if (used.contains(item_key)) continue;
+        var sha_buf: [71]u8 = undefined;
+        const item_key = computePoolItemKey(val_json, &sha_buf);
+        if (used_keys.contains(item_key) or used_vals.contains(val_json)) continue;
 
         var ins = try db.prepare(
-            \\INSERT INTO project_slot_allocations (pool_name, item_key, value_json, node_id, allocated_at_ms)
-            \\VALUES (?, ?, ?, ?, ?);
+            \\INSERT INTO project_slot_allocations (pool_name, item_key, value_json, node_id, slot_key, allocated_at_ms)
+            \\VALUES (?, ?, ?, ?, ?, ?);
         );
         defer ins.deinit();
         try ins.bindText(1, pool_name);
         try ins.bindText(2, item_key);
         try ins.bindText(3, val_json);
         try ins.bindText(4, node_id);
-        try ins.bindInt64(5, now_ms);
+        try ins.bindText(5, slot_key);
+        try ins.bindInt64(6, now_ms);
         try ins.execDone();
 
         return parseStoredPoolItem(allocator, val_json) catch return error.InvalidInput;

@@ -693,3 +693,238 @@ test "E2E Bindings & Slots 2: cross-project host port non-collision, resources.d
     }
     _ = cli;
 }
+
+test "E2E Bindings & Slots 3: multi-slot same-pool/port isolation (2A), >128B sha256 reorder (2B), loopback port probe (2C), and exhaustion dry-run/cleanup (3B)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    // Occupy an ephemeral loopback TCP port so kind="port" slots must skip it (2C).
+    var busy_srv_opt: ?std.Io.net.Server = null;
+    defer if (busy_srv_opt) |*s| s.deinit(io);
+    var busy_port: u16 = 0;
+    var attempt: usize = 0;
+    while (attempt < 16) : (attempt += 1) {
+        const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        var s = try addr.listen(io, .{ .reuse_address = false });
+        const p = s.socket.address.ip4.port;
+        if (p >= 1024 and p <= 65535 - 16) {
+            busy_srv_opt = s;
+            busy_port = p;
+            break;
+        }
+        s.deinit(io);
+    }
+    try std.testing.expect(busy_port >= 1024);
+
+    const res_v1 = try std.fmt.allocPrint(gpa,
+        \\{{
+        \\  "port_range": {{ "min": {d}, "max": {d} }},
+        \\  "pools": {{
+        \\    "gpus": ["gpu0", "gpu1"],
+        \\    "runners": [
+        \\      {{"id": "alpha-node", "endpoint": "https://alpha-gpu-runner-internal.example.local:8443", "ssh_key": "/etc/keys/ed25519_runner_alpha_shard_01", "region": "ap-east-1"}},
+        \\      {{"id": "beta-node",  "endpoint": "https://beta-gpu-runner-internal.example.local:8443",  "ssh_key": "/etc/keys/ed25519_runner_beta_shard_02",  "region": "ap-east-1"}}
+        \\    ]
+        \\  }}
+        \\}}
+    , .{ busy_port, busy_port + 8 });
+    defer gpa.free(res_v1);
+    try h.writeFile(h.metafs_home, "resources.json", res_v1);
+
+    const cfg_v1 =
+        \\{
+        \\  "version": 2,
+        \\  "slots": {
+        \\    "train_gpu":  { "kind": "pool", "scope": "host", "pool": "gpus" },
+        \\    "eval_gpu":   { "kind": "pool", "scope": "host", "pool": "gpus" },
+        \\    "db_primary": { "kind": "pool", "scope": "project", "pool": "dbs", "values": ["db0", "db1"] },
+        \\    "db_replica": { "kind": "pool", "scope": "project", "pool": "dbs", "values": ["db0", "db1"] },
+        \\    "runner":     { "kind": "pool", "scope": "host", "pool": "runners" },
+        \\    "hport_a":    { "kind": "port", "scope": "host" },
+        \\    "hport_b":    { "kind": "port", "scope": "host" },
+        \\    "pport_a":    { "kind": "port", "scope": "project" },
+        \\    "pport_b":    { "kind": "port", "scope": "project" }
+        \\  }
+        \\}
+    ;
+    try h.writeFile(h.repo_root, ".metafs.json", cfg_v1);
+    {
+        var r1 = try git.runGitInCwd(gpa, io, h.repo_root, &.{ "add", ".metafs.json" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, io, h.repo_root, &.{ "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "2a-2b-2c-3b" }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // 1. Dry-run preview + live create w1: distinct same-pool items & distinct non-occupied ports across BOTH host and project planes (2A + 2C).
+    {
+        const rd = try h.runCli(&.{ "metafs", "create", "w1", "--dry-run", "--json" });
+        defer gpa.free(rd.stdout);
+        defer gpa.free(rd.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rd.code);
+        var jd = try parseJsonTree(gpa, rd.stdout);
+        defer jd.deinit();
+        const dslots = jd.value.object.get("data").?.object.get("bindings").?.object.get("slots").?.object;
+        const dhpa = try std.fmt.parseInt(u16, dslots.get("hport_a").?.string, 10);
+        const dhpb = try std.fmt.parseInt(u16, dslots.get("hport_b").?.string, 10);
+        const dppa = try std.fmt.parseInt(u16, dslots.get("pport_a").?.string, 10);
+        const dppb = try std.fmt.parseInt(u16, dslots.get("pport_b").?.string, 10);
+        try std.testing.expect(dhpa != dhpb and dhpa != busy_port and dhpb != busy_port);
+        try std.testing.expect(dppa != dppb and dppa != busy_port and dppb != busy_port);
+        try std.testing.expect(dhpa != dppa and dhpa != dppb and dhpb != dppa and dhpb != dppb);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const slots = j.value.object.get("data").?.object.get("bindings").?.object.get("slots").?.object;
+        try std.testing.expect(!std.mem.eql(u8, slots.get("train_gpu").?.string, slots.get("eval_gpu").?.string));
+        try std.testing.expect(!std.mem.eql(u8, slots.get("db_primary").?.string, slots.get("db_replica").?.string));
+        try std.testing.expectEqualStrings("alpha-node", slots.get("runner.id").?.string);
+        const hpa = try std.fmt.parseInt(u16, slots.get("hport_a").?.string, 10);
+        const hpb = try std.fmt.parseInt(u16, slots.get("hport_b").?.string, 10);
+        const ppa = try std.fmt.parseInt(u16, slots.get("pport_a").?.string, 10);
+        const ppb = try std.fmt.parseInt(u16, slots.get("pport_b").?.string, 10);
+        try std.testing.expect(hpa != hpb and hpa != busy_port and hpb != busy_port);
+        try std.testing.expect(ppa != ppb and ppa != busy_port and ppb != busy_port);
+        try std.testing.expect(hpa != ppa and hpa != ppb and hpb != ppa and hpb != ppb);
+    }
+
+    // 2. Pool exhausted: BOTH `create --dry-run` / `fork --dry-run` AND live `create` fail with SLOT_RESOURCE_EXHAUSTED (rc=3),
+    //    and failed live `create w2` leaves ZERO `.corrupted` ghost row in `workspaces` (3B).
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "create", "w2", "--dry-run", "--json" }, .state_conflict, "SLOT_RESOURCE_EXHAUSTED");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "fork", "w1", "w2", "--dry-run", "--json" }, .state_conflict, "SLOT_RESOURCE_EXHAUSTED");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "create", "w2", "--json" }, .state_conflict, "SLOT_RESOURCE_EXHAUSTED");
+
+    const db_plain = try h.projectDbPath(gpa);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    {
+        var db = try store.Db.openFileReadOnly(db_z);
+        defer db.close();
+        try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM workspaces WHERE name = 'w2';"));
+    }
+
+    // Also test host-only pool exhaustion (project pool has spare capacity, Step 1 commits, Step 2 fails synchronously):
+    const cfg_v2 =
+        \\{
+        \\  "version": 2,
+        \\  "slots": {
+        \\    "train_gpu":  { "kind": "pool", "scope": "host", "pool": "gpus" },
+        \\    "eval_gpu":   { "kind": "pool", "scope": "host", "pool": "gpus" },
+        \\    "db_primary": { "kind": "pool", "scope": "project", "pool": "dbs", "values": ["db0", "db1", "db2", "db3"] },
+        \\    "db_replica": { "kind": "pool", "scope": "project", "pool": "dbs", "values": ["db0", "db1", "db2", "db3"] },
+        \\    "runner":     { "kind": "pool", "scope": "host", "pool": "runners" }
+        \\  }
+        \\}
+    ;
+    try h.writeFile(h.repo_root, ".metafs.json", cfg_v2);
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "create", "w2", "--dry-run", "--json" }, .state_conflict, "SLOT_RESOURCE_EXHAUSTED");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "create", "w2", "--json" }, .state_conflict, "SLOT_RESOURCE_EXHAUSTED");
+    {
+        var db = try store.Db.openFileReadOnly(db_z);
+        defer db.close();
+        try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM workspaces WHERE name = 'w2';"));
+    }
+
+    // 3. Expand gpus & prepend `zero-node-new` (>128B) in resources.json: retrying `create w2` succeeds without NAME_CONFLICT
+    //    and never double-leases `alpha-node` held by `w1` (2B + 3B).
+    const res_v2 = try std.fmt.allocPrint(gpa,
+        \\{{
+        \\  "port_range": {{ "min": {d}, "max": {d} }},
+        \\  "pools": {{
+        \\    "gpus": ["gpu0", "gpu1", "gpu2", "gpu3"],
+        \\    "runners": [
+        \\      {{"id": "zero-node-new", "endpoint": "https://zero-gpu-runner-internal.example.local:8443",  "ssh_key": "/etc/keys/ed25519_runner_zero_shard_00",  "region": "ap-east-1"}},
+        \\      {{"id": "alpha-node",    "endpoint": "https://alpha-gpu-runner-internal.example.local:8443", "ssh_key": "/etc/keys/ed25519_runner_alpha_shard_01", "region": "ap-east-1"}},
+        \\      {{"id": "beta-node",     "endpoint": "https://beta-gpu-runner-internal.example.local:8443",  "ssh_key": "/etc/keys/ed25519_runner_beta_shard_02",  "region": "ap-east-1"}}
+        \\    ]
+        \\  }}
+        \\}}
+    , .{ busy_port, busy_port + 8 });
+    defer gpa.free(res_v2);
+    try h.writeFile(h.metafs_home, "resources.json", res_v2);
+
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w2", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const slots = j.value.object.get("data").?.object.get("bindings").?.object.get("slots").?.object;
+        try std.testing.expectEqualStrings("zero-node-new", slots.get("runner.id").?.string);
+        try std.testing.expect(!std.mem.eql(u8, slots.get("train_gpu").?.string, slots.get("eval_gpu").?.string));
+        try std.testing.expect(!std.mem.eql(u8, slots.get("db_primary").?.string, slots.get("db_replica").?.string));
+    }
+
+    // 4. Two-repo ground-truth `METAFS_LEDGER_TRACE` across synchronous Step-2 `create` exhaustion + `rm` + retry:
+    //    verifies `CreateStep1_Begin -> CrashPendingCreate -> DoctorRepairCreate` clears active repo token cleanly before retry `CreateStep1_Begin`.
+    {
+        var ht1 = try Harness.init(gpa);
+        defer ht1.deinit();
+        var ht2 = try Harness.init(gpa);
+        defer ht2.deinit();
+        try ht2.env_map.put("METAFS_HOME", ht1.metafs_home);
+        try ht2.env_map.put("HOME", ht1.metafs_home);
+
+        try ht1.writeFile(ht1.metafs_home, "resources.json", "{\"pools\":{\"workers\":[\"w-only\"]}}\n");
+        const trace_cfg = "{\"version\":2,\"slots\":{\"db\":{\"kind\":\"pool\",\"scope\":\"project\",\"values\":[\"db-a\"]},\"worker\":{\"kind\":\"pool\",\"scope\":\"host\",\"pool\":\"workers\"}}}\n";
+        for ([_]*Harness{ &ht1, &ht2 }) |hh| {
+            try hh.writeFile(hh.repo_root, ".metafs.json", trace_cfg);
+            var r1 = try git.runGitInCwd(gpa, hh.io, hh.repo_root, &.{ "add", ".metafs.json" }, false);
+            defer r1.deinit(gpa);
+            var r2 = try git.runGitInCwd(gpa, hh.io, hh.repo_root, &.{ "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "trace sync abort" }, false);
+            defer r2.deinit(gpa);
+            const ri = try hh.runCli(&.{ "metafs", "sys", "init", "--json" });
+            defer gpa.free(ri.stdout);
+            defer gpa.free(ri.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, ri.code);
+        }
+
+        const trace_file = try Dir.path.join(gpa, &.{ ht1.metafs_home, "sync_abort_retry_trace.jsonl" });
+        defer gpa.free(trace_file);
+        const prev_trace = store.ledger_trace.test_trace_path;
+        store.ledger_trace.test_trace_path = trace_file;
+        defer store.ledger_trace.test_trace_path = prev_trace;
+
+        // Repo 1 claims `w-only`; Repo 2 fails synchronously at Step 2; Repo 1 `rm w1`; Repo 2 retries `create w2` and succeeds!
+        {
+            const r = try ht1.runCli(&.{ "metafs", "create", "w1", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        }
+        try expectCliErrorCode(gpa, &ht2, ht2.repo_root, &.{ "metafs", "create", "w2", "--json" }, .state_conflict, "SLOT_RESOURCE_EXHAUSTED");
+        {
+            const r = try ht1.runCli(&.{ "metafs", "rm", "w1", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        }
+        {
+            const r = try ht2.runCli(&.{ "metafs", "create", "w2", "--json" });
+            defer gpa.free(r.stdout);
+            defer gpa.free(r.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        }
+
+        const tbytes = try Dir.cwd().readFileAlloc(io, trace_file, gpa, .limited(128 * 1024));
+        defer gpa.free(tbytes);
+        try std.testing.expect(std.mem.indexOf(u8, tbytes, "\"event\":\"CrashPendingCreate\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tbytes, "\"event\":\"DoctorRepairCreate\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tbytes, "\"ws_state\":\"absent\"") != null);
+    }
+}

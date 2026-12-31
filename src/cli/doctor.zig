@@ -305,6 +305,12 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
     defer effects.deinit(a);
     var owned_strs: std.ArrayList([]u8) = .empty;
     defer commands.freeOwnedStrs(a, &owned_strs);
+    var just_marked_corrupted = std.StringHashMap(void).init(a);
+    defer {
+        var it = just_marked_corrupted.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        just_marked_corrupted.deinit();
+    }
 
     var doctor_op_id: ?[]u8 = null;
     defer if (doctor_op_id) |o| a.free(o);
@@ -421,8 +427,14 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                                 }
                             }
                             if (final_status != .needs_doctor and ws.state == .creating) {
-                                store.transitionWorkspaceState(&ctx.db, nid, .creating, .corrupted, commands.nowMs(env.io)) catch {};
-                                stuck_nodes_marked_corrupted += 1;
+                                if (store.transitionWorkspaceState(&ctx.db, nid, .creating, .corrupted, commands.nowMs(env.io))) |_| {
+                                    stuck_nodes_marked_corrupted += 1;
+                                    if (!just_marked_corrupted.contains(nid)) {
+                                        if (a.dupe(u8, nid)) |nid_dup| {
+                                            just_marked_corrupted.put(nid_dup, {}) catch a.free(nid_dup);
+                                        } else |_| {}
+                                    }
+                                } else |_| {}
                             }
                         }
                     }
@@ -784,6 +796,11 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             store.transitionWorkspaceState(&ctx.db, fresh_sn.node_id, .creating, .corrupted, commands.nowMs(env.io)) catch continue;
             stuck_nodes_marked_corrupted += 1;
             stuck_step2_resolved += 1;
+            if (!just_marked_corrupted.contains(fresh_sn.node_id)) {
+                if (a.dupe(u8, fresh_sn.node_id)) |nid_dup| {
+                    just_marked_corrupted.put(nid_dup, {}) catch a.free(nid_dup);
+                } else |_| {}
+            }
         } else if (fresh_sn.state == .deleting) {
             if (finishDeletingWithEnv(a, env.io, &ctx, env.environ_map, &fresh_sn, null, null, false, &effects, &owned_strs)) {
                 deleting_nodes_finished += 1;
@@ -874,6 +891,194 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             }
         }
     } else |_| {}
+
+    // 2c. Surface pre-existing `.corrupted` workspaces, clean up `.corrupted` ghost rows
+    // (no on-disk `work/` tree and no live Git refs), and release leaked `host_alloc_token`s
+    // belonging strictly to `this` repo's corrupted/aborted rows (never touching other repos!).
+    {
+        var active_non_corrupted_tokens = std.StringHashMap(void).init(a);
+        defer {
+            var it = active_non_corrupted_tokens.keyIterator();
+            while (it.next()) |k| a.free(k.*);
+            active_non_corrupted_tokens.deinit();
+        }
+        var remaining_corrupted_tokens = std.StringHashMap(void).init(a);
+        defer {
+            var it = remaining_corrupted_tokens.keyIterator();
+            while (it.next()) |k| a.free(k.*);
+            remaining_corrupted_tokens.deinit();
+        }
+
+        if (store.listWorkspaces(a, &ctx.db, ctx.repo.repo_id)) |wss| {
+            defer store.freeRecords(store.WorkspaceRecord, a, wss);
+            commands.hydrateWsSlice(a, ctx.repo_store, wss);
+            for (wss) |w| {
+                if (w.state != .corrupted) {
+                    if (w.host_alloc_token) |tok| {
+                        if (tok.len > 0 and !active_non_corrupted_tokens.contains(tok)) {
+                            if (a.dupe(u8, tok)) |td| active_non_corrupted_tokens.put(td, {}) catch a.free(td) else |_| {}
+                        }
+                    }
+                }
+            }
+
+            for (wss) |w| {
+                if (w.state != .corrupted) continue;
+                if (just_marked_corrupted.contains(w.node_id)) continue;
+
+                const work_exists = (Dir.cwd().statFile(env.io, w.work_path, .{ .follow_symlinks = false }) catch null) != null;
+                const has_live_refs = blk_refs: {
+                    const prefix = std.fmt.allocPrint(a, "refs/metafs/nodes/{s}/", .{w.node_id}) catch break :blk_refs true;
+                    defer a.free(prefix);
+                    const refs_list = git.refs.listMetafsRefs(a, env.io, ctx.repo.git_dir_path, prefix, env.environ_map) catch break :blk_refs true;
+                    defer git.freeRefEntries(a, refs_list);
+                    break :blk_refs refs_list.len > 0;
+                };
+
+                if (!work_exists and !has_live_refs) {
+                    appendFmt(a, &issues, "corrupted ghost workspace {s} ({s})", .{ w.name, w.node_id });
+                    if (!do_repair) {
+                        unrepaired_issues += 1;
+                        if (w.host_alloc_token) |tok| {
+                            if (tok.len > 0 and !active_non_corrupted_tokens.contains(tok) and !remaining_corrupted_tokens.contains(tok)) {
+                                if (a.dupe(u8, tok)) |td| remaining_corrupted_tokens.put(td, {}) catch a.free(td) else |_| {}
+                            }
+                        }
+                        continue;
+                    }
+
+                    var nlock_opt = (store.NodeLock.tryAcquire(env.io, ctx.locks_dir, w.node_id) catch null) orelse {
+                        appendFmt(a, &warnings, "skipped corrupted ghost cleanup for locked workspace {s} ({s})", .{ w.name, w.node_id });
+                        unrepaired_issues += 1;
+                        continue;
+                    };
+                    defer nlock_opt.release();
+
+                    if (store.hasRecoverableOpForNode(&ctx.db, w.node_id) catch true) {
+                        unrepaired_issues += 1;
+                        continue;
+                    }
+                    var fresh_w = (store.getWorkspaceById(a, &ctx.db, w.node_id) catch null) orelse continue;
+                    defer fresh_w.deinit(a);
+                    if (fresh_w.state != .corrupted) continue;
+                    commands.hydrateWs(a, ctx.repo_store, &fresh_w);
+
+                    const fresh_work_exists = (Dir.cwd().statFile(env.io, fresh_w.work_path, .{ .follow_symlinks = false }) catch null) != null;
+                    const fresh_has_refs = blk_frefs: {
+                        const prefix = std.fmt.allocPrint(a, "refs/metafs/nodes/{s}/", .{fresh_w.node_id}) catch break :blk_frefs true;
+                        defer a.free(prefix);
+                        const refs_list = git.refs.listMetafsRefs(a, env.io, ctx.repo.git_dir_path, prefix, env.environ_map) catch break :blk_frefs true;
+                        defer git.freeRefEntries(a, refs_list);
+                        break :blk_frefs refs_list.len > 0;
+                    };
+                    if (fresh_work_exists or fresh_has_refs) {
+                        unrepaired_issues += 1;
+                        continue;
+                    }
+
+                    if (!releaseNodeResourcesBestEffort(env.io, &ctx, fresh_w.node_id, fresh_w.host_alloc_token)) {
+                        unrepaired_issues += 1;
+                        appendFmt(a, &issues, "failed releasing allocations for corrupted ghost workspace {s}", .{fresh_w.name});
+                        continue;
+                    }
+                    commands.removeWorkspaceDirs(a, env.io, &ctx, fresh_w.node_id, &effects, &owned_strs) catch {};
+                    bindings_cli.cleanupRuntimeNodeDir(a, env.io, ctx.repo_store, fresh_w.node_id);
+
+                    const ghost_deleted = blk_del: {
+                        ctx.db.beginImmediate() catch break :blk_del false;
+                        var tx_ok = false;
+                        defer if (!tx_ok) ctx.db.rollback();
+                        store.deleteCorruptedGhostWorkspace(&ctx.db, fresh_w.node_id) catch break :blk_del false;
+                        _ = store.releaseProjectAllocationsForNode(&ctx.db, fresh_w.node_id) catch break :blk_del false;
+                        ctx.db.commit() catch break :blk_del false;
+                        tx_ok = true;
+                        break :blk_del true;
+                    };
+                    if (!ghost_deleted) {
+                        unrepaired_issues += 1;
+                        continue;
+                    }
+                    const nid_s = commands.ownStr(a, &owned_strs, fresh_w.node_id) catch "";
+                    const name_s = commands.ownStr(a, &owned_strs, fresh_w.name) catch "";
+                    effects.addWorkspaceMutated(a, .{ .node_id = nid_s, .name = name_s, .action = .deleted }) catch {};
+                    effects.addFacet(a, .versioned) catch {};
+                    effects.addFacet(a, .runtime) catch {};
+                } else {
+                    appendFmt(a, &issues, "corrupted workspace {s} ({s}); inspect and run `metafs rm`", .{ w.name, w.node_id });
+                    unrepaired_issues += 1;
+                    if (w.host_alloc_token) |tok| {
+                        if (tok.len > 0 and !active_non_corrupted_tokens.contains(tok) and !remaining_corrupted_tokens.contains(tok)) {
+                            if (a.dupe(u8, tok)) |td| remaining_corrupted_tokens.put(td, {}) catch a.free(td) else |_| {}
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+
+        // Check if any host_alloc_token from this repo's remaining corrupted rows or aborted
+        // create ops still holds leaked rows in `host_resource_allocations`.
+        if (store.listHostAllocations(a, ctx.resDb()) catch null) |host_rows| {
+            defer store.freeRecords(store.HostAllocationRecord, a, host_rows);
+            if (host_rows.len > 0) {
+                var live_host_tokens = std.StringHashMap(void).init(a);
+                defer live_host_tokens.deinit();
+                for (host_rows) |hr| {
+                    live_host_tokens.put(hr.owner_token, {}) catch {};
+                }
+
+                var leaked_repo_tokens = std.StringHashMap(void).init(a);
+                defer {
+                    var it = leaked_repo_tokens.keyIterator();
+                    while (it.next()) |k| a.free(k.*);
+                    leaked_repo_tokens.deinit();
+                }
+
+                var rem_it = remaining_corrupted_tokens.keyIterator();
+                while (rem_it.next()) |tk_ptr| {
+                    const tok = tk_ptr.*;
+                    if (live_host_tokens.contains(tok) and !active_non_corrupted_tokens.contains(tok) and !leaked_repo_tokens.contains(tok)) {
+                        if (a.dupe(u8, tok)) |td| leaked_repo_tokens.put(td, {}) catch a.free(td) else |_| {}
+                    }
+                }
+
+                if (ctx.db.prepare("SELECT payload_json FROM op_journal WHERE repo_id = ? AND op_type = 'create' AND status = 'aborted';")) |stmt_val| {
+                    var stmt = stmt_val;
+                    defer stmt.deinit();
+                    if (stmt.bindText(1, ctx.repo.repo_id)) |_| {
+                        while (stmt.step() catch false) {
+                            var parsed_ab = std.json.parseFromSlice(
+                                DoctorOpPayload,
+                                a,
+                                stmt.columnText(0),
+                                .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
+                            ) catch continue;
+                            defer parsed_ab.deinit();
+                            if (parsed_ab.value.host_alloc_token) |tok| {
+                                if (tok.len > 0 and live_host_tokens.contains(tok) and !active_non_corrupted_tokens.contains(tok) and !leaked_repo_tokens.contains(tok)) {
+                                    if (a.dupe(u8, tok)) |td| leaked_repo_tokens.put(td, {}) catch a.free(td) else |_| {}
+                                }
+                            }
+                        }
+                    } else |_| {}
+                } else |_| {}
+
+                var leak_it = leaked_repo_tokens.keyIterator();
+                while (leak_it.next()) |tk_ptr| {
+                    const tok = tk_ptr.*;
+                    appendFmt(a, &issues, "leaked host resource allocation for corrupted/aborted create (owner_token={s})", .{tok});
+                    if (!do_repair) {
+                        unrepaired_issues += 1;
+                    } else {
+                        if (releaseHostAllocationsTx(env.io, &ctx, tok)) {
+                            effects.addFacet(a, .runtime) catch {};
+                        } else {
+                            unrepaired_issues += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 3. Scan & clean orphan `.work.tmp.*` dirs inside canonical `ws_root`.
     var temp_found: usize = 0;

@@ -228,6 +228,7 @@ pub const schema_v2_sql: [:0]const u8 =
     \\    item_key        TEXT NOT NULL,
     \\    value_json      TEXT NOT NULL,
     \\    node_id         TEXT NOT NULL,
+    \\    slot_key        TEXT NOT NULL DEFAULT '',
     \\    allocated_at_ms INTEGER NOT NULL,
     \\    PRIMARY KEY (pool_name, item_key)
     \\);
@@ -240,6 +241,7 @@ pub const schema_v2_sql: [:0]const u8 =
     \\    item_key        TEXT NOT NULL,
     \\    value_json      TEXT NOT NULL,
     \\    owner_token     TEXT NOT NULL,
+    \\    slot_key        TEXT NOT NULL DEFAULT '',
     \\    allocated_at_ms INTEGER NOT NULL,
     \\    PRIMARY KEY (pool_name, item_key)
     \\);
@@ -793,6 +795,7 @@ pub const Db = struct {
         \\    item_key        TEXT NOT NULL,
         \\    value_json      TEXT NOT NULL,
         \\    owner_token     TEXT NOT NULL,
+        \\    slot_key        TEXT NOT NULL DEFAULT '',
         \\    allocated_at_ms INTEGER NOT NULL,
         \\    PRIMARY KEY (pool_name, item_key)
         \\);
@@ -811,12 +814,15 @@ pub const Db = struct {
             (try self.hasTable("build_slot_leases")) and
             (try self.hasTable("host_resource_allocations")))
         {
-            if (try self.hasTable("resource_locks")) return;
-            // Additive v2.0.0 table on existing user_version=1 ledger DBs.
+            const has_rl = try self.hasTable("resource_locks");
+            const has_sk = try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key");
+            if (has_rl and has_sk) return;
+            // Additive v2.0.0+ schema migration on existing user_version=1 ledger DBs.
             try self.beginImmediate();
             var committed = false;
             defer if (!committed) self.rollback();
-            try self.exec(resource_locks_schema_sql);
+            if (!has_rl) try self.exec(resource_locks_schema_sql);
+            if (!has_sk) try self.exec("ALTER TABLE host_resource_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
             try self.commit();
             committed = true;
             return;
@@ -841,12 +847,17 @@ pub const Db = struct {
             (try self.hasTable("project_slot_allocations")) and
             (try self.hasTable("host_resource_allocations")))
         {
-            if (try self.hasTable("resource_locks")) return;
-            // Additive v2.0.0 table on existing user_version=5 project DBs.
+            const has_rl = try self.hasTable("resource_locks");
+            const has_proj_sk = try self.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key");
+            const has_host_sk = try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key");
+            if (has_rl and has_proj_sk and has_host_sk) return;
+            // Additive v2.0.0+ schema migration on existing user_version=5 project DBs.
             try self.beginImmediate();
             var committed = false;
             defer if (!committed) self.rollback();
-            try self.exec(resource_locks_schema_sql);
+            if (!has_rl) try self.exec(resource_locks_schema_sql);
+            if (!has_proj_sk) try self.exec("ALTER TABLE project_slot_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
+            if (!has_host_sk) try self.exec("ALTER TABLE host_resource_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
             try self.commit();
             committed = true;
             return;

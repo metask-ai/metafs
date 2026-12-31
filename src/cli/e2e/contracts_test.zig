@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const git = @import("git");
 const store = @import("store");
 const cli = @import("cli");
 const hmod = @import("harness.zig");
@@ -599,4 +600,85 @@ test "E2E Update: check, dry-run, SHA-256 verified update, binary-only, already-
         defer gpa.free(after_bad);
         try std.testing.expectEqualStrings("SENTINEL_KEEP\n", after_bad);
     }
+}
+
+test "E2E Dry-Run Purity (3A): sys init, sys resources release/ls, create, and sys gc --dry-run create zero SQLite DBs or directories" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    const base_dir = Dir.path.dirname(h.metafs_home).?;
+    const ghost_home = try Dir.path.join(gpa, &.{ base_dir, "dry_run_nonexistent_home" });
+    defer gpa.free(ghost_home);
+    try h.env_map.put("METAFS_HOME", ghost_home);
+
+    const repo_metafs = try h.repoStorePath(gpa);
+    defer gpa.free(repo_metafs);
+
+    // 1. `sys init --dry-run` on uninitialized repo creates neither `<repo>/.metafs` nor `$METAFS_HOME` and leaves `git status --porcelain` empty.
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(j.value.object.get("dry_run").?.bool);
+        const data = try assertV2OkEnvelope(j.value, "sys init");
+        try std.testing.expect(!data.get("already_initialized").?.bool);
+    }
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(h.io, repo_metafs, .{ .follow_symlinks = false }));
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(h.io, ghost_home, .{ .follow_symlinks = false }));
+    {
+        var gs = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "status", "--porcelain" }, true);
+        defer gs.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), gs.exit_code);
+        try std.testing.expectEqual(@as(usize, 0), gs.stdout.len);
+    }
+
+    // 2. `sys resources release <tok> --dry-run` and `sys resources ls` create neither `$METAFS_HOME` nor `resources.db`.
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "resources", "release", "tok_nonexistent", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(j.value.object.get("dry_run").?.bool);
+        const data = try assertV2OkEnvelope(j.value, "sys resources release");
+        try std.testing.expectEqual(@as(i64, 0), data.get("released_count").?.integer);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "resources", "ls", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(h.io, ghost_home, .{ .follow_symlinks = false }));
+
+    // 3. After live `sys init`, point `METAFS_HOME` to a fresh non-existent dir and verify `sys init --dry-run`,
+    //    `create --dry-run`, and `sys gc [--purge-warm-cache] --dry-run` never create `$METAFS_HOME` or `resources.db`.
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    const ghost_home_2 = try Dir.path.join(gpa, &.{ base_dir, "dry_run_nonexistent_home_2" });
+    defer gpa.free(ghost_home_2);
+    try h.env_map.put("METAFS_HOME", ghost_home_2);
+    try h.writeFile(repo_metafs, "warm/dirs/.tmp-stage-99999999/junk", "x");
+
+    for ([_][]const [:0]const u8{
+        &.{ "metafs", "sys", "init", "--dry-run", "--json" },
+        &.{ "metafs", "create", "w-dry", "--dry-run", "--json" },
+        &.{ "metafs", "sys", "gc", "--dry-run", "--json" },
+        &.{ "metafs", "sys", "gc", "--purge-warm-cache", "--dry-run", "--json" },
+    }) |argv| {
+        const r = try h.runCli(argv);
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(h.io, ghost_home_2, .{ .follow_symlinks = false }));
 }

@@ -655,7 +655,94 @@ test "store paired invariants reject non-40-hex SHAs and path-containing host ow
     defer rdb.close();
     try rdb.initHostResourcesSchema();
     const items = [_]core.SlotPoolItem{.{ .scalar = "val0" }};
-    try std.testing.expectError(error.InvariantViolation, store.claimHostPoolItem(gpa, &rdb, "p", &items, "/Users/me/repo", 10));
+    try std.testing.expectError(error.InvariantViolation, store.claimHostPoolItem(gpa, &rdb, "p", "slot_a", &items, "/Users/me/repo", 10));
+    try std.testing.expectError(error.InvariantViolation, store.claimHostPoolItem(gpa, &rdb, "p", "bad/slot", &items, "tok_ok", 10));
     try std.testing.expectError(error.InvariantViolation, store.claimHostPorts(gpa, &rdb, "tok\\bad", "__ports__", "PORT", 1, 20000, 20010, 10));
+    try std.testing.expectError(error.InvariantViolation, store.claimHostPorts(gpa, &rdb, "tok_ok", "__ports__", "bad\\slot", 1, 20000, 20010, 10));
     try std.testing.expectError(error.InvariantViolation, store.releaseAllHostAllocations(&rdb, "a/b"));
+}
+
+test "resource ledger migration adds slot_key, scopes multi-slot idempotency, hashes >128B pool keys, and blocks legacy idx_* double-lease" {
+    const gpa = std.testing.allocator;
+
+    const alpha_kvs = [_]core.SlotKv{
+        .{ .key = "id", .value = "alpha-node" },
+        .{ .key = "endpoint", .value = "https://alpha-gpu-runner-internal.example.local:8443" },
+        .{ .key = "ssh_key", .value = "/etc/keys/ed25519_runner_alpha_shard_01_very_long_path" },
+    };
+    const zero_kvs = [_]core.SlotKv{
+        .{ .key = "id", .value = "zero-node" },
+        .{ .key = "endpoint", .value = "https://zero-gpu-runner-internal.example.local:8443" },
+        .{ .key = "ssh_key", .value = "/etc/keys/ed25519_runner_zero_shard_00_very_long_path" },
+    };
+    const beta_kvs = [_]core.SlotKv{
+        .{ .key = "id", .value = "beta-node" },
+        .{ .key = "endpoint", .value = "https://beta-gpu-runner-internal.example.local:8443" },
+        .{ .key = "ssh_key", .value = "/etc/keys/ed25519_runner_beta_shard_02_very_long_path" },
+    };
+    const item_alpha: core.SlotPoolItem = .{ .map = &alpha_kvs };
+    const item_zero: core.SlotPoolItem = .{ .map = &zero_kvs };
+    const item_beta: core.SlotPoolItem = .{ .map = &beta_kvs };
+
+    const alpha_json = try store.serializePoolItem(gpa, item_alpha);
+    defer gpa.free(alpha_json);
+    try std.testing.expect(alpha_json.len > 128);
+
+    // 1. Pre-migration uv=1 host resources.db lacking slot_key column with a legacy idx_0 row.
+    var rdb = try Db.openMemory();
+    defer rdb.close();
+    try rdb.exec(
+        \\CREATE TABLE build_slot_leases (slot_id INTEGER PRIMARY KEY AUTOINCREMENT, holder_pid INTEGER NOT NULL, pid_start_time_ms INTEGER NOT NULL, jobs_granted INTEGER NOT NULL, mem_budget_mb INTEGER NOT NULL, acquired_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER NOT NULL);
+        \\CREATE TABLE host_resource_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, owner_token TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
+        \\PRAGMA user_version = 1;
+    );
+    {
+        var ins = try rdb.prepare("INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, allocated_at_ms) VALUES ('runners', 'idx_0', ?, 'tok_legacy', 1);");
+        defer ins.deinit();
+        try ins.bindText(1, alpha_json);
+        try ins.execDone();
+    }
+    try rdb.initHostResourcesSchema();
+    try std.testing.expectEqual(@as(i64, 1), try rdb.getUserVersion());
+    try std.testing.expect(try rdb.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"));
+
+    const prepended_items = [_]core.SlotPoolItem{ item_zero, item_alpha, item_beta };
+    const c1 = try store.claimHostPoolItem(gpa, &rdb, "runners", "runner_a", &prepended_items, "tok_2", 10);
+    defer store.freePoolItem(gpa, c1);
+    try std.testing.expectEqualStrings("zero-node", c1.map[0].value);
+
+    // Idempotent retry on same (owner_token, slot_key) returns zero-node.
+    const c1_retry = try store.claimHostPoolItem(gpa, &rdb, "runners", "runner_a", &prepended_items, "tok_2", 11);
+    defer store.freePoolItem(gpa, c1_retry);
+    try std.testing.expectEqualStrings("zero-node", c1_retry.map[0].value);
+
+    // Second slot on same pool for same owner_token skips zero-node (sha256 key) AND alpha-node (legacy idx_0 value_json match) -> gets beta-node!
+    const c2 = try store.claimHostPoolItem(gpa, &rdb, "runners", "runner_b", &prepended_items, "tok_2", 12);
+    defer store.freePoolItem(gpa, c2);
+    try std.testing.expectEqualStrings("beta-node", c2.map[0].value);
+
+    // Verify 71-byte sha256:<64hex> item_key stored on disk.
+    const stored_key = (try rdb.queryTextAlloc(gpa, "SELECT item_key FROM host_resource_allocations WHERE owner_token = 'tok_2' AND slot_key = 'runner_a';")).?;
+    defer gpa.free(stored_key);
+    try std.testing.expectEqual(@as(usize, 71), stored_key.len);
+    try std.testing.expect(std.mem.startsWith(u8, stored_key, "sha256:"));
+
+    try std.testing.expectError(error.SlotResourceExhausted, store.claimHostPoolItem(gpa, &rdb, "runners", "runner_c", &prepended_items, "tok_2", 13));
+    try std.testing.expectEqual(@as(u64, 2), try store.releaseAllHostAllocations(&rdb, "tok_2"));
+    try std.testing.expectEqual(@as(i64, 1), try rdb.queryInt("SELECT COUNT(*) FROM host_resource_allocations WHERE owner_token = 'tok_legacy';"));
+
+    // 2. deleteAbortedCreatingWorkspace and deleteCorruptedGhostWorkspace CAS guards.
+    var sdb = try Db.openMemory();
+    defer sdb.close();
+    const repo_id = try setupMatrixRepo(&sdb);
+    try insertWsInState(&sdb, &repo_id, "ws_ab", "ab", .creating, 0);
+    try insertWsInState(&sdb, &repo_id, "ws_gh", "gh", .corrupted, 1);
+    try insertWsInState(&sdb, &repo_id, "ws_rd", "rd", .ready, 2);
+
+    try std.testing.expectError(error.StateConflict, store.deleteAbortedCreatingWorkspace(&sdb, "ws_rd"));
+    try std.testing.expectError(error.StateConflict, store.deleteCorruptedGhostWorkspace(&sdb, "ws_rd"));
+    try store.deleteAbortedCreatingWorkspace(&sdb, "ws_ab");
+    try store.deleteCorruptedGhostWorkspace(&sdb, "ws_gh");
+    try std.testing.expectEqual(@as(i64, 0), try sdb.queryInt("SELECT COUNT(*) FROM deleted_workspaces;"));
+    try std.testing.expectEqual(@as(i64, 1), try sdb.queryInt("SELECT COUNT(*) FROM workspaces;"));
 }

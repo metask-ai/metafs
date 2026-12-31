@@ -850,3 +850,157 @@ test "E2E Doctor: Step 4b deduplicates shared warm_dir parents and warns on lega
         try std.testing.expectEqual(@as(i64, 1), data.get("orphan_temp_dirs_removed").?.integer);
     }
 }
+
+test "E2E Doctor: surfaces .corrupted rows as unhealthy and repairs .corrupted ghosts + repo-scoped leaked host tokens without touching peer repos (3B)" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    const base_dir = Dir.path.dirname(h.repo_root).?;
+    const repo_b = try Dir.path.join(gpa, &.{ base_dir, "repo_peer_b" });
+    defer gpa.free(repo_b);
+    try Dir.cwd().createDirPath(h.io, repo_b);
+    {
+        var r = try git.runGitInCwd(gpa, h.io, repo_b, &.{ "init", "-b", "main" }, false);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    try h.writeFile(h.metafs_home, "resources.json", "{\"pools\":{\"workers\":[\"w-peer\",\"w-ghost\"]}}\n");
+    const slot_cfg = "{\"version\":2,\"slots\":{\"worker\":{\"kind\":\"pool\",\"scope\":\"host\",\"pool\":\"workers\"}}}\n";
+    try h.writeFile(h.repo_root, ".metafs.json", slot_cfg);
+    try h.writeFile(repo_b, ".metafs.json", slot_cfg);
+    inline for (.{ h.repo_root, repo_b }) |rp| {
+        var r1 = try git.runGitInCwd(gpa, h.io, rp, &.{ "add", "." }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, rp, &.{ "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "pool cfg" }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+        const ri = try h.runCliInDir(rp, &.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(ri.stdout);
+        defer gpa.free(ri.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, ri.code);
+    }
+
+    // Peer repo_b creates `wb1` holding `"w-peer"` in shared resources.db.
+    {
+        const r = try h.runCliInDir(repo_b, &.{ "metafs", "create", "wb1", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    const db_plain = try h.projectDbPath(gpa);
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    var db = try store.Db.openFile(db_z);
+    defer db.close();
+    var repo_rec = (try h.getHydratedRepo(gpa, &db)).?;
+    defer repo_rec.deinit(gpa);
+
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    var rdb = try store.Db.openFile(rdb_z);
+    defer rdb.close();
+
+    // Seed an upgraded-v2.0.2 `.corrupted` ghost row `w2` (no work/ dir, no live refs, leaked host token `tok_ghost_a` owning `"w-ghost"`)
+    // AND an `.aborted` create op in Repo A's op_journal owning leaked host port `29876` under `tok_aborted_a`.
+    const ghost_id = "ws_ghost_corrupt1";
+    const ghost_wp = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, ghost_id, "work" });
+    defer gpa.free(ghost_wp);
+    const ghost_ip = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, ghost_id, "index" });
+    defer gpa.free(ghost_ip);
+    try store.insertWorkspace(&db, .{
+        .node_id = ghost_id,
+        .repo_id = repo_rec.repo_id,
+        .name = "w2",
+        .state = .corrupted,
+        .backend_used = .apfs_clonefile,
+        .work_path = ghost_wp,
+        .index_path = ghost_ip,
+        .origin_kind = .host,
+        .slot = 0,
+        .host_alloc_token = "tok_ghost_a",
+        .created_at_ms = 10,
+        .updated_at_ms = 10,
+    });
+    try db.exec("INSERT INTO project_slot_allocations (pool_name, item_key, value_json, node_id, slot_key, allocated_at_ms) VALUES ('dbs', '\"db0\"', '\"db0\"', 'ws_ghost_corrupt1', 'db', 10);");
+    try rdb.exec("INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, slot_key, allocated_at_ms) VALUES ('workers', '\"w-ghost\"', '\"w-ghost\"', 'tok_ghost_a', 'worker', 10);");
+    try rdb.exec("INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, slot_key, allocated_at_ms) VALUES ('__ports__', '29876', '{\"port\":29876}', 'tok_aborted_a', 'api', 11);");
+    try store.beginOp(&db, "op_aborted_leak1", repo_rec.repo_id, "ws_gone_node0001", .create, .clone_tree, "{\"seq\":0,\"git_ref\":\"refs/metafs/nodes/ws_gone_node0001/base\",\"expected_old_sha\":\"0000000000000000000000000000000000000000\",\"host_alloc_token\":\"tok_aborted_a\"}", 999_999_999, 11);
+    try store.finishOp(&db, "op_aborted_leak1", .aborted, "create failed", 12);
+
+    // 1. Read-only `sys doctor` surfaces `.corrupted` ghost and leaked tokens (`healthy == false`).
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(!data.get("healthy").?.bool);
+        try std.testing.expect(data.get("issues").?.array.items.len >= 2);
+    }
+
+    // 2. `sys doctor --repair` deletes `.corrupted` ghost `w2`, releases `tok_ghost_a` + `tok_aborted_a`, and leaves peer `repo_b`'s allocation untouched!
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expect(data.get("healthy").?.bool);
+    }
+    try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM workspaces WHERE name = 'w2';"));
+    try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM deleted_workspaces WHERE name = 'w2';"));
+    try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM project_slot_allocations;"));
+    try std.testing.expectEqual(@as(i64, 1), try rdb.queryInt("SELECT COUNT(*) FROM host_resource_allocations;"));
+    try std.testing.expectEqual(@as(i64, 1), try rdb.queryInt("SELECT COUNT(*) FROM host_resource_allocations WHERE item_key = '\"w-peer\"';"));
+
+    // 3. `create w2` now succeeds cleanly and claims freed `"w-ghost"`.
+    var w2_id: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w2", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        w2_id = try gpa.dupe(u8, d.get("node_id").?.string);
+        try std.testing.expectEqualStrings("w-ghost", d.get("bindings").?.object.get("slots").?.object.get("worker").?.string);
+    }
+    defer gpa.free(w2_id);
+
+    // 4. A pre-existing `.corrupted` workspace WITH an on-disk `work/` tree is flagged unhealthy and preserved (not auto-deleted) until `metafs rm`.
+    try store.transitionWorkspaceState(&db, w2_id, .ready, .corrupted, 99);
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("data").?.object.get("healthy").?.bool);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("data").?.object.get("healthy").?.bool);
+    }
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM workspaces WHERE name = 'w2' AND state = 'corrupted';"));
+    {
+        const r = try h.runCli(&.{ "metafs", "rm", "w2", "--discard-unexported", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+}
