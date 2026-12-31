@@ -1028,6 +1028,34 @@ pub fn restoreWorkspaceInternal(
                 "verify snapshot refs with `metafs refs` and pin external commits with `metafs pin` before running host `git gc`",
             ) };
         },
+        error.RestoreTreeMismatch => {
+            return .{ .exit_code = json_mod.emitErrorDry(
+                env.stdout,
+                env.stderr,
+                env.json,
+                .git_conflict,
+                cmd_label,
+                dry_run,
+                "GIT_FAILED",
+                "restore invariant failed: post-update index tree SHA did not match target snapshot tree",
+                true,
+                "ensure no background process is modifying work/, then run `metafs status <ws>` and `metafs sys doctor --repair` before retrying restore",
+            ) };
+        },
+        error.RestoreWorktreeMismatch => {
+            return .{ .exit_code = json_mod.emitErrorDry(
+                env.stdout,
+                env.stderr,
+                env.json,
+                .git_conflict,
+                cmd_label,
+                dry_run,
+                "GIT_FAILED",
+                "restore invariant failed: checked-out worktree entries or inode links did not match target snapshot tree",
+                true,
+                "ensure no background process is modifying work/, then run `metafs status <ws>` and `metafs sys doctor --repair` before retrying restore",
+            ) };
+        },
         else => {
             const msg = std.fmt.allocPrint(allocator, "failed to restore workspace to {s} ({s})", .{ target_sha[0..12], @errorName(err) }) catch "failed to restore workspace";
             defer if (!std.mem.eql(u8, msg, "failed to restore workspace")) allocator.free(msg);

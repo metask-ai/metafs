@@ -1297,8 +1297,8 @@ const PruneParentCtx = struct {
     target_ancestors_loaded: *bool,
     non_prunable_dirs: *std.StringHashMapUnmanaged(void),
     fs_matcher: *const FsMatcher,
-    seed_rel_paths: []const []const u8,
-    ephemeral_rel_paths: []const []const u8,
+    seed_inodes: *const std.AutoHashMapUnmanaged(InodeType, void),
+    ephemeral_inodes: *const std.AutoHashMapUnmanaged(InodeType, void),
     clean_build: bool,
     ignore_case: bool,
 };
@@ -1406,8 +1406,8 @@ fn pruneEmptyParentsAtRoot(
                     st.inode,
                 ) catch break :blk false;
                 if (!is_target_anc and
-                    !anyPathMatchesInodeAtRoot(io, root_dir, ctx.seed_rel_paths, st.inode) and
-                    (ctx.clean_build or !anyPathMatchesInodeAtRoot(io, root_dir, ctx.ephemeral_rel_paths, st.inode)) and
+                    !ctx.seed_inodes.contains(st.inode) and
+                    (ctx.clean_build or !ctx.ephemeral_inodes.contains(st.inode)) and
                     isDirTreeOnlyEmptyOrSpecial(
                         ctx.allocator,
                         io,
@@ -1697,8 +1697,6 @@ const PreservedLookupCache = struct {
     tracked_non_ascii_inodes: std.AutoHashMapUnmanaged(InodeType, []const u8) = .empty,
     untracked_inodes_loaded: bool = false,
     untracked_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty,
-    seed_inodes_loaded: bool = false,
-    seed_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty,
     eph_inodes_loaded: bool = false,
     eph_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty,
 
@@ -1707,7 +1705,6 @@ const PreservedLookupCache = struct {
         self.tracked_icase_dir.deinit(allocator);
         self.tracked_non_ascii_inodes.deinit(allocator);
         self.untracked_inodes.deinit(allocator);
-        self.seed_inodes.deinit(allocator);
         self.eph_inodes.deinit(allocator);
         self.* = undefined;
     }
@@ -1723,8 +1720,10 @@ const DeletableCtx = struct {
     deletable_ignored: []const []const u8,
     fs_matcher: *const FsMatcher,
     seed_rel_paths: []const []const u8,
-    ephemeral_rel_paths: []const []const u8,
     ephemeral_policy_paths: []const []const u8,
+    seed_inodes: *const std.AutoHashMapUnmanaged(InodeType, void),
+    ephemeral_inodes: *const std.AutoHashMapUnmanaged(InodeType, void),
+    deletable_ignored_inodes: *const std.AutoHashMapUnmanaged(InodeType, void),
     clean_build: bool,
     clean_ignored: bool,
     ignore_case: bool,
@@ -1779,22 +1778,6 @@ fn statRelAtRootNoFollow(io: Io, root_dir: Dir, rel_path: []const u8) ?Io.File.S
     return ph.dir.statFile(io, ph.leaf, .{ .follow_symlinks = false }) catch null;
 }
 
-fn anyPathMatchesInodeAtRoot(
-    io: Io,
-    root_dir: Dir,
-    candidates: []const []const u8,
-    want_inode: InodeType,
-) bool {
-    for (candidates) |raw_cand| {
-        const cand = runner.normalizeRelPath(raw_cand);
-        if (cand.len == 0 or std.mem.indexOfAny(u8, cand, "*?[") != null) continue;
-        if (statRelAtRootNoFollow(io, root_dir, cand)) |st| {
-            if (st.inode == want_inode) return true;
-        }
-    }
-    return false;
-}
-
 /// Fallback for case-insensitive and/or normalization-insensitive filesystems (e.g. macOS APFS):
 /// `readdir` yields raw on-disk case/NFD bytes while Git (`core.precomposeUnicode`, `ls-tree`,
 /// `ls-files`) may carry NFC or canonical index casing (`bar` vs `BAR`, `café` NFC vs NFD).
@@ -1812,8 +1795,8 @@ fn isNonDirScheduledForDeleteByInode(
         break :blk st.inode;
     };
 
-    if (anyPathMatchesInodeAtRoot(io, root_dir, ctx.seed_rel_paths, want_inode)) return false;
-    if (!ctx.clean_build and anyPathMatchesInodeAtRoot(io, root_dir, ctx.ephemeral_rel_paths, want_inode)) {
+    if (ctx.seed_inodes.contains(want_inode)) return false;
+    if (!ctx.clean_build and ctx.ephemeral_inodes.contains(want_inode)) {
         return false;
     }
 
@@ -2110,12 +2093,8 @@ fn classifyPreservedCollision(
             is_seed = try matchesAnyPatternForFs(allocator, disk_rel, ctx.seed_rel_paths, ctx.ignore_case);
         }
         if (!is_seed and (ctx.ignore_case or (comptime builtin.os.tag == .macos))) {
-            if (!ctx.cache.seed_inodes_loaded) {
-                try populateLiteralCandidateInodes(allocator, io, root_dir, ctx.seed_rel_paths, &ctx.cache.seed_inodes);
-                ctx.cache.seed_inodes_loaded = true;
-            }
             for (chain_inodes) |ino| {
-                if (ctx.cache.seed_inodes.contains(ino)) {
+                if (ctx.seed_inodes.contains(ino)) {
                     is_seed = true;
                     break;
                 }
@@ -2453,15 +2432,13 @@ fn verifyDirTreeAllDeletable(
     var covered_by_deletable_ignored = ancestor_covered_by_deletable_ignored or
         isPathCoveredByAnyDirOrExact(dir_rel, ctx.deletable_ignored);
     if (statRelAtRootNoFollow(io, root_dir, dir_rel)) |dir_st| {
-        if (anyPathMatchesInodeAtRoot(io, root_dir, ctx.seed_rel_paths, dir_st.inode)) {
+        if (ctx.seed_inodes.contains(dir_st.inode)) {
             return error.UnexpectedDirectory;
         }
-        if (!ctx.clean_build and anyPathMatchesInodeAtRoot(io, root_dir, ctx.ephemeral_rel_paths, dir_st.inode)) {
+        if (!ctx.clean_build and ctx.ephemeral_inodes.contains(dir_st.inode)) {
             return error.UnexpectedDirectory;
         }
-        if (!covered_by_deletable_ignored and
-            anyPathMatchesInodeAtRoot(io, root_dir, ctx.deletable_ignored, dir_st.inode))
-        {
+        if (!covered_by_deletable_ignored and ctx.deletable_ignored_inodes.contains(dir_st.inode)) {
             covered_by_deletable_ignored = true;
         }
     }
@@ -2900,8 +2877,14 @@ fn verifyPostCheckoutWorktree(
     defer seen_inodes.deinit(allocator);
     try seen_inodes.ensureTotalCapacity(allocator, @intCast(target_map.count()));
 
-    var dup_inodes: std.ArrayList(DevIno) = .empty;
-    defer dup_inodes.deinit(allocator);
+    var dup_paths: std.AutoHashMapUnmanaged(DevIno, std.ArrayList([]const u8)) = .empty;
+    defer {
+        var dp_cleanup = dup_paths.valueIterator();
+        while (dp_cleanup.next()) |list_ptr| {
+            list_ptr.deinit(allocator);
+        }
+        dup_paths.deinit(allocator);
+    }
 
     var t_it = target_map.iterator();
     while (t_it.next()) |kv| {
@@ -2927,31 +2910,53 @@ fn verifyPostCheckoutWorktree(
             if (te.isDirLike() or st.kind == .directory) return error.RestoreWorktreeMismatch;
             if (gop.value_ptr.any_restored) return error.RestoreWorktreeMismatch;
             if (st.nlink < gop.value_ptr.count) return error.RestoreWorktreeMismatch;
-            if (gop.value_ptr.count == 2) {
-                try dup_inodes.append(allocator, st.dev_ino);
+            const dgop = try dup_paths.getOrPut(allocator, st.dev_ino);
+            if (!dgop.found_existing) {
+                dgop.value_ptr.* = .empty;
+                try dgop.value_ptr.append(allocator, gop.value_ptr.first_rel);
             }
+            try dgop.value_ptr.append(allocator, rel);
         }
     }
 
-    // Rare slow path: only runs when >= 2 untouched non-dir target paths shared `(dev, ino)` with `nlink >= 2`.
-    // Verify each duplicate `(dev, ino)` is backed by genuinely distinct physical directory entries
-    // rather than case/Unicode aliases of a single directory entry that happened to have an external hardlink.
-    for (dup_inodes.items) |want_di| {
-        var per_parent_counts: std.AutoHashMapUnmanaged(DevIno, usize) = .empty;
+    // Rare slow path ($O(N)$ total across recorded duplicate paths only): runs only when >= 2
+    // untouched non-dir target paths shared `(dev, ino)` with `nlink >= count`. Verify each
+    // duplicate `(dev, ino)` is backed by genuinely distinct physical directory entries rather
+    // than case/Unicode aliases of a single directory entry that happened to have an external hardlink.
+    const ParentDupCount = struct {
+        sample_rel: []const u8,
+        count: usize,
+    };
+    var dp_it = dup_paths.iterator();
+    while (dp_it.next()) |dup_entry| {
+        const want_di = dup_entry.key_ptr.*;
+        const paths = dup_entry.value_ptr.items;
+
+        var per_parent_counts: std.AutoHashMapUnmanaged(DevIno, ParentDupCount) = .empty;
         defer per_parent_counts.deinit(allocator);
 
-        var check_it = target_map.keyIterator();
-        while (check_it.next()) |k_ptr| {
-            const rel = k_ptr.*;
-            var ph = openParentDirNoFollow(io, root_dir, rel) catch continue;
+        for (paths) |rel| {
+            var ph = openParentDirNoFollow(io, root_dir, rel) catch return error.RestoreWorktreeMismatch;
             defer ph.deinit(io);
-            const st = fstatatLeafNoFollow(io, ph.dir, ph.leaf) orelse continue;
-            if (st.dev_ino.dev != want_di.dev or st.dev_ino.ino != want_di.ino) continue;
+            const st = fstatatLeafNoFollow(io, ph.dir, ph.leaf) orelse return error.RestoreWorktreeMismatch;
+            if (st.dev_ino.dev != want_di.dev or st.dev_ino.ino != want_di.ino) {
+                return error.RestoreWorktreeMismatch;
+            }
             const p_di = statDirDevIno(io, ph.dir) orelse return error.RestoreWorktreeMismatch;
             const pgop = try per_parent_counts.getOrPut(allocator, p_di);
-            const needed = if (pgop.found_existing) pgop.value_ptr.* + 1 else 1;
-            pgop.value_ptr.* = needed;
-            if (needed >= 2 and !dirHasAtLeastKDistinctDirentsForDevIno(io, ph.dir, want_di, needed)) {
+            if (pgop.found_existing) {
+                pgop.value_ptr.count += 1;
+            } else {
+                pgop.value_ptr.* = .{ .sample_rel = rel, .count = 1 };
+            }
+        }
+
+        var pp_it = per_parent_counts.valueIterator();
+        while (pp_it.next()) |pinfo| {
+            if (pinfo.count < 2) continue;
+            var ph = openParentDirNoFollow(io, root_dir, pinfo.sample_rel) catch return error.RestoreWorktreeMismatch;
+            defer ph.deinit(io);
+            if (!dirHasAtLeastKDistinctDirentsForDevIno(io, ph.dir, want_di, pinfo.count)) {
                 return error.RestoreWorktreeMismatch;
             }
         }
@@ -3107,6 +3112,24 @@ pub fn rollbackWorkspace(
         }
     }
 
+    var seed_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
+    defer seed_inodes.deinit(allocator);
+    if (seed_rel_paths.len > 0) {
+        try populateLiteralCandidateInodes(allocator, io, root_dir, seed_rel_paths, &seed_inodes);
+    }
+
+    var ephemeral_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
+    defer ephemeral_inodes.deinit(allocator);
+    if (!opts.clean_build and ephemeral_rel_paths.len > 0) {
+        try populateLiteralCandidateInodes(allocator, io, root_dir, ephemeral_rel_paths, &ephemeral_inodes);
+    }
+
+    var deletable_ignored_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
+    defer deletable_ignored_inodes.deinit(allocator);
+    if (deletable_ignored_pre.items.len > 0) {
+        try populateLiteralCandidateInodes(allocator, io, root_dir, deletable_ignored_pre.items, &deletable_ignored_inodes);
+    }
+
     var target_ancestor_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
     defer target_ancestor_inodes.deinit(allocator);
     var target_ancestors_loaded = false;
@@ -3132,8 +3155,10 @@ pub fn rollbackWorkspace(
             .deletable_ignored = deletable_ignored_pre.items,
             .fs_matcher = &fs_matcher,
             .seed_rel_paths = seed_rel_paths,
-            .ephemeral_rel_paths = ephemeral_rel_paths,
             .ephemeral_policy_paths = effective_eph_policy,
+            .seed_inodes = &seed_inodes,
+            .ephemeral_inodes = &ephemeral_inodes,
+            .deletable_ignored_inodes = &deletable_ignored_inodes,
             .clean_build = opts.clean_build,
             .clean_ignored = opts.clean_ignored,
             .ignore_case = ignore_case,
@@ -3334,9 +3359,9 @@ pub fn rollbackWorkspace(
                 continue;
             }
             const is_seed_alias = fs_matcher.isSeedPathOrParent(allocator, rel) or blk_ino: {
-                if ((!ignore_case and !ignore_unicode_norm) or seed_rel_paths.len == 0) break :blk_ino false;
+                if ((!ignore_case and !ignore_unicode_norm) or seed_inodes.count() == 0) break :blk_ino false;
                 const st_u = statRelAtRootNoFollow(io, root_dir, rel) orelse break :blk_ino false;
-                break :blk_ino anyPathMatchesInodeAtRoot(io, root_dir, seed_rel_paths, st_u.inode);
+                break :blk_ino seed_inodes.contains(st_u.inode);
             };
             if (is_seed_alias) {
                 report.seeds_preserved += 1;
@@ -3391,9 +3416,9 @@ pub fn rollbackWorkspace(
                 continue;
             }
             const is_seed_alias = fs_matcher.isSeedPathOrParent(allocator, rel) or blk_ino: {
-                if ((!ignore_case and !ignore_unicode_norm) or seed_rel_paths.len == 0) break :blk_ino false;
+                if ((!ignore_case and !ignore_unicode_norm) or seed_inodes.count() == 0) break :blk_ino false;
                 const st_i = statRelAtRootNoFollow(io, root_dir, rel) orelse break :blk_ino false;
-                break :blk_ino anyPathMatchesInodeAtRoot(io, root_dir, seed_rel_paths, st_i.inode);
+                break :blk_ino seed_inodes.contains(st_i.inode);
             };
             if (is_seed_alias) {
                 report.seeds_preserved += 1;
@@ -3497,8 +3522,8 @@ pub fn rollbackWorkspace(
                             if (!is_target_anc and
                                 !fs_matcher.isSeedPathOrParent(allocator, rel) and
                                 (opts.clean_build or !fs_matcher.isEphemeralPathOrParent(allocator, rel)) and
-                                !anyPathMatchesInodeAtRoot(io, root_dir, seed_rel_paths, st.inode) and
-                                (opts.clean_build or !anyPathMatchesInodeAtRoot(io, root_dir, ephemeral_rel_paths, st.inode)) and
+                                !seed_inodes.contains(st.inode) and
+                                (opts.clean_build or !ephemeral_inodes.contains(st.inode)) and
                                 isDirTreeOnlyEmptyOrSpecial(
                                     allocator,
                                     io,
@@ -3534,8 +3559,8 @@ pub fn rollbackWorkspace(
             .target_ancestors_loaded = &target_ancestors_loaded,
             .non_prunable_dirs = &non_prunable_dirs,
             .fs_matcher = &fs_matcher,
-            .seed_rel_paths = seed_rel_paths,
-            .ephemeral_rel_paths = ephemeral_rel_paths,
+            .seed_inodes = &seed_inodes,
+            .ephemeral_inodes = &ephemeral_inodes,
             .clean_build = opts.clean_build,
             .ignore_case = ignore_case,
         };
@@ -3693,4 +3718,300 @@ pub fn rollbackWorkspace(
 
     report.files = try entries.toOwnedSlice(allocator);
     return report;
+}
+
+fn createPosixHardLinkForTest(old_abs_z: [:0]const u8, new_abs_z: [:0]const u8) !void {
+    if (comptime builtin.os.tag == .linux) {
+        const rc = std.os.linux.linkat(
+            std.os.linux.AT.FDCWD,
+            old_abs_z.ptr,
+            std.os.linux.AT.FDCWD,
+            new_abs_z.ptr,
+            0,
+        );
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.LinkFailed;
+        return;
+    }
+    if (comptime builtin.os.tag != .windows) {
+        if (std.c.link(old_abs_z.ptr, new_abs_z.ptr) != 0) return error.LinkFailed;
+        return;
+    }
+    return error.SkipZigTest;
+}
+
+test "verifyPostCheckoutWorktree and rollbackWorkspace preserve multi-hardlink files (nlink >= 3 across same & different dirs) and reject case-aliased single dirents" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try Dir.realPathFileAlloc(tmp.dir, io, ".", gpa);
+    defer gpa.free(root_path);
+
+    const git_dir = try Dir.path.join(gpa, &.{ root_path, "repo.git" });
+    defer gpa.free(git_dir);
+    const ws_path = try Dir.path.join(gpa, &.{ root_path, "work" });
+    defer gpa.free(ws_path);
+    const index_path = try Dir.path.join(gpa, &.{ root_path, "meta", "index" });
+    defer gpa.free(index_path);
+
+    try Dir.cwd().createDirPath(io, git_dir);
+    try Dir.cwd().createDirPath(io, ws_path);
+    const meta_dir = try Dir.path.join(gpa, &.{ root_path, "meta" });
+    defer gpa.free(meta_dir);
+    try Dir.cwd().createDirPath(io, meta_dir);
+
+    {
+        var r = try runner.runBareGit(gpa, io, git_dir, &.{ "init", "--bare" }, false, null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    const env: runner.GitEnv = .{
+        .git_dir = git_dir,
+        .work_tree = ws_path,
+        .index_file = index_path,
+    };
+
+    const same_dir = try Dir.path.join(gpa, &.{ ws_path, "same" });
+    defer gpa.free(same_dir);
+    const other_a_dir = try Dir.path.join(gpa, &.{ ws_path, "other_a" });
+    defer gpa.free(other_a_dir);
+    const other_b_dir = try Dir.path.join(gpa, &.{ ws_path, "nested", "other_b" });
+    defer gpa.free(other_b_dir);
+    const src_dir = try Dir.path.join(gpa, &.{ ws_path, "src" });
+    defer gpa.free(src_dir);
+    try Dir.cwd().createDirPath(io, same_dir);
+    try Dir.cwd().createDirPath(io, other_a_dir);
+    try Dir.cwd().createDirPath(io, other_b_dir);
+    try Dir.cwd().createDirPath(io, src_dir);
+
+    const h1_z = try std.fmt.allocPrintSentinel(gpa, "{s}/same/h1.txt", .{ws_path}, 0);
+    defer gpa.free(h1_z);
+    const h2_z = try std.fmt.allocPrintSentinel(gpa, "{s}/same/h2.txt", .{ws_path}, 0);
+    defer gpa.free(h2_z);
+    const h3_z = try std.fmt.allocPrintSentinel(gpa, "{s}/same/h3.txt", .{ws_path}, 0);
+    defer gpa.free(h3_z);
+    const h4_z = try std.fmt.allocPrintSentinel(gpa, "{s}/other_a/h4.txt", .{ws_path}, 0);
+    defer gpa.free(h4_z);
+    const h5_z = try std.fmt.allocPrintSentinel(gpa, "{s}/nested/other_b/h5.txt", .{ws_path}, 0);
+    defer gpa.free(h5_z);
+    const mod_abs = try Dir.path.join(gpa, &.{ ws_path, "src", "mod.txt" });
+    defer gpa.free(mod_abs);
+
+    try Dir.cwd().writeFile(io, .{ .sub_path = h1_z, .data = "five-way-hardlink\n" });
+    try createPosixHardLinkForTest(h1_z, h2_z);
+    try createPosixHardLinkForTest(h1_z, h3_z);
+    try createPosixHardLinkForTest(h1_z, h4_z);
+    try createPosixHardLinkForTest(h1_z, h5_z);
+    try Dir.cwd().writeFile(io, .{ .sub_path = mod_abs, .data = "clean-v1\n" });
+
+    {
+        var add_r = try runner.runExtGit(gpa, io, env, &.{ "add", "-A" }, false);
+        defer add_r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), add_r.exit_code);
+    }
+    const snap_sha: [40]u8 = blk: {
+        var wt = try runner.runExtGit(gpa, io, env, &.{"write-tree"}, false);
+        defer wt.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), wt.exit_code);
+        const tree_sha = runner.parseShaHex(wt.stdout).?;
+        var ct = try runner.runBareGit(gpa, io, git_dir, &.{ "commit-tree", &tree_sha, "-m", "multi-hardlink snap" }, false, null);
+        defer ct.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ct.exit_code);
+        break :blk runner.parseShaHex(ct.stdout).?;
+    };
+
+    var root_dir = try openRootDirNoFollow(io, ws_path);
+    defer root_dir.close(io);
+    const orig_di = statDevInoAtRootNoFollow(io, root_dir, "same/h1.txt").?;
+    try std.testing.expectEqual(@as(u64, 5), orig_di.nlink);
+
+    // Dirty `src/mod.txt` + add untracked file, then rollback: all 5 hardlinks across 3 dirs must stay preserved with `nlink == 5`.
+    try Dir.cwd().writeFile(io, .{ .sub_path = mod_abs, .data = "dirty-v2\n" });
+    const untracked_abs = try Dir.path.join(gpa, &.{ ws_path, "scratch.tmp" });
+    defer gpa.free(untracked_abs);
+    try Dir.cwd().writeFile(io, .{ .sub_path = untracked_abs, .data = "temp\n" });
+
+    var rep = try rollbackWorkspace(
+        gpa,
+        io,
+        env,
+        .{ .target_commit_sha = &snap_sha },
+        &.{},
+        seeds.default_ephemeral_patterns,
+    );
+    defer rep.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 1), rep.tracked_restored);
+    try std.testing.expectEqual(@as(u64, 1), rep.untracked_deleted);
+
+    for ([_][]const u8{
+        "same/h1.txt",
+        "same/h2.txt",
+        "same/h3.txt",
+        "other_a/h4.txt",
+        "nested/other_b/h5.txt",
+    }) |hl_rel| {
+        const st = statDevInoAtRootNoFollow(io, root_dir, hl_rel).?;
+        try std.testing.expectEqual(orig_di.dev_ino.dev, st.dev_ino.dev);
+        try std.testing.expectEqual(orig_di.dev_ino.ino, st.dev_ino.ino);
+        try std.testing.expectEqual(@as(u64, 5), st.nlink);
+    }
+
+    // If a case-insensitive filesystem aliases `other_a/h4.txt` and `other_a/H4.TXT` to the single dirent `h4.txt`
+    // (even though `nlink == 5 >= 2` thanks to the links in `same/`), `verifyPostCheckoutWorktree` MUST reject it!
+    if (runner.probeWorkTreeIgnoreCase(io, ws_path)) {
+        var alias_map: std.StringHashMapUnmanaged(TargetEntry) = .empty;
+        defer alias_map.deinit(gpa);
+        const dummy_te: TargetEntry = .{
+            .mode = "100644",
+            .obj_type = "blob",
+            .sha = "0123456789abcdef0123456789abcdef01234567".*,
+        };
+        try alias_map.put(gpa, "other_a/h4.txt", dummy_te);
+        try alias_map.put(gpa, "other_a/H4.TXT", dummy_te);
+        try std.testing.expectError(
+            error.RestoreWorktreeMismatch,
+            verifyPostCheckoutWorktree(gpa, io, root_dir, &alias_map, &.{}),
+        );
+    }
+}
+
+test "rollbackWorkspace pre-cached seed_inodes preserves multiple untracked and gitignored seed inode aliases in O(1)" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try Dir.realPathFileAlloc(tmp.dir, io, ".", gpa);
+    defer gpa.free(root_path);
+
+    const git_dir = try Dir.path.join(gpa, &.{ root_path, "repo.git" });
+    defer gpa.free(git_dir);
+    const ws_path = try Dir.path.join(gpa, &.{ root_path, "work" });
+    defer gpa.free(ws_path);
+    const index_path = try Dir.path.join(gpa, &.{ root_path, "meta", "index" });
+    defer gpa.free(index_path);
+
+    try Dir.cwd().createDirPath(io, git_dir);
+    try Dir.cwd().createDirPath(io, ws_path);
+    const meta_dir = try Dir.path.join(gpa, &.{ root_path, "meta" });
+    defer gpa.free(meta_dir);
+    try Dir.cwd().createDirPath(io, meta_dir);
+
+    {
+        var r = try runner.runBareGit(gpa, io, git_dir, &.{ "init", "--bare" }, false, null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+
+    const env: runner.GitEnv = .{
+        .git_dir = git_dir,
+        .work_tree = ws_path,
+        .index_file = index_path,
+    };
+
+    const gi_abs = try Dir.path.join(gpa, &.{ ws_path, ".gitignore" });
+    defer gpa.free(gi_abs);
+    const keep_abs = try Dir.path.join(gpa, &.{ ws_path, "keep.txt" });
+    defer gpa.free(keep_abs);
+    try Dir.cwd().writeFile(io, .{ .sub_path = gi_abs, .data = "*.secret\n.env\n" });
+    try Dir.cwd().writeFile(io, .{ .sub_path = keep_abs, .data = "v1\n" });
+
+    {
+        var add_r = try runner.runExtGit(gpa, io, env, &.{ "add", "-A" }, false);
+        defer add_r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), add_r.exit_code);
+    }
+    const base_sha: [40]u8 = blk: {
+        var wt = try runner.runExtGit(gpa, io, env, &.{"write-tree"}, false);
+        defer wt.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), wt.exit_code);
+        const tree_sha = runner.parseShaHex(wt.stdout).?;
+        var ct = try runner.runBareGit(gpa, io, git_dir, &.{ "commit-tree", &tree_sha, "-m", "base" }, false, null);
+        defer ct.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ct.exit_code);
+        break :blk runner.parseShaHex(ct.stdout).?;
+    };
+
+    const cfg_dir = try Dir.path.join(gpa, &.{ ws_path, "cfg" });
+    defer gpa.free(cfg_dir);
+    try Dir.cwd().createDirPath(io, cfg_dir);
+
+    const seed_env_z = try std.fmt.allocPrintSentinel(gpa, "{s}/.env", .{ws_path}, 0);
+    defer gpa.free(seed_env_z);
+    const seed_tok_z = try std.fmt.allocPrintSentinel(gpa, "{s}/cfg/api.secret", .{ws_path}, 0);
+    defer gpa.free(seed_tok_z);
+    const seed_pub_z = try std.fmt.allocPrintSentinel(gpa, "{s}/cfg/local_seed.cfg", .{ws_path}, 0);
+    defer gpa.free(seed_pub_z);
+    try Dir.cwd().writeFile(io, .{ .sub_path = seed_env_z, .data = "ENV=1\n" });
+    try Dir.cwd().writeFile(io, .{ .sub_path = seed_tok_z, .data = "TOK=2\n" });
+    try Dir.cwd().writeFile(io, .{ .sub_path = seed_pub_z, .data = "PUB=3\n" });
+
+    // Create distinct-named hardlink aliases to the seed inodes across BOTH untracked (Step 8) and gitignored (Step 9) classes,
+    // plus non-seed untracked and non-seed gitignored files that MUST be deleted under `clean_ignored = true`.
+    const untracked_alias_1_z = try std.fmt.allocPrintSentinel(gpa, "{s}/alias_one.untracked", .{ws_path}, 0);
+    defer gpa.free(untracked_alias_1_z);
+    const untracked_alias_2_z = try std.fmt.allocPrintSentinel(gpa, "{s}/cfg/alias_two.untracked", .{ws_path}, 0);
+    defer gpa.free(untracked_alias_2_z);
+    const ignored_alias_1_z = try std.fmt.allocPrintSentinel(gpa, "{s}/alias_three.secret", .{ws_path}, 0);
+    defer gpa.free(ignored_alias_1_z);
+    const ignored_alias_2_z = try std.fmt.allocPrintSentinel(gpa, "{s}/cfg/alias_four.secret", .{ws_path}, 0);
+    defer gpa.free(ignored_alias_2_z);
+    try createPosixHardLinkForTest(seed_env_z, untracked_alias_1_z);
+    try createPosixHardLinkForTest(seed_pub_z, untracked_alias_2_z);
+    try createPosixHardLinkForTest(seed_env_z, ignored_alias_1_z);
+    try createPosixHardLinkForTest(seed_tok_z, ignored_alias_2_z);
+
+    const del_u1 = try Dir.path.join(gpa, &.{ ws_path, "junk_u1.tmp" });
+    defer gpa.free(del_u1);
+    const del_u2 = try Dir.path.join(gpa, &.{ ws_path, "junk_u2.tmp" });
+    defer gpa.free(del_u2);
+    const del_i1 = try Dir.path.join(gpa, &.{ ws_path, "junk_i1.secret" });
+    defer gpa.free(del_i1);
+    const del_i2 = try Dir.path.join(gpa, &.{ ws_path, "junk_i2.secret" });
+    defer gpa.free(del_i2);
+    try Dir.cwd().writeFile(io, .{ .sub_path = del_u1, .data = "del\n" });
+    try Dir.cwd().writeFile(io, .{ .sub_path = del_u2, .data = "del\n" });
+    try Dir.cwd().writeFile(io, .{ .sub_path = del_i1, .data = "del\n" });
+    try Dir.cwd().writeFile(io, .{ .sub_path = del_i2, .data = "del\n" });
+
+    const ignore_case = runner.probeWorkTreeIgnoreCase(io, ws_path);
+    const ignore_unicode_norm = ignore_case or (comptime builtin.os.tag == .macos);
+    const seed_list: []const []const u8 = if (ignore_case)
+        &.{ ".ENV", "CFG/API.SECRET", "CFG/LOCAL_SEED.CFG" }
+    else
+        &.{ ".env", "cfg/api.secret", "cfg/local_seed.cfg" };
+
+    var rep = try rollbackWorkspace(
+        gpa,
+        io,
+        env,
+        .{ .target_commit_sha = &base_sha, .clean_ignored = true },
+        seed_list,
+        seeds.default_ephemeral_patterns,
+    );
+    defer rep.deinit(gpa);
+
+    try std.testing.expect(runner.pathExistsNoFollow(io, seed_env_z));
+    try std.testing.expect(runner.pathExistsNoFollow(io, seed_tok_z));
+    try std.testing.expect(runner.pathExistsNoFollow(io, seed_pub_z));
+    try std.testing.expect(!runner.pathExistsNoFollow(io, del_u1));
+    try std.testing.expect(!runner.pathExistsNoFollow(io, del_u2));
+    try std.testing.expect(!runner.pathExistsNoFollow(io, del_i1));
+    try std.testing.expect(!runner.pathExistsNoFollow(io, del_i2));
+
+    if (ignore_case or ignore_unicode_norm) {
+        try std.testing.expectEqual(@as(u64, 7), rep.seeds_preserved);
+        try std.testing.expectEqual(@as(u64, 2), rep.untracked_deleted);
+        try std.testing.expectEqual(@as(u64, 2), rep.post_clone_ignored_deleted);
+        try std.testing.expect(runner.pathExistsNoFollow(io, untracked_alias_1_z));
+        try std.testing.expect(runner.pathExistsNoFollow(io, untracked_alias_2_z));
+        try std.testing.expect(runner.pathExistsNoFollow(io, ignored_alias_1_z));
+        try std.testing.expect(runner.pathExistsNoFollow(io, ignored_alias_2_z));
+    } else {
+        try std.testing.expectEqual(@as(u64, 3), rep.seeds_preserved);
+    }
 }
