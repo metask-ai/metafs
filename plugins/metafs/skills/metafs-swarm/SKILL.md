@@ -10,7 +10,7 @@ Coordinate parallel coding agents via MetaFS instead of `git worktree` (see `met
 ## Why MetaFS (Three Primitives)
 - **Isolation**: project-local `<repo>/.metafs/` (`mv <repo>` safe), two-layer `.git` barrier, zero `.git/worktrees/` or host branch pollution, O(1) `snap`/`restore`/`diff`/`export`/`rm`.
 - **Resource**: per-workspace `slots`/ports (`METAFS_SLOT_*`), pooled build `Lease` throttling, and dynamic `--lock <name>[:count]` (`resources`).
-- **Cache**: `exclude_dirs` vs relocatable `warm_dirs` under `.metafs/warm/dirs/<slug>/`, seeded on `create`/pooled `exec` and pre-warmed via `sys warm`.
+- **Cache**: disposable `exclude_dirs` vs CoW-reusable `warm_dirs` under `.metafs/warm/dirs/<slug>/`, seeded on `create`/pooled `exec` and pre-warmed via `sys warm`.
 
 ## Isolation Modes (Guardrails, Not an OS Sandbox)
 
@@ -24,9 +24,9 @@ Use a container/VM for untrusted code; always verify `metafs_overview` (`host_di
 
 ### Step 0: Check State & Configure Cache/Resources
 - Verify `git` and >=1 commit; call `metafs_overview` (or `metafs ls --json`); run `metafs sys init --json` if uninitialized; run `metafs sys doctor --repair --json` if `ops` has `needs_doctor`.
-- On compiled/monorepo repos without config, write gitignored `.metafs/config.json` (arrays `exclude_dirs`/`warm_dirs` **replace** `.metafs.json`):
-  - `exclude_dirs`: disposable outputs and path-pinned caches (`["zig-out", "dist"]`, cwd-bound `.zig-cache`).
-  - `warm_dirs`: **relocatable** caches only, `exclude` relative to `path` (e.g. `[{"path": "target", "exclude": ["debug/incremental", "tmp"]}]`).
+- On compiled/monorepo repos without config, write gitignored `.metafs/config.json` (arrays `exclude_dirs`/`warm_dirs` **replace** `.metafs.json`; `warm_dirs` are auto-excluded, do not duplicate in `exclude_dirs`):
+  - `exclude_dirs`: disposable outputs (`["zig-out", "dist", ".pytest_cache"]`) — do **not** put `.zig-cache` here on C/SQLite-heavy Zig repos.
+  - `warm_dirs`: CoW-reusable build caches (`exclude` relative to `path`), e.g. Cargo `[{"path": "target", "exclude": ["debug/incremental", "tmp"]}]` or Zig `[{"path": ".zig-cache", "exclude": ["tmp"], "max_mb": 1024}]` (reuses `.zig-cache/o` C/object subtrees across workspace paths while root Zig steps re-link).
   - `resources`: scarce locks (e.g. `{"db": 1, "gpu": 2}`).
 - Run `metafs sys warm --from host --json -- <build-cmd>` before fan-out (uses read-only `git` shim); otherwise wave 1 starts cold (`miss`) even if host has the dir unless `--copy-build-cache` is passed.
 

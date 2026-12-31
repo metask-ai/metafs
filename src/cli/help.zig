@@ -62,11 +62,13 @@ const help_config =
     "  - Object sections (`paths`, `build`, `resources`, `bindings`, `slots`) deep-merge onto `.metafs.json`.\n" ++
     "  - Array fields (`exclude_dirs`, `warm_dirs`) REPLACE `.metafs.json` wholesale (do not expect append).\n\n" ++
     "Fields (version: 2):\n" ++
-    "  exclude_dirs       string[]  Disposable outputs (zig-out, dist, .pytest_cache) or path-pinned caches\n" ++
-    "                               (e.g. cwd-bound .zig-cache unless build paths are relativized). Skipped on\n" ++
+    "  exclude_dirs       string[]  Disposable outputs (zig-out, dist, .pytest_cache). Skipped on\n" ++
     "                               clone/diff/snap.\n" ++
     "  warm_dirs          [{ path, exclude?, max_mb? }]\n" ++
-    "                               Relocatable build caches ONLY (e.g. Cargo target excluding debug/incremental).\n" ++
+    "                               CoW-reusable build caches — e.g. Cargo `target` (`exclude: [\"debug/incremental\", \"tmp\"]`)\n" ++
+    "                               and Zig `.zig-cache` (`exclude: [\"tmp\"]`, where C/object subtrees in `.zig-cache/o`\n" ++
+    "                               reuse across workspace paths via CoW, ~1.4-3.9x faster on C/SQLite-heavy builds,\n" ++
+    "                               even though Zig's root manifest still re-links).\n" ++
     "                               - `exclude` entries are RELATIVE TO `warm_dirs[].path`, NOT repo root.\n" ++
     "                               - Auto-excluded from clone/diff/snap (do not duplicate in `exclude_dirs`).\n" ++
     "                               - Paths cannot overlap or traverse symlinks.\n" ++
@@ -93,7 +95,7 @@ const help_config =
     "Minimal local cache config (`.metafs/config.json`):\n" ++
     "  {\"version\":2,\"exclude_dirs\":[\"dist\"],\"warm_dirs\":[{\"path\":\"target\",\"exclude\":[\"debug/incremental\",\"tmp\"]}],\"resources\":{\"db\":1}}\n\n" ++
     "Full v2 example:\n" ++
-    "  {\"version\":2,\"exclude_dirs\":[\"zig-out\",\"dist\"],\"warm_dirs\":[{\"path\":\"target\",\"exclude\":[\"debug/incremental\"],\"max_mb\":2048}],\"build\":{\"warm_max_mb\":4096},\"resources\":{\"gpu\":2,\"db\":1},\"slots\":{\"api_port\":{\"kind\":\"port\",\"scope\":\"host\"},\"db\":{\"kind\":\"pool\",\"scope\":\"project\",\"values\":[\"pg-a\",\"pg-b\"]},\"url\":{\"kind\":\"template\",\"value\":\"http://127.0.0.1:${slots.api_port}\"}}}\n";
+    "  {\"version\":2,\"exclude_dirs\":[\"zig-out\",\"dist\"],\"warm_dirs\":[{\"path\":\"target\",\"exclude\":[\"debug/incremental\",\"tmp\"],\"max_mb\":2048},{\"path\":\".zig-cache\",\"exclude\":[\"tmp\"],\"max_mb\":1024}],\"build\":{\"warm_max_mb\":4096},\"resources\":{\"gpu\":2,\"db\":1},\"slots\":{\"api_port\":{\"kind\":\"port\",\"scope\":\"host\"},\"db\":{\"kind\":\"pool\",\"scope\":\"project\",\"values\":[\"pg-a\",\"pg-b\"]},\"url\":{\"kind\":\"template\",\"value\":\"http://127.0.0.1:${slots.api_port}\"}}}\n";
 
 const help_create =
     "Creates a native CoW workspace at `<repo>/.metafs/nodes/<id>/work` (no `.git` inside `work/`).\n" ++
@@ -172,7 +174,7 @@ const help_restore =
     "  --clean-build      Also wipe ephemeral build dirs.\n";
 
 const help_snap =
-    "Creates an immutable Git commit snapshot of TRACKED files only under `refs/metafs/nodes/<id>/*`.\n" ++
+    "Creates an immutable Git commit snapshot of tracked and non-ignored untracked files under refs/metafs/nodes/<id>/*.\n" ++
     "Gitignored seeds and ephemeral build dirs are skipped.\n" ++
     "Example: metafs snap fix-a -m \"passing tests\" --json\n";
 
