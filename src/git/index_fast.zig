@@ -159,6 +159,13 @@ fn isMetaConfigBasename(name: []const u8) bool {
         std.mem.eql(u8, name, ".gitmodules");
 }
 
+fn hasNonAscii(s: []const u8) bool {
+    for (s) |b| {
+        if (b >= 0x80) return true;
+    }
+    return false;
+}
+
 fn pathDepth(rel_path: []const u8) usize {
     if (rel_path.len == 0) return 0;
     var depth: usize = 1;
@@ -463,6 +470,12 @@ fn parseIndexFallible(allocator: std.mem.Allocator, io: Io, env: runner.GitEnv, 
 
         const path = bytes[cursor..name_end];
         if (path.len == 0) return error.UnsupportedIndex;
+        if (comptime builtin.os.tag == .macos) {
+            // macOS APFS is normalization-insensitive on lookup (`stat`) but
+            // normalization-preserving on `readdir`/`getattrlistbulk`. Fall back to Git
+            // plumbing so `core.precomposeUnicode` handles NFC/NFD canonically.
+            if (hasNonAscii(path)) return error.UnsupportedIndex;
+        }
         if (prev_path) |pp| {
             if (std.mem.order(u8, pp, path) != .lt) return error.UnsupportedIndex;
         }
@@ -863,6 +876,12 @@ fn processDirEntry(
         return;
     }
     if (dir_idx == 0 and std.mem.eql(u8, meta.name, ".metafs")) return;
+    if (comptime builtin.os.tag == .macos) {
+        if (hasNonAscii(meta.name)) {
+            out.needs_fallback = true;
+            return;
+        }
+    }
 
     if (meta.kind == .directory) {
         if (binarySearchChildDir(dir_info.child_dirs, meta.name)) return;
@@ -951,6 +970,12 @@ fn scanDirWithIterate(
             continue;
         }
         if (dir_idx == 0 and std.mem.eql(u8, entry.name, ".metafs")) continue;
+        if (comptime builtin.os.tag == .macos) {
+            if (hasNonAscii(entry.name)) {
+                out.needs_fallback = true;
+                return;
+            }
+        }
         const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => {
@@ -1149,6 +1174,12 @@ fn scanDirDarwinBulk(
                     continue;
                 }
                 if (dir_idx == 0 and std.mem.eql(u8, name, ".metafs")) continue;
+                if (comptime builtin.os.tag == .macos) {
+                    if (hasNonAscii(name)) {
+                        out.needs_fallback = true;
+                        return true;
+                    }
+                }
 
                 const meta: EntryMeta = if (has_objtype and obj_type == darwin.VDIR) .{
                     .name = name,

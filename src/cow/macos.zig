@@ -172,6 +172,8 @@ pub const ApfsCloneStats = struct {
 var cached_clone_flags: std.atomic.Value(u32) = .init(CLONE_NOFOLLOW_ANY | CLONE_RESOLVE_BENEATH);
 
 /// Calls `clonefileat` with the strongest kernel-supported no-follow flags.
+/// Refuses same-inode `(st_dev, st_ino)` source/destination pairs (including self-directory
+/// clones, hardlinks, and APFS normalization-colliding aliases) before invoking `clonefileat`.
 /// macOS 15 (Sequoia) and earlier return `EINVAL` for `CLONE_RESOLVE_BENEATH` (added in macOS 26),
 /// so downgrade gracefully to `CLONE_NOFOLLOW_ANY` and then `CLONE_NOFOLLOW` (macOS 10.12+)
 /// and cache the supported mask to avoid repeated `EINVAL` syscalls.
@@ -181,6 +183,30 @@ pub fn clonefileatSafe(
     dst_dirfd: c_int,
     dst: [*:0]const u8,
 ) c_int {
+    var src_st: std.c.Stat = undefined;
+    if (std.c.fstatat(src_dirfd, src, &src_st, std.c.AT.SYMLINK_NOFOLLOW) == 0) {
+        var dst_st: std.c.Stat = undefined;
+        if (std.c.fstatat(dst_dirfd, dst, &dst_st, std.c.AT.SYMLINK_NOFOLLOW) == 0) {
+            if (src_st.dev == dst_st.dev and src_st.ino == dst_st.ino) {
+                std.c._errno().* = @intFromEnum(std.c.E.EXIST);
+                return -1;
+            }
+        }
+        if (std.c.S.ISDIR(src_st.mode)) {
+            var dst_dir_st: std.c.Stat = undefined;
+            const dir_rc = if (dst_dirfd == std.c.AT.FDCWD)
+                std.c.fstatat(std.c.AT.FDCWD, ".", &dst_dir_st, std.c.AT.SYMLINK_NOFOLLOW)
+            else if (dst_dirfd >= 0)
+                std.c.fstat(dst_dirfd, &dst_dir_st)
+            else
+                -1;
+            if (dir_rc == 0 and src_st.dev == dst_dir_st.dev and src_st.ino == dst_dir_st.ino) {
+                std.c._errno().* = @intFromEnum(std.c.E.EXIST);
+                return -1;
+            }
+        }
+    }
+
     const start_flags = cached_clone_flags.load(.acquire);
     const rc = clonefileat(src_dirfd, src, dst_dirfd, dst, start_flags);
     if (rc == 0 or std.c.errno(rc) != .INVAL) return rc;
@@ -379,4 +405,60 @@ pub fn cloneTree(
         .fallback_copies = res.fallback_copies,
         .duration_ms = res.duration_ms,
     };
+}
+
+test "clonefileatSafe refuses same-inode file, hardlink, APFS NFC/NFD alias, and self-directory targets" {
+    if (builtin.os.tag != .macos) return;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "same.txt", .data = "original-payload\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "caf\xc3\xa9.txt", .data = "nfc-payload\n" });
+    try tmp.dir.createDirPath(io, "self_dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "self_dir/item.txt", .data = "inside\n" });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root_abs);
+    const root_fd = try posix.openDirPathNoFollow(root_abs);
+    defer posix.closeFd(root_fd);
+
+    // 1. Exact same (dirfd, name) refuses with EEXIST without mutating file.
+    const rc_same = clonefileatSafe(root_fd, "same.txt", root_fd, "same.txt");
+    try std.testing.expectEqual(@as(c_int, -1), rc_same);
+    try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc_same));
+
+    // 2. Distinct directory entries hardlinked to the exact same (st_dev, st_ino).
+    try std.testing.expectEqual(@as(c_int, 0), std.c.linkat(root_fd, "same.txt", root_fd, "same_hard.txt", 0));
+    const rc_hard = clonefileatSafe(root_fd, "same.txt", root_fd, "same_hard.txt");
+    try std.testing.expectEqual(@as(c_int, -1), rc_hard);
+    try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc_hard));
+
+    // 3. APFS normalization-insensitive alias (NFC vs NFD resolving to identical inode).
+    var nfc_st: std.c.Stat = undefined;
+    var nfd_st: std.c.Stat = undefined;
+    if (std.c.fstatat(root_fd, "caf\xc3\xa9.txt", &nfc_st, std.c.AT.SYMLINK_NOFOLLOW) == 0 and
+        std.c.fstatat(root_fd, "cafe\xcc\x81.txt", &nfd_st, std.c.AT.SYMLINK_NOFOLLOW) == 0 and
+        nfc_st.dev == nfd_st.dev and nfc_st.ino == nfd_st.ino)
+    {
+        const rc_nfd = clonefileatSafe(root_fd, "caf\xc3\xa9.txt", root_fd, "cafe\xcc\x81.txt");
+        try std.testing.expectEqual(@as(c_int, -1), rc_nfd);
+        try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc_nfd));
+    }
+
+    // 4. Directory cloned directly into itself (src == dst_dirfd inode).
+    const self_fd = try posix.openDirNoFollow(root_fd, "self_dir");
+    defer posix.closeFd(self_fd);
+    const rc_self_dir = clonefileatSafe(root_fd, "self_dir", self_fd, "nested_copy");
+    try std.testing.expectEqual(@as(c_int, -1), rc_self_dir);
+    try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc_self_dir));
+
+    // Distinct destination still clones cleanly.
+    const rc_ok = clonefileatSafe(root_fd, "same.txt", root_fd, "cloned_ok.txt");
+    try std.testing.expectEqual(@as(c_int, 0), rc_ok);
+    const cloned_bytes = try tmp.dir.readFileAlloc(io, "cloned_ok.txt", allocator, .limited(64));
+    defer allocator.free(cloned_bytes);
+    try std.testing.expectEqualStrings("original-payload\n", cloned_bytes);
 }

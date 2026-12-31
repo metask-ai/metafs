@@ -57,9 +57,9 @@ pub const RollbackReport = struct {
     }
 };
 
-const TrackedModeMap = std.StringHashMapUnmanaged(bool); // value: true if gitlink/dir (160000/040000)
+pub const TrackedModeMap = std.StringHashMapUnmanaged(bool); // value: true if gitlink/dir (160000/040000)
 
-const TargetEntry = struct {
+pub const TargetEntry = struct {
     mode: []const u8,
     obj_type: []const u8,
     sha: [40]u8,
@@ -220,8 +220,10 @@ fn removeDirRecursiveAt(allocator: std.mem.Allocator, io: Io, parent: Dir, name:
             else => false,
         };
         const name_copy = try allocator.dupe(u8, entry.name);
-        errdefer allocator.free(name_copy);
-        try items.append(allocator, .{ .name = name_copy, .is_dir = is_dir });
+        {
+            errdefer allocator.free(name_copy);
+            try items.append(allocator, .{ .name = name_copy, .is_dir = is_dir });
+        }
     }
 
     for (items.items) |it| {
@@ -255,7 +257,7 @@ fn deleteEntryAtRoot(
     allow_dir: bool,
 ) !void {
     var ph = openParentDirNoFollow(io, root_dir, rel_path) catch |err| switch (err) {
-        error.FileNotFound => return,
+        error.FileNotFound, error.NotDir => return,
         else => return err,
     };
     defer ph.deinit(io);
@@ -296,19 +298,19 @@ fn pruneEmptyParentsAtRoot(
     }
 }
 
-fn freeStringSet(allocator: std.mem.Allocator, set: *std.StringHashMapUnmanaged(void)) void {
+pub fn freeStringSet(allocator: std.mem.Allocator, set: *std.StringHashMapUnmanaged(void)) void {
     var it = set.keyIterator();
     while (it.next()) |k| allocator.free(k.*);
     set.deinit(allocator);
 }
 
-fn freeTrackedModeMap(allocator: std.mem.Allocator, map: *TrackedModeMap) void {
+pub fn freeTrackedModeMap(allocator: std.mem.Allocator, map: *TrackedModeMap) void {
     var it = map.keyIterator();
     while (it.next()) |k| allocator.free(k.*);
     map.deinit(allocator);
 }
 
-fn freeTargetMap(allocator: std.mem.Allocator, map: *std.StringHashMapUnmanaged(TargetEntry)) void {
+pub fn freeTargetMap(allocator: std.mem.Allocator, map: *std.StringHashMapUnmanaged(TargetEntry)) void {
     var it = map.iterator();
     while (it.next()) |kv| {
         allocator.free(kv.key_ptr.*);
@@ -318,7 +320,7 @@ fn freeTargetMap(allocator: std.mem.Allocator, map: *std.StringHashMapUnmanaged(
     map.deinit(allocator);
 }
 
-fn collectNullSeparatedSet(
+pub fn collectNullSeparatedSet(
     allocator: std.mem.Allocator,
     raw: []const u8,
 ) !std.StringHashMapUnmanaged(void) {
@@ -331,13 +333,15 @@ fn collectNullSeparatedSet(
         const norm = runner.normalizeRelPath(rec);
         if (norm.len == 0 or set.contains(norm)) continue;
         const dup = try allocator.dupe(u8, norm);
-        errdefer allocator.free(dup);
-        try set.put(allocator, dup, {});
+        {
+            errdefer allocator.free(dup);
+            try set.put(allocator, dup, {});
+        }
     }
     return set;
 }
 
-fn parseLsFilesStageZ(allocator: std.mem.Allocator, raw: []const u8) !TrackedModeMap {
+pub fn parseLsFilesStageZ(allocator: std.mem.Allocator, raw: []const u8) !TrackedModeMap {
     var map: TrackedModeMap = .empty;
     errdefer freeTrackedModeMap(allocator, &map);
 
@@ -357,13 +361,15 @@ fn parseLsFilesStageZ(allocator: std.mem.Allocator, raw: []const u8) !TrackedMod
             continue;
         }
         const dup = try allocator.dupe(u8, norm);
-        errdefer allocator.free(dup);
-        try map.put(allocator, dup, is_dir_like);
+        {
+            errdefer allocator.free(dup);
+            try map.put(allocator, dup, is_dir_like);
+        }
     }
     return map;
 }
 
-fn parseLsTreeZ(allocator: std.mem.Allocator, raw: []const u8) !std.StringHashMapUnmanaged(TargetEntry) {
+pub fn parseLsTreeZ(allocator: std.mem.Allocator, raw: []const u8) !std.StringHashMapUnmanaged(TargetEntry) {
     var map: std.StringHashMapUnmanaged(TargetEntry) = .empty;
     errdefer freeTargetMap(allocator, &map);
 
@@ -383,18 +389,20 @@ fn parseLsTreeZ(allocator: std.mem.Allocator, raw: []const u8) !std.StringHashMa
         const sha = runner.parseShaHex(sha_str) orelse return error.InvalidSha;
 
         if (map.contains(norm)) continue;
-        const key_dup = try allocator.dupe(u8, norm);
-        errdefer allocator.free(key_dup);
-        const mode_dup = try allocator.dupe(u8, mode_str);
-        errdefer allocator.free(mode_dup);
-        const type_dup = try allocator.dupe(u8, type_str);
-        errdefer allocator.free(type_dup);
+        try map.ensureUnusedCapacity(allocator, 1);
+        {
+            const key_dup = try allocator.dupe(u8, norm);
+            errdefer allocator.free(key_dup);
+            const mode_dup = try allocator.dupe(u8, mode_str);
+            errdefer allocator.free(mode_dup);
+            const type_dup = try allocator.dupe(u8, type_str);
 
-        try map.put(allocator, key_dup, .{
-            .mode = mode_dup,
-            .obj_type = type_dup,
-            .sha = sha,
-        });
+            map.putAssumeCapacityNoClobber(key_dup, .{
+                .mode = mode_dup,
+                .obj_type = type_dup,
+                .sha = sha,
+            });
+        }
     }
     return map;
 }
@@ -416,19 +424,161 @@ fn isPathOrParentOfAny(rel_path: []const u8, candidates: []const []const u8) boo
     return false;
 }
 
+const DeletableCtx = struct {
+    current_tracked: *const TrackedModeMap,
+    target_map: *const std.StringHashMapUnmanaged(TargetEntry),
+    untracked_set: *const std.StringHashMapUnmanaged(void),
+    deletable_ignored: []const []const u8,
+    seed_rel_paths: []const []const u8,
+    ephemeral_rel_paths: []const []const u8,
+    clean_build: bool,
+};
+
+fn hasMapDescendant(comptime V: type, map: *const std.StringHashMapUnmanaged(V), dir_rel: []const u8) bool {
+    var it = map.keyIterator();
+    while (it.next()) |k| {
+        const key = k.*;
+        if (key.len > dir_rel.len and
+            std.mem.startsWith(u8, key, dir_rel) and
+            key[dir_rel.len] == '/')
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn isPathCoveredByAnyDirOrExact(rel_path: []const u8, prefixes: []const []const u8) bool {
+    for (prefixes) |p| {
+        if (p.len == 0) continue;
+        if (std.mem.eql(u8, rel_path, p)) return true;
+        if (rel_path.len > p.len and
+            std.mem.startsWith(u8, rel_path, p) and
+            rel_path[p.len] == '/')
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn isNonDirScheduledForDelete(ctx: DeletableCtx, rel_path: []const u8) bool {
+    if (ctx.target_map.contains(rel_path)) return false;
+    if (ctx.current_tracked.get(rel_path)) |is_dir_like| {
+        return !is_dir_like;
+    }
+    if (ctx.untracked_set.contains(rel_path)) {
+        if (seeds.matchesAnyPattern(rel_path, ctx.ephemeral_rel_paths)) {
+            return ctx.clean_build;
+        }
+        if (isPathOrParentOfAny(rel_path, ctx.seed_rel_paths)) {
+            return false;
+        }
+        return true;
+    }
+    if (isPathCoveredByAnyDirOrExact(rel_path, ctx.deletable_ignored)) {
+        return true;
+    }
+    return false;
+}
+
+const InodeType = @TypeOf(@as(Io.File.Stat, undefined).inode);
+
+fn hasNonAsciiBytes(s: []const u8) bool {
+    for (s) |b| {
+        if (b >= 0x80) return true;
+    }
+    return false;
+}
+
+fn statRelAtRootNoFollow(io: Io, root_dir: Dir, rel_path: []const u8) ?Io.File.Stat {
+    var ph = openParentDirNoFollow(io, root_dir, rel_path) catch return null;
+    defer ph.deinit(io);
+    return ph.dir.statFile(io, ph.leaf, .{ .follow_symlinks = false }) catch null;
+}
+
+fn anyPathMatchesInodeAtRoot(
+    io: Io,
+    root_dir: Dir,
+    candidates: []const []const u8,
+    want_inode: InodeType,
+) bool {
+    for (candidates) |raw_cand| {
+        const cand = runner.normalizeRelPath(raw_cand);
+        if (cand.len == 0 or std.mem.indexOfAny(u8, cand, "*?[") != null) continue;
+        if (statRelAtRootNoFollow(io, root_dir, cand)) |st| {
+            if (st.inode == want_inode) return true;
+        }
+    }
+    return false;
+}
+
+/// Fallback for normalization-insensitive / normalization-preserving filesystems (macOS APFS):
+/// `readdir` yields raw on-disk NFD bytes while Git (`core.precomposeUnicode=true`) emits NFC
+/// paths in `ls-files`. Comparing FD-anchored `O_NOFOLLOW` inode identity bridges NFC<->NFD
+/// without Unicode tables while still failing closed on preserved seeds/ephemerals.
+fn isNonDirScheduledForDeleteByInode(
+    io: Io,
+    root_dir: Dir,
+    ctx: DeletableCtx,
+    rel_path: []const u8,
+    known_inode: ?InodeType,
+) bool {
+    if (!hasNonAsciiBytes(rel_path)) return false;
+    const want_inode = known_inode orelse blk: {
+        const st = statRelAtRootNoFollow(io, root_dir, rel_path) orelse return false;
+        break :blk st.inode;
+    };
+
+    if (anyPathMatchesInodeAtRoot(io, root_dir, ctx.seed_rel_paths, want_inode)) return false;
+    if (!ctx.clean_build and anyPathMatchesInodeAtRoot(io, root_dir, ctx.ephemeral_rel_paths, want_inode)) {
+        return false;
+    }
+
+    var ct_it = ctx.current_tracked.iterator();
+    while (ct_it.next()) |kv| {
+        const k = kv.key_ptr.*;
+        if (kv.value_ptr.* or !hasNonAsciiBytes(k) or ctx.target_map.contains(k)) continue;
+        if (statRelAtRootNoFollow(io, root_dir, k)) |st| {
+            if (st.inode == want_inode) return true;
+        }
+    }
+
+    var ut_it = ctx.untracked_set.keyIterator();
+    while (ut_it.next()) |k_ptr| {
+        const k = k_ptr.*;
+        if (!hasNonAsciiBytes(k) or !isNonDirScheduledForDelete(ctx, k)) continue;
+        if (statRelAtRootNoFollow(io, root_dir, k)) |st| {
+            if (st.inode == want_inode) return true;
+        }
+    }
+
+    for (ctx.deletable_ignored) |p| {
+        if (!hasNonAsciiBytes(p)) continue;
+        if (statRelAtRootNoFollow(io, root_dir, p)) |st| {
+            if (st.inode == want_inode) return true;
+        }
+    }
+    return false;
+}
+
+/// Validates every parent component of `rel_path` with `O_NOFOLLOW`.
+/// Returns `true` when every parent directory currently exists on disk as a real directory,
+/// or `false` when an ancestor does not exist yet or is an allowed outgoing non-directory entry
+/// (`file -> dir` / `symlink -> dir` transition).
 fn checkParentDirSafe(
     allocator: std.mem.Allocator,
     io: Io,
     root_dir: Dir,
     rel_path: []const u8,
     checked_dirs: *std.StringHashMapUnmanaged(void),
-    current_tracked: *const TrackedModeMap,
-    target_map: *const std.StringHashMapUnmanaged(TargetEntry),
-) !void {
+    ctx: DeletableCtx,
+    for_target_checkout: bool,
+) !bool {
     const trimmed = try validateRelPathStrict(rel_path);
-    const parent_rel = Dir.path.dirname(trimmed) orelse return;
-    if (parent_rel.len == 0 or std.mem.eql(u8, parent_rel, ".")) return;
-    if (checked_dirs.contains(parent_rel)) return;
+    const parent_rel = Dir.path.dirname(trimmed) orelse return true;
+    if (parent_rel.len == 0 or std.mem.eql(u8, parent_rel, ".")) return true;
+    if (checked_dirs.contains(parent_rel)) return true;
 
     var cur = root_dir;
     var cur_owned = false;
@@ -444,20 +594,37 @@ fn checkParentDirSafe(
             .iterate = true,
             .follow_symlinks = false,
         }) catch |err| switch (err) {
-            error.SymLinkLoop => return error.SymlinkEscape,
-            error.FileNotFound => break,
-            error.NotDir => {
+            error.FileNotFound => return false,
+            error.SymLinkLoop, error.NotDir => {
                 const st = cur.statFile(io, comp, .{ .follow_symlinks = false }) catch |st_err| switch (st_err) {
-                    error.FileNotFound => break,
+                    error.FileNotFound => return false,
                     else => return st_err,
                 };
-                if (st.kind == .sym_link) return error.SymlinkEscape;
-                // Allow a legitimate dir->file or file->dir transition when `prefix_rel` is an
-                // outgoing tracked non-directory entry that will be deleted before checkout.
-                if (current_tracked.get(prefix_rel)) |is_dir_like| {
-                    if (!is_dir_like and !target_map.contains(prefix_rel)) break;
+                if (st.kind == .sym_link) {
+                    // Reject any symlink replacing a directory that currently tracks descendants.
+                    if (hasMapDescendant(bool, ctx.current_tracked, prefix_rel)) {
+                        return error.SymlinkEscape;
+                    }
+                    if (for_target_checkout and
+                        (isNonDirScheduledForDelete(ctx, prefix_rel) or
+                            isNonDirScheduledForDeleteByInode(io, root_dir, ctx, prefix_rel, st.inode)))
+                    {
+                        return false;
+                    }
+                    return error.SymlinkEscape;
                 }
-                return error.NotDir;
+                if (for_target_checkout) {
+                    // Allow `file -> dir` transition iff the blocking non-dir entry will be deleted.
+                    if (isNonDirScheduledForDelete(ctx, prefix_rel) or
+                        isNonDirScheduledForDeleteByInode(io, root_dir, ctx, prefix_rel, st.inode))
+                    {
+                        return false;
+                    }
+                    return error.NotDir;
+                }
+                // For outgoing tracked/untracked checks, a non-symlink file that already replaced
+                // an ancestor directory on disk is not a symlink escape.
+                return false;
             },
             else => return err,
         };
@@ -467,8 +634,11 @@ fn checkParentDirSafe(
     }
 
     const dup = try allocator.dupe(u8, parent_rel);
-    errdefer allocator.free(dup);
-    try checked_dirs.put(allocator, dup, {});
+    {
+        errdefer allocator.free(dup);
+        try checked_dirs.put(allocator, dup, {});
+    }
+    return true;
 }
 
 fn checkLeafNotUnexpectedDir(io: Io, root_dir: Dir, rel_path: []const u8) !void {
@@ -483,6 +653,203 @@ fn checkLeafNotUnexpectedDir(io: Io, root_dir: Dir, rel_path: []const u8) !void 
         else => return err,
     };
     if (st.kind == .directory) return error.UnexpectedDirectory;
+}
+
+fn verifyDirTreeAllDeletable(
+    allocator: std.mem.Allocator,
+    io: Io,
+    root_dir: Dir,
+    dir: Dir,
+    dir_rel: []const u8,
+    ctx: DeletableCtx,
+) !void {
+    if (isPathOrParentOfAny(dir_rel, ctx.seed_rel_paths)) return error.UnexpectedDirectory;
+    if (!ctx.clean_build and isPathOrParentOfAny(dir_rel, ctx.ephemeral_rel_paths)) {
+        return error.UnexpectedDirectory;
+    }
+    var covered_by_deletable_ignored = isPathCoveredByAnyDirOrExact(dir_rel, ctx.deletable_ignored);
+    if (!covered_by_deletable_ignored and hasNonAsciiBytes(dir_rel)) {
+        if (statRelAtRootNoFollow(io, root_dir, dir_rel)) |dir_st| {
+            if (anyPathMatchesInodeAtRoot(io, root_dir, ctx.seed_rel_paths, dir_st.inode)) {
+                return error.UnexpectedDirectory;
+            }
+            if (!ctx.clean_build and anyPathMatchesInodeAtRoot(io, root_dir, ctx.ephemeral_rel_paths, dir_st.inode)) {
+                return error.UnexpectedDirectory;
+            }
+            if (anyPathMatchesInodeAtRoot(io, root_dir, ctx.deletable_ignored, dir_st.inode)) {
+                covered_by_deletable_ignored = true;
+            }
+        }
+    }
+
+    var iter = dir.iterate();
+    while (try iter.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        if (std.mem.eql(u8, entry.name, ".git")) return error.UnexpectedDirectory;
+
+        const child_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_rel, entry.name });
+        defer allocator.free(child_rel);
+
+        var child_inode: ?InodeType = null;
+        const kind: Io.File.Kind = switch (entry.kind) {
+            .unknown => blk: {
+                const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => return err,
+                };
+                child_inode = st.inode;
+                break :blk st.kind;
+            },
+            else => entry.kind,
+        };
+
+        if (kind == .directory) {
+            var sub = try openChildDirNoFollow(io, dir, entry.name);
+            defer sub.close(io);
+            try verifyDirTreeAllDeletable(allocator, io, root_dir, sub, child_rel, ctx);
+        } else if (kind == .file or kind == .sym_link) {
+            if (isPathOrParentOfAny(child_rel, ctx.seed_rel_paths)) return error.UnexpectedDirectory;
+            if (!ctx.clean_build and seeds.matchesAnyPattern(child_rel, ctx.ephemeral_rel_paths)) {
+                return error.UnexpectedDirectory;
+            }
+            if (!covered_by_deletable_ignored and !isNonDirScheduledForDelete(ctx, child_rel)) {
+                if (hasNonAsciiBytes(child_rel)) {
+                    if (child_inode == null) {
+                        const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                            error.FileNotFound => continue,
+                            else => return err,
+                        };
+                        child_inode = st.inode;
+                    }
+                    if (isNonDirScheduledForDeleteByInode(io, root_dir, ctx, child_rel, child_inode)) {
+                        continue;
+                    }
+                }
+                return error.UnexpectedDirectory;
+            }
+        } else {
+            return error.UnexpectedDirectory;
+        }
+    }
+}
+
+/// Validates a target non-directory leaf (`file` or `symlink`): if `rel_path` is currently a
+/// directory on disk (`dir -> file` / `dir -> symlink` rollback), permits it iff every entry
+/// under that directory is scheduled to be deleted by this rollback (no preserved seeds,
+/// preserved ignored files, preserved ephemerals, or nested `.git`).
+fn checkTargetNonDirLeafSafe(
+    allocator: std.mem.Allocator,
+    io: Io,
+    root_dir: Dir,
+    rel_path: []const u8,
+    ctx: DeletableCtx,
+) !void {
+    var ph = openParentDirNoFollow(io, root_dir, rel_path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return,
+        else => return err,
+    };
+    defer ph.deinit(io);
+
+    const st = ph.dir.statFile(io, ph.leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return,
+        else => return err,
+    };
+    if (st.kind != .directory) return;
+
+    var leaf_dir = try openChildDirNoFollow(io, ph.dir, ph.leaf);
+    defer leaf_dir.close(io);
+    try verifyDirTreeAllDeletable(allocator, io, root_dir, leaf_dir, rel_path, ctx);
+}
+
+fn pruneEmptyDirTreeAt(allocator: std.mem.Allocator, io: Io, parent: Dir, name: []const u8) !void {
+    var child = openChildDirNoFollow(io, parent, name) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    var child_open = true;
+    defer if (child_open) child.close(io);
+
+    var subdirs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (subdirs.items) |s| allocator.free(s);
+        subdirs.deinit(allocator);
+    }
+
+    var iter = child.iterate();
+    while (try iter.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        const kind: Io.File.Kind = switch (entry.kind) {
+            .unknown => blk: {
+                const st = child.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => return err,
+                };
+                break :blk st.kind;
+            },
+            else => entry.kind,
+        };
+        if (kind != .directory) return error.UnexpectedDirectory;
+        const dup = try allocator.dupe(u8, entry.name);
+        {
+            errdefer allocator.free(dup);
+            try subdirs.append(allocator, dup);
+        }
+    }
+
+    for (subdirs.items) |sub_name| {
+        try pruneEmptyDirTreeAt(allocator, io, child, sub_name);
+    }
+
+    child.close(io);
+    child_open = false;
+
+    parent.deleteDir(io, name) catch |err| switch (err) {
+        error.FileNotFound => {},
+        error.DirNotEmpty => return error.UnexpectedDirectory,
+        else => return err,
+    };
+}
+
+fn prepareTargetNonDirLeafAtRoot(
+    allocator: std.mem.Allocator,
+    io: Io,
+    root_dir: Dir,
+    rel_path: []const u8,
+    target_is_symlink: bool,
+) !void {
+    var ph = openParentDirNoFollow(io, root_dir, rel_path) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer ph.deinit(io);
+
+    const st = ph.dir.statFile(io, ph.leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    switch (st.kind) {
+        .directory => try pruneEmptyDirTreeAt(allocator, io, ph.dir, ph.leaf),
+        .sym_link => {
+            ph.dir.deleteFile(io, ph.leaf) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+        },
+        .file => {
+            if (target_is_symlink) {
+                ph.dir.deleteFile(io, ph.leaf) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                };
+            }
+        },
+        else => {
+            ph.dir.deleteFile(io, ph.leaf) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+        },
+    }
 }
 
 /// Checks out `commit_sha` into `env.work_tree` using the external index (`fork --at <ckpt>`),
@@ -599,18 +966,45 @@ pub fn rollbackWorkspace(
     defer ignored_res.deinit(allocator);
     if (ignored_res.exit_code != 0) return error.GitFailed;
 
+    // Pre-collect ignored paths that will be deleted so Step 5 can accurately determine
+    // whether blocking files/directories will be cleared before checkout-index runs.
+    var deletable_ignored_pre: std.ArrayList([]const u8) = .empty;
+    defer deletable_ignored_pre.deinit(allocator);
+    if (opts.clean_build or opts.clean_ignored) {
+        var pre_it = std.mem.splitScalar(u8, ignored_res.stdout, 0);
+        while (pre_it.next()) |raw| {
+            const rel = runner.normalizeRelPath(raw);
+            if (rel.len == 0) continue;
+            if (seeds.matchesAnyPattern(rel, ephemeral_rel_paths)) {
+                if (opts.clean_build) try deletable_ignored_pre.append(allocator, rel);
+            } else if (!isPathOrParentOfAny(rel, seed_rel_paths)) {
+                if (opts.clean_ignored) try deletable_ignored_pre.append(allocator, rel);
+            }
+        }
+    }
+
     // 5. Pre-validate symlink containment and unexpected file-to-dir transitions BEFORE `git add -A`
     //    or any mutation (catches tracked dir replaced by symlink to outside even before staging).
     {
         var checked_dirs: std.StringHashMapUnmanaged(void) = .empty;
         defer freeStringSet(allocator, &checked_dirs);
 
+        const del_ctx: DeletableCtx = .{
+            .current_tracked = &current_tracked_map,
+            .target_map = &target_map,
+            .untracked_set = &untracked_set,
+            .deletable_ignored = deletable_ignored_pre.items,
+            .seed_rel_paths = seed_rel_paths,
+            .ephemeral_rel_paths = ephemeral_rel_paths,
+            .clean_build = opts.clean_build,
+        };
+
         var t_it = target_map.iterator();
         while (t_it.next()) |kv| {
             const rel = kv.key_ptr.*;
-            try checkParentDirSafe(allocator, io, root_dir, rel, &checked_dirs, &current_tracked_map, &target_map);
-            if (!kv.value_ptr.isDirLike()) {
-                try checkLeafNotUnexpectedDir(io, root_dir, rel);
+            const parent_is_dir = try checkParentDirSafe(allocator, io, root_dir, rel, &checked_dirs, del_ctx, true);
+            if (parent_is_dir and !kv.value_ptr.isDirLike()) {
+                try checkTargetNonDirLeafSafe(allocator, io, root_dir, rel, del_ctx);
             }
         }
 
@@ -618,15 +1012,15 @@ pub fn rollbackWorkspace(
         while (c_it.next()) |kv| {
             const rel = kv.key_ptr.*;
             const is_dir_like = kv.value_ptr.*;
-            try checkParentDirSafe(allocator, io, root_dir, rel, &checked_dirs, &current_tracked_map, &target_map);
-            if (!is_dir_like and !target_map.contains(rel)) {
+            const parent_is_dir = try checkParentDirSafe(allocator, io, root_dir, rel, &checked_dirs, del_ctx, false);
+            if (parent_is_dir and !is_dir_like and !target_map.contains(rel) and !hasMapDescendant(TargetEntry, &target_map, rel)) {
                 try checkLeafNotUnexpectedDir(io, root_dir, rel);
             }
         }
 
         var u_it = untracked_set.keyIterator();
         while (u_it.next()) |key| {
-            try checkParentDirSafe(allocator, io, root_dir, key.*, &checked_dirs, &current_tracked_map, &target_map);
+            _ = try checkParentDirSafe(allocator, io, root_dir, key.*, &checked_dirs, del_ctx, false);
         }
     }
 
@@ -709,12 +1103,14 @@ pub fn rollbackWorkspace(
                         try typechange_paths.append(allocator, key);
                     }
                     const dup = try allocator.dupe(u8, key);
-                    errdefer allocator.free(dup);
-                    try entries.append(allocator, .{
-                        .rel_path = dup,
-                        .class = .tracked,
-                        .action = .restore,
-                    });
+                    {
+                        errdefer allocator.free(dup);
+                        try entries.append(allocator, .{
+                            .rel_path = dup,
+                            .class = .tracked,
+                            .action = .restore,
+                        });
+                    }
                 }
             },
             'A' => {
@@ -727,12 +1123,14 @@ pub fn rollbackWorkspace(
                     }
                 } else {
                     const dup = try allocator.dupe(u8, norm);
-                    errdefer allocator.free(dup);
-                    try entries.append(allocator, .{
-                        .rel_path = dup,
-                        .class = .tracked,
-                        .action = .delete,
-                    });
+                    {
+                        errdefer allocator.free(dup);
+                        try entries.append(allocator, .{
+                            .rel_path = dup,
+                            .class = .tracked,
+                            .action = .delete,
+                        });
+                    }
                     report.tracked_deleted += 1;
                     try to_delete_tracked.append(allocator, dup);
                     if (!remove_from_index_set.contains(dup)) {
@@ -763,24 +1161,28 @@ pub fn rollbackWorkspace(
             if (isPathOrParentOfAny(rel, seed_rel_paths)) {
                 report.seeds_preserved += 1;
                 const dup = try allocator.dupe(u8, rel);
-                errdefer allocator.free(dup);
-                try entries.append(allocator, .{
-                    .rel_path = dup,
-                    .class = .inherited_seed,
-                    .action = .preserve,
-                });
+                {
+                    errdefer allocator.free(dup);
+                    try entries.append(allocator, .{
+                        .rel_path = dup,
+                        .class = .inherited_seed,
+                        .action = .preserve,
+                    });
+                }
                 continue;
             }
 
             report.untracked_deleted += 1;
             try to_delete_untracked.append(allocator, rel);
             const dup = try allocator.dupe(u8, rel);
-            errdefer allocator.free(dup);
-            try entries.append(allocator, .{
-                .rel_path = dup,
-                .class = .untracked,
-                .action = .delete,
-            });
+            {
+                errdefer allocator.free(dup);
+                try entries.append(allocator, .{
+                    .rel_path = dup,
+                    .class = .untracked,
+                    .action = .delete,
+                });
+            }
         }
     }
 
@@ -807,32 +1209,31 @@ pub fn rollbackWorkspace(
             if (isPathOrParentOfAny(rel, seed_rel_paths)) {
                 report.seeds_preserved += 1;
                 const dup = try allocator.dupe(u8, rel);
-                errdefer allocator.free(dup);
-                try entries.append(allocator, .{
-                    .rel_path = dup,
-                    .class = .inherited_seed,
-                    .action = .preserve,
-                });
+                {
+                    errdefer allocator.free(dup);
+                    try entries.append(allocator, .{
+                        .rel_path = dup,
+                        .class = .inherited_seed,
+                        .action = .preserve,
+                    });
+                }
                 continue;
             }
 
             const dup = try allocator.dupe(u8, rel);
-            errdefer allocator.free(dup);
+            {
+                errdefer allocator.free(dup);
+                try entries.append(allocator, .{
+                    .rel_path = dup,
+                    .class = .post_clone_ignored,
+                    .action = if (opts.clean_ignored) .delete else .preserve,
+                });
+            }
             if (opts.clean_ignored) {
                 report.post_clone_ignored_deleted += 1;
                 try to_delete_ignored.append(allocator, dup);
-                try entries.append(allocator, .{
-                    .rel_path = dup,
-                    .class = .post_clone_ignored,
-                    .action = .delete,
-                });
             } else {
                 report.post_clone_ignored_preserved += 1;
-                try entries.append(allocator, .{
-                    .rel_path = dup,
-                    .class = .post_clone_ignored,
-                    .action = .preserve,
-                });
             }
         }
     }
@@ -870,8 +1271,47 @@ pub fn rollbackWorkspace(
         for (to_delete_untracked.items) |rel| {
             pruneEmptyParentsAtRoot(io, root_dir, rel, seed_rel_paths, ephemeral_rel_paths);
         }
+        if (opts.clean_build) {
+            for (to_delete_ephemeral.items) |rel| {
+                pruneEmptyParentsAtRoot(io, root_dir, rel, seed_rel_paths, ephemeral_rel_paths);
+            }
+        }
+        if (opts.clean_ignored) {
+            for (to_delete_ignored.items) |rel| {
+                pruneEmptyParentsAtRoot(io, root_dir, rel, seed_rel_paths, ephemeral_rel_paths);
+            }
+        }
 
-        // Update ONLY changed/added/deleted entries in the real index.
+        // Remove any remaining empty directory shells (or conflicting symlink/file leaves) at
+        // target non-dir paths; fails closed with `error.UnexpectedDirectory` if non-empty.
+        for (restore_paths.items) |rel| {
+            const te = target_map.get(rel) orelse continue;
+            if (te.isDirLike()) continue;
+            try prepareTargetNonDirLeafAtRoot(allocator, io, root_dir, rel, std.mem.eql(u8, te.mode, "120000"));
+        }
+
+        // Remove outgoing entries from the real index strictly BEFORE adding/updating restored
+        // entries so `dir <-> file` / `symlink <-> dir` transitions never hit D/F index conflicts.
+        if (remove_from_index.items.len > 0) {
+            var rm_buf: std.ArrayList(u8) = .empty;
+            defer rm_buf.deinit(allocator);
+            for (remove_from_index.items) |rel| {
+                try rm_buf.appendSlice(allocator, rel);
+                try rm_buf.append(allocator, 0);
+            }
+            var rm_res = try runner.runExtGitWithStdin(
+                allocator,
+                io,
+                env,
+                &.{ "update-index", "-z", "--force-remove", "--stdin" },
+                rm_buf.items,
+                false,
+            );
+            defer rm_res.deinit(allocator);
+            if (rm_res.exit_code != 0) return error.GitFailed;
+        }
+
+        // Update ONLY changed/added entries in the real index.
         if (restore_paths.items.len > 0) {
             var info_buf: std.ArrayList(u8) = .empty;
             defer info_buf.deinit(allocator);
@@ -890,25 +1330,6 @@ pub fn rollbackWorkspace(
             );
             defer ui_res.deinit(allocator);
             if (ui_res.exit_code != 0) return error.GitFailed;
-        }
-
-        if (remove_from_index.items.len > 0) {
-            var rm_buf: std.ArrayList(u8) = .empty;
-            defer rm_buf.deinit(allocator);
-            for (remove_from_index.items) |rel| {
-                try rm_buf.appendSlice(allocator, rel);
-                try rm_buf.append(allocator, 0);
-            }
-            var rm_res = try runner.runExtGitWithStdin(
-                allocator,
-                io,
-                env,
-                &.{ "update-index", "-z", "--force-remove", "--stdin" },
-                rm_buf.items,
-                false,
-            );
-            defer rm_res.deinit(allocator);
-            if (rm_res.exit_code != 0) return error.GitFailed;
         }
 
         // Check out ONLY the changed/added tracked paths (unchanged files stay CoW/untouched).

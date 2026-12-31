@@ -4642,3 +4642,388 @@ test "collectIgnoredNestedGitPaths handles direct clones, pure containers, mixed
     try std.testing.expect(!has(found, "unignored_wt"));
 }
 
+test "Issue #1A: macOS APFS NFC/NFD unlink+recreate and untracked non-ASCII fall back cleanly without duplicate tree entries" {
+    const builtin = @import("builtin");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    const nfc_name = "caf\xc3\xa9.txt";
+    const nfd_name = "cafe\xcc\x81.txt";
+    const nfd_untracked = "nai\xcc\x88ve.txt";
+    const nfc_untracked = "na\xc3\xafve.txt";
+
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "config", "core.precomposeUnicode", "true" });
+    try repo.writeHostFile(gpa, io, "ascii_base.txt", "ascii-v0\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "ascii base" });
+    const head_ascii = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    const b_ascii = try git.freezeBase(gpa, io, repo.env, "ws_1a", repo.host_path, head_ascii, null);
+    try ensureValidTreeCache(gpa, io, repo.env);
+
+    // 1. Pure-ASCII index + newly created NFD untracked file in worktree:
+    //    On macOS, `scanWorkTree` must set `needs_fallback = true`.
+    try repo.writeWsFile(gpa, io, nfd_untracked, "nfd-untracked\n");
+    if (builtin.os.tag == .macos) {
+        var parsed = git.index_fast.parseIndex(gpa, io, repo.env).?;
+        defer parsed.deinit(gpa);
+        var scan = try git.index_fast.scanWorkTree(gpa, io, repo.env, &parsed);
+        defer scan.deinit(gpa);
+        try std.testing.expect(scan.needs_fallback);
+    }
+
+    var c1 = try git.createCheckpoint(gpa, io, repo.env, "ws_1a", 1, &b_ascii.base_commit_sha, "add nfd untracked");
+    defer c1.deinit(gpa);
+    if (builtin.os.tag == .macos) {
+        try std.testing.expectEqual(git.CheckpointTier.tier3_slow_fallback, c1.tier);
+        // Once non-ASCII path is in the index, `parseIndex` returns `null` on macOS.
+        try std.testing.expect(git.index_fast.parseIndex(gpa, io, repo.env) == null);
+    }
+
+    // 2. Stage NFC `café.txt`, then unlink and recreate on disk with NFD filename bytes.
+    try repo.writeWsFile(gpa, io, nfc_name, "v1-nfc\n");
+    var c2 = try git.createCheckpoint(gpa, io, repo.env, "ws_1a", 2, &c1.commit_sha, "add nfc cafe");
+    defer c2.deinit(gpa);
+
+    const ws_nfc_abs = try Dir.path.join(gpa, &.{ repo.ws_path, nfc_name });
+    defer gpa.free(ws_nfc_abs);
+    try Dir.cwd().deleteFile(io, ws_nfc_abs);
+    try repo.writeWsFile(gpa, io, nfd_name, "v2-atomic-nfd-save\n");
+
+    try std.testing.expect(!(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &c2.commit_sha)));
+
+    var c3 = try git.createCheckpoint(gpa, io, repo.env, "ws_1a", 3, &c2.commit_sha, "snap after nfd save");
+    defer c3.deinit(gpa);
+    try std.testing.expect(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &c3.commit_sha));
+
+    const method_a_tree = try computeMethodATree(gpa, io, &repo, c2.commit_sha);
+    try std.testing.expectEqualSlices(u8, &method_a_tree, &c3.tree_sha);
+
+    var ls_res = try git.runBareGit(gpa, io, repo.git_dir, &.{ "ls-tree", "-r", "-z", &c3.commit_sha }, true, null);
+    defer ls_res.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), ls_res.exit_code);
+
+    var cafe_count: usize = 0;
+    var naive_count: usize = 0;
+    var it = std.mem.splitScalar(u8, ls_res.stdout, 0);
+    while (it.next()) |rec| {
+        if (rec.len == 0) continue;
+        const tab = std.mem.indexOfScalar(u8, rec, '\t') orelse continue;
+        const path = rec[tab + 1 ..];
+        if (std.mem.eql(u8, path, nfc_name) or std.mem.eql(u8, path, nfd_name)) {
+            cafe_count += 1;
+            if (builtin.os.tag == .macos) try std.testing.expectEqualStrings(nfc_name, path);
+        }
+        if (std.mem.eql(u8, path, nfc_untracked) or std.mem.eql(u8, path, nfd_untracked)) {
+            naive_count += 1;
+            if (builtin.os.tag == .macos) try std.testing.expectEqualStrings(nfc_untracked, path);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), cafe_count);
+    try std.testing.expectEqual(@as(usize, 1), naive_count);
+
+    var fsck = try git.runBareGit(gpa, io, repo.git_dir, &.{ "fsck", "--strict" }, true, null);
+    defer fsck.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), fsck.exit_code);
+}
+
+test "Issue #1B: rollbackWorkspace handles bidirectional file<->dir and symlink<->dir transitions and fails closed on preserved contents" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.writeHostFile(gpa, io, ".gitignore", ".env.seed\n*.ignored\nbuild/\n");
+    try repo.writeHostFile(gpa, io, "keep slot/unchanged.txt", "preserve-inode\n");
+    try repo.writeHostFile(gpa, io, "bar", "bar-as-file-v1\n");
+    try repo.writeHostFile(gpa, io, "dir_to_sym/leaf.txt", "dir-v1\n");
+    const sym_to_dir_host = try Dir.path.join(gpa, &.{ repo.host_path, "sym_to_dir" });
+    defer gpa.free(sym_to_dir_host);
+    try Dir.cwd().symLink(io, "keep slot/unchanged.txt", sym_to_dir_host, .{});
+
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "ckpt1 mixed types" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "ws_1b", repo.host_path, head_sha, null);
+
+    // Dirty-world fixtures: inherited seed, post-clone ignored, ephemeral artifact, pinned CoW inode.
+    try repo.writeWsFile(gpa, io, ".env.seed", "TOP_SEED=1\n");
+    try repo.writeWsFile(gpa, io, "build/out.o", "EPHEMERAL=1\n");
+    const unchanged_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "keep slot", "unchanged.txt" });
+    defer gpa.free(unchanged_abs);
+    const st_unchanged_0 = try Dir.cwd().statFile(io, unchanged_abs, .{ .follow_symlinks = false });
+
+    // Transition simultaneously:
+    // - `bar`: file -> dir (`bar/mod.zig` + `bar/sub/deep.zig`)
+    // - `dir_to_sym`: dir -> symlink (`dir_to_sym -> bar/mod.zig`)
+    // - `sym_to_dir`: symlink -> dir (`sym_to_dir/mod.zig`)
+    const bar_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "bar" });
+    defer gpa.free(bar_abs);
+    const dir_to_sym_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "dir_to_sym" });
+    defer gpa.free(dir_to_sym_abs);
+    const sym_to_dir_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "sym_to_dir" });
+    defer gpa.free(sym_to_dir_abs);
+
+    try Dir.cwd().deleteFile(io, bar_abs);
+    try repo.writeWsFile(gpa, io, "bar/mod.zig", "pub const x = 1;\n");
+    try repo.writeWsFile(gpa, io, "bar/sub/deep.zig", "pub const y = 2;\n");
+
+    try Dir.cwd().deleteTree(io, dir_to_sym_abs);
+    try Dir.cwd().symLink(io, "bar/mod.zig", dir_to_sym_abs, .{});
+
+    try Dir.cwd().deleteFile(io, sym_to_dir_abs);
+    try repo.writeWsFile(gpa, io, "sym_to_dir/mod.zig", "pub const z = 3;\n");
+
+    var c2 = try git.createCheckpoint(gpa, io, repo.env, "ws_1b", 1, &b0.base_commit_sha, "simultaneous flips");
+    defer c2.deinit(gpa);
+
+    // 1. Roll back c2 -> b0 (simultaneous dir->file, symlink->dir, dir->symlink + D/F index update order).
+    {
+        var rb1 = try git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{ .target_commit_sha = &b0.base_commit_sha },
+            &.{".env.seed"},
+            git.default_ephemeral_patterns,
+        );
+        defer rb1.deinit(gpa);
+        try std.testing.expect(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &b0.base_commit_sha));
+
+        const bar_data = try Dir.cwd().readFileAlloc(io, bar_abs, gpa, .limited(128));
+        defer gpa.free(bar_data);
+        try std.testing.expectEqualStrings("bar-as-file-v1\n", bar_data);
+
+        const d2s_leaf = try Dir.path.join(gpa, &.{ dir_to_sym_abs, "leaf.txt" });
+        defer gpa.free(d2s_leaf);
+        const d2s_data = try Dir.cwd().readFileAlloc(io, d2s_leaf, gpa, .limited(128));
+        defer gpa.free(d2s_data);
+        try std.testing.expectEqualStrings("dir-v1\n", d2s_data);
+
+        const s2d_st = try Dir.cwd().statFile(io, sym_to_dir_abs, .{ .follow_symlinks = false });
+        try std.testing.expectEqual(Io.File.Kind.sym_link, s2d_st.kind);
+    }
+
+    // 2. Roll forward b0 -> c2 (reverse simultaneous file->dir, dir->symlink, symlink->dir).
+    {
+        var rb2 = try git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{ .target_commit_sha = &c2.commit_sha },
+            &.{".env.seed"},
+            git.default_ephemeral_patterns,
+        );
+        defer rb2.deinit(gpa);
+        try std.testing.expect(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &c2.commit_sha));
+        const d2s_st = try Dir.cwd().statFile(io, dir_to_sym_abs, .{ .follow_symlinks = false });
+        try std.testing.expectEqual(Io.File.Kind.sym_link, d2s_st.kind);
+    }
+
+    // 3. Unsnapped dirty transitions:
+    //    - At c2 (where `bar` is dir), replace `bar` with unsnapped regular file AND restore c2.
+    try Dir.cwd().deleteTree(io, bar_abs);
+    try repo.writeWsFile(gpa, io, "bar", "dirty-unsnapped-file\n");
+    {
+        var rb3 = try git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{ .target_commit_sha = &c2.commit_sha },
+            &.{".env.seed"},
+            git.default_ephemeral_patterns,
+        );
+        defer rb3.deinit(gpa);
+        try std.testing.expect(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &c2.commit_sha));
+    }
+
+    //    - Add empty subdir `bar/empty_only` + untracked NFD `bar/cafe\xcc\x81.txt` (1A x 1B APFS interaction),
+    //      then restore b0 (`bar` as file).
+    const empty_sub = try Dir.path.join(gpa, &.{ bar_abs, "empty_only" });
+    defer gpa.free(empty_sub);
+    try Dir.cwd().createDirPath(io, empty_sub);
+    try repo.writeWsFile(gpa, io, "bar/cafe\xcc\x81.txt", "untracked-nfd\n");
+    {
+        var rb4 = try git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{ .target_commit_sha = &b0.base_commit_sha },
+            &.{".env.seed"},
+            git.default_ephemeral_patterns,
+        );
+        defer rb4.deinit(gpa);
+        try std.testing.expect(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &b0.base_commit_sha));
+    }
+
+    // 4. Fail-closed protection when a directory blocking target file `bar` contains preserved ignored or seed files.
+    try Dir.cwd().deleteFile(io, bar_abs);
+    try repo.writeWsFile(gpa, io, "bar/keep.ignored", "LOCAL_IGNORED_MUST_SURVIVE\n");
+    const ign_in_bar = try Dir.path.join(gpa, &.{ bar_abs, "keep.ignored" });
+    defer gpa.free(ign_in_bar);
+    try std.testing.expectError(
+        error.UnexpectedDirectory,
+        git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{ .target_commit_sha = &b0.base_commit_sha, .clean_ignored = false },
+            &.{".env.seed"},
+            git.default_ephemeral_patterns,
+        ),
+    );
+    try std.testing.expect(git.runner.pathExistsNoFollow(io, ign_in_bar));
+
+    // With `clean_ignored = true`, the non-seed ignored child is authorized for removal and `bar` restores.
+    {
+        var rb5 = try git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{ .target_commit_sha = &b0.base_commit_sha, .clean_ignored = true },
+            &.{".env.seed"},
+            git.default_ephemeral_patterns,
+        );
+        defer rb5.deinit(gpa);
+        try std.testing.expect(try git.isWorkTreeCleanAgainst(gpa, io, repo.env, &b0.base_commit_sha));
+    }
+
+    // Even with `clean_ignored = true`, a preserved seed inside `bar/` MUST still fail closed!
+    try Dir.cwd().deleteFile(io, bar_abs);
+    try repo.writeWsFile(gpa, io, "bar/nested.seed", "PROTECTED_SEED\n");
+    const seed_in_bar = try Dir.path.join(gpa, &.{ bar_abs, "nested.seed" });
+    defer gpa.free(seed_in_bar);
+    try std.testing.expectError(
+        error.UnexpectedDirectory,
+        git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{ .target_commit_sha = &b0.base_commit_sha, .clean_ignored = true },
+            &.{ ".env.seed", "bar/nested.seed" },
+            git.default_ephemeral_patterns,
+        ),
+    );
+    try std.testing.expect(git.runner.pathExistsNoFollow(io, seed_in_bar));
+
+    // Unchanged sibling file preserved its exact CoW inode across all rollbacks.
+    const st_unchanged_end = try Dir.cwd().statFile(io, unchanged_abs, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(st_unchanged_0.inode, st_unchanged_end.inode);
+}
+
+test "Issue #1C: deterministic OOM fault injection verifies zero double-free or leak in rollback.zig and seeds.zig" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Pure parser allocation failure sweep via checkAllAllocationFailures.
+    const Parsers = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var s = try git.rollback.collectNullSeparatedSet(alloc, "a/one.txt\x00b/two.txt\x00c/three.txt\x00");
+            defer git.rollback.freeStringSet(alloc, &s);
+
+            var m = try git.rollback.parseLsFilesStageZ(
+                alloc,
+                "100644 0123456789abcdef0123456789abcdef01234567 0\ta/one.txt\x00" ++
+                    "120000 0123456789abcdef0123456789abcdef01234567 0\tb/sym\x00" ++
+                    "160000 0123456789abcdef0123456789abcdef01234567 0\tc/submod\x00",
+            );
+            defer git.rollback.freeTrackedModeMap(alloc, &m);
+
+            var t = try git.rollback.parseLsTreeZ(
+                alloc,
+                "100644 blob 0123456789abcdef0123456789abcdef01234567\ta/one.txt\x00" ++
+                    "100755 blob 89abcdef0123456789abcdef0123456789abcdef\tb/run.sh\x00" ++
+                    "120000 blob fedcba9876543210fedcba9876543210fedcba98\tc/link\x00",
+            );
+            defer git.rollback.freeTargetMap(alloc, &t);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Parsers.run, .{});
+
+    // 2. End-to-end FailingAllocator sweep across `scanIgnoredSeeds` and `rollbackWorkspace` (dry_run).
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.writeHostFile(gpa, io, ".gitignore", "*.ign\n.env.local\nbuild/\n");
+    try repo.writeHostFile(gpa, io, "src/keep.txt", "base\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "oom base" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "ws_1c", repo.host_path, head_sha, null);
+
+    try repo.writeWsFile(gpa, io, "added_tracked.txt", "to-delete-tracked\n");
+    var c1 = try git.createCheckpoint(gpa, io, repo.env, "ws_1c", 1, &b0.base_commit_sha, "add tracked");
+    defer c1.deinit(gpa);
+
+    try repo.writeWsFile(gpa, io, "src/keep.txt", "dirty-mod\n");
+    try repo.writeWsFile(gpa, io, ".env.local", "SEED=1\n");
+    try repo.writeWsFile(gpa, io, "a.ign", "ign1\n");
+    try repo.writeWsFile(gpa, io, "b.ign", "ign2\n");
+    try repo.writeWsFile(gpa, io, "extra_seed.cfg", "explicit-seed\n");
+    try repo.writeWsFile(gpa, io, "untracked_del.txt", "del\n");
+
+    // Sweep every post-subprocess allocation point in `scanIgnoredSeeds` (hits `seen.put` -> `rel_copy` -> `entries.append`).
+    {
+        var probe = std.testing.FailingAllocator.init(gpa, .{});
+        const ok_list = try git.scanIgnoredSeeds(probe.allocator(), io, repo.env, &.{"extra_seed.cfg"}, git.default_ephemeral_patterns);
+        git.freeSeedEntries(probe.allocator(), ok_list);
+        const total = probe.alloc_index;
+        var fail_idx: usize = total -| 25;
+        while (fail_idx <= total) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            const seeds_res = git.scanIgnoredSeeds(
+                fa.allocator(),
+                io,
+                repo.env,
+                &.{"extra_seed.cfg"},
+                git.default_ephemeral_patterns,
+            );
+            if (seeds_res) |list| {
+                defer git.freeSeedEntries(fa.allocator(), list);
+                try std.testing.expect(!fa.has_induced_failure);
+            } else |err| {
+                try std.testing.expect(err == error.OutOfMemory or err == error.GitSpawnFailed);
+            }
+        }
+    }
+
+    // Sweep every classification/container allocation point in `rollbackWorkspace` (`dry_run = true` hits
+    // `checkParentDirSafe`, `'M'`, `'A'` tracked delete, untracked seed/delete, and `clean_ignored = true`).
+    {
+        var probe = std.testing.FailingAllocator.init(gpa, .{});
+        var ok_rep = try git.rollbackWorkspace(
+            probe.allocator(),
+            io,
+            repo.env,
+            .{ .target_commit_sha = &b0.base_commit_sha, .clean_ignored = true, .dry_run = true },
+            &.{ ".env.local", "extra_seed.cfg" },
+            git.default_ephemeral_patterns,
+        );
+        ok_rep.deinit(probe.allocator());
+        const total = probe.alloc_index;
+        var fail_idx: usize = total -| 40;
+        while (fail_idx <= total) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            const rb_res = git.rollbackWorkspace(
+                fa.allocator(),
+                io,
+                repo.env,
+                .{ .target_commit_sha = &b0.base_commit_sha, .clean_ignored = true, .dry_run = true },
+                &.{ ".env.local", "extra_seed.cfg" },
+                git.default_ephemeral_patterns,
+            );
+            if (rb_res) |rep_val| {
+                var rep = rep_val;
+                defer rep.deinit(fa.allocator());
+                try std.testing.expect(!fa.has_induced_failure);
+            } else |err| {
+                try std.testing.expect(err == error.OutOfMemory or err == error.GitSpawnFailed);
+            }
+        }
+    }
+}
+

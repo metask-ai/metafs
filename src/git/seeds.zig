@@ -253,18 +253,21 @@ fn appendSeedCandidate(
         null;
 
     const key_copy = try allocator.dupe(u8, norm);
-    errdefer allocator.free(key_copy);
-    try seen.put(allocator, key_copy, {});
+    {
+        errdefer allocator.free(key_copy);
+        try seen.put(allocator, key_copy, {});
+    }
 
     const rel_copy = try allocator.dupe(u8, norm);
-    errdefer allocator.free(rel_copy);
-
-    try entries.append(allocator, .{
-        .rel_path = rel_copy,
-        .entry_kind = entry_kind,
-        .size_bytes = size_bytes,
-        .mtime_ns = @intCast(st.mtime.toNanoseconds()),
-        .mode = @intCast(st.permissions.toMode()),
-        .sha256 = sha256,
-    });
+    {
+        errdefer allocator.free(rel_copy);
+        try entries.append(allocator, .{
+            .rel_path = rel_copy,
+            .entry_kind = entry_kind,
+            .size_bytes = size_bytes,
+            .mtime_ns = @intCast(st.mtime.toNanoseconds()),
+            .mode = @intCast(st.permissions.toMode()),
+            .sha256 = sha256,
+        });
+    }
 }

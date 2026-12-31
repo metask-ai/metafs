@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const cow = @import("cow");
 const git = @import("git");
 const store = @import("store");
 const cli = @import("cli");
@@ -509,7 +510,27 @@ test "E2E Workspace Auto-Discovery: metafs inside work/ resolves host while raw 
     try Dir.cwd().writeFile(h.io, .{ .sub_path = fake_db, .data = "" });
     try expectCliErrorCode(gpa, &h, fake_work, &.{ "metafs", "status", "ws-in", "--json" }, .git_conflict, "NOT_A_GIT_REPO");
     // 5c. Inside <repo>/.metafs/locks (not under work/) -> NOT_A_GIT_REPO
-    const locks_dir = try h.projectLocksDir(gpa);
+    // Anchor under `tmp_neg` so running `zig build test` inside an outer `metafs exec` workspace
+    // does not walk past `.zig-cache/tmp` into the outer workspace's `work/` ancestor.
+    const neg_repo = try Dir.path.join(gpa, &.{ tmp_neg, "neg_repo" });
+    defer gpa.free(neg_repo);
+    try Dir.cwd().createDirPath(h.io, neg_repo);
+    {
+        var r_init = try git.runGitInCwd(gpa, h.io, neg_repo, &.{ "init", "-b", "main" }, false);
+        defer r_init.deinit(gpa);
+        try h.writeFile(neg_repo, "a.txt", "a\n");
+        var r_add = try git.runGitInCwd(gpa, h.io, neg_repo, &.{ "add", "a.txt" }, false);
+        defer r_add.deinit(gpa);
+        var r_cm = try git.runGitInCwd(gpa, h.io, neg_repo, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "init",
+        }, false);
+        defer r_cm.deinit(gpa);
+        const r_sys = try h.runCliInDir(neg_repo, &.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r_sys.stdout);
+        defer gpa.free(r_sys.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r_sys.code);
+    }
+    const locks_dir = try Dir.path.join(gpa, &.{ neg_repo, ".metafs", "locks" });
     defer gpa.free(locks_dir);
     try expectCliErrorCode(gpa, &h, locks_dir, &.{ "metafs", "status", "ws-in", "--json" }, .git_conflict, "NOT_A_GIT_REPO");
     // 5d. Unrelated non-git dir with stale METAFS_WORK_DIR + METAFS_BINDINGS_FILE -> NOT_A_GIT_REPO
@@ -523,7 +544,7 @@ test "E2E Workspace Auto-Discovery: metafs inside work/ resolves host while raw 
     try expectCliErrorCode(gpa, &h, unrelated, &.{ "metafs", "status", "ws-in", "--json" }, .git_conflict, "NOT_A_GIT_REPO");
 
     // 5e. `<host>/.metafs/runtime/fake_node/work` lacks a Layer-2 barrier -> NOT_A_GIT_REPO.
-    const fake_rt_work = try Dir.path.join(gpa, &.{ h.repo_root, ".metafs", "runtime", "fake_node", "work" });
+    const fake_rt_work = try Dir.path.join(gpa, &.{ neg_repo, ".metafs", "runtime", "fake_node", "work" });
     defer gpa.free(fake_rt_work);
     try Dir.cwd().createDirPath(h.io, fake_rt_work);
     try expectCliErrorCode(gpa, &h, fake_rt_work, &.{ "metafs", "status", "ws-in", "--json" }, .git_conflict, "NOT_A_GIT_REPO");
@@ -733,4 +754,175 @@ test "E2E Pin Recovery Export: workspace created from pin after rm + git gc inhe
         try std.testing.expect(std.mem.indexOf(u8, df.stdout, "src.txt") != null);
         try std.testing.expect(std.mem.indexOf(u8, df.stdout, "ws_only.txt") != null);
     }
+}
+
+test "E2E Issue #1: APFS NFC/NFD snap deduplication, dir<->file/symlink restore --discard-changes, and clonefileatSafe identity guard" {
+    const builtin = @import("builtin");
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    // Commit an NFC non-ASCII filename on host before capturing baseline so Method B / host clone includes it.
+    const nfc_rel = "caf\xc3\xa9.txt";
+    const nfd_rel = "cafe\xcc\x81.txt";
+    try h.writeFile(h.repo_root, nfc_rel, "v1-host-nfc\n");
+    {
+        var r_cfg = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "config", "core.precomposeUnicode", "true" }, false);
+        defer r_cfg.deinit(gpa);
+        var r_add = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", "." }, false);
+        defer r_add.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_add.exit_code);
+        var r_cm = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "add nfc file",
+        }, false);
+        defer r_cm.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_cm.exit_code);
+    }
+
+    var host_snap = try hmod.HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
+    defer host_snap.deinit(gpa);
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    var work_dir: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w1", "--from", "host", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        work_dir = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(work_dir);
+
+    // 1A. Atomic unlink(NFC) + recreate(NFD) on APFS followed by `metafs snap` must emit strictly ONE tree entry.
+    {
+        const nfc_abs = try Dir.path.join(gpa, &.{ work_dir, nfc_rel });
+        defer gpa.free(nfc_abs);
+        try Dir.cwd().deleteFile(h.io, nfc_abs);
+        try h.writeFile(work_dir, nfd_rel, "v2-atomic-nfd-save\n");
+
+        const r = try h.runCli(&.{ "metafs", "snap", "w1", "-m", "snap after atomic nfd save", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const snap_sha = j.value.object.get("data").?.object.get("git_commit_sha").?.string;
+
+        var ls = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "ls-tree", "-r", "-z", snap_sha }, true);
+        defer ls.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), ls.exit_code);
+
+        var cafe_entries: usize = 0;
+        var it = std.mem.splitScalar(u8, ls.stdout, 0);
+        while (it.next()) |rec| {
+            if (rec.len == 0) continue;
+            const tab = std.mem.indexOfScalar(u8, rec, '\t') orelse continue;
+            const path = rec[tab + 1 ..];
+            if (std.mem.eql(u8, path, nfc_rel) or std.mem.eql(u8, path, nfd_rel)) {
+                cafe_entries += 1;
+                if (builtin.os.tag == .macos) try std.testing.expectEqualStrings(nfc_rel, path);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), cafe_entries);
+    }
+
+    // 1B. `metafs restore --discard-changes` across `file <-> dir` and `symlink <-> dir`.
+    try h.writeFile(work_dir, "bar", "i am a file\n");
+    const sym_abs = try Dir.path.join(gpa, &.{ work_dir, "sym_item" });
+    defer gpa.free(sym_abs);
+    try Dir.cwd().symLink(h.io, "src.txt", sym_abs, .{});
+
+    var ckpt_file: [:0]u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "snap", "w1", "-m", "bar-is-file-sym-is-link", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ckpt_file = try gpa.dupeZ(u8, j.value.object.get("data").?.object.get("git_commit_sha").?.string);
+    }
+    defer gpa.free(ckpt_file);
+
+    const bar_abs = try Dir.path.join(gpa, &.{ work_dir, "bar" });
+    defer gpa.free(bar_abs);
+    try Dir.cwd().deleteFile(h.io, bar_abs);
+    try h.writeFile(work_dir, "bar/mod.zig", "pub const x = 1;\n");
+    try Dir.cwd().deleteFile(h.io, sym_abs);
+    try h.writeFile(work_dir, "sym_item/inner.zig", "pub const s = 2;\n");
+
+    var ckpt_dir: [:0]u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "snap", "w1", "-m", "bar-and-sym-are-dirs", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        ckpt_dir = try gpa.dupeZ(u8, j.value.object.get("data").?.object.get("git_commit_sha").?.string);
+    }
+    defer gpa.free(ckpt_dir);
+
+    // Restore `dir -> file` and `dir -> symlink`.
+    {
+        const r = try h.runCli(&.{ "metafs", "restore", "w1", ckpt_file, "--discard-changes", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+
+        const bar_bytes = try h.readFile(work_dir, "bar");
+        defer gpa.free(bar_bytes);
+        try std.testing.expectEqualStrings("i am a file\n", bar_bytes);
+
+        const sym_st = try Dir.cwd().statFile(h.io, sym_abs, .{ .follow_symlinks = false });
+        try std.testing.expectEqual(Io.File.Kind.sym_link, sym_st.kind);
+    }
+
+    // Restore `file -> dir` and `symlink -> dir`.
+    {
+        const r = try h.runCli(&.{ "metafs", "restore", "w1", ckpt_dir, "--discard-changes", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+
+        const mod_bytes = try h.readFile(work_dir, "bar/mod.zig");
+        defer gpa.free(mod_bytes);
+        try std.testing.expectEqualStrings("pub const x = 1;\n", mod_bytes);
+        const sym_inner = try h.readFile(work_dir, "sym_item/inner.zig");
+        defer gpa.free(sym_inner);
+        try std.testing.expectEqualStrings("pub const s = 2;\n", sym_inner);
+    }
+
+    // Preserved ignored file under `bar/` must fail closed without `--clean-ignored`, then succeed with `--clean-ignored`.
+    try h.writeFile(work_dir, "bar/local.ignored", "keep-unless-clean-ignored\n");
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "restore", "w1", ckpt_file, "--discard-changes", "--json" }, .git_conflict, "GIT_FAILED");
+    try std.testing.expect(h.fileExists(work_dir, "bar/local.ignored"));
+    {
+        const r = try h.runCli(&.{ "metafs", "restore", "w1", ckpt_file, "--discard-changes", "--clean-ignored", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        const bar_bytes = try h.readFile(work_dir, "bar");
+        defer gpa.free(bar_bytes);
+        try std.testing.expectEqualStrings("i am a file\n", bar_bytes);
+    }
+
+    // 1D. macOS `clonefileatSafe` same-inode guard via `cow.macos`.
+    if (builtin.os.tag == .macos) {
+        var wd = try Dir.cwd().openDir(h.io, work_dir, .{ .iterate = true, .follow_symlinks = false });
+        defer wd.close(h.io);
+        const rc = cow.macos.clonefileatSafe(wd.handle, "bar", wd.handle, "bar");
+        try std.testing.expectEqual(@as(c_int, -1), rc);
+        try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc));
+    }
+
+    try h.assertGlobalInvariants(host_snap, .{ .run_fsck = true });
 }
