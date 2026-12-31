@@ -682,3 +682,161 @@ test "E2E Dry-Run Purity (3A): sys init, sys resources release/ls, create, and s
     }
     try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(h.io, ghost_home_2, .{ .follow_symlinks = false }));
 }
+
+test "E2E Dry-Run WAL Purity (P0-2): uncheckpointed state.db-wal and resources.db-wal without -shm read committed WAL rows and create zero -shm sidecars" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    try h.writeFile(
+        h.repo_root,
+        ".metafs.json",
+        \\{
+        \\  "version": 2,
+        \\  "bindings": {
+        \\    "port_pool": { "base": 20000, "stride": 1 },
+        \\    "ports": ["http"]
+        \\  }
+        \\}
+    );
+    {
+        var r1 = try git.runGitInCwd(gpa, io, h.repo_root, &.{ "add", ".metafs.json" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, io, h.repo_root, &.{ "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "wal dry-run repro" }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+    {
+        const ri = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(ri.stdout);
+        defer gpa.free(ri.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, ri.code);
+    }
+
+    const sdb_plain = try h.projectDbPath(gpa);
+    defer gpa.free(sdb_plain);
+    const sdb_z = try gpa.dupeZ(u8, sdb_plain);
+    defer gpa.free(sdb_z);
+    const swal_plain = try std.fmt.allocPrint(gpa, "{s}-wal", .{sdb_plain});
+    defer gpa.free(swal_plain);
+    const sshm_plain = try std.fmt.allocPrint(gpa, "{s}-shm", .{sdb_plain});
+    defer gpa.free(sshm_plain);
+
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    const rwal_plain = try std.fmt.allocPrint(gpa, "{s}-wal", .{rdb_plain});
+    defer gpa.free(rwal_plain);
+    const rshm_plain = try std.fmt.allocPrint(gpa, "{s}-shm", .{rdb_plain});
+    defer gpa.free(rshm_plain);
+
+    // Ensure `resources.db` exists and both DBs start checkpointed BEFORE `create wal-ws`,
+    // then hold pinned connections open during `create wal-ws` so `create wal-ws`'s commits
+    // remain strictly inside `state.db-wal` and `resources.db-wal`!
+    {
+        var init_rdb = try store.Db.openFile(rdb_z);
+        defer init_rdb.close();
+        try init_rdb.initHostResourcesSchema();
+        try init_rdb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    {
+        var init_sdb = try store.Db.openFile(sdb_z);
+        defer init_sdb.close();
+        try init_sdb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    var saved_sdb: []u8 = undefined;
+    var saved_swal: []u8 = undefined;
+    var saved_rdb: []u8 = undefined;
+    var saved_rwal: []u8 = undefined;
+    var wal_ws_http: i64 = 0;
+    {
+        var pin_sdb = try store.Db.openFile(sdb_z);
+        defer pin_sdb.close();
+        try pin_sdb.exec("PRAGMA wal_autocheckpoint = 0;");
+        var pin_rdb = try store.Db.openFile(rdb_z);
+        defer pin_rdb.close();
+        try pin_rdb.exec("PRAGMA wal_autocheckpoint = 0;");
+
+        const rc = try h.runCli(&.{ "metafs", "create", "wal-ws", "--json" });
+        defer gpa.free(rc.stdout);
+        defer gpa.free(rc.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rc.code);
+        var jc = try parseJsonTree(gpa, rc.stdout);
+        defer jc.deinit();
+        wal_ws_http = jc.value.object.get("data").?.object.get("bindings").?.object.get("ports").?.object.get("http").?.object.get("value").?.integer;
+
+        saved_sdb = try Dir.cwd().readFileAlloc(io, sdb_plain, gpa, .limited(8 * 1024 * 1024));
+        saved_swal = try Dir.cwd().readFileAlloc(io, swal_plain, gpa, .limited(8 * 1024 * 1024));
+        saved_rdb = try Dir.cwd().readFileAlloc(io, rdb_plain, gpa, .limited(8 * 1024 * 1024));
+        saved_rwal = try Dir.cwd().readFileAlloc(io, rwal_plain, gpa, .limited(8 * 1024 * 1024));
+    }
+    defer gpa.free(saved_sdb);
+    defer gpa.free(saved_swal);
+    defer gpa.free(saved_rdb);
+    defer gpa.free(saved_rwal);
+
+    // Restore exact uncheckpointed `<db>` + non-empty `<db>-wal` state and unlink `<db>-shm`.
+    try Dir.cwd().writeFile(io, .{ .sub_path = sdb_plain, .data = saved_sdb });
+    try Dir.cwd().writeFile(io, .{ .sub_path = swal_plain, .data = saved_swal });
+    try Dir.cwd().writeFile(io, .{ .sub_path = rdb_plain, .data = saved_rdb });
+    try Dir.cwd().writeFile(io, .{ .sub_path = rwal_plain, .data = saved_rwal });
+    Dir.cwd().deleteFile(io, sshm_plain) catch {};
+    Dir.cwd().deleteFile(io, rshm_plain) catch {};
+
+    try std.testing.expect(saved_swal.len > 0 and saved_rwal.len > 0);
+    {
+        var imm_s = try store.Db.openFileReadOnlyImmutable(gpa, sdb_plain);
+        defer imm_s.close();
+        try std.testing.expectEqual(@as(i64, 0), try imm_s.queryInt("SELECT COUNT(*) FROM workspaces WHERE name = 'wal-ws';"));
+        var imm_r = try store.Db.openFileReadOnlyImmutable(gpa, rdb_plain);
+        defer imm_r.close();
+        try std.testing.expectEqual(@as(i64, 0), try imm_r.queryInt("SELECT COUNT(*) FROM host_resource_allocations;"));
+    }
+
+    const repo_metafs = try h.repoStorePath(gpa);
+    defer gpa.free(repo_metafs);
+    const s_dir_before = try Dir.cwd().statFile(io, repo_metafs, .{});
+    const h_dir_before = try Dir.cwd().statFile(io, h.metafs_home, .{});
+    const sdb_before = try Dir.cwd().statFile(io, sdb_plain, .{});
+    const swal_before = try Dir.cwd().statFile(io, swal_plain, .{});
+    const rdb_before = try Dir.cwd().statFile(io, rdb_plain, .{});
+    const rwal_before = try Dir.cwd().statFile(io, rwal_plain, .{});
+
+    // Run `--dry-run` commands: MUST see `wal-ws` from `state.db-wal` AND its host port from `resources.db-wal`,
+    // while creating ZERO `state.db-shm` or `resources.db-shm` files!
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "dry-2", "--dry-run", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const b = (try assertV2OkEnvelope(j.value, "create")).get("bindings").?.object;
+        try std.testing.expectEqual(@as(i64, 1), b.get("slot").?.integer);
+        try std.testing.expect(b.get("ports").?.object.get("http").?.object.get("value").?.integer != wal_ws_http);
+    }
+    for ([_][]const [:0]const u8{
+        &.{ "metafs", "snap", "wal-ws", "-m", "dry", "--dry-run", "--json" },
+        &.{ "metafs", "rm", "wal-ws", "--dry-run", "--json" },
+        &.{ "metafs", "ls", "--dry-run", "--json" },
+        &.{ "metafs", "sys", "resources", "ls", "--dry-run", "--json" },
+        &.{ "metafs", "sys", "gc", "--dry-run", "--json" },
+    }) |argv| {
+        const r = try h.runCli(argv);
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, sshm_plain, .{}));
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, rshm_plain, .{}));
+    try std.testing.expectEqual(s_dir_before.mtime.toNanoseconds(), (try Dir.cwd().statFile(io, repo_metafs, .{})).mtime.toNanoseconds());
+    try std.testing.expectEqual(h_dir_before.mtime.toNanoseconds(), (try Dir.cwd().statFile(io, h.metafs_home, .{})).mtime.toNanoseconds());
+    try std.testing.expectEqual(sdb_before.mtime.toNanoseconds(), (try Dir.cwd().statFile(io, sdb_plain, .{})).mtime.toNanoseconds());
+    try std.testing.expectEqual(swal_before.mtime.toNanoseconds(), (try Dir.cwd().statFile(io, swal_plain, .{})).mtime.toNanoseconds());
+    try std.testing.expectEqual(rdb_before.mtime.toNanoseconds(), (try Dir.cwd().statFile(io, rdb_plain, .{})).mtime.toNanoseconds());
+    try std.testing.expectEqual(rwal_before.mtime.toNanoseconds(), (try Dir.cwd().statFile(io, rwal_plain, .{})).mtime.toNanoseconds());
+}

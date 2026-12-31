@@ -248,8 +248,10 @@ fn pushSegmentsReversed(
     while (i > 0) {
         i -= 1;
         const dup = try allocator.dupe(u8, segs.items[i]);
-        errdefer allocator.free(dup);
-        try pending.append(allocator, dup);
+        pending.append(allocator, dup) catch |err| {
+            allocator.free(dup);
+            return err;
+        };
     }
     return segs.items.len;
 }
@@ -285,8 +287,10 @@ fn validateSymlinkTargetWithinTree(
             if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
             if (std.mem.eql(u8, seg, "..")) return error.SymlinkEscape;
             const dup = try allocator.dupe(u8, seg);
-            errdefer allocator.free(dup);
-            try stack.append(allocator, dup);
+            stack.append(allocator, dup) catch |err| {
+                allocator.free(dup);
+                return err;
+            };
         }
     }
 
@@ -309,8 +313,10 @@ fn validateSymlinkTargetWithinTree(
             continue;
         }
         const seg_dup = try allocator.dupe(u8, seg);
-        errdefer allocator.free(seg_dup);
-        try stack.append(allocator, seg_dup);
+        stack.append(allocator, seg_dup) catch |err| {
+            allocator.free(seg_dup);
+            return err;
+        };
 
         var parts = try allocator.alloc([]const u8, 1 + stack.items.len);
         defer allocator.free(parts);
@@ -1300,5 +1306,47 @@ test "copyTreeRecursive allows safe intra-tree relative symlinks and rejects abs
         defer gpa.free(sym_skills);
         try Dir.cwd().symLink(io, Dir.path.dirname(outside_skills).?, sym_skills, .{});
         try std.testing.expect(!isRealDirSubpath(gpa, io, pkg_sym, "skills/metafs"));
+    }
+
+    // 7. Self-referential and cyclic symlink loops + chained hop to absolute target reject with
+    //    error.SymlinkEscape without double-freeing `stack` entries under `std.testing.allocator`.
+    {
+        const loop_src = try Dir.path.join(gpa, &.{ root, "loop_self_src" });
+        defer gpa.free(loop_src);
+        const loop_dst = try Dir.path.join(gpa, &.{ root, "loop_self_dst" });
+        defer gpa.free(loop_dst);
+        try Dir.cwd().createDirPath(io, loop_src);
+        const self_link = try Dir.path.join(gpa, &.{ loop_src, "self_loop" });
+        defer gpa.free(self_link);
+        try Dir.cwd().symLink(io, "self_loop", self_link, .{});
+        try std.testing.expectError(error.SymlinkEscape, copyTreeRecursive(gpa, io, loop_src, loop_dst));
+
+        const cyc_src = try Dir.path.join(gpa, &.{ root, "loop_cycle_src" });
+        defer gpa.free(cyc_src);
+        const cyc_dst = try Dir.path.join(gpa, &.{ root, "loop_cycle_dst" });
+        defer gpa.free(cyc_dst);
+        const cyc_sub = try Dir.path.join(gpa, &.{ cyc_src, "sub" });
+        defer gpa.free(cyc_sub);
+        try Dir.cwd().createDirPath(io, cyc_sub);
+        const c1 = try Dir.path.join(gpa, &.{ cyc_sub, "c1" });
+        defer gpa.free(c1);
+        const c2 = try Dir.path.join(gpa, &.{ cyc_sub, "c2" });
+        defer gpa.free(c2);
+        try Dir.cwd().symLink(io, "c2", c1, .{});
+        try Dir.cwd().symLink(io, "c1", c2, .{});
+        try std.testing.expectError(error.SymlinkEscape, copyTreeRecursive(gpa, io, cyc_src, cyc_dst));
+
+        const hop_abs_src = try Dir.path.join(gpa, &.{ root, "hop_abs_src" });
+        defer gpa.free(hop_abs_src);
+        const hop_abs_dst = try Dir.path.join(gpa, &.{ root, "hop_abs_dst" });
+        defer gpa.free(hop_abs_dst);
+        try Dir.cwd().createDirPath(io, hop_abs_src);
+        const hop1 = try Dir.path.join(gpa, &.{ hop_abs_src, "hop1" });
+        defer gpa.free(hop1);
+        const hop2 = try Dir.path.join(gpa, &.{ hop_abs_src, "hop2" });
+        defer gpa.free(hop2);
+        try Dir.cwd().symLink(io, "hop2", hop1, .{});
+        try Dir.cwd().symLink(io, "/etc/passwd", hop2, .{});
+        try std.testing.expectError(error.SymlinkEscape, copyTreeRecursive(gpa, io, hop_abs_src, hop_abs_dst));
     }
 }

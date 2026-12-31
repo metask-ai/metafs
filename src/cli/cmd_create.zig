@@ -894,11 +894,12 @@ fn previewDryRunResources(
         null;
 
     // 1. Pre-load existing host & project port allocations + simulate deterministic `bindings.ports`
-    //    so project-scoped and host-scoped `kind: "port"` slots cross-exclude cleanly.
+    //    so `bindings.ports`, project-scoped `kind: "port"`, and host-scoped `kind: "port"` slots all cross-exclude cleanly.
     const bports_len: usize = if (cfg_val.bindings) |b| b.ports.len else 0;
-    var used_host_ports = std.AutoHashMap(u16, void).init(a);
-    defer used_host_ports.deinit();
-    loadUsedPortsReadOnly(host_ro_db, "host_resource_allocations", "SELECT item_key FROM host_resource_allocations WHERE pool_name = ?;", "__ports__", &used_host_ports) catch return .general_error;
+    var all_used_ports = std.AutoHashMap(u16, void).init(a);
+    defer all_used_ports.deinit();
+    loadUsedPortsReadOnly(host_ro_db, "host_resource_allocations", "SELECT item_key FROM host_resource_allocations WHERE pool_name = ?;", "__ports__", &all_used_ports) catch return .general_error;
+    loadUsedPortsReadOnly(&ctx.db, "project_slot_allocations", "SELECT item_key FROM project_slot_allocations WHERE pool_name = ?;", "__ports__", &all_used_ports) catch return .general_error;
 
     if (bports_len > 0) {
         const bcfg = cfg_val.bindings.?;
@@ -922,8 +923,8 @@ fn previewDryRunResources(
         var cur: u32 = eff_min;
         while (filled < bports_len and cur <= eff_max) : (cur += 1) {
             const port: u16 = @intCast(cur);
-            if (used_host_ports.contains(port)) continue;
-            used_host_ports.put(port, {}) catch return .general_error;
+            if (all_used_ports.contains(port)) continue;
+            all_used_ports.put(port, {}) catch return .general_error;
             fp[filled] = .{ .name = a.dupe(u8, bcfg.ports[filled]) catch return .general_error, .value = port };
             filled += 1;
         }
@@ -936,14 +937,6 @@ fn previewDryRunResources(
         }
         host_ports_override.* = fp;
     }
-
-    var all_used_ports = std.AutoHashMap(u16, void).init(a);
-    defer all_used_ports.deinit();
-    {
-        var hit = used_host_ports.keyIterator();
-        while (hit.next()) |p| all_used_ports.put(p.*, {}) catch return .general_error;
-    }
-    loadUsedPortsReadOnly(&ctx.db, "project_slot_allocations", "SELECT item_key FROM project_slot_allocations WHERE pool_name = ?;", "__ports__", &all_used_ports) catch return .general_error;
 
     // 2. Project-scoped pools & ports (against state.db read-only + cross-plane port exclusion).
     if (cfg_val.slots) |*scfg| {
@@ -1127,11 +1120,8 @@ fn previewDryRunResources(
         const svals = scfg.map.values();
         for (skeys, svals) |sname, sdef| {
             if (sdef.kind == .@"const") {
-                const k = a.dupe(u8, sname) catch return .general_error;
-                errdefer a.free(k);
                 const v = a.dupe(u8, sdef.value.?) catch return .general_error;
-                errdefer a.free(v);
-                slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+                appendOwnedSlotKv(a, slot_kvs, sname, v) catch return .general_error;
             }
         }
         const slot_str = std.fmt.allocPrint(a, "{d}", .{pred_slot}) catch return .general_error;
@@ -1140,18 +1130,29 @@ fn previewDryRunResources(
         defer a.free(ns_str);
         for (skeys, svals) |sname, sdef| {
             if (sdef.kind == .template) {
-                const k = a.dupe(u8, sname) catch return .general_error;
-                errdefer a.free(k);
                 const v = core.expandSlotTemplate(a, sdef.effectiveTemplate().?, slot_str, ns_str, ws_name, new_node_id, work_path, rt_dir, slot_kvs.items) catch {
                     return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, true, "INVALID_CONFIG", "failed to expand slot template", false, "check ${slots.<key>} references in .metafs.json");
                 };
-                errdefer a.free(v);
-                slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+                appendOwnedSlotKv(a, slot_kvs, sname, v) catch return .general_error;
             }
         }
     }
 
     return null;
+}
+
+fn appendOwnedSlotKv(
+    a: std.mem.Allocator,
+    slot_kvs: *std.ArrayList(core.SlotKv),
+    key_raw: []const u8,
+    owned_val: []u8,
+) !void {
+    errdefer a.free(owned_val);
+    const k = try a.dupe(u8, key_raw);
+    slot_kvs.append(a, .{ .key = k, .value = owned_val }) catch |err| {
+        a.free(k);
+        return err;
+    };
 }
 
 fn emitCreateDryRun(
@@ -1360,6 +1361,7 @@ fn claimCreateHostResources(
     allocated_slot: i64,
     new_node_id: []const u8,
     host_alloc_token: []const u8,
+    already_holding_host_lock: bool,
     host_ports_override: *?[]core.FrozenPort,
     slot_kvs: *std.ArrayList(core.SlotKv),
 ) ?core.ExitCode {
@@ -1381,18 +1383,21 @@ fn claimCreateHostResources(
             }
         }
         if (needs_host_tx) {
-            // Collect project-scoped ports from `state.db` BEFORE acquiring HostResourceLock
-            // (zero lock/tx nesting, zero project metadata written to `resources.db`!).
+            // Collect project-scoped ports from `state.db` outside any `resources.db` transaction
+            // (zero dual-DB tx nesting, zero project metadata written to `resources.db`!).
             var proj_used_ports: std.ArrayList(u16) = .empty;
             defer proj_used_ports.deinit(a);
-            if (host_slot_port_count > 0) {
+            if (bports_len > 0 or host_slot_port_count > 0) {
                 appendUsedPortsSliceReadOnly(a, &ctx.db, "project_slot_allocations", "SELECT item_key FROM project_slot_allocations WHERE pool_name = ?;", "__ports__", &proj_used_ports) catch return .general_error;
             }
 
-            var hlock = store.HostResourceLock.acquire(env.io, ctx.res_locks_dir) catch {
-                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire host resource lock", true, "retry");
-            };
-            defer hlock.release();
+            var local_hlock_opt: ?store.HostResourceLock = null;
+            defer if (local_hlock_opt) |*hl| hl.release();
+            if (!already_holding_host_lock) {
+                local_hlock_opt = store.HostResourceLock.acquire(env.io, ctx.res_locks_dir) catch {
+                    return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire host resource lock", true, "retry");
+                };
+            }
 
             const rdb = ctx.resDb();
             rdb.beginImmediate() catch {
@@ -1415,7 +1420,18 @@ fn claimCreateHostResources(
                     if (cand <= eff_max) break :blk @intCast(cand);
                     break :blk port_range.min;
                 };
-                const claimed_bports = store.claimHostPortsUnprobed(a, rdb, host_alloc_token, "__ports__", "ports", bports_len, eff_min, eff_max, now_r) catch |err| switch (err) {
+                const claimed_bports = store.resources.claimHostPortsUnprobedExcluding(
+                    a,
+                    rdb,
+                    host_alloc_token,
+                    "__ports__",
+                    store.resources.bindings_ports_slot_key,
+                    bports_len,
+                    eff_min,
+                    eff_max,
+                    now_r,
+                    proj_used_ports.items,
+                ) catch |err| switch (err) {
                     error.SlotResourceExhausted => {
                         const msg = std.fmt.allocPrint(a, "host port range [{d}..{d}] is exhausted while claiming {d} binding port(s)", .{ eff_min, eff_max, bports_len }) catch "host port range is exhausted";
                         defer if (!std.mem.eql(u8, msg, "host port range is exhausted")) a.free(msg);
@@ -1427,12 +1443,13 @@ fn claimCreateHostResources(
 
                 const fp = a.alloc(core.FrozenPort, bports_len) catch return .general_error;
                 var filled: usize = 0;
-                errdefer {
-                    for (fp[0..filled]) |p| a.free(p.name);
-                    a.free(fp);
-                }
                 for (bcfg.ports, 0..) |pname, pidx| {
-                    fp[pidx] = .{ .name = a.dupe(u8, pname) catch return .general_error, .value = claimed_bports[pidx] };
+                    const pname_dup = a.dupe(u8, pname) catch {
+                        for (fp[0..filled]) |p| a.free(p.name);
+                        a.free(fp);
+                        return .general_error;
+                    };
+                    fp[pidx] = .{ .name = pname_dup, .value = claimed_bports[pidx] };
                     filled += 1;
                 }
                 host_ports_override.* = fp;
@@ -1454,11 +1471,8 @@ fn claimCreateHostResources(
                                 else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim host port slot", false, "verify $METAFS_HOME/resources.db permissions and integrity"),
                             };
                             defer a.free(claimed_sp);
-                            const k = a.dupe(u8, sname) catch return .general_error;
-                            errdefer a.free(k);
                             const v = std.fmt.allocPrint(a, "{d}", .{claimed_sp[0]}) catch return .general_error;
-                            errdefer a.free(v);
-                            slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+                            appendOwnedSlotKv(a, slot_kvs, sname, v) catch return .general_error;
                         },
                         .pool => {
                             const pool_name = if (sdef.pool) |p| (if (p.len > 0) p else sname) else sname;
@@ -2349,150 +2363,10 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     };
 
     var allocated_slot: i64 = 0;
-
-    // Step 1 (`state.db` tx): reserve workspace + pending op_journal + claim project-scoped slot pools.
-    {
-        var has_proj_port_slot = false;
-        if (cfg_val.slots) |*scfg| {
-            for (scfg.map.values()) |sdef| {
-                if (sdef.effectiveScope() == .project and sdef.kind == .port) {
-                    has_proj_port_slot = true;
-                    break;
-                }
-            }
-        }
-        // Snapshot active host ports BEFORE starting `state.db` transaction (zero dual-DB tx).
-        var step1_exclude_ports: std.ArrayList(u16) = .empty;
-        defer step1_exclude_ports.deinit(a);
-        if (has_proj_port_slot) {
-            appendUsedPortsSliceReadOnly(a, ctx.resDb(), "host_resource_allocations", "SELECT item_key FROM host_resource_allocations WHERE pool_name = ?;", "__ports__", &step1_exclude_ports) catch return .general_error;
-        }
-
-        ctx.db.beginImmediate() catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin create reservation", true, "retry");
-        };
-        var committed = false;
-        defer if (!committed) ctx.db.rollback();
-
-        if (store.getWorkspaceByName(a, &ctx.db, ctx.repo.repo_id, args.name) catch null) |dup_val| {
-            var dup = dup_val;
-            defer dup.deinit(a);
-            return emitCreateNameConflictError(a, env, t_cmd, args.name, dup.node_id, dup.state);
-        }
-        allocated_slot = store.allocateSmallestFreeSlot(&ctx.db, ctx.repo.repo_id) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to allocate workspace slot", true, "retry");
-        };
-        if (has_proj_port_slot) {
-            if (cfg_val.bindings) |bcfg| {
-                if (bcfg.ports.len > 0) {
-                    const eff_max: u16 = if (host_res_cfg_opt == null and bcfg.port_pool.base > port_range.max) 65535 else port_range.max;
-                    const eff_min: u16 = blk_bmin: {
-                        const slot_u64: u64 = @intCast(@max(@as(i64, 0), allocated_slot));
-                        const off = std.math.mul(u64, slot_u64, @as(u64, bcfg.port_pool.stride)) catch break :blk_bmin port_range.min;
-                        const cand = std.math.add(u64, @as(u64, bcfg.port_pool.base), off) catch break :blk_bmin port_range.min;
-                        if (cand <= eff_max) break :blk_bmin @intCast(cand);
-                        break :blk_bmin port_range.min;
-                    };
-                    var cur: u32 = eff_min;
-                    var reserved_bports: usize = 0;
-                    while (reserved_bports < bcfg.ports.len and cur <= eff_max) : (cur += 1) {
-                        const p: u16 = @intCast(cur);
-                        var already = false;
-                        for (step1_exclude_ports.items) |ep| {
-                            if (ep == p) {
-                                already = true;
-                                break;
-                            }
-                        }
-                        if (already) continue;
-                        step1_exclude_ports.append(a, p) catch return .general_error;
-                        reserved_bports += 1;
-                    }
-                }
-            }
-        }
-        const now = nowMs(env.io);
-        store.insertWorkspace(&ctx.db, .{
-            .node_id = new_node_id,
-            .repo_id = ctx.repo.repo_id,
-            .name = args.name,
-            .state = .creating,
-            .backend_used = actual_backend_used,
-            .work_path = stored_work_path,
-            .index_path = stored_index_path,
-            .origin_commit_sha = if (origin_commit_sha_opt) |*s| s[0..] else null,
-            .origin_kind = db_origin_kind,
-            .origin_source_node_id = origin_source_node_id,
-            .origin_source_name = origin_source_name,
-            .created_at_ms = now,
-            .updated_at_ms = now,
-            .slot = allocated_slot,
-            .host_alloc_token = host_alloc_token,
-        }) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "failed to reserve workspace row", false, "retry with a unique name");
-        };
-        if (cfg_val.slots) |*scfg| {
-            const skeys = scfg.map.keys();
-            const svals = scfg.map.values();
-            for (skeys, svals) |sname, sdef| {
-                if (sdef.effectiveScope() != .project) continue;
-                switch (sdef.kind) {
-                    .pool => {
-                        const pool_name = if (sdef.pool) |p| (if (p.len > 0) p else sname) else sname;
-                        const item = store.claimProjectPoolItem(a, &ctx.db, pool_name, sname, sdef.values, new_node_id, now) catch |err| switch (err) {
-                            error.SlotResourceExhausted => {
-                                const msg = std.fmt.allocPrint(a, "project slot pool '{s}' (slot '{s}', capacity={d}) is exhausted", .{ pool_name, sname, sdef.values.len }) catch "project slot pool exhausted";
-                                defer if (!std.mem.eql(u8, msg, "project slot pool exhausted")) a.free(msg);
-                                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm <ws>` or expand `slots.<name>.values` in .metafs.json / .metafs/config.json");
-                            },
-                            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim project slot pool", false, "verify <repo>/.metafs/state.db integrity"),
-                        };
-                        defer store.freePoolItem(a, item);
-                        flattenPoolItemToSlots(a, sname, item, &slot_kvs) catch return .general_error;
-                    },
-                    .port => {
-                        const port = store.claimProjectPortExcluding(a, &ctx.db, "__ports__", sname, new_node_id, port_range.min, port_range.max, now, step1_exclude_ports.items) catch |err| switch (err) {
-                            error.SlotResourceExhausted => {
-                                const msg = std.fmt.allocPrint(a, "project port range [{d}..{d}] is exhausted for slot '{s}'", .{ port_range.min, port_range.max, sname }) catch "project port range is exhausted";
-                                defer if (!std.mem.eql(u8, msg, "project port range is exhausted")) a.free(msg);
-                                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm <ws>` or widen port_range in ~/.metafs/resources.json");
-                            },
-                            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim project port", false, "verify <repo>/.metafs/state.db integrity"),
-                        };
-                        const k = a.dupe(u8, sname) catch return .general_error;
-                        errdefer a.free(k);
-                        const v = std.fmt.allocPrint(a, "{d}", .{port}) catch return .general_error;
-                        errdefer a.free(v);
-                        slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
-                    },
-                    .@"const", .template => {},
-                }
-            }
-        }
-        const op_payload = serializeCreateCloneTree(a, .{
-            .seq = 0,
-            .git_ref = base_ref,
-            .expected_old_sha = &git.zero_sha,
-            .host_alloc_token = host_alloc_token,
-        }) catch |err| switch (err) {
-            error.InvariantViolation => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_INVARIANT_VIOLATION", "create clone_tree payload violated runtime invariant", false, ""),
-            else => return .general_error,
-        };
-        defer a.free(op_payload);
-        store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, new_node_id, .create, .clone_tree, op_payload, currentPid(), now) catch |err| switch (err) {
-            error.InvalidStateTransition, error.InvariantViolation => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_INVARIANT_VIOLATION", "create op state machine rejected beginOp", false, ""),
-            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record op_journal", true, "retry"),
-        };
-        ctx.db.commit() catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit create reservation", true, "retry");
-        };
-        committed = true;
-        store.ledger_trace.emitRepoPlaneEvent(a, .CreateStep1_Begin, ctx.repo.repo_id, new_node_id, host_alloc_token, &ctx.db, ctx.resDb());
-    }
-
     var finalized = false;
+    var step1_committed = false;
     var base_ref_sha_written: ?[40]u8 = null;
-    defer if (!finalized) {
+    defer if (step1_committed and !finalized) {
         // Only record intermediate `.needs_doctor` before synchronous rollback when
         // `METAFS_LEDGER_TRACE` is enabled (to emit TLA+ `CrashPendingCreate -> DoctorRepairCreate`);
         // otherwise keep `op` `.pending` with live PID under `new_lock` so concurrent `sys doctor`
@@ -2565,21 +2439,175 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         bindings_cli.cleanupRuntimeNodeDir(a, env.io, ctx.repo_store, new_node_id);
     };
 
-    // Step 2 (`resources.db` tx under HostResourceLock): claim host-scoped ports & pools by opaque token.
-    if (claimCreateHostResources(
-        a,
-        env,
-        &ctx,
-        t_cmd,
-        cfg_val,
-        host_res_cfg_opt,
-        port_range,
-        allocated_slot,
-        new_node_id,
-        host_alloc_token,
-        &host_ports_override,
-        &slot_kvs,
-    )) |code| return code;
+    // Step 1 (`state.db` tx) + Step 2 (`resources.db` tx):
+    // When project-scoped `kind: "port"` slots exist, hold `HostResourceLock` across Step 1 and Step 2
+    // (`RepoNodeLock -> HostResourceLock -> single DB BEGIN IMMEDIATE`, zero nested dual-DB transactions)
+    // so concurrent creates can never assign overlapping ports across project and host planes.
+    {
+        var has_proj_port_slot = false;
+        if (cfg_val.slots) |*scfg| {
+            for (scfg.map.values()) |sdef| {
+                if (sdef.effectiveScope() == .project and sdef.kind == .port) {
+                    has_proj_port_slot = true;
+                    break;
+                }
+            }
+        }
+
+        var cross_plane_hlock_opt: ?store.HostResourceLock = null;
+        defer if (cross_plane_hlock_opt) |*hl| hl.release();
+        if (has_proj_port_slot) {
+            cross_plane_hlock_opt = store.HostResourceLock.acquire(env.io, ctx.res_locks_dir) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "LOCK_FAILED", "failed to acquire host resource lock", true, "retry");
+            };
+        }
+
+        {
+            // Snapshot active host ports BEFORE starting `state.db` transaction (zero dual-DB tx).
+            var step1_exclude_ports: std.ArrayList(u16) = .empty;
+            defer step1_exclude_ports.deinit(a);
+            if (has_proj_port_slot) {
+                appendUsedPortsSliceReadOnly(a, ctx.resDb(), "host_resource_allocations", "SELECT item_key FROM host_resource_allocations WHERE pool_name = ?;", "__ports__", &step1_exclude_ports) catch return .general_error;
+            }
+
+            ctx.db.beginImmediate() catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to begin create reservation", true, "retry");
+            };
+            var committed = false;
+            defer if (!committed) ctx.db.rollback();
+
+            if (store.getWorkspaceByName(a, &ctx.db, ctx.repo.repo_id, args.name) catch null) |dup_val| {
+                var dup = dup_val;
+                defer dup.deinit(a);
+                return emitCreateNameConflictError(a, env, t_cmd, args.name, dup.node_id, dup.state);
+            }
+            allocated_slot = store.allocateSmallestFreeSlot(&ctx.db, ctx.repo.repo_id) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to allocate workspace slot", true, "retry");
+            };
+            if (has_proj_port_slot) {
+                // Include sibling project-scoped ports so `bindings.ports` reservation skips them accurately.
+                appendUsedPortsSliceReadOnly(a, &ctx.db, "project_slot_allocations", "SELECT item_key FROM project_slot_allocations WHERE pool_name = ?;", "__ports__", &step1_exclude_ports) catch return .general_error;
+                if (cfg_val.bindings) |bcfg| {
+                    if (bcfg.ports.len > 0) {
+                        const eff_max: u16 = if (host_res_cfg_opt == null and bcfg.port_pool.base > port_range.max) 65535 else port_range.max;
+                        const eff_min: u16 = blk_bmin: {
+                            const slot_u64: u64 = @intCast(@max(@as(i64, 0), allocated_slot));
+                            const off = std.math.mul(u64, slot_u64, @as(u64, bcfg.port_pool.stride)) catch break :blk_bmin port_range.min;
+                            const cand = std.math.add(u64, @as(u64, bcfg.port_pool.base), off) catch break :blk_bmin port_range.min;
+                            if (cand <= eff_max) break :blk_bmin @intCast(cand);
+                            break :blk_bmin port_range.min;
+                        };
+                        var cur: u32 = eff_min;
+                        var reserved_bports: usize = 0;
+                        while (reserved_bports < bcfg.ports.len and cur <= eff_max) : (cur += 1) {
+                            const p: u16 = @intCast(cur);
+                            var already = false;
+                            for (step1_exclude_ports.items) |ep| {
+                                if (ep == p) {
+                                    already = true;
+                                    break;
+                                }
+                            }
+                            if (already) continue;
+                            step1_exclude_ports.append(a, p) catch return .general_error;
+                            reserved_bports += 1;
+                        }
+                    }
+                }
+            }
+            const now = nowMs(env.io);
+            store.insertWorkspace(&ctx.db, .{
+                .node_id = new_node_id,
+                .repo_id = ctx.repo.repo_id,
+                .name = args.name,
+                .state = .creating,
+                .backend_used = actual_backend_used,
+                .work_path = stored_work_path,
+                .index_path = stored_index_path,
+                .origin_commit_sha = if (origin_commit_sha_opt) |*s| s[0..] else null,
+                .origin_kind = db_origin_kind,
+                .origin_source_node_id = origin_source_node_id,
+                .origin_source_name = origin_source_name,
+                .created_at_ms = now,
+                .updated_at_ms = now,
+                .slot = allocated_slot,
+                .host_alloc_token = host_alloc_token,
+            }) catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "failed to reserve workspace row", false, "retry with a unique name");
+            };
+            if (cfg_val.slots) |*scfg| {
+                const skeys = scfg.map.keys();
+                const svals = scfg.map.values();
+                for (skeys, svals) |sname, sdef| {
+                    if (sdef.effectiveScope() != .project) continue;
+                    switch (sdef.kind) {
+                        .pool => {
+                            const pool_name = if (sdef.pool) |p| (if (p.len > 0) p else sname) else sname;
+                            const item = store.claimProjectPoolItem(a, &ctx.db, pool_name, sname, sdef.values, new_node_id, now) catch |err| switch (err) {
+                                error.SlotResourceExhausted => {
+                                    const msg = std.fmt.allocPrint(a, "project slot pool '{s}' (slot '{s}', capacity={d}) is exhausted", .{ pool_name, sname, sdef.values.len }) catch "project slot pool exhausted";
+                                    defer if (!std.mem.eql(u8, msg, "project slot pool exhausted")) a.free(msg);
+                                    return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm <ws>` or expand `slots.<name>.values` in .metafs.json / .metafs/config.json");
+                                },
+                                else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim project slot pool", false, "verify <repo>/.metafs/state.db integrity"),
+                            };
+                            defer store.freePoolItem(a, item);
+                            flattenPoolItemToSlots(a, sname, item, &slot_kvs) catch return .general_error;
+                        },
+                        .port => {
+                            const port = store.claimProjectPortExcluding(a, &ctx.db, "__ports__", sname, new_node_id, port_range.min, port_range.max, now, step1_exclude_ports.items) catch |err| switch (err) {
+                                error.SlotResourceExhausted => {
+                                    const msg = std.fmt.allocPrint(a, "project port range [{d}..{d}] is exhausted for slot '{s}'", .{ port_range.min, port_range.max, sname }) catch "project port range is exhausted";
+                                    defer if (!std.mem.eql(u8, msg, "project port range is exhausted")) a.free(msg);
+                                    return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm <ws>` or widen port_range in ~/.metafs/resources.json");
+                                },
+                                else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim project port", false, "verify <repo>/.metafs/state.db integrity"),
+                            };
+                            const v = std.fmt.allocPrint(a, "{d}", .{port}) catch return .general_error;
+                            appendOwnedSlotKv(a, &slot_kvs, sname, v) catch return .general_error;
+                        },
+                        .@"const", .template => {},
+                    }
+                }
+            }
+            const op_payload = serializeCreateCloneTree(a, .{
+                .seq = 0,
+                .git_ref = base_ref,
+                .expected_old_sha = &git.zero_sha,
+                .host_alloc_token = host_alloc_token,
+            }) catch |err| switch (err) {
+                error.InvariantViolation => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_INVARIANT_VIOLATION", "create clone_tree payload violated runtime invariant", false, ""),
+                else => return .general_error,
+            };
+            defer a.free(op_payload);
+            store.beginOp(&ctx.db, op_id, ctx.repo.repo_id, new_node_id, .create, .clone_tree, op_payload, currentPid(), now) catch |err| switch (err) {
+                error.InvalidStateTransition, error.InvariantViolation => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_INVARIANT_VIOLATION", "create op state machine rejected beginOp", false, ""),
+                else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record op_journal", true, "retry"),
+            };
+            ctx.db.commit() catch {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit create reservation", true, "retry");
+            };
+            committed = true;
+            step1_committed = true;
+            store.ledger_trace.emitRepoPlaneEvent(a, .CreateStep1_Begin, ctx.repo.repo_id, new_node_id, host_alloc_token, &ctx.db, ctx.resDb());
+        }
+
+        if (claimCreateHostResources(
+            a,
+            env,
+            &ctx,
+            t_cmd,
+            cfg_val,
+            host_res_cfg_opt,
+            port_range,
+            allocated_slot,
+            new_node_id,
+            host_alloc_token,
+            cross_plane_hlock_opt != null,
+            &host_ports_override,
+            &slot_kvs,
+        )) |code| return code;
+    }
 
     Dir.cwd().createDirPath(env.io, node_dir) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create node directory", false, "");
@@ -2761,11 +2789,8 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         const svals = scfg.map.values();
         for (skeys, svals) |sname, sdef| {
             if (sdef.kind == .@"const") {
-                const k = a.dupe(u8, sname) catch return .general_error;
-                errdefer a.free(k);
                 const v = a.dupe(u8, sdef.value.?) catch return .general_error;
-                errdefer a.free(v);
-                slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+                appendOwnedSlotKv(a, &slot_kvs, sname, v) catch return .general_error;
             }
         }
         const slot_str = std.fmt.allocPrint(a, "{d}", .{allocated_slot}) catch return .general_error;
@@ -2774,13 +2799,10 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         defer a.free(ns_str);
         for (skeys, svals) |sname, sdef| {
             if (sdef.kind == .template) {
-                const k = a.dupe(u8, sname) catch return .general_error;
-                errdefer a.free(k);
                 const v = core.expandSlotTemplate(a, sdef.effectiveTemplate().?, slot_str, ns_str, args.name, new_node_id, work_path, runtime_dir, slot_kvs.items) catch {
                     return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "failed to expand slot template", false, "check ${slots.<key>} references in .metafs.json");
                 };
-                errdefer a.free(v);
-                slot_kvs.append(a, .{ .key = k, .value = v }) catch return .general_error;
+                appendOwnedSlotKv(a, &slot_kvs, sname, v) catch return .general_error;
             }
         }
     }

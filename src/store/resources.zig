@@ -17,6 +17,11 @@ pub const Error = sqlite.Error || error{SlotResourceExhausted};
 pub const default_port_min: u16 = 20000;
 pub const default_port_max: u16 = 29999;
 
+/// Reserved internal `slot_key` for `bindings.ports` claims in `host_resource_allocations`.
+/// Contains `:` which is rejected in user-declared slot identifiers (`isValidBindingName`),
+/// guaranteeing zero collision with a user slot named `"ports"`.
+pub const bindings_ports_slot_key: []const u8 = "bindings:ports";
+
 pub const PortRangeConfig = struct {
     min: u16 = default_port_min,
     max: u16 = default_port_max,
@@ -313,6 +318,24 @@ pub fn claimHostPortsUnprobed(
     now_ms: i64,
 ) Error![]u16 {
     return claimHostPortsWithOptions(allocator, res_db, owner_token, pool_name, slot_key, count, min_port, max_port, now_ms, false, &.{});
+}
+
+/// Claims `count` distinct TCP ports for deterministic `bindings.ports` (`port_pool`) without
+/// loopback probing while excluding `exclude_ports` (e.g. project-scoped `kind: "port"` slots
+/// already allocated in `<repo>/.metafs/state.db`).
+pub fn claimHostPortsUnprobedExcluding(
+    allocator: std.mem.Allocator,
+    res_db: *Db,
+    owner_token: []const u8,
+    pool_name: []const u8,
+    slot_key: []const u8,
+    count: usize,
+    min_port: u16,
+    max_port: u16,
+    now_ms: i64,
+    exclude_ports: []const u16,
+) Error![]u16 {
+    return claimHostPortsWithOptions(allocator, res_db, owner_token, pool_name, slot_key, count, min_port, max_port, now_ms, false, exclude_ports);
 }
 
 fn claimHostPortsWithOptions(
@@ -755,4 +778,20 @@ pub fn listProjectAllocationsForNode(
         });
     }
     return try out.toOwnedSlice(allocator);
+}
+
+test "bindings_ports_slot_key and claimHostPortsUnprobedExcluding isolate bindings.ports from project ports and user slot 'ports'" {
+    const gpa = std.testing.allocator;
+    var rdb = try Db.openMemory();
+    defer rdb.close();
+    try rdb.initHostResourcesSchema();
+
+    // `bindings.ports` under `bindings_ports_slot_key` skips project-excluded port 20000 and does not collide with user slot `"ports"`.
+    const bports = try claimHostPortsUnprobedExcluding(gpa, &rdb, "tok_a", "__ports__", bindings_ports_slot_key, 1, 20000, 20010, 10, &.{20000});
+    defer gpa.free(bports);
+    try std.testing.expectEqual(@as(u16, 20001), bports[0]);
+
+    const user_ports_slot = try claimHostPortsUnprobedExcluding(gpa, &rdb, "tok_a", "__ports__", "ports", 1, 20000, 20010, 10, &.{20000});
+    defer gpa.free(user_ports_slot);
+    try std.testing.expectEqual(@as(u16, 20002), user_ports_slot[0]);
 }

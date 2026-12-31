@@ -476,8 +476,20 @@ pub const Stmt = struct {
     }
 };
 
+fn isRootEuid() bool {
+    if (@import("builtin").os.tag == .windows) return false;
+    return if (@hasDecl(std.c, "geteuid")) std.c.geteuid() == 0 else false;
+}
+
+pub const EphemeralSnapshot = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []u8,
+};
+
 pub const Db = struct {
     handle: *sqlite3,
+    ephemeral_snapshot: ?EphemeralSnapshot = null,
 
     /// Opens an in-memory SQLite connection with mandatory PRAGMAs initialized and verified.
     pub fn openMemory() Error!Db {
@@ -543,10 +555,11 @@ pub const Db = struct {
         return db;
     }
 
-    /// Opens an existing file-backed SQLite connection read-only with `immutable=1`,
-    /// allowing reads in sandboxed / read-only directories where WAL `-shm` cannot be created or written.
-    /// Note: uncheckpointed WAL frames may not be visible when opened immutable.
-    pub fn openFileReadOnlyImmutable(allocator: std.mem.Allocator, path: []const u8) Error!Db {
+    fn buildSqliteFileUriZ(
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        query_suffix: []const u8,
+    ) Error![:0]u8 {
         var uri_buf: std.ArrayList(u8) = .empty;
         defer uri_buf.deinit(allocator);
         uri_buf.appendSlice(allocator, "file:") catch return error.OpenFailed;
@@ -559,8 +572,15 @@ pub const Db = struct {
                 else => uri_buf.append(allocator, ch) catch return error.OpenFailed,
             }
         }
-        uri_buf.appendSlice(allocator, "?immutable=1") catch return error.OpenFailed;
-        const uri_z = uri_buf.toOwnedSliceSentinel(allocator, 0) catch return error.OpenFailed;
+        uri_buf.appendSlice(allocator, query_suffix) catch return error.OpenFailed;
+        return uri_buf.toOwnedSliceSentinel(allocator, 0) catch return error.OpenFailed;
+    }
+
+    /// Opens an existing file-backed SQLite connection read-only with `immutable=1`,
+    /// allowing reads in sandboxed / read-only directories where WAL `-shm` cannot be created or written.
+    /// Note: uncheckpointed WAL frames may not be visible when opened immutable.
+    pub fn openFileReadOnlyImmutable(allocator: std.mem.Allocator, path: []const u8) Error!Db {
+        const uri_z = try buildSqliteFileUriZ(allocator, path, "?immutable=1");
         defer allocator.free(uri_z);
 
         var handle: ?*sqlite3 = null;
@@ -582,6 +602,96 @@ pub const Db = struct {
         return db;
     }
 
+    /// Opens an existing WAL database read-only with `readonly_shm=1` when `<path>-shm` already
+    /// exists on disk: never creates or truncates `-shm` (falls back to `WAL_HEAPMEMORY_MODE` inside
+    /// SQLite if no writer holds the DMS lock, or takes a shared reader lock if a writer is active).
+    fn openFileReadOnlyShmReadOnly(allocator: std.mem.Allocator, path: []const u8) Error!Db {
+        const uri_z = try buildSqliteFileUriZ(allocator, path, "?readonly_shm=1");
+        defer allocator.free(uri_z);
+
+        var handle: ?*sqlite3 = null;
+        const rc = sqlite3_open_v2(
+            uri_z.ptr,
+            &handle,
+            SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+            null,
+        );
+        if (rc != SQLITE_OK or handle == null) {
+            if (handle) |h| _ = sqlite3_close_v2(h);
+            return error.OpenFailed;
+        }
+        var db: Db = .{ .handle = handle.? };
+        errdefer db.close();
+        db.exec("PRAGMA busy_timeout = 5000;") catch return error.PragmaInitFailed;
+        const timeout = db.queryInt("PRAGMA busy_timeout;") catch return error.PragmaInitFailed;
+        if (timeout != 5000) return error.PragmaInitFailed;
+        db.exec("PRAGMA query_only = ON;") catch return error.PragmaInitFailed;
+        const qo = db.queryInt("PRAGMA query_only;") catch return error.PragmaInitFailed;
+        if (qo != 1) return error.PragmaInitFailed;
+        return db;
+    }
+
+    /// Copies `<path_plain>` and non-empty `<wal_path>` into a private ephemeral OS temp directory
+    /// (deleted automatically on `Db.close()`) and opens that snapshot read-only so `--dry-run`
+    /// reads 100% of committed WAL frames while creating/modifying ZERO sidecars or timestamps
+    /// inside `<repo>/.metafs/` or `$METAFS_HOME` even when `<path_plain>-shm` is absent.
+    fn openFileReadOnlyEphemeralWalSnapshot(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        path_plain: []const u8,
+        wal_path: []const u8,
+    ) Error!Db {
+        const tmp_env = if (@hasDecl(std.c, "getenv")) std.c.getenv("TMPDIR") else null;
+        const tmp_raw: []const u8 = if (tmp_env) |p| blk: {
+            const s = std.mem.span(p);
+            break :blk if (s.len > 0) s else "/tmp";
+        } else "/tmp";
+        const tmp_base = if (tmp_raw.len > 1) std.mem.trimEnd(u8, tmp_raw, "/") else tmp_raw;
+
+        var snap_dir_opt: ?[]u8 = null;
+        var attempt: usize = 0;
+        while (attempt < 8) : (attempt += 1) {
+            var raw: [8]u8 = undefined;
+            io.random(&raw);
+            const hex = std.fmt.bytesToHex(raw, .lower);
+            const cand = std.fmt.allocPrint(allocator, "{s}/metafs-ro-{s}", .{ tmp_base, &hex }) catch return error.OutOfMemory;
+            std.Io.Dir.cwd().createDir(io, cand, .fromMode(0o700)) catch |err| {
+                allocator.free(cand);
+                if (err == error.PathAlreadyExists) continue;
+                return error.OpenFailed;
+            };
+            snap_dir_opt = cand;
+            break;
+        }
+        const snap_dir = snap_dir_opt orelse return error.OpenFailed;
+        errdefer {
+            std.Io.Dir.cwd().deleteTree(io, snap_dir) catch {};
+            allocator.free(snap_dir);
+        }
+
+        const snap_db_z = std.fmt.allocPrintSentinel(allocator, "{s}/snapshot.db", .{snap_dir}, 0) catch return error.OutOfMemory;
+        defer allocator.free(snap_db_z);
+        const snap_wal = std.fmt.allocPrint(allocator, "{s}/snapshot.db-wal", .{snap_dir}) catch return error.OutOfMemory;
+        defer allocator.free(snap_wal);
+
+        std.Io.Dir.copyFile(std.Io.Dir.cwd(), path_plain, std.Io.Dir.cwd(), snap_db_z, io, .{
+            .replace = true,
+            .permissions = .fromMode(0o600),
+        }) catch return error.OpenFailed;
+        std.Io.Dir.copyFile(std.Io.Dir.cwd(), wal_path, std.Io.Dir.cwd(), snap_wal, io, .{
+            .replace = true,
+            .permissions = .fromMode(0o600),
+        }) catch return error.OpenFailed;
+
+        var db = try openFileReadOnly(snap_db_z);
+        db.ephemeral_snapshot = .{
+            .allocator = allocator,
+            .io = io,
+            .dir_path = snap_dir,
+        };
+        return db;
+    }
+
     pub const ReadOnlyOpenResult = struct {
         db: Db,
         /// `true` iff standard WAL read-only open failed (e.g. `0o555` / Seatbelt dir where
@@ -590,12 +700,15 @@ pub const Db = struct {
     };
 
     /// Opens an existing SQLite DB strictly read-only without mutating schema or data.
-    /// - When `prefer_immutable_when_no_wal` is true and `<path_plain>-wal` is absent on disk,
-    ///   opens with `immutable=1` directly so `--dry-run` / read-only queries create ZERO
-    ///   `-shm`/`-wal` sidecar files while reading 100% of committed pages.
-    /// - Otherwise tries `openFileReadOnly` and probes page 1 (`getUserVersion()`) before
-    ///   returning; if WAL `-shm` creation is blocked (read-only directory / sandbox), closes
-    ///   the handle and falls back to `openFileReadOnlyImmutable` + page-1 probe.
+    /// - When `prefer_immutable_when_no_wal` is true (`--dry-run` strict zero-write mode):
+    ///   - If `<path_plain>-wal` is absent or 0 bytes, opens with `immutable=1` directly (zero sidecars).
+    ///   - If `<path_plain>-wal` is non-empty and `<path_plain>-shm` exists (non-root), opens with
+    ///     `readonly_shm=1` (zero `-shm` creation or truncation, full WAL visibility).
+    ///   - Otherwise (e.g. non-empty `<path_plain>-wal` without `<path_plain>-shm`), reads from an
+    ///     ephemeral temp snapshot copy cleaned on `Db.close()` so `<repo>/.metafs/` and `$METAFS_HOME`
+    ///     have 100% zero file/mtime/ctime mutations while seeing every committed WAL frame.
+    /// - When `prefer_immutable_when_no_wal` is false, uses standard `openFileReadOnly` when writable,
+    ///   falling back to `openFileReadOnlyImmutable` (`degraded_immutable = true`) in read-only dirs.
     pub fn openFileReadOnlyAuto(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -608,20 +721,52 @@ pub const Db = struct {
             std.Io.Dir.cwd().access(io, parent_dir, .{ .write = true }) catch break :blk_w false;
             break :blk_w true;
         };
-        var wal_absent = false;
+
         if (prefer_immutable_when_no_wal) {
-            if (std.fmt.allocPrint(allocator, "{s}-wal", .{path_plain})) |wal_path| {
-                defer allocator.free(wal_path);
-                if (std.Io.Dir.cwd().statFile(io, wal_path, .{ .follow_symlinks = true })) |_| {
-                    wal_absent = false;
-                } else |err| switch (err) {
-                    error.FileNotFound => wal_absent = true,
-                    else => wal_absent = false,
+            const wal_path = std.fmt.allocPrint(allocator, "{s}-wal", .{path_plain}) catch return error.OutOfMemory;
+            defer allocator.free(wal_path);
+            const wal_has_frames = if (std.Io.Dir.cwd().statFile(io, wal_path, .{ .follow_symlinks = true })) |wal_st|
+                wal_st.size > 0
+            else |err| switch (err) {
+                error.FileNotFound => false,
+                else => true,
+            };
+
+            if (wal_has_frames) {
+                const shm_exists = blk_s: {
+                    const shm_path = std.fmt.allocPrint(allocator, "{s}-shm", .{path_plain}) catch break :blk_s false;
+                    defer allocator.free(shm_path);
+                    _ = std.Io.Dir.cwd().statFile(io, shm_path, .{ .follow_symlinks = true }) catch break :blk_s false;
+                    break :blk_s true;
+                };
+                if (shm_exists and !isRootEuid()) {
+                    if (openFileReadOnlyShmReadOnly(allocator, path_plain)) |db_val| {
+                        var db = db_val;
+                        if (db.getUserVersion()) |_| {
+                            return .{ .db = db, .degraded_immutable = false };
+                        } else |_| {
+                            db.close();
+                        }
+                    } else |_| {}
                 }
-            } else |_| {}
+                if (openFileReadOnlyEphemeralWalSnapshot(allocator, io, path_plain, wal_path)) |db_val| {
+                    var db = db_val;
+                    if (db.getUserVersion()) |_| {
+                        return .{ .db = db, .degraded_immutable = false };
+                    } else |_| {
+                        db.close();
+                    }
+                } else |_| {}
+            }
+
+            var imm_db = try openFileReadOnlyImmutable(allocator, path_plain);
+            errdefer imm_db.close();
+            _ = try imm_db.getUserVersion();
+            const planned_immutable = !wal_has_frames and dir_writable;
+            return .{ .db = imm_db, .degraded_immutable = !planned_immutable };
         }
 
-        if (dir_writable and (!prefer_immutable_when_no_wal or !wal_absent)) {
+        if (dir_writable) {
             if (openFileReadOnly(path_z)) |db_val| {
                 var db = db_val;
                 if (db.getUserVersion()) |_| {
@@ -635,8 +780,7 @@ pub const Db = struct {
         var imm_db = try openFileReadOnlyImmutable(allocator, path_plain);
         errdefer imm_db.close();
         _ = try imm_db.getUserVersion();
-        const planned_immutable = prefer_immutable_when_no_wal and wal_absent and dir_writable;
-        return .{ .db = imm_db, .degraded_immutable = !planned_immutable };
+        return .{ .db = imm_db, .degraded_immutable = true };
     }
 
     fn initConnectionPragmas(self: *Db, file_backed: bool) Error!void {
@@ -658,6 +802,11 @@ pub const Db = struct {
 
     pub fn close(self: *Db) void {
         _ = sqlite3_close_v2(self.handle);
+        if (self.ephemeral_snapshot) |snap| {
+            std.Io.Dir.cwd().deleteTree(snap.io, snap.dir_path) catch {};
+            snap.allocator.free(snap.dir_path);
+            self.ephemeral_snapshot = null;
+        }
     }
 
     pub fn lastError(self: *const Db) []const u8 {
@@ -869,24 +1018,35 @@ pub const Db = struct {
         if (uv > 1) return error.UnsupportedFutureSchema;
         if (uv == 1 and
             (try self.hasTable("build_slot_leases")) and
+            (try self.hasTable("host_resource_allocations")) and
+            (try self.hasTable("resource_locks")) and
+            (try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key")))
+        {
+            return;
+        }
+
+        try self.beginImmediate();
+        var committed = false;
+        defer if (!committed) self.rollback();
+
+        const tx_uv = try self.getUserVersion();
+        if (tx_uv > 1) return error.UnsupportedFutureSchema;
+        if (tx_uv == 1 and
+            (try self.hasTable("build_slot_leases")) and
             (try self.hasTable("host_resource_allocations")))
         {
-            const has_rl = try self.hasTable("resource_locks");
-            const has_sk = try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key");
-            if (has_rl and has_sk) return;
-            // Additive v2.0.0+ schema migration on existing user_version=1 ledger DBs.
-            try self.beginImmediate();
-            var committed = false;
-            defer if (!committed) self.rollback();
-            if (!has_rl) try self.exec(resource_locks_schema_sql);
-            if (!has_sk) try self.exec("ALTER TABLE host_resource_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
+            // Re-check migration predicates inside BEGIN IMMEDIATE so concurrent v2.0.2 upgrades serialize cleanly.
+            if (!(try self.hasTable("resource_locks"))) {
+                try self.exec(resource_locks_schema_sql);
+            }
+            if (!(try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"))) {
+                try self.exec("ALTER TABLE host_resource_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
+            }
             try self.commit();
             committed = true;
             return;
         }
-        try self.beginImmediate();
-        var committed = false;
-        defer if (!committed) self.rollback();
+
         try self.exec(host_resources_schema_sql);
         if (!(try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"))) {
             try self.exec("ALTER TABLE host_resource_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
@@ -917,29 +1077,48 @@ pub const Db = struct {
     pub fn initSchemaV2(self: *Db) Error!void {
         const uv = try self.getUserVersion();
         if (uv > 5) return error.UnsupportedFutureSchema;
+        if (uv != 0 and uv != 5) return error.UnsupportedLegacySchema;
         if (uv == 5 and
+            (try self.hasTable("workspaces")) and
+            (try self.hasTable("snapshot_cache")) and
+            (try self.hasTable("deleted_workspaces")) and
+            (try self.hasTable("project_slot_allocations")) and
+            (try self.hasTable("host_resource_allocations")) and
+            (try self.hasTable("resource_locks")) and
+            (try self.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key")) and
+            (try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key")))
+        {
+            return;
+        }
+
+        try self.beginImmediate();
+        var committed = false;
+        defer if (!committed) self.rollback();
+
+        const tx_uv = try self.getUserVersion();
+        if (tx_uv > 5) return error.UnsupportedFutureSchema;
+        if (tx_uv == 5 and
             (try self.hasTable("workspaces")) and
             (try self.hasTable("snapshot_cache")) and
             (try self.hasTable("deleted_workspaces")) and
             (try self.hasTable("project_slot_allocations")) and
             (try self.hasTable("host_resource_allocations")))
         {
-            const has_rl = try self.hasTable("resource_locks");
-            const has_proj_sk = try self.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key");
-            const has_host_sk = try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key");
-            if (has_rl and has_proj_sk and has_host_sk) return;
-            // Additive v2.0.0+ schema migration on existing user_version=5 project DBs.
-            try self.beginImmediate();
-            var committed = false;
-            defer if (!committed) self.rollback();
-            if (!has_rl) try self.exec(resource_locks_schema_sql);
-            if (!has_proj_sk) try self.exec("ALTER TABLE project_slot_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
-            if (!has_host_sk) try self.exec("ALTER TABLE host_resource_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
+            // Re-check migration predicates inside BEGIN IMMEDIATE so concurrent v2.0.2 upgrades serialize cleanly.
+            if (!(try self.hasTable("resource_locks"))) {
+                try self.exec(resource_locks_schema_sql);
+            }
+            if (!(try self.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key"))) {
+                try self.exec("ALTER TABLE project_slot_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
+            }
+            if (!(try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"))) {
+                try self.exec("ALTER TABLE host_resource_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
+            }
             try self.commit();
             committed = true;
             return;
         }
-        if (uv != 0 or
+        if (tx_uv != 0 or
             (try self.hasTable("clone_nodes")) or
             (try self.hasTable("checkpoints")) or
             (try self.hasTable("node_git_refs")) or
@@ -948,10 +1127,6 @@ pub const Db = struct {
         {
             return error.UnsupportedLegacySchema;
         }
-
-        try self.beginImmediate();
-        var committed = false;
-        defer if (!committed) self.rollback();
 
         try self.exec(schema_v2_sql);
         try self.exec("PRAGMA user_version = 5;");
@@ -966,3 +1141,207 @@ pub const Db = struct {
         committed = true;
     }
 };
+
+test "openFileReadOnlyAuto reads uncheckpointed WAL without -shm with zero sidecar/mtime/ctime mutations and cleans ephemeral temp dir" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const src_dir = try std.Io.Dir.path.join(gpa, &.{ root, "src_wal" });
+    defer gpa.free(src_dir);
+    const crashed_dir = try std.Io.Dir.path.join(gpa, &.{ root, "crashed_wal_no_shm" });
+    defer gpa.free(crashed_dir);
+    const empty_wal_dir = try std.Io.Dir.path.join(gpa, &.{ root, "empty_wal_no_shm" });
+    defer gpa.free(empty_wal_dir);
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+    try std.Io.Dir.cwd().createDirPath(io, crashed_dir);
+    try std.Io.Dir.cwd().createDirPath(io, empty_wal_dir);
+
+    const src_db_z = try std.fmt.allocPrintSentinel(gpa, "{s}/state.db", .{src_dir}, 0);
+    defer gpa.free(src_db_z);
+    const src_wal = try std.fmt.allocPrint(gpa, "{s}/state.db-wal", .{src_dir});
+    defer gpa.free(src_wal);
+
+    const crashed_db_plain = try std.Io.Dir.path.join(gpa, &.{ crashed_dir, "state.db" });
+    defer gpa.free(crashed_db_plain);
+    const crashed_db_z = try gpa.dupeZ(u8, crashed_db_plain);
+    defer gpa.free(crashed_db_z);
+    const crashed_wal = try std.fmt.allocPrint(gpa, "{s}-wal", .{crashed_db_plain});
+    defer gpa.free(crashed_wal);
+    const crashed_shm = try std.fmt.allocPrint(gpa, "{s}-shm", .{crashed_db_plain});
+    defer gpa.free(crashed_shm);
+
+    {
+        var wdb = try Db.openFile(src_db_z);
+        defer wdb.close();
+        try wdb.initSchemaV2();
+        try wdb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        try wdb.exec("PRAGMA wal_autocheckpoint = 0;");
+        try wdb.exec("INSERT INTO global_config (key, value_json) VALUES ('wal_only_key', '\"from_wal\"');");
+
+        // Copy `state.db` + uncheckpointed `state.db-wal` WITHOUT `state.db-shm` while `wdb` is open.
+        try std.Io.Dir.copyFile(std.Io.Dir.cwd(), src_db_z, std.Io.Dir.cwd(), crashed_db_plain, io, .{ .replace = true });
+        try std.Io.Dir.copyFile(std.Io.Dir.cwd(), src_wal, std.Io.Dir.cwd(), crashed_wal, io, .{ .replace = true });
+    }
+
+    // Confirm row genuinely lives ONLY in `state.db-wal` (not yet checkpointed into `state.db`) and `-shm` is absent.
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, crashed_shm, .{}));
+    {
+        var imm = try Db.openFileReadOnlyImmutable(gpa, crashed_db_plain);
+        defer imm.close();
+        try std.testing.expectEqual(@as(i64, 0), try imm.queryInt("SELECT COUNT(*) FROM global_config WHERE key = 'wal_only_key';"));
+    }
+
+    const dir_st_before = try std.Io.Dir.cwd().statFile(io, crashed_dir, .{});
+    const db_st_before = try std.Io.Dir.cwd().statFile(io, crashed_db_plain, .{});
+    const wal_st_before = try std.Io.Dir.cwd().statFile(io, crashed_wal, .{});
+    try std.testing.expect(wal_st_before.size > 0);
+
+    var snap_tmp_copy: ?[]u8 = null;
+    defer if (snap_tmp_copy) |p| gpa.free(p);
+    {
+        var ro = try Db.openFileReadOnlyAuto(gpa, io, crashed_db_z, crashed_db_plain, true);
+        defer ro.db.close();
+        try std.testing.expect(!ro.degraded_immutable);
+        try std.testing.expect(ro.db.ephemeral_snapshot != null);
+        snap_tmp_copy = try gpa.dupe(u8, ro.db.ephemeral_snapshot.?.dir_path);
+        try std.testing.expectEqual(@as(i64, 1), try ro.db.queryInt("SELECT COUNT(*) FROM global_config WHERE key = 'wal_only_key';"));
+    }
+
+    // Ephemeral temp dir cleaned on close(), zero `-shm` created, and zero size/mtime mutations!
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, snap_tmp_copy.?, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, crashed_shm, .{}));
+    const dir_st_after = try std.Io.Dir.cwd().statFile(io, crashed_dir, .{});
+    const db_st_after = try std.Io.Dir.cwd().statFile(io, crashed_db_plain, .{});
+    const wal_st_after = try std.Io.Dir.cwd().statFile(io, crashed_wal, .{});
+    try std.testing.expectEqual(dir_st_before.mtime.toNanoseconds(), dir_st_after.mtime.toNanoseconds());
+    try std.testing.expectEqual(db_st_before.size, db_st_after.size);
+    try std.testing.expectEqual(db_st_before.mtime.toNanoseconds(), db_st_after.mtime.toNanoseconds());
+    try std.testing.expectEqual(wal_st_before.size, wal_st_after.size);
+    try std.testing.expectEqual(wal_st_before.mtime.toNanoseconds(), wal_st_after.mtime.toNanoseconds());
+
+    // 0-byte `state.db-wal` uses `immutable=1` directly without creating `-shm` or ephemeral snapshot.
+    const empty_db_plain = try std.Io.Dir.path.join(gpa, &.{ empty_wal_dir, "state.db" });
+    defer gpa.free(empty_db_plain);
+    const empty_db_z = try gpa.dupeZ(u8, empty_db_plain);
+    defer gpa.free(empty_db_z);
+    const empty_wal = try std.fmt.allocPrint(gpa, "{s}-wal", .{empty_db_plain});
+    defer gpa.free(empty_wal);
+    const empty_shm = try std.fmt.allocPrint(gpa, "{s}-shm", .{empty_db_plain});
+    defer gpa.free(empty_shm);
+    try std.Io.Dir.copyFile(std.Io.Dir.cwd(), crashed_db_plain, std.Io.Dir.cwd(), empty_db_plain, io, .{ .replace = true });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = empty_wal, .data = "" });
+    {
+        var ro_empty = try Db.openFileReadOnlyAuto(gpa, io, empty_db_z, empty_db_plain, true);
+        defer ro_empty.db.close();
+        try std.testing.expect(!ro_empty.degraded_immutable);
+        try std.testing.expect(ro_empty.db.ephemeral_snapshot == null);
+    }
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, empty_shm, .{}));
+}
+
+test "concurrent v2.0.2 schema migrations serialize inside BEGIN IMMEDIATE without duplicate column errors" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const sdb_z = try std.fmt.allocPrintSentinel(gpa, "{s}/v202_state.db", .{root}, 0);
+    defer gpa.free(sdb_z);
+    const rdb_z = try std.fmt.allocPrintSentinel(gpa, "{s}/v202_resources.db", .{root}, 0);
+    defer gpa.free(rdb_z);
+
+    {
+        var sdb = try Db.openFile(sdb_z);
+        defer sdb.close();
+        try sdb.initSchemaV2();
+        try sdb.exec(
+            \\DROP TABLE resource_locks;
+            \\DROP TABLE project_slot_allocations;
+            \\CREATE TABLE project_slot_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, node_id TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
+            \\DROP TABLE host_resource_allocations;
+            \\CREATE TABLE host_resource_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, owner_token TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
+        );
+    }
+    {
+        var rdb = try Db.openFile(rdb_z);
+        defer rdb.close();
+        try rdb.initHostResourcesSchema();
+        try rdb.exec(
+            \\DROP TABLE resource_locks;
+            \\DROP TABLE host_resource_allocations;
+            \\CREATE TABLE host_resource_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, owner_token TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
+        );
+    }
+
+    const num_threads = 8;
+    var ready_count: std.atomic.Value(usize) = .init(0);
+    var go: std.atomic.Value(bool) = .init(false);
+
+    const UpgradeWorker = struct {
+        sdb_z: [:0]const u8,
+        rdb_z: [:0]const u8,
+        ready: *std.atomic.Value(usize),
+        go: *std.atomic.Value(bool),
+        err: ?Error = null,
+
+        fn run(ctx: *@This()) void {
+            var sdb = Db.openFile(ctx.sdb_z) catch |e| {
+                ctx.err = e;
+                _ = ctx.ready.fetchAdd(1, .acq_rel);
+                return;
+            };
+            defer sdb.close();
+            var rdb = Db.openFile(ctx.rdb_z) catch |e| {
+                ctx.err = e;
+                _ = ctx.ready.fetchAdd(1, .acq_rel);
+                return;
+            };
+            defer rdb.close();
+
+            _ = ctx.ready.fetchAdd(1, .acq_rel);
+            while (!ctx.go.load(.acquire)) std.atomic.spinLoopHint();
+
+            sdb.initSchemaV2() catch |e| {
+                ctx.err = e;
+                return;
+            };
+            rdb.initHostResourcesSchema() catch |e| {
+                ctx.err = e;
+                return;
+            };
+        }
+    };
+
+    var workers: [num_threads]UpgradeWorker = undefined;
+    var threads: [num_threads]std.Thread = undefined;
+    for (0..num_threads) |i| {
+        workers[i] = .{ .sdb_z = sdb_z, .rdb_z = rdb_z, .ready = &ready_count, .go = &go };
+        threads[i] = try std.Thread.spawn(.{}, UpgradeWorker.run, .{&workers[i]});
+    }
+    while (ready_count.load(.acquire) < num_threads) std.atomic.spinLoopHint();
+    go.store(true, .release);
+    for (&threads) |*t| t.join();
+
+    for (&workers) |w| {
+        if (w.err) |e| return e;
+    }
+
+    var sdb = try Db.openFile(sdb_z);
+    defer sdb.close();
+    try std.testing.expect(try sdb.hasTable("resource_locks"));
+    try std.testing.expect(try sdb.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key"));
+    try std.testing.expect(try sdb.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"));
+
+    var rdb = try Db.openFile(rdb_z);
+    defer rdb.close();
+    try std.testing.expect(try rdb.hasTable("resource_locks"));
+    try std.testing.expect(try rdb.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"));
+}

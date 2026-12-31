@@ -1203,3 +1203,252 @@ test "E2E Upgrade & IPv6 Port Probe: v2.0.2 pre-slot_key read-only dry-run purit
     }
     try h.assertGlobalInvariants(baseline, .{ .repo_id = repo_id });
 }
+
+test "E2E Bindings & Slots 4: concurrent v2.0.2 slot_key migration (P1-1), project port vs bindings.ports non-collision (P1-3), and user slot named 'ports' (P1-4)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    var baseline = try hmod.HostGitSnapshot.capture(gpa, io, h.repo_root, &h.env_map);
+    defer baseline.deinit(gpa);
+
+    var repo_id: []u8 = undefined;
+    {
+        const ri = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(ri.stdout);
+        defer gpa.free(ri.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, ri.code);
+        var ji = try parseJsonTree(gpa, ri.stdout);
+        defer ji.deinit();
+        repo_id = try gpa.dupe(u8, ji.value.object.get("data").?.object.get("repo_id").?.string);
+    }
+    defer gpa.free(repo_id);
+
+    // 1. [P1-3] + [P1-4]: `port_pool: { base: 20000, stride: 1 }`, `ports: ["http"]`,
+    //    `slots: { "dbg": { "kind": "port", "scope": "project" }, "ports": { "kind": "port" } }`.
+    //    Verify `create a`, `create b --dry-run`, and `create b` produce 6 distinct ports across both workspaces
+    //    with zero collision between `bindings.ports`, `scope: "project"` `dbg`, and user slot `"ports"`.
+    try h.writeFile(
+        h.repo_root,
+        ".metafs/config.json",
+        \\{
+        \\  "version": 2,
+        \\  "bindings": {
+        \\    "port_pool": { "base": 20000, "stride": 1 },
+        \\    "ports": ["http"]
+        \\  },
+        \\  "slots": {
+        \\    "dbg":   { "kind": "port", "scope": "project" },
+        \\    "ports": { "kind": "port" }
+        \\  }
+        \\}
+    );
+
+    var all_ports: [6]i64 = undefined;
+    {
+        const ra = try h.runCli(&.{ "metafs", "create", "a", "--json" });
+        defer gpa.free(ra.stdout);
+        defer gpa.free(ra.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, ra.code);
+        var ja = try parseJsonTree(gpa, ra.stdout);
+        defer ja.deinit();
+        const ba = ja.value.object.get("data").?.object.get("bindings").?.object;
+        all_ports[0] = ba.get("ports").?.object.get("http").?.object.get("value").?.integer;
+        all_ports[1] = try std.fmt.parseInt(i64, ba.get("slots").?.object.get("dbg").?.string, 10);
+        all_ports[2] = try std.fmt.parseInt(i64, ba.get("slots").?.object.get("ports").?.string, 10);
+    }
+
+    var dry_b_http: i64 = 0;
+    var dry_b_dbg: i64 = 0;
+    var dry_b_ports: i64 = 0;
+    {
+        const rbd = try h.runCli(&.{ "metafs", "create", "b", "--dry-run", "--json" });
+        defer gpa.free(rbd.stdout);
+        defer gpa.free(rbd.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rbd.code);
+        var jbd = try parseJsonTree(gpa, rbd.stdout);
+        defer jbd.deinit();
+        const bbd = jbd.value.object.get("data").?.object.get("bindings").?.object;
+        dry_b_http = bbd.get("ports").?.object.get("http").?.object.get("value").?.integer;
+        dry_b_dbg = try std.fmt.parseInt(i64, bbd.get("slots").?.object.get("dbg").?.string, 10);
+        dry_b_ports = try std.fmt.parseInt(i64, bbd.get("slots").?.object.get("ports").?.string, 10);
+    }
+    {
+        const rb = try h.runCli(&.{ "metafs", "create", "b", "--json" });
+        defer gpa.free(rb.stdout);
+        defer gpa.free(rb.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rb.code);
+        var jb = try parseJsonTree(gpa, rb.stdout);
+        defer jb.deinit();
+        const bb = jb.value.object.get("data").?.object.get("bindings").?.object;
+        all_ports[3] = bb.get("ports").?.object.get("http").?.object.get("value").?.integer;
+        all_ports[4] = try std.fmt.parseInt(i64, bb.get("slots").?.object.get("dbg").?.string, 10);
+        all_ports[5] = try std.fmt.parseInt(i64, bb.get("slots").?.object.get("ports").?.string, 10);
+    }
+    try std.testing.expectEqual(dry_b_http, all_ports[3]);
+    try std.testing.expectEqual(dry_b_dbg, all_ports[4]);
+    try std.testing.expectEqual(dry_b_ports, all_ports[5]);
+    for (all_ports, 0..) |p1, i| {
+        for (all_ports[i + 1 ..]) |p2| {
+            try std.testing.expect(p1 != p2);
+        }
+    }
+    for ([_][:0]const u8{ "a", "b" }) |wn| {
+        const rr = try h.runCli(&.{ "metafs", "rm", wn, "--json" });
+        defer gpa.free(rr.stdout);
+        defer gpa.free(rr.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rr.code);
+    }
+
+    // Also test project-scoped user slot named `"ports"` alongside `bindings.ports`.
+    try h.writeFile(
+        h.repo_root,
+        ".metafs/config.json",
+        \\{
+        \\  "version": 2,
+        \\  "bindings": {
+        \\    "port_pool": { "base": 20000, "stride": 1 },
+        \\    "ports": ["http"]
+        \\  },
+        \\  "slots": {
+        \\    "ports": { "kind": "port", "scope": "project" }
+        \\  }
+        \\}
+    );
+    {
+        const rp = try h.runCli(&.{ "metafs", "create", "p-ports", "--json" });
+        defer gpa.free(rp.stdout);
+        defer gpa.free(rp.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rp.code);
+        var jp = try parseJsonTree(gpa, rp.stdout);
+        defer jp.deinit();
+        const bp = jp.value.object.get("data").?.object.get("bindings").?.object;
+        const p_http = bp.get("ports").?.object.get("http").?.object.get("value").?.integer;
+        const p_slot = try std.fmt.parseInt(i64, bp.get("slots").?.object.get("ports").?.string, 10);
+        try std.testing.expect(p_http != p_slot);
+
+        const rr = try h.runCli(&.{ "metafs", "rm", "p-ports", "--json" });
+        defer gpa.free(rr.stdout);
+        defer gpa.free(rr.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rr.code);
+    }
+
+    // 2. [P1-1] + [P1-3] + [P1-4] under concurrent stress:
+    //    Downgrade BOTH `state.db` and `resources.db` to `v2.0.2` (no `slot_key`, no `resource_locks`) and spawn
+    //    6 concurrent `create` threads using `stride: 1`, `bindings.ports: ["http"]`, `dbg` (`scope: "project"`),
+    //    and `ports` (`scope: "host"`). Verify 0 upgrade races and 18 distinct ports across all 6 workspaces!
+    try h.writeFile(
+        h.repo_root,
+        ".metafs/config.json",
+        \\{
+        \\  "version": 2,
+        \\  "bindings": {
+        \\    "port_pool": { "base": 20000, "stride": 1 },
+        \\    "ports": ["http"]
+        \\  },
+        \\  "slots": {
+        \\    "dbg":   { "kind": "port", "scope": "project" },
+        \\    "ports": { "kind": "port", "scope": "host" }
+        \\  }
+        \\}
+    );
+    const sdb_plain = try h.projectDbPath(gpa);
+    defer gpa.free(sdb_plain);
+    const sdb_z = try gpa.dupeZ(u8, sdb_plain);
+    defer gpa.free(sdb_z);
+    {
+        var sdb = try store.Db.openFile(sdb_z);
+        defer sdb.close();
+        try sdb.exec(
+            \\DROP TABLE IF EXISTS resource_locks;
+            \\DROP TABLE project_slot_allocations;
+            \\CREATE TABLE project_slot_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, node_id TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
+            \\DROP TABLE host_resource_allocations;
+            \\CREATE TABLE host_resource_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, owner_token TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
+        );
+    }
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    {
+        var rdb = try store.Db.openFile(rdb_z);
+        defer rdb.close();
+        try rdb.exec(
+            \\DROP TABLE IF EXISTS resource_locks;
+            \\DROP TABLE host_resource_allocations;
+            \\CREATE TABLE host_resource_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, owner_token TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
+        );
+    }
+
+    const num_workers = 6;
+    var ready_barrier: std.atomic.Value(usize) = .init(0);
+    var go_flag: std.atomic.Value(bool) = .init(false);
+    const ConcUpgradeCtx = struct {
+        h: *Harness,
+        idx: usize,
+        ready: *std.atomic.Value(usize),
+        go: *std.atomic.Value(bool),
+        ok: bool = false,
+        http_port: i64 = -1,
+        dbg_port: i64 = -1,
+        slot_ports: i64 = -1,
+
+        fn run(c: *@This()) void {
+            const a = c.h.allocator;
+            var nbuf: [32]u8 = undefined;
+            const name_z = std.fmt.bufPrintZ(&nbuf, "upconc-{d}", .{c.idx}) catch return;
+            _ = c.ready.fetchAdd(1, .acq_rel);
+            while (!c.go.load(.acquire)) std.atomic.spinLoopHint();
+
+            const r = c.h.runCli(&.{ "metafs", "create", name_z, "--json" }) catch return;
+            defer a.free(r.stdout);
+            defer a.free(r.stderr);
+            if (r.code != .ok) return;
+            var j = parseJsonTree(a, r.stdout) catch return;
+            defer j.deinit();
+            const b = j.value.object.get("data").?.object.get("bindings").?.object;
+            c.http_port = b.get("ports").?.object.get("http").?.object.get("value").?.integer;
+            c.dbg_port = std.fmt.parseInt(i64, b.get("slots").?.object.get("dbg").?.string, 10) catch return;
+            c.slot_ports = std.fmt.parseInt(i64, b.get("slots").?.object.get("ports").?.string, 10) catch return;
+            c.ok = true;
+        }
+    };
+
+    var ctxs: [num_workers]ConcUpgradeCtx = undefined;
+    var threads: [num_workers]std.Thread = undefined;
+    for (0..num_workers) |i| {
+        ctxs[i] = .{ .h = &h, .idx = i, .ready = &ready_barrier, .go = &go_flag };
+        threads[i] = try std.Thread.spawn(.{}, ConcUpgradeCtx.run, .{&ctxs[i]});
+    }
+    while (ready_barrier.load(.acquire) < num_workers) std.atomic.spinLoopHint();
+    go_flag.store(true, .release);
+    for (&threads) |*t| t.join();
+
+    var conc_ports: [num_workers * 3]i64 = undefined;
+    for (0..num_workers) |i| {
+        try std.testing.expect(ctxs[i].ok);
+        conc_ports[i * 3 + 0] = ctxs[i].http_port;
+        conc_ports[i * 3 + 1] = ctxs[i].dbg_port;
+        conc_ports[i * 3 + 2] = ctxs[i].slot_ports;
+    }
+    for (conc_ports, 0..) |p1, i| {
+        for (conc_ports[i + 1 ..]) |p2| {
+            try std.testing.expect(p1 != p2);
+        }
+    }
+
+    for (0..num_workers) |i| {
+        var nbuf: [32]u8 = undefined;
+        const name_z = try std.fmt.bufPrintZ(&nbuf, "upconc-{d}", .{i});
+        const rr = try h.runCli(&.{ "metafs", "rm", name_z, "--json" });
+        defer gpa.free(rr.stdout);
+        defer gpa.free(rr.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rr.code);
+    }
+    const cfg_local = try Dir.path.join(gpa, &.{ h.repo_root, ".metafs/config.json" });
+    defer gpa.free(cfg_local);
+    Dir.cwd().deleteFile(io, cfg_local) catch {};
+    try h.assertGlobalInvariants(baseline, .{ .repo_id = repo_id });
+}
