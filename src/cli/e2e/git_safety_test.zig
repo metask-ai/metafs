@@ -1305,6 +1305,10 @@ test "E2E Wave 2 P0-1 & P0-3: external restore protects preserved seeds/ignored/
         .{ .mode = "100644", .path = "caf\xc3\xa9.txt", .content = "nfc\n" },
         .{ .mode = "100644", .path = "cafe\xcc\x81.txt", .content = "nfd\n" },
     }, "external commit with NFC + NFD");
+    const ext_smp_collide_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/collide-smp-2f800", &.{
+        .{ .mode = "100644", .path = "\xf0\xaf\xa0\x80.txt", .content = "smp-2f800\n" },
+        .{ .mode = "100644", .path = "\xe4\xb8\xbd.txt", .content = "bmp-4e3d\n" },
+    }, "external commit with SMP U+2F800 + U+4E3D");
     const ext_submod_dir_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/submod-as-dir", &.{
         .{ .mode = "100644", .path = ".gitignore", .content = ".env\n*.ignored\ndist/\nvendor/lib\n" },
         .{ .mode = "100644", .path = "src.txt", .content = "vendor-as-tracked-dir\n" },
@@ -1372,6 +1376,8 @@ test "E2E Wave 2 P0-1 & P0-3: external restore protects preserved seeds/ignored/
     defer gpa.free(ext_df_spec);
     const ext_unicode_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_unicode_collide_sha}, 0);
     defer gpa.free(ext_unicode_spec);
+    const ext_smp_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_smp_collide_sha}, 0);
+    defer gpa.free(ext_smp_spec);
 
     // 1. P0-1 (direct `cursor` pin unpin path, `existing_cursor == null`):
     //    External restore to `ext_env_sha` MUST fail closed in preflight (both `--dry-run` and real,
@@ -1481,14 +1487,62 @@ test "E2E Wave 2 P0-1 & P0-3: external restore protects preserved seeds/ignored/
         for ([_][]const [:0]const u8{
             &.{ "metafs", "restore", "w-p0", ext_unicode_spec, "--dry-run", "--json" },
             &.{ "metafs", "restore", "w-p0", ext_unicode_spec, "--json" },
+            &.{ "metafs", "restore", "w-p0", ext_smp_spec, "--dry-run", "--json" },
+            &.{ "metafs", "restore", "w-p0", ext_smp_spec, "--json" },
         }) |argv| {
             const r_u = try h.runCli(argv);
             defer gpa.free(r_u.stdout);
             defer gpa.free(r_u.stderr);
             try std.testing.expectEqual(core.ExitCode.git_conflict, r_u.code);
             try std.testing.expect(!h.fileExists(work_dir, "caf\xc3\xa9.txt"));
+            try std.testing.expect(!h.fileExists(work_dir, "\xf0\xaf\xa0\x80.txt"));
             try std.testing.expect((try git.readRefIfExists(gpa, h.io, git_dir, cursor_next_ref, &h.env_map)) == null);
         }
+    }
+
+    // 4b. Wave 3 P0-1 & P0-3 E2E:
+    //     - Rename inherited seed `.env` -> `.ENV` on case-insensitive APFS and run `metafs restore w-p0 w-p0@base --clean-ignored`:
+    //       `.ENV` MUST survive as `inherited_seed` while post-clone `temp_post.ignored` is deleted!
+    //     - Verify real workspace index `git write-tree` matches `w-p0@base^{tree}` after restore!
+    if (git.runner.probeWorkTreeIgnoreCase(h.io, work_dir) and builtin.os.tag != .windows) {
+        const lower_env_z = try std.fmt.allocPrintSentinel(gpa, "{s}/.env", .{work_dir}, 0);
+        defer gpa.free(lower_env_z);
+        const upper_env_z = try std.fmt.allocPrintSentinel(gpa, "{s}/.ENV", .{work_dir}, 0);
+        defer gpa.free(upper_env_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.rename(lower_env_z.ptr, upper_env_z.ptr));
+        defer _ = std.c.rename(upper_env_z.ptr, lower_env_z.ptr);
+
+        try h.writeFile(work_dir, "temp_post.ignored", "must-be-deleted-by-clean-ignored\n");
+        for ([_][]const [:0]const u8{
+            &.{ "metafs", "restore", "w-p0", "w-p0@base", "--discard-changes", "--clean-ignored", "--dry-run", "--json" },
+            &.{ "metafs", "restore", "w-p0", "w-p0@base", "--discard-changes", "--clean-ignored", "--json" },
+        }) |argv| {
+            const r_alias = try h.runCli(argv);
+            defer gpa.free(r_alias.stdout);
+            defer gpa.free(r_alias.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r_alias.code);
+            var j_alias = try parseJsonTree(gpa, r_alias.stdout);
+            defer j_alias.deinit();
+            const d_alias = j_alias.value.object.get("data").?.object;
+            try std.testing.expect(d_alias.get("seeds_preserved").?.integer >= 2);
+        }
+        try std.testing.expect(!h.fileExists(work_dir, "temp_post.ignored"));
+        const upper_data = try h.readFile(work_dir, ".ENV");
+        defer gpa.free(upper_data);
+        try std.testing.expectEqualStrings("HOST_SEED_SECRET=never-overwrite\n", upper_data);
+
+        const ws_index_abs = try std.fmt.allocPrint(gpa, "{s}/index", .{Dir.path.dirname(work_dir).?});
+        defer gpa.free(ws_index_abs);
+        const ws_git_env: git.GitEnv = .{
+            .git_dir = git_dir,
+            .work_tree = work_dir,
+            .index_file = ws_index_abs,
+            .base_environ = &h.env_map,
+        };
+        var base_tree_res = try git.runBareGit(gpa, h.io, git_dir, &.{ "rev-parse", "--verify", "HEAD^{tree}" }, true, &h.env_map);
+        defer base_tree_res.deinit(gpa);
+        const base_tree_sha = git.parseShaHex(base_tree_res.stdout).?;
+        try git.rollback.verifyIndexWriteTreeMatches(gpa, h.io, ws_git_env, base_tree_sha);
     }
 
     // 5. Positive control: workspace created from a commit that ALREADY tracks `.env` restores `.env` normally!

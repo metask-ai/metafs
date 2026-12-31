@@ -743,17 +743,135 @@ const bmp_cf_multi = [_]CfMulti{
     .{ .cp = 0xfb17, .len = 2, .seq = .{ 0x0574, 0x056d, 0x0000 } },
 };
 
-fn lookupBmpNfd1Step(cp: u21) ?[2]u21 {
-    if (cp < 0x00c0 or cp >= 0x10000) return null;
-    if (cp >= 0xf900 and cp <= 0xfad9) {
-        const mapped = bmp_cjk_compat_nfd[cp - 0xf900];
+const smp_nfd_packed = [_]u64{
+    0x4426822132110ba, 0x4427022136110ba, 0x442ac2214a110ba, 0x444b82226211127, 0x444bc2226411127, 0x44d2c2268e1133e,
+    0x44d302268e11357, 0x44e0c22704113c9, 0x44e1422708113bb, 0x44e3822716113c2, 0x44e4422720113c9, 0x44f1422784113c2,
+    0x44f1c22784113b8, 0x44f2022784113c9, 0x452ec22972114ba, 0x452f022972114b0, 0x452f822972114bd, 0x456e822b70115af,
+    0x456ec22b72115af, 0x464e02326a11930, 0x584842c23c1611e, 0x584882c23c16129, 0x5848c2c23c1611f, 0x584902c2521611f,
+    0x584942c23c16120, 0x584982c2421611f, 0x5849c2c2441611f, 0x584a02c24216120, 0x5b5a02dace16d67, 0x5b5a42dac616d67,
+    0x5b5a82dad216d67, 0x745783a2ae1d165, 0x7457c3a2b01d165, 0x745803a2be1d16e, 0x745843a2be1d16f, 0x745883a2be1d170,
+    0x7458c3a2be1d171, 0x745903a2be1d172, 0x746ec3a3721d165, 0x746f03a3741d165, 0x746f43a3761d16e, 0x746f83a3781d16e,
+    0x746fc3a3761d16f, 0x747003a3781d16f,
+};
+
+const smp_cjk_compat_nfd = [_]u21{
+    0x4e3d, 0x4e38, 0x4e41, 0x20122, 0x4f60, 0x4fae, 0x4fbb, 0x5002, 0x507a, 0x5099, 0x50e7, 0x50cf,
+    0x349e, 0x2063a, 0x514d, 0x5154, 0x5164, 0x5177, 0x2051c, 0x34b9, 0x5167, 0x518d, 0x2054b, 0x5197,
+    0x51a4, 0x4ecc, 0x51ac, 0x51b5, 0x291df, 0x51f5, 0x5203, 0x34df, 0x523b, 0x5246, 0x5272, 0x5277,
+    0x3515, 0x52c7, 0x52c9, 0x52e4, 0x52fa, 0x5305, 0x5306, 0x5317, 0x5349, 0x5351, 0x535a, 0x5373,
+    0x537d, 0x537f, 0x537f, 0x537f, 0x20a2c, 0x7070, 0x53ca, 0x53df, 0x20b63, 0x53eb, 0x53f1, 0x5406,
+    0x549e, 0x5438, 0x5448, 0x5468, 0x54a2, 0x54f6, 0x5510, 0x5553, 0x5563, 0x5584, 0x5584, 0x5599,
+    0x55ab, 0x55b3, 0x55c2, 0x5716, 0x5606, 0x5717, 0x5651, 0x5674, 0x5207, 0x58ee, 0x57ce, 0x57f4,
+    0x580d, 0x578b, 0x5832, 0x5831, 0x58ac, 0x214e4, 0x58f2, 0x58f7, 0x5906, 0x591a, 0x5922, 0x5962,
+    0x216a8, 0x216ea, 0x59ec, 0x5a1b, 0x5a27, 0x59d8, 0x5a66, 0x36ee, 0x36fc, 0x5b08, 0x5b3e, 0x5b3e,
+    0x219c8, 0x5bc3, 0x5bd8, 0x5be7, 0x5bf3, 0x21b18, 0x5bff, 0x5c06, 0x5f53, 0x5c22, 0x3781, 0x5c60,
+    0x5c6e, 0x5cc0, 0x5c8d, 0x21de4, 0x5d43, 0x21de6, 0x5d6e, 0x5d6b, 0x5d7c, 0x5de1, 0x5de2, 0x382f,
+    0x5dfd, 0x5e28, 0x5e3d, 0x5e69, 0x3862, 0x22183, 0x387c, 0x5eb0, 0x5eb3, 0x5eb6, 0x5eca, 0x2a392,
+    0x5efe, 0x22331, 0x22331, 0x8201, 0x5f22, 0x5f22, 0x38c7, 0x232b8, 0x261da, 0x5f62, 0x5f6b, 0x38e3,
+    0x5f9a, 0x5fcd, 0x5fd7, 0x5ff9, 0x6081, 0x393a, 0x391c, 0x6094, 0x226d4, 0x60c7, 0x6148, 0x614c,
+    0x614e, 0x614c, 0x617a, 0x618e, 0x61b2, 0x61a4, 0x61af, 0x61de, 0x61f2, 0x61f6, 0x6210, 0x621b,
+    0x625d, 0x62b1, 0x62d4, 0x6350, 0x22b0c, 0x633d, 0x62fc, 0x6368, 0x6383, 0x63e4, 0x22bf1, 0x6422,
+    0x63c5, 0x63a9, 0x3a2e, 0x6469, 0x647e, 0x649d, 0x6477, 0x3a6c, 0x654f, 0x656c, 0x2300a, 0x65e3,
+    0x66f8, 0x6649, 0x3b19, 0x6691, 0x3b08, 0x3ae4, 0x5192, 0x5195, 0x6700, 0x669c, 0x80ad, 0x43d9,
+    0x6717, 0x671b, 0x6721, 0x675e, 0x6753, 0x233c3, 0x3b49, 0x67fa, 0x6785, 0x6852, 0x6885, 0x2346d,
+    0x688e, 0x681f, 0x6914, 0x3b9d, 0x6942, 0x69a3, 0x69ea, 0x6aa8, 0x236a3, 0x6adb, 0x3c18, 0x6b21,
+    0x238a7, 0x6b54, 0x3c4e, 0x6b72, 0x6b9f, 0x6bba, 0x6bbb, 0x23a8d, 0x21d0b, 0x23afa, 0x6c4e, 0x23cbc,
+    0x6cbf, 0x6ccd, 0x6c67, 0x6d16, 0x6d3e, 0x6d77, 0x6d41, 0x6d69, 0x6d78, 0x6d85, 0x23d1e, 0x6d34,
+    0x6e2f, 0x6e6e, 0x3d33, 0x6ecb, 0x6ec7, 0x23ed1, 0x6df9, 0x6f6e, 0x23f5e, 0x23f8e, 0x6fc6, 0x7039,
+    0x701e, 0x701b, 0x3d96, 0x704a, 0x707d, 0x7077, 0x70ad, 0x20525, 0x7145, 0x24263, 0x719c, 0x243ab,
+    0x7228, 0x7235, 0x7250, 0x24608, 0x7280, 0x7295, 0x24735, 0x24814, 0x737a, 0x738b, 0x3eac, 0x73a5,
+    0x3eb8, 0x3eb8, 0x7447, 0x745c, 0x7471, 0x7485, 0x74ca, 0x3f1b, 0x7524, 0x24c36, 0x753e, 0x24c92,
+    0x7570, 0x2219f, 0x7610, 0x24fa1, 0x24fb8, 0x25044, 0x3ffc, 0x4008, 0x76f4, 0x250f3, 0x250f2, 0x25119,
+    0x25133, 0x771e, 0x771f, 0x771f, 0x774a, 0x4039, 0x778b, 0x4046, 0x4096, 0x2541d, 0x784e, 0x788c,
+    0x78cc, 0x40e3, 0x25626, 0x7956, 0x2569a, 0x256c5, 0x798f, 0x79eb, 0x412f, 0x7a40, 0x7a4a, 0x7a4f,
+    0x2597c, 0x25aa7, 0x25aa7, 0x7aee, 0x4202, 0x25bab, 0x7bc6, 0x7bc9, 0x4227, 0x25c80, 0x7cd2, 0x42a0,
+    0x7ce8, 0x7ce3, 0x7d00, 0x25f86, 0x7d63, 0x4301, 0x7dc7, 0x7e02, 0x7e45, 0x4334, 0x26228, 0x26247,
+    0x4359, 0x262d9, 0x7f7a, 0x2633e, 0x7f95, 0x7ffa, 0x8005, 0x264da, 0x26523, 0x8060, 0x265a8, 0x8070,
+    0x2335f, 0x43d5, 0x80b2, 0x8103, 0x440b, 0x813e, 0x5ab5, 0x267a7, 0x267b5, 0x23393, 0x2339c, 0x8201,
+    0x8204, 0x8f9e, 0x446b, 0x8291, 0x828b, 0x829d, 0x52b3, 0x82b1, 0x82b3, 0x82bd, 0x82e6, 0x26b3c,
+    0x82e5, 0x831d, 0x8363, 0x83ad, 0x8323, 0x83bd, 0x83e7, 0x8457, 0x8353, 0x83ca, 0x83cc, 0x83dc,
+    0x26c36, 0x26d6b, 0x26cd5, 0x452b, 0x84f1, 0x84f3, 0x8516, 0x273ca, 0x8564, 0x26f2c, 0x455d, 0x4561,
+    0x26fb1, 0x270d2, 0x456b, 0x8650, 0x865c, 0x8667, 0x8669, 0x86a9, 0x8688, 0x870e, 0x86e2, 0x8779,
+    0x8728, 0x876b, 0x8786, 0x45d7, 0x87e1, 0x8801, 0x45f9, 0x8860, 0x8863, 0x27667, 0x88d7, 0x88de,
+    0x4635, 0x88fa, 0x34bb, 0x278ae, 0x27966, 0x46be, 0x46c7, 0x8aa0, 0x8aed, 0x8b8a, 0x8c55, 0x27ca8,
+    0x8cab, 0x8cc1, 0x8d1b, 0x8d77, 0x27f2f, 0x20804, 0x8dcb, 0x8dbc, 0x8df0, 0x208de, 0x8ed4, 0x8f38,
+    0x285d2, 0x285ed, 0x9094, 0x90f1, 0x9111, 0x2872e, 0x911b, 0x9238, 0x92d7, 0x92d8, 0x927c, 0x93f9,
+    0x9415, 0x28bfa, 0x958b, 0x4995, 0x95b7, 0x28d77, 0x49e6, 0x96c3, 0x5db2, 0x9723, 0x29145, 0x2921a,
+    0x4a6e, 0x4a76, 0x97e0, 0x2940a, 0x4ab2, 0x29496, 0x980b, 0x980b, 0x9829, 0x295b6, 0x98e2, 0x4b33,
+    0x9929, 0x99a7, 0x99c2, 0x99fe, 0x4bce, 0x29b30, 0x9b12, 0x9c40, 0x9cfd, 0x4cce, 0x4ced, 0x9d67,
+    0x2a0ce, 0x4cf8, 0x2a105, 0x2a20e, 0x2a291, 0x9ebb, 0x4d56, 0x9ef9, 0x9efe, 0x9f05, 0x9f0f, 0x9f16,
+    0x9f3b, 0x2a600,
+};
+
+const smp_ccc_packed = [_]u64{
+    0x203fa101fddc, 0x205c0102e0dc, 0x206ec1037ae6, 0x2141a10a0ddc, 0x2141e10a0fe6, 0x2147010a38e6,
+    0x2147210a3901, 0x2147410a3adc, 0x2147e10a3f09, 0x215ca10ae5e6, 0x215cc10ae6dc, 0x21a4810d27e6,
+    0x21ad210d6de6, 0x21d5610eace6, 0x21df410efbdc, 0x21dfa10effdc, 0x21e8c10f47dc, 0x21e9010f4ae6,
+    0x21e9610f4bdc, 0x21e9810f4ce6, 0x21e9a10f50dc, 0x21f0410f82e6, 0x21f0610f83dc, 0x21f0810f84e6,
+    0x21f0a10f85dc, 0x2208c1104609, 0x220e01107009, 0x220fe1107f09, 0x22172110b909, 0x22174110ba07,
+    0x2220011102e6, 0x222661113409, 0x222e61117307, 0x22380111c009, 0x22394111ca07, 0x2246a1123509,
+    0x2246c1123607, 0x225d2112e907, 0x225d4112ea09, 0x226761133c07, 0x2269a1134d09, 0x226cc1136ce6,
+    0x226e011374e6, 0x2279c113d009, 0x228841144209, 0x2288c1144607, 0x228bc1145ee6, 0x22984114c209,
+    0x22986114c307, 0x22b7e115bf09, 0x22b80115c007, 0x22c7e1163f09, 0x22d6c116b609, 0x22d6e116b707,
+    0x22e561172b09, 0x230721183909, 0x230741183a07, 0x2327a1193e09, 0x232861194307, 0x233c0119e009,
+    0x2346811a3409, 0x2348e11a4709, 0x2353211a9909, 0x2387e11c3f09, 0x23a8411d4207, 0x23a8811d4509,
+    0x23b2e11d9709, 0x23e8211f4209, 0x2c25e1612f09, 0x2d5e016af401, 0x2d66016b36e6, 0x2dfe016ff106,
+    0x3793c1bc9e01, 0x3a2ca1d166d8, 0x3a2ce1d16901, 0x3a2da1d16de2, 0x3a2dc1d172d8, 0x3a2f61d182dc,
+    0x3a30a1d189e6, 0x3a3141d18bdc, 0x3a3541d1ade6, 0x3a4841d244e6, 0x3c0001e006e6, 0x3c0101e018e6,
+    0x3c0361e021e6, 0x3c0461e024e6, 0x3c04c1e02ae6, 0x3c11e1e08fe6, 0x3c2601e136e6, 0x3c55c1e2aee6,
+    0x3c5d81e2efe6, 0x3c9d81e4ede8, 0x3c9dc1e4eedc, 0x3c9de1e4efe6, 0x3cbdc1e5eee6, 0x3cbde1e5efdc,
+    0x3cdc61e6e3e6, 0x3cdcc1e6e6e6, 0x3cddc1e6efe6, 0x3cdea1e6f5e6, 0x3d1a01e8d6dc, 0x3d2881e949e6,
+    0x3d2941e94a07,
+};
+
+const SmpCfRun = struct { start: u21, end: u21, delta: i21 };
+const smp_cf_runs = [_]SmpCfRun{
+    .{ .start = 0x10400, .end = 0x10427, .delta = 40 },
+    .{ .start = 0x104b0, .end = 0x104d3, .delta = 40 },
+    .{ .start = 0x10570, .end = 0x1057a, .delta = 39 },
+    .{ .start = 0x1057c, .end = 0x1058a, .delta = 39 },
+    .{ .start = 0x1058c, .end = 0x10592, .delta = 39 },
+    .{ .start = 0x10594, .end = 0x10595, .delta = 39 },
+    .{ .start = 0x10c80, .end = 0x10cb2, .delta = 64 },
+    .{ .start = 0x10d50, .end = 0x10d65, .delta = 32 },
+    .{ .start = 0x118a0, .end = 0x118bf, .delta = 32 },
+    .{ .start = 0x16e40, .end = 0x16e5f, .delta = 32 },
+    .{ .start = 0x16ea0, .end = 0x16eb8, .delta = 27 },
+    .{ .start = 0x1e900, .end = 0x1e921, .delta = 34 },
+};
+
+fn lookupNfd1Step(cp: u21) ?[2]u21 {
+    if (cp < 0x00c0 or cp > 0x10ffff) return null;
+    if (cp < 0x10000) {
+        if (cp >= 0xf900 and cp <= 0xfad9) {
+            const mapped = bmp_cjk_compat_nfd[cp - 0xf900];
+            return if (mapped != 0) .{ mapped, 0 } else null;
+        }
+        var lo: usize = 0;
+        var hi: usize = bmp_nfd_packed.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const e = bmp_nfd_packed[mid];
+            const k: u21 = @intCast(e >> 42);
+            if (k == cp) {
+                return .{
+                    @intCast((e >> 21) & 0x1fffff),
+                    @intCast(e & 0x1fffff),
+                };
+            }
+            if (k < cp) lo = mid + 1 else hi = mid;
+        }
+        return null;
+    }
+    if (cp >= 0x2f800 and cp <= 0x2fa1d) {
+        const mapped = smp_cjk_compat_nfd[cp - 0x2f800];
         return if (mapped != 0) .{ mapped, 0 } else null;
     }
     var lo: usize = 0;
-    var hi: usize = bmp_nfd_packed.len;
+    var hi: usize = smp_nfd_packed.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        const e = bmp_nfd_packed[mid];
+        const e = smp_nfd_packed[mid];
         const k: u21 = @intCast(e >> 42);
         if (k == cp) {
             return .{
@@ -779,7 +897,7 @@ fn decomposeCpRecursive(
         if (t != 0) try out.append(allocator, 0x11a7 + t);
         return;
     }
-    if (lookupBmpNfd1Step(cp)) |pair| {
+    if (lookupNfd1Step(cp)) |pair| {
         try decomposeCpRecursive(allocator, pair[0], out);
         if (pair[1] != 0) try decomposeCpRecursive(allocator, pair[1], out);
         return;
@@ -787,15 +905,33 @@ fn decomposeCpRecursive(
     try out.append(allocator, cp);
 }
 
-fn lookupBmpCcc(cp: u21) u8 {
-    if (cp < 0x0300 or cp >= 0x10000) return 0;
+fn lookupCcc(cp: u21) u8 {
+    if (cp < 0x0300 or cp > 0x10ffff) return 0;
+    if (cp < 0x10000) {
+        var lo: usize = 0;
+        var hi: usize = bmp_ccc_packed.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const e = bmp_ccc_packed[mid];
+            const start: u21 = @intCast(e >> 24);
+            const end: u21 = @intCast((e >> 8) & 0xffff);
+            if (cp < start) {
+                hi = mid;
+            } else if (cp > end) {
+                lo = mid + 1;
+            } else {
+                return @intCast(e & 0xff);
+            }
+        }
+        return 0;
+    }
     var lo: usize = 0;
-    var hi: usize = bmp_ccc_packed.len;
+    var hi: usize = smp_ccc_packed.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        const e = bmp_ccc_packed[mid];
-        const start: u21 = @intCast(e >> 24);
-        const end: u21 = @intCast((e >> 8) & 0xffff);
+        const e = smp_ccc_packed[mid];
+        const start: u21 = @intCast(e >> 29);
+        const end: u21 = @intCast((e >> 8) & 0x1fffff);
         if (cp < start) {
             hi = mid;
         } else if (cp > end) {
@@ -810,11 +946,11 @@ fn lookupBmpCcc(cp: u21) u8 {
 fn sortCanonicalCombining(cps: []u21) void {
     var idx: usize = 1;
     while (idx < cps.len) : (idx += 1) {
-        const c = lookupBmpCcc(cps[idx]);
+        const c = lookupCcc(cps[idx]);
         if (c == 0) continue;
         var k = idx;
         while (k > 0) {
-            const prev_c = lookupBmpCcc(cps[k - 1]);
+            const prev_c = lookupCcc(cps[k - 1]);
             if (prev_c == 0 or prev_c <= c) break;
             const tmp = cps[k];
             cps[k] = cps[k - 1];
@@ -824,26 +960,35 @@ fn sortCanonicalCombining(cps: []u21) void {
     }
 }
 
-fn casefoldSingleBmp(cp: u21) ?u21 {
+fn casefoldSingle(cp: u21) ?u21 {
     if (cp < 0x80) return if (cp >= 'A' and cp <= 'Z') cp + 32 else null;
-    if (cp >= 0x10000) return null;
-    var lo: usize = 0;
-    var hi: usize = bmp_cf_runs_packed.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const e = bmp_cf_runs_packed[mid];
-        const start: u21 = @intCast(e >> 48);
-        const end: u21 = @intCast((e >> 32) & 0xffff);
-        if (cp < start) {
-            hi = mid;
-        } else if (cp > end) {
-            lo = mid + 1;
-        } else {
-            const stride: u21 = @intCast((e >> 24) & 0xff);
-            if (stride == 2 and ((cp - start) & 1) != 0) return null;
-            const raw_d: u24 = @intCast(e & 0xffffff);
-            const delta: i32 = @as(i24, @bitCast(raw_d));
-            return @intCast(@as(i32, @intCast(cp)) + delta);
+    if (cp > 0x10ffff) return null;
+    if (cp < 0x10000) {
+        var lo: usize = 0;
+        var hi: usize = bmp_cf_runs_packed.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const e = bmp_cf_runs_packed[mid];
+            const start: u21 = @intCast(e >> 48);
+            const end: u21 = @intCast((e >> 32) & 0xffff);
+            if (cp < start) {
+                hi = mid;
+            } else if (cp > end) {
+                lo = mid + 1;
+            } else {
+                const stride: u21 = @intCast((e >> 24) & 0xff);
+                if (stride == 2 and ((cp - start) & 1) != 0) return null;
+                const raw_d: u24 = @intCast(e & 0xffffff);
+                const delta: i32 = @as(i24, @bitCast(raw_d));
+                return @intCast(@as(i32, @intCast(cp)) + delta);
+            }
+        }
+        return null;
+    }
+    for (smp_cf_runs) |run| {
+        if (cp < run.start) break;
+        if (cp <= run.end) {
+            return @intCast(@as(i32, @intCast(cp)) + @as(i32, run.delta));
         }
     }
     return null;
@@ -900,7 +1045,7 @@ pub fn foldUnicodeComponent(
     else blk: {
         for (nfd_cps.items) |cp| {
             if (cp <= 0x10ffff) {
-                if (casefoldSingleBmp(cp)) |mapped| {
+                if (casefoldSingle(cp)) |mapped| {
                     try decomposeCpRecursive(allocator, mapped, &folded_cps);
                     continue;
                 }
@@ -1151,6 +1296,7 @@ const PruneParentCtx = struct {
     target_ancestor_inodes: *std.AutoHashMapUnmanaged(InodeType, void),
     target_ancestors_loaded: *bool,
     non_prunable_dirs: *std.StringHashMapUnmanaged(void),
+    fs_matcher: *const FsMatcher,
     seed_rel_paths: []const []const u8,
     ephemeral_rel_paths: []const []const u8,
     clean_build: bool,
@@ -1163,14 +1309,13 @@ fn isDirTreeOnlyEmptyOrSpecial(
     parent: Dir,
     name: []const u8,
     dir_rel: []const u8,
-    seed_rel_paths: []const []const u8,
-    ephemeral_rel_paths: []const []const u8,
+    fs_matcher: *const FsMatcher,
     clean_build: bool,
     depth: usize,
 ) bool {
     if (depth > max_dir_walk_depth) return false;
-    if (isPathOrParentOfAny(dir_rel, seed_rel_paths)) return false;
-    if (!clean_build and isPathOrParentOfAny(dir_rel, ephemeral_rel_paths)) return false;
+    if (fs_matcher.isSeedPathOrParent(allocator, dir_rel)) return false;
+    if (!clean_build and fs_matcher.isEphemeralPathOrParent(allocator, dir_rel)) return false;
 
     var child = openChildDirNoFollow(io, parent, name) catch |err| switch (err) {
         error.FileNotFound => return true,
@@ -1186,8 +1331,8 @@ fn isDirTreeOnlyEmptyOrSpecial(
         const child_rel = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_rel, entry.name }) catch return false;
         defer allocator.free(child_rel);
 
-        if (isPathOrParentOfAny(child_rel, seed_rel_paths)) return false;
-        if (!clean_build and seeds.matchesAnyPattern(child_rel, ephemeral_rel_paths)) return false;
+        if (fs_matcher.isSeedPathOrParent(allocator, child_rel)) return false;
+        if (!clean_build and fs_matcher.matchesEphemeral(allocator, child_rel)) return false;
 
         const kind: Io.File.Kind = switch (entry.kind) {
             .unknown => blk: {
@@ -1207,8 +1352,7 @@ fn isDirTreeOnlyEmptyOrSpecial(
                 child,
                 entry.name,
                 child_rel,
-                seed_rel_paths,
-                ephemeral_rel_paths,
+                fs_matcher,
                 clean_build,
                 depth + 1,
             )) return false;
@@ -1229,8 +1373,8 @@ fn pruneEmptyParentsAtRoot(
     while (current) |dir_rel| {
         if (dir_rel.len == 0 or std.mem.eql(u8, dir_rel, ".")) break;
         if (ctx.non_prunable_dirs.contains(dir_rel)) break;
-        if (isPathOrParentOfAny(dir_rel, ctx.seed_rel_paths)) break;
-        if (!ctx.clean_build and isPathOrParentOfAny(dir_rel, ctx.ephemeral_rel_paths)) break;
+        if (ctx.fs_matcher.isSeedPathOrParent(ctx.allocator, dir_rel)) break;
+        if (!ctx.clean_build and ctx.fs_matcher.isEphemeralPathOrParent(ctx.allocator, dir_rel)) break;
 
         var ph = openParentDirNoFollow(io, root_dir, dir_rel) catch break;
         const ok = if (ph.dir.deleteDir(io, ph.leaf)) |_|
@@ -1270,8 +1414,7 @@ fn pruneEmptyParentsAtRoot(
                         ph.dir,
                         ph.leaf,
                         dir_rel,
-                        ctx.seed_rel_paths,
-                        ctx.ephemeral_rel_paths,
+                        ctx.fs_matcher,
                         ctx.clean_build,
                         0,
                     ))
@@ -1419,6 +1562,132 @@ fn isPathOrParentOfAny(rel_path: []const u8, candidates: []const []const u8) boo
     return false;
 }
 
+fn foldRelPathOwned(
+    allocator: std.mem.Allocator,
+    raw_path: []const u8,
+    ignore_case: bool,
+    ignore_unicode_norm: bool,
+) std.mem.Allocator.Error![]u8 {
+    const norm = runner.normalizeRelPath(raw_path);
+    if (norm.len == 0 or (!ignore_case and !ignore_unicode_norm)) {
+        return allocator.dupe(u8, norm);
+    }
+    if (!sliceHasNonAscii(norm)) {
+        if (!ignore_case) return allocator.dupe(u8, norm);
+        const out = try allocator.alloc(u8, norm.len);
+        for (norm, 0..) |c, idx| out[idx] = std.ascii.toLower(c);
+        return out;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var it = std.mem.splitScalar(u8, norm, '/');
+    var first = true;
+    while (it.next()) |comp| {
+        if (!first) try out.append(allocator, '/');
+        first = false;
+        if (!sliceHasNonAscii(comp)) {
+            if (ignore_case) {
+                for (comp) |c| try out.append(allocator, std.ascii.toLower(c));
+            } else {
+                try out.appendSlice(allocator, comp);
+            }
+        } else {
+            const folded_comp = try foldUnicodeComponent(allocator, comp, ignore_case);
+            defer allocator.free(folded_comp);
+            try out.appendSlice(allocator, folded_comp);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn prefoldPatternSlice(
+    arena: std.mem.Allocator,
+    raw_list: []const []const u8,
+    ignore_case: bool,
+    ignore_unicode_norm: bool,
+) std.mem.Allocator.Error![]const []const u8 {
+    if (raw_list.len == 0 or (!ignore_case and !ignore_unicode_norm)) return &.{};
+    const out = try arena.alloc([]const u8, raw_list.len);
+    for (raw_list, 0..) |p, idx| {
+        out[idx] = try foldRelPathOwned(arena, p, ignore_case, ignore_unicode_norm);
+    }
+    return out;
+}
+
+/// Pre-folded pattern matcher unifying case-insensitive and Unicode-canonical-equivalent
+/// (`NFD` + Planes 0–16 case folding) matching for inherited seeds and ephemeral policies.
+const FsMatcher = struct {
+    ignore_case: bool,
+    ignore_unicode_norm: bool,
+    raw_seeds: []const []const u8,
+    raw_ephemeral: []const []const u8,
+    raw_ephemeral_policy: []const []const u8,
+    folded_seeds: []const []const u8 = &.{},
+    folded_ephemeral: []const []const u8 = &.{},
+    folded_ephemeral_policy: []const []const u8 = &.{},
+
+    fn init(
+        arena: std.mem.Allocator,
+        ignore_case: bool,
+        ignore_unicode_norm: bool,
+        seed_rel_paths: []const []const u8,
+        ephemeral_rel_paths: []const []const u8,
+        ephemeral_policy_paths: []const []const u8,
+    ) std.mem.Allocator.Error!FsMatcher {
+        return .{
+            .ignore_case = ignore_case,
+            .ignore_unicode_norm = ignore_unicode_norm,
+            .raw_seeds = seed_rel_paths,
+            .raw_ephemeral = ephemeral_rel_paths,
+            .raw_ephemeral_policy = ephemeral_policy_paths,
+            .folded_seeds = try prefoldPatternSlice(arena, seed_rel_paths, ignore_case, ignore_unicode_norm),
+            .folded_ephemeral = try prefoldPatternSlice(arena, ephemeral_rel_paths, ignore_case, ignore_unicode_norm),
+            .folded_ephemeral_policy = try prefoldPatternSlice(arena, ephemeral_policy_paths, ignore_case, ignore_unicode_norm),
+        };
+    }
+
+    fn isSeedPathOrParent(self: *const FsMatcher, fallback_allocator: std.mem.Allocator, rel_path: []const u8) bool {
+        if (isPathOrParentOfAny(rel_path, self.raw_seeds)) return true;
+        if (self.folded_seeds.len == 0) return false;
+        var sfb = std.heap.stackFallback(512, fallback_allocator);
+        const alloc = sfb.get();
+        const folded = foldRelPathOwned(alloc, rel_path, self.ignore_case, self.ignore_unicode_norm) catch return false;
+        defer alloc.free(folded);
+        return isPathOrParentOfAny(folded, self.folded_seeds);
+    }
+
+    fn isEphemeralPathOrParent(self: *const FsMatcher, fallback_allocator: std.mem.Allocator, rel_path: []const u8) bool {
+        if (isPathOrParentOfAny(rel_path, self.raw_ephemeral)) return true;
+        if (self.folded_ephemeral.len == 0) return false;
+        var sfb = std.heap.stackFallback(512, fallback_allocator);
+        const alloc = sfb.get();
+        const folded = foldRelPathOwned(alloc, rel_path, self.ignore_case, self.ignore_unicode_norm) catch return false;
+        defer alloc.free(folded);
+        return isPathOrParentOfAny(folded, self.folded_ephemeral);
+    }
+
+    fn matchesEphemeral(self: *const FsMatcher, fallback_allocator: std.mem.Allocator, rel_path: []const u8) bool {
+        if (seeds.matchesAnyPattern(rel_path, self.raw_ephemeral)) return true;
+        if (self.folded_ephemeral.len == 0) return false;
+        var sfb = std.heap.stackFallback(512, fallback_allocator);
+        const alloc = sfb.get();
+        const folded = foldRelPathOwned(alloc, rel_path, self.ignore_case, self.ignore_unicode_norm) catch return false;
+        defer alloc.free(folded);
+        return seeds.matchesAnyPattern(folded, self.folded_ephemeral);
+    }
+
+    fn matchesEphemeralPolicy(self: *const FsMatcher, fallback_allocator: std.mem.Allocator, rel_path: []const u8) bool {
+        if (seeds.matchesAnyPattern(rel_path, self.raw_ephemeral_policy)) return true;
+        if (self.folded_ephemeral_policy.len == 0) return false;
+        var sfb = std.heap.stackFallback(512, fallback_allocator);
+        const alloc = sfb.get();
+        const folded = foldRelPathOwned(alloc, rel_path, self.ignore_case, self.ignore_unicode_norm) catch return false;
+        defer alloc.free(folded);
+        return seeds.matchesAnyPattern(folded, self.folded_ephemeral_policy);
+    }
+};
+
 const PreservedLookupCache = struct {
     tracked_icase_loaded: bool = false,
     tracked_icase_file: ICaseStringMap = .empty,
@@ -1445,12 +1714,14 @@ const PreservedLookupCache = struct {
 };
 
 const DeletableCtx = struct {
+    allocator: std.mem.Allocator,
     current_tracked: *const TrackedModeMap,
     current_tracked_ancestors: *const std.StringHashMapUnmanaged(void),
     current_tracked_icase_ancestors: *const ICaseStringSet,
     target_map: *const std.StringHashMapUnmanaged(TargetEntry),
     untracked_set: *const std.StringHashMapUnmanaged(void),
     deletable_ignored: []const []const u8,
+    fs_matcher: *const FsMatcher,
     seed_rel_paths: []const []const u8,
     ephemeral_rel_paths: []const []const u8,
     ephemeral_policy_paths: []const []const u8,
@@ -1478,13 +1749,13 @@ fn isNonDirScheduledForDelete(ctx: DeletableCtx, rel_path: []const u8) bool {
     if (ctx.target_map.contains(rel_path)) return false;
     if (ctx.current_tracked.get(rel_path)) |is_dir_like| {
         if (!is_dir_like) return true;
-        return !isPathOrParentOfAny(rel_path, ctx.seed_rel_paths);
+        return !ctx.fs_matcher.isSeedPathOrParent(ctx.allocator, rel_path);
     }
     if (ctx.untracked_set.contains(rel_path)) {
-        if (seeds.matchesAnyPattern(rel_path, ctx.ephemeral_policy_paths)) {
+        if (ctx.fs_matcher.matchesEphemeralPolicy(ctx.allocator, rel_path)) {
             return ctx.clean_build;
         }
-        if (isPathOrParentOfAny(rel_path, ctx.seed_rel_paths)) {
+        if (ctx.fs_matcher.isSeedPathOrParent(ctx.allocator, rel_path)) {
             return false;
         }
         return true;
@@ -1492,8 +1763,8 @@ fn isNonDirScheduledForDelete(ctx: DeletableCtx, rel_path: []const u8) bool {
     if (isPathCoveredByAnyDirOrExact(rel_path, ctx.deletable_ignored)) {
         return true;
     }
-    if (ctx.clean_build and seeds.matchesAnyPattern(rel_path, ctx.ephemeral_policy_paths) and
-        !isPathOrParentOfAny(rel_path, ctx.seed_rel_paths))
+    if (ctx.clean_build and ctx.fs_matcher.matchesEphemeralPolicy(ctx.allocator, rel_path) and
+        !ctx.fs_matcher.isSeedPathOrParent(ctx.allocator, rel_path))
     {
         return true;
     }
@@ -1659,12 +1930,6 @@ fn resolveOnDiskRelPathAndInodes(
     };
 }
 
-fn asciiLowerDup(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
-    const out = try allocator.alloc(u8, s.len);
-    for (s, 0..) |c, i| out[i] = std.ascii.toLower(c);
-    return out;
-}
-
 fn matchesAnyPatternForFs(
     allocator: std.mem.Allocator,
     rel_path: []const u8,
@@ -1672,14 +1937,15 @@ fn matchesAnyPatternForFs(
     ignore_case: bool,
 ) !bool {
     if (seeds.matchesAnyPattern(rel_path, patterns)) return true;
-    if (!ignore_case or patterns.len == 0) return false;
+    const ignore_unicode_norm = ignore_case or (comptime builtin.os.tag == .macos);
+    if ((!ignore_case and !ignore_unicode_norm) or patterns.len == 0) return false;
 
-    const lower_path = try asciiLowerDup(allocator, rel_path);
-    defer allocator.free(lower_path);
+    const folded_path = try foldRelPathOwned(allocator, rel_path, ignore_case, ignore_unicode_norm);
+    defer allocator.free(folded_path);
     for (patterns) |pat| {
-        const lower_pat = try asciiLowerDup(allocator, pat);
-        defer allocator.free(lower_pat);
-        if (seeds.matchesPathPattern(lower_path, lower_pat)) return true;
+        const folded_pat = try foldRelPathOwned(allocator, pat, ignore_case, ignore_unicode_norm);
+        defer allocator.free(folded_pat);
+        if (seeds.matchesPathPattern(folded_path, folded_pat)) return true;
     }
     return false;
 }
@@ -1710,7 +1976,7 @@ fn isCurrentlyTrackedOrAlias(
     want_dir_like: bool,
 ) !bool {
     if (ctx.current_tracked.get(rel_path)) |is_dir_like| {
-        if (is_dir_like == want_dir_like or !isPathOrParentOfAny(rel_path, ctx.seed_rel_paths)) return true;
+        if (is_dir_like == want_dir_like or !ctx.fs_matcher.isSeedPathOrParent(allocator, rel_path)) return true;
     }
     if (!ctx.ignore_case and (comptime builtin.os.tag != .macos)) return false;
 
@@ -2180,8 +2446,8 @@ fn verifyDirTreeAllDeletable(
     depth: usize,
 ) !void {
     if (depth > max_dir_walk_depth) return error.UnexpectedDirectory;
-    if (isPathOrParentOfAny(dir_rel, ctx.seed_rel_paths)) return error.UnexpectedDirectory;
-    if (!ctx.clean_build and isPathOrParentOfAny(dir_rel, ctx.ephemeral_rel_paths)) {
+    if (ctx.fs_matcher.isSeedPathOrParent(allocator, dir_rel)) return error.UnexpectedDirectory;
+    if (!ctx.clean_build and ctx.fs_matcher.isEphemeralPathOrParent(allocator, dir_rel)) {
         return error.UnexpectedDirectory;
     }
     var covered_by_deletable_ignored = ancestor_covered_by_deletable_ignored or
@@ -2226,8 +2492,8 @@ fn verifyDirTreeAllDeletable(
             defer sub.close(io);
             try verifyDirTreeAllDeletable(allocator, io, root_dir, sub, child_rel, ctx, covered_by_deletable_ignored, depth + 1);
         } else if (kind == .file or kind == .sym_link) {
-            if (isPathOrParentOfAny(child_rel, ctx.seed_rel_paths)) return error.UnexpectedDirectory;
-            if (!ctx.clean_build and seeds.matchesAnyPattern(child_rel, ctx.ephemeral_rel_paths)) {
+            if (ctx.fs_matcher.isSeedPathOrParent(allocator, child_rel)) return error.UnexpectedDirectory;
+            if (!ctx.clean_build and ctx.fs_matcher.matchesEphemeral(allocator, child_rel)) {
                 return error.UnexpectedDirectory;
             }
             if (!covered_by_deletable_ignored and !isNonDirScheduledForDelete(ctx, child_rel)) {
@@ -2244,8 +2510,8 @@ fn verifyDirTreeAllDeletable(
                 return error.UnexpectedDirectory;
             }
         } else if (isEphemeralSpecialKind(kind)) {
-            if (isPathOrParentOfAny(child_rel, ctx.seed_rel_paths)) return error.UnexpectedDirectory;
-            if (!ctx.clean_build and seeds.matchesAnyPattern(child_rel, ctx.ephemeral_rel_paths)) {
+            if (ctx.fs_matcher.isSeedPathOrParent(allocator, child_rel)) return error.UnexpectedDirectory;
+            if (!ctx.clean_build and ctx.fs_matcher.matchesEphemeral(allocator, child_rel)) {
                 return error.UnexpectedDirectory;
             }
         } else {
@@ -2454,6 +2720,244 @@ pub fn checkoutCommitToWorkTree(
     }
 }
 
+const DevIno = struct {
+    dev: u64,
+    ino: u64,
+};
+
+const DevInoStat = struct {
+    dev_ino: DevIno,
+    nlink: u64,
+    kind: Io.File.Kind,
+};
+
+fn expectedKindForTargetEntry(te: TargetEntry) Io.File.Kind {
+    if (te.isDirLike()) return .directory;
+    if (std.mem.eql(u8, te.mode, "120000")) return .sym_link;
+    return .file;
+}
+
+fn statDirDevIno(io: Io, dir: Dir) ?DevIno {
+    if (comptime builtin.os.tag == .linux) {
+        var sx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(
+            dir.handle,
+            "",
+            std.os.linux.AT.EMPTY_PATH,
+            .{ .TYPE = true, .INO = true },
+            &sx,
+        );
+        if (std.os.linux.errno(rc) != .SUCCESS) return null;
+        return .{
+            .dev = (@as(u64, sx.dev_major) << 32) | @as(u64, sx.dev_minor),
+            .ino = sx.ino,
+        };
+    }
+    if (comptime builtin.os.tag != .windows) {
+        var cst: std.c.Stat = undefined;
+        if (std.c.fstat(dir.handle, &cst) != 0) return null;
+        const dev_u64: u64 = if (@typeInfo(@TypeOf(cst.dev)).int.signedness == .signed)
+            @bitCast(@as(i64, cst.dev))
+        else
+            @intCast(cst.dev);
+        return .{ .dev = dev_u64, .ino = @intCast(cst.ino) };
+    }
+    const st = dir.stat(io) catch return null;
+    return .{ .dev = 0, .ino = @intCast(st.inode) };
+}
+
+fn fstatatLeafNoFollow(io: Io, dir: Dir, leaf: []const u8) ?DevInoStat {
+    if (comptime builtin.os.tag == .linux) {
+        var leaf_buf: [Dir.max_path_bytes + 1]u8 = undefined;
+        if (leaf.len >= leaf_buf.len) return null;
+        @memcpy(leaf_buf[0..leaf.len], leaf);
+        leaf_buf[leaf.len] = 0;
+        var sx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(
+            dir.handle,
+            @ptrCast(&leaf_buf),
+            std.os.linux.AT.SYMLINK_NOFOLLOW,
+            .{ .TYPE = true, .MODE = true, .NLINK = true, .INO = true },
+            &sx,
+        );
+        if (std.os.linux.errno(rc) != .SUCCESS) return null;
+        const kind: Io.File.Kind = switch (@as(u32, sx.mode) & std.os.linux.S.IFMT) {
+            std.os.linux.S.IFREG => .file,
+            std.os.linux.S.IFLNK => .sym_link,
+            std.os.linux.S.IFDIR => .directory,
+            std.os.linux.S.IFIFO => .named_pipe,
+            std.os.linux.S.IFSOCK => .unix_domain_socket,
+            else => .unknown,
+        };
+        return .{
+            .dev_ino = .{
+                .dev = (@as(u64, sx.dev_major) << 32) | @as(u64, sx.dev_minor),
+                .ino = sx.ino,
+            },
+            .nlink = @intCast(sx.nlink),
+            .kind = kind,
+        };
+    }
+    if (comptime builtin.os.tag != .windows) {
+        var leaf_buf: [Dir.max_path_bytes + 1]u8 = undefined;
+        if (leaf.len >= leaf_buf.len) return null;
+        @memcpy(leaf_buf[0..leaf.len], leaf);
+        leaf_buf[leaf.len] = 0;
+        var cst: std.c.Stat = undefined;
+        if (std.c.fstatat(dir.handle, @ptrCast(&leaf_buf), &cst, std.c.AT.SYMLINK_NOFOLLOW) != 0) return null;
+        const dev_u64: u64 = if (@typeInfo(@TypeOf(cst.dev)).int.signedness == .signed)
+            @bitCast(@as(i64, cst.dev))
+        else
+            @intCast(cst.dev);
+        const kind: Io.File.Kind = switch (cst.mode & std.c.S.IFMT) {
+            std.c.S.IFREG => .file,
+            std.c.S.IFLNK => .sym_link,
+            std.c.S.IFDIR => .directory,
+            std.c.S.IFIFO => .named_pipe,
+            std.c.S.IFSOCK => .unix_domain_socket,
+            else => .unknown,
+        };
+        return .{
+            .dev_ino = .{ .dev = dev_u64, .ino = @intCast(cst.ino) },
+            .nlink = @intCast(cst.nlink),
+            .kind = kind,
+        };
+    }
+    const st = dir.statFile(io, leaf, .{ .follow_symlinks = false }) catch return null;
+    return .{
+        .dev_ino = .{ .dev = 0, .ino = @intCast(st.inode) },
+        .nlink = @intCast(st.nlink),
+        .kind = st.kind,
+    };
+}
+
+fn statDevInoAtRootNoFollow(io: Io, root_dir: Dir, rel_path: []const u8) ?DevInoStat {
+    var ph = openParentDirNoFollow(io, root_dir, rel_path) catch return null;
+    defer ph.deinit(io);
+    return fstatatLeafNoFollow(io, ph.dir, ph.leaf);
+}
+
+fn dirHasAtLeastKDistinctDirentsForDevIno(io: Io, dir: Dir, want: DevIno, min_count: usize) bool {
+    var count: usize = 0;
+    var iter = dir.iterate();
+    while (iter.next(io) catch null) |entry| {
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        if (fstatatLeafNoFollow(io, dir, entry.name)) |est| {
+            if (est.dev_ino.dev == want.dev and est.dev_ino.ino == want.ino) {
+                count += 1;
+                if (count >= min_count) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Runs `git write-tree` on `env` and verifies the resulting 40-hex tree SHA matches `expected_tree_sha`.
+pub fn verifyIndexWriteTreeMatches(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: runner.GitEnv,
+    expected_tree_sha: [40]u8,
+) !void {
+    var wt_res = try runner.runExtGit(allocator, io, env, &.{"write-tree"}, true);
+    defer wt_res.deinit(allocator);
+    if (wt_res.exit_code != 0) return error.GitFailed;
+    const actual_tree_sha = runner.parseShaHex(wt_res.stdout) orelse return error.RestoreTreeMismatch;
+    if (!std.mem.eql(u8, &actual_tree_sha, &expected_tree_sha)) {
+        return error.RestoreTreeMismatch;
+    }
+}
+
+/// Verifies on disk after `checkout-index` that:
+/// 1. Every entry in `restore_paths` exists (`O_NOFOLLOW`) with its expected `Io.File.Kind`.
+/// 2. Every non-dir entry in `target_map` exists with expected kind, and no two distinct
+///    `target_map` paths share the same `(dev, ino)` unless they are pre-existing hardlinks
+///    (neither restored by `checkout-index`, non-directory, `nlink >= count`, and backed by
+///    distinct physical directory entries rather than case/Unicode filesystem aliases).
+fn verifyPostCheckoutWorktree(
+    allocator: std.mem.Allocator,
+    io: Io,
+    root_dir: Dir,
+    target_map: *const std.StringHashMapUnmanaged(TargetEntry),
+    restore_paths: []const []const u8,
+) !void {
+    var restore_set: std.StringHashMapUnmanaged(void) = .empty;
+    defer restore_set.deinit(allocator);
+    try restore_set.ensureTotalCapacity(allocator, @intCast(restore_paths.len));
+    for (restore_paths) |rel| {
+        restore_set.putAssumeCapacity(rel, {});
+        const te = target_map.get(rel) orelse return error.RestoreWorktreeMismatch;
+        const st = statDevInoAtRootNoFollow(io, root_dir, rel) orelse return error.RestoreWorktreeMismatch;
+        if (st.kind != expectedKindForTargetEntry(te)) return error.RestoreWorktreeMismatch;
+    }
+
+    const SeenRecord = struct {
+        first_rel: []const u8,
+        any_restored: bool,
+        count: u64,
+    };
+    var seen_inodes: std.AutoHashMapUnmanaged(DevIno, SeenRecord) = .empty;
+    defer seen_inodes.deinit(allocator);
+    try seen_inodes.ensureTotalCapacity(allocator, @intCast(target_map.count()));
+
+    var dup_inodes: std.ArrayList(DevIno) = .empty;
+    defer dup_inodes.deinit(allocator);
+
+    var t_it = target_map.iterator();
+    while (t_it.next()) |kv| {
+        const rel = kv.key_ptr.*;
+        const te = kv.value_ptr.*;
+        const was_restored = restore_set.contains(rel);
+        const st = statDevInoAtRootNoFollow(io, root_dir, rel) orelse {
+            if (te.isDirLike() and !was_restored) continue;
+            return error.RestoreWorktreeMismatch;
+        };
+        if (st.kind != expectedKindForTargetEntry(te)) return error.RestoreWorktreeMismatch;
+
+        const gop = seen_inodes.getOrPutAssumeCapacity(st.dev_ino);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .first_rel = rel,
+                .any_restored = was_restored,
+                .count = 1,
+            };
+        } else {
+            gop.value_ptr.count += 1;
+            if (was_restored) gop.value_ptr.any_restored = true;
+            if (te.isDirLike() or st.kind == .directory) return error.RestoreWorktreeMismatch;
+            if (gop.value_ptr.any_restored) return error.RestoreWorktreeMismatch;
+            if (st.nlink < gop.value_ptr.count) return error.RestoreWorktreeMismatch;
+            if (gop.value_ptr.count == 2) {
+                try dup_inodes.append(allocator, st.dev_ino);
+            }
+        }
+    }
+
+    // Rare slow path: only runs when >= 2 untouched non-dir target paths shared `(dev, ino)` with `nlink >= 2`.
+    // Verify each duplicate `(dev, ino)` is backed by genuinely distinct physical directory entries
+    // rather than case/Unicode aliases of a single directory entry that happened to have an external hardlink.
+    for (dup_inodes.items) |want_di| {
+        var per_parent_counts: std.AutoHashMapUnmanaged(DevIno, usize) = .empty;
+        defer per_parent_counts.deinit(allocator);
+
+        var check_it = target_map.keyIterator();
+        while (check_it.next()) |k_ptr| {
+            const rel = k_ptr.*;
+            var ph = openParentDirNoFollow(io, root_dir, rel) catch continue;
+            defer ph.deinit(io);
+            const st = fstatatLeafNoFollow(io, ph.dir, ph.leaf) orelse continue;
+            if (st.dev_ino.dev != want_di.dev or st.dev_ino.ino != want_di.ino) continue;
+            const p_di = statDirDevIno(io, ph.dir) orelse return error.RestoreWorktreeMismatch;
+            const pgop = try per_parent_counts.getOrPut(allocator, p_di);
+            const needed = if (pgop.found_existing) pgop.value_ptr.* + 1 else 1;
+            pgop.value_ptr.* = needed;
+            if (needed >= 2 and !dirHasAtLeastKDistinctDirentsForDevIno(io, ph.dir, want_di, needed)) {
+                return error.RestoreWorktreeMismatch;
+            }
+        }
+    }
+}
+
 /// Rolls `env.work_tree` back to `opts.target_commit_sha` using diff-only index/worktree updates
 /// and strictly FD-anchored deletions/timestamp bumps so unchanged tracked files preserve their
 /// exact CoW inode, original mtime, and warm index stat cache entry.
@@ -2487,7 +2991,32 @@ pub fn rollbackWorkspace(
     const ignore_case = runner.probeWorkTreeIgnoreCase(io, env.work_tree);
     const ignore_unicode_norm = ignore_case or (comptime builtin.os.tag == .macos);
 
-    // 1. Read target commit entries (`<mode> <type> <sha>\t<path>\0`).
+    var fs_match_arena = std.heap.ArenaAllocator.init(allocator);
+    defer fs_match_arena.deinit();
+    const fs_matcher = try FsMatcher.init(
+        fs_match_arena.allocator(),
+        ignore_case,
+        ignore_unicode_norm,
+        seed_rel_paths,
+        ephemeral_rel_paths,
+        effective_eph_policy,
+    );
+
+    // 1. Resolve target commit's expected root tree SHA (`<target_sha>^{tree}`) and read entries.
+    var tree_spec_buf: [47]u8 = undefined;
+    const tree_spec = std.fmt.bufPrint(&tree_spec_buf, "{s}^{{tree}}", .{&target_sha}) catch unreachable;
+    var tree_rev_res = try runner.runBareGit(
+        allocator,
+        io,
+        env.git_dir,
+        &.{ "rev-parse", "--verify", tree_spec },
+        true,
+        env.base_environ,
+    );
+    defer tree_rev_res.deinit(allocator);
+    if (tree_rev_res.exit_code != 0) return error.GitFailed;
+    const expected_tree_sha = runner.parseShaHex(tree_rev_res.stdout) orelse return error.InvalidSha;
+
     var target_res = try runner.runBareGit(
         allocator,
         io,
@@ -2568,11 +3097,11 @@ pub fn rollbackWorkspace(
         while (pre_it.next()) |raw| {
             const rel = runner.normalizeRelPath(raw);
             if (rel.len == 0) continue;
-            if (seeds.matchesAnyPattern(rel, ephemeral_rel_paths)) {
+            if (fs_matcher.matchesEphemeral(allocator, rel)) {
                 if (opts.clean_build) try deletable_ignored_pre.append(allocator, rel);
-            } else if (seeds.matchesAnyPattern(rel, effective_eph_policy)) {
+            } else if (fs_matcher.matchesEphemeralPolicy(allocator, rel)) {
                 // Ephemeral directory skipped from whole-dir deletion because target tracks files inside it.
-            } else if (!isPathOrParentOfAny(rel, seed_rel_paths)) {
+            } else if (!fs_matcher.isSeedPathOrParent(allocator, rel)) {
                 if (opts.clean_ignored) try deletable_ignored_pre.append(allocator, rel);
             }
         }
@@ -2594,12 +3123,14 @@ pub fn rollbackWorkspace(
         defer preserved_cache.deinit(allocator);
 
         const del_ctx: DeletableCtx = .{
+            .allocator = allocator,
             .current_tracked = &current_tracked_map,
             .current_tracked_ancestors = &current_tracked_ancestors,
             .current_tracked_icase_ancestors = &current_tracked_icase_ancestors,
             .target_map = &target_map,
             .untracked_set = &untracked_set,
             .deletable_ignored = deletable_ignored_pre.items,
+            .fs_matcher = &fs_matcher,
             .seed_rel_paths = seed_rel_paths,
             .ephemeral_rel_paths = ephemeral_rel_paths,
             .ephemeral_policy_paths = effective_eph_policy,
@@ -2789,7 +3320,7 @@ pub fn rollbackWorkspace(
         while (u_it.next()) |key| {
             const rel = key.*;
             if (target_map.contains(rel)) continue;
-            if (seeds.matchesAnyPattern(rel, ephemeral_rel_paths)) {
+            if (fs_matcher.matchesEphemeral(allocator, rel)) {
                 if (opts.clean_build) {
                     report.ephemeral_deleted += 1;
                     try to_delete_ephemeral.append(allocator, rel);
@@ -2798,11 +3329,16 @@ pub fn rollbackWorkspace(
                 }
                 continue;
             }
-            if (seeds.matchesAnyPattern(rel, effective_eph_policy)) {
+            if (fs_matcher.matchesEphemeralPolicy(allocator, rel)) {
                 report.ephemeral_preserved += 1;
                 continue;
             }
-            if (isPathOrParentOfAny(rel, seed_rel_paths)) {
+            const is_seed_alias = fs_matcher.isSeedPathOrParent(allocator, rel) or blk_ino: {
+                if ((!ignore_case and !ignore_unicode_norm) or seed_rel_paths.len == 0) break :blk_ino false;
+                const st_u = statRelAtRootNoFollow(io, root_dir, rel) orelse break :blk_ino false;
+                break :blk_ino anyPathMatchesInodeAtRoot(io, root_dir, seed_rel_paths, st_u.inode);
+            };
+            if (is_seed_alias) {
                 report.seeds_preserved += 1;
                 const dup = try allocator.dupe(u8, rel);
                 {
@@ -2841,7 +3377,7 @@ pub fn rollbackWorkspace(
             if (rel.len == 0 or seen_ignored.contains(rel)) continue;
             try seen_ignored.put(allocator, rel, {});
 
-            if (seeds.matchesAnyPattern(rel, ephemeral_rel_paths)) {
+            if (fs_matcher.matchesEphemeral(allocator, rel)) {
                 if (opts.clean_build) {
                     report.ephemeral_deleted += 1;
                     try to_delete_ephemeral.append(allocator, rel);
@@ -2850,11 +3386,16 @@ pub fn rollbackWorkspace(
                 }
                 continue;
             }
-            if (seeds.matchesAnyPattern(rel, effective_eph_policy)) {
+            if (fs_matcher.matchesEphemeralPolicy(allocator, rel)) {
                 report.ephemeral_preserved += 1;
                 continue;
             }
-            if (isPathOrParentOfAny(rel, seed_rel_paths)) {
+            const is_seed_alias = fs_matcher.isSeedPathOrParent(allocator, rel) or blk_ino: {
+                if ((!ignore_case and !ignore_unicode_norm) or seed_rel_paths.len == 0) break :blk_ino false;
+                const st_i = statRelAtRootNoFollow(io, root_dir, rel) orelse break :blk_ino false;
+                break :blk_ino anyPathMatchesInodeAtRoot(io, root_dir, seed_rel_paths, st_i.inode);
+            };
+            if (is_seed_alias) {
                 report.seeds_preserved += 1;
                 const dup = try allocator.dupe(u8, rel);
                 {
@@ -2954,8 +3495,8 @@ pub fn rollbackWorkspace(
                                 st.inode,
                             );
                             if (!is_target_anc and
-                                !isPathOrParentOfAny(rel, seed_rel_paths) and
-                                (opts.clean_build or !isPathOrParentOfAny(rel, ephemeral_rel_paths)) and
+                                !fs_matcher.isSeedPathOrParent(allocator, rel) and
+                                (opts.clean_build or !fs_matcher.isEphemeralPathOrParent(allocator, rel)) and
                                 !anyPathMatchesInodeAtRoot(io, root_dir, seed_rel_paths, st.inode) and
                                 (opts.clean_build or !anyPathMatchesInodeAtRoot(io, root_dir, ephemeral_rel_paths, st.inode)) and
                                 isDirTreeOnlyEmptyOrSpecial(
@@ -2964,8 +3505,7 @@ pub fn rollbackWorkspace(
                                     ph.dir,
                                     ph.leaf,
                                     rel,
-                                    seed_rel_paths,
-                                    ephemeral_rel_paths,
+                                    &fs_matcher,
                                     opts.clean_build,
                                     0,
                                 ))
@@ -2993,6 +3533,7 @@ pub fn rollbackWorkspace(
             .target_ancestor_inodes = &target_ancestor_inodes,
             .target_ancestors_loaded = &target_ancestors_loaded,
             .non_prunable_dirs = &non_prunable_dirs,
+            .fs_matcher = &fs_matcher,
             .seed_rel_paths = seed_rel_paths,
             .ephemeral_rel_paths = ephemeral_rel_paths,
             .clean_build = opts.clean_build,
@@ -3078,6 +3619,13 @@ pub fn rollbackWorkspace(
             if (ui_res.exit_code != 0) return error.GitFailed;
         }
 
+        // Verify the real index's tree SHA matches `<target_sha>^{tree}` immediately after
+        // `--force-remove` + `--index-info` (before `checkout-index` writes to the worktree).
+        if (restore_paths.items.len == 0 and remove_from_index.items.len == 0) {
+            core.rv.hit(.restore_zero_diff_write_tree);
+        }
+        try verifyIndexWriteTreeMatches(allocator, io, env, expected_tree_sha);
+
         // Ensure any existing read-only ancestor directories of restored paths are owner-writable
         // before `git checkout-index` writes/unlinks leaves inside them.
         for (restore_paths.items) |rel| {
@@ -3113,6 +3661,9 @@ pub fn rollbackWorkspace(
             try setFileMtimeNsAtRoot(io, root_dir, rel, bumped_mtime_ns);
         }
 
+        // Verify on-disk `restore_paths` existence/kind and `(dev, ino)` uniqueness across `target_map`.
+        try verifyPostCheckoutWorktree(allocator, io, root_dir, &target_map, restore_paths.items);
+
         // Refresh index stat cache for restored non-dir entries and rebuild valid `TREE`
         // cache-tree so subsequent `diff`/`checkpoint` hit the fast path even on zero-diff
         // rollbacks (line 671's `git add -A` may have invalidated `TREE` on touched mtimes).
@@ -3136,12 +3687,8 @@ pub fn rollbackWorkspace(
                 ) catch null;
                 if (rf_res) |*r| r.deinit(allocator);
             }
+            try verifyIndexWriteTreeMatches(allocator, io, env, expected_tree_sha);
         }
-        if (restore_paths.items.len == 0 and remove_from_index.items.len == 0) {
-            core.rv.hit(.restore_zero_diff_write_tree);
-        }
-        var wt_res = runner.runExtGit(allocator, io, env, &.{"write-tree"}, false) catch null;
-        if (wt_res) |*r| r.deinit(allocator);
     }
 
     report.files = try entries.toOwnedSlice(allocator);

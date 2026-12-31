@@ -796,6 +796,29 @@ test "E2E Dry-Run WAL Purity (P0-2): uncheckpointed state.db-wal and resources.d
         try std.testing.expectEqual(@as(i64, 0), try imm_r.queryInt("SELECT COUNT(*) FROM host_resource_allocations;"));
     }
 
+    const builtin = @import("builtin");
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    try h.env_map.put("TMPDIR", "/nonexistent_ro_dir");
+    const saved_tmpdir: ?[:0]u8 = if (builtin.os.tag != .windows) blk: {
+        if (std.c.getenv("TMPDIR")) |p| break :blk try gpa.dupeZ(u8, std.mem.span(p));
+        break :blk null;
+    } else null;
+    defer if (builtin.os.tag != .windows) {
+        if (saved_tmpdir) |s| {
+            _ = c_env.setenv("TMPDIR", s.ptr, 1);
+            gpa.free(s);
+        } else {
+            _ = c_env.unsetenv("TMPDIR");
+        }
+    };
+    if (builtin.os.tag != .windows) {
+        _ = c_env.setenv("TMPDIR", "/nonexistent_ro_dir", 1);
+    }
+
     const repo_metafs = try h.repoStorePath(gpa);
     defer gpa.free(repo_metafs);
     const s_dir_before = try Dir.cwd().statFile(io, repo_metafs, .{});
@@ -805,8 +828,8 @@ test "E2E Dry-Run WAL Purity (P0-2): uncheckpointed state.db-wal and resources.d
     const rdb_before = try Dir.cwd().statFile(io, rdb_plain, .{});
     const rwal_before = try Dir.cwd().statFile(io, rwal_plain, .{});
 
-    // Run `--dry-run` commands: MUST see `wal-ws` from `state.db-wal` AND its host port from `resources.db-wal`,
-    // while creating ZERO `state.db-shm` or `resources.db-shm` files!
+    // Run `--dry-run` commands with TMPDIR=/nonexistent_ro_dir: MUST see `wal-ws` from `state.db-wal`
+    // AND its host port from `resources.db-wal`, while creating ZERO `-shm` or `/tmp` files!
     {
         const r = try h.runCli(&.{ "metafs", "create", "dry-2", "--dry-run", "--json" });
         defer gpa.free(r.stdout);
@@ -831,6 +854,7 @@ test "E2E Dry-Run WAL Purity (P0-2): uncheckpointed state.db-wal and resources.d
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
 
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, "/nonexistent_ro_dir", .{}));
     try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, sshm_plain, .{}));
     try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, rshm_plain, .{}));
     try std.testing.expectEqual(s_dir_before.mtime.toNanoseconds(), (try Dir.cwd().statFile(io, repo_metafs, .{})).mtime.toNanoseconds());
@@ -839,4 +863,75 @@ test "E2E Dry-Run WAL Purity (P0-2): uncheckpointed state.db-wal and resources.d
     try std.testing.expectEqual(swal_before.mtime.toNanoseconds(), (try Dir.cwd().statFile(io, swal_plain, .{})).mtime.toNanoseconds());
     try std.testing.expectEqual(rdb_before.mtime.toNanoseconds(), (try Dir.cwd().statFile(io, rdb_plain, .{})).mtime.toNanoseconds());
     try std.testing.expectEqual(rwal_before.mtime.toNanoseconds(), (try Dir.cwd().statFile(io, rwal_plain, .{})).mtime.toNanoseconds());
+
+    // Now lock BOTH `.metafs/` AND `$METAFS_HOME` to `0o555` read-only WITH `TMPDIR=/nonexistent_ro_dir`
+    // and NO `-shm` sidecars: both `--dry-run` and live read-only queries MUST still see 100% of WAL rows!
+    if (builtin.os.tag != .windows and @hasDecl(std.c, "chmod")) {
+        const repo_metafs_z = try gpa.dupeZ(u8, repo_metafs);
+        defer gpa.free(repo_metafs_z);
+        const home_z = try gpa.dupeZ(u8, h.metafs_home);
+        defer gpa.free(home_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(repo_metafs_z.ptr, 0o555));
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(home_z.ptr, 0o555));
+        defer {
+            _ = std.c.chmod(repo_metafs_z.ptr, 0o755);
+            _ = std.c.chmod(home_z.ptr, 0o755);
+        }
+
+        for ([_][]const [:0]const u8{
+            &.{ "metafs", "ls", "--dry-run", "--json" },
+            &.{ "metafs", "ls", "--json" },
+        }) |ls_argv| {
+            const r_ls = try h.runCli(ls_argv);
+            defer gpa.free(r_ls.stdout);
+            defer gpa.free(r_ls.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r_ls.code);
+            var j_ls = try parseJsonTree(gpa, r_ls.stdout);
+            defer j_ls.deinit();
+            const wss = j_ls.value.object.get("data").?.object.get("workspaces").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), wss.len);
+            try std.testing.expectEqualStrings("wal-ws", wss[0].object.get("name").?.string);
+        }
+
+        for ([_][]const [:0]const u8{
+            &.{ "metafs", "sys", "resources", "ls", "--dry-run", "--json" },
+            &.{ "metafs", "sys", "resources", "ls", "--json" },
+        }) |res_argv| {
+            const r_res = try h.runCli(res_argv);
+            defer gpa.free(r_res.stdout);
+            defer gpa.free(r_res.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r_res.code);
+            var j_res = try parseJsonTree(gpa, r_res.stdout);
+            defer j_res.deinit();
+            const allocs = j_res.value.object.get("data").?.object.get("allocations").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), allocs.len);
+        }
+
+        for ([_][]const [:0]const u8{
+            &.{ "metafs", "snap", "wal-ws", "-m", "dry-ro", "--dry-run", "--json" },
+            &.{ "metafs", "rm", "wal-ws", "--dry-run", "--json" },
+            &.{ "metafs", "create", "dry-3", "--dry-run", "--json" },
+            &.{ "metafs", "sys", "gc", "--dry-run", "--json" },
+        }) |ro_argv| {
+            const r_ro = try h.runCli(ro_argv);
+            defer gpa.free(r_ro.stdout);
+            defer gpa.free(r_ro.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, r_ro.code);
+        }
+
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, "/nonexistent_ro_dir", .{}));
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, sshm_plain, .{}));
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, rshm_plain, .{}));
+
+        // Unlock `.metafs/` to replace `state.db-wal` with an unopenable symlink loop and confirm
+        // fail-closed `DB_OPEN_FAILED` (NEVER silent fallback to stale 0-workspace `immutable=1`!).
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(repo_metafs_z.ptr, 0o755));
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(home_z.ptr, 0o755));
+        try Dir.cwd().deleteFile(io, swal_plain);
+        try Dir.cwd().symLink(io, "state.db-wal", swal_plain, .{});
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "ls", "--dry-run", "--json" }, .general_error, "DB_OPEN_FAILED");
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "ls", "--json" }, .general_error, "DB_OPEN_FAILED");
+        try Dir.cwd().deleteFile(io, swal_plain);
+        try Dir.cwd().writeFile(io, .{ .sub_path = swal_plain, .data = saved_swal });
+    }
 }

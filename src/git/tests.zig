@@ -6041,19 +6041,33 @@ test "P0-3 & P1-2: checkTargetTreeRepresentable rejects case/Unicode collisions 
         &.{ "\xe2\x84\xaa.txt", "k.txt" }, // Kelvin sign U+212A vs 'k'
         &.{ "\xc3\x9f.txt", "ss.txt" }, // sharp-s U+00DF vs "ss"
         &.{ "\xef\xac\x81.txt", "fi.txt" }, // ligature U+FB01 vs "fi"
+        // Supplementary Plane (SMP) case folds (Planes 1..16):
+        &.{ "\xf0\x90\x90\x80.txt", "\xf0\x90\x90\xa8.txt" }, // Deseret U+10400 vs U+10428
+        &.{ "\xf0\x90\x92\xb0.txt", "\xf0\x90\x93\x98.txt" }, // Osage U+104B0 vs U+104D8
+        &.{ "\xf0\x90\x95\xb0.txt", "\xf0\x90\x96\x97.txt" }, // Vithkuqi U+10570 vs U+10597
+        &.{ "\xf0\x90\xb2\x80.txt", "\xf0\x90\xb3\x80.txt" }, // Old Hungarian U+10C80 vs U+10CC0
+        &.{ "\xf0\x91\xa2\xa0.txt", "\xf0\x91\xa3\x80.txt" }, // Warang Citi U+118A0 vs U+118C0
+        &.{ "\xf0\x96\xb9\x80.txt", "\xf0\x96\xb9\xa0.txt" }, // Medefaidrin U+16E40 vs U+16E60
+        &.{ "\xf0\x9e\xa4\x80.txt", "\xf0\x9e\xa4\xa2.txt" }, // Adlam U+1E900 vs U+1E922
     }) |pair| {
         try CheckHelper.check(gpa, pair, false, false);
         try CheckHelper.check(gpa, pair, false, true);
         try std.testing.expectError(error.UnrepresentableTargetTree, CheckHelper.check(gpa, pair, true, true));
     }
 
-    // Unicode NFD canonical equivalence collisions: rejected whenever `ignore_unicode_norm = true`.
+    // Unicode NFD canonical equivalence collisions (Planes 0..16): rejected whenever `ignore_unicode_norm = true`.
     for ([_][]const []const u8{
         &.{ "caf\xc3\xa9.txt", "cafe\xcc\x81.txt" },
         &.{ "dir_caf\xc3\xa9/a.txt", "dir_cafe\xcc\x81/b.txt" },
         &.{ "\xea\xb0\x80.txt", "\xe1\x84\x80\xe1\x85\xa1.txt" }, // Hangul U+AC00 vs Jamo NFD
         &.{ "\xe3\x81\x8c.txt", "\xe3\x81\x8b\xe3\x82\x99.txt" }, // Hiragana ga vs ka + dakuten
         &.{ "e\xcc\x81\xcc\xa7.txt", "e\xcc\xa7\xcc\x81.txt" }, // Canonical combining class ordering (230 vs 202)
+        // Supplementary Plane (SIP/SMP) canonical decompositions & combining class ordering:
+        &.{ "\xf0\xaf\xa0\x80.txt", "\xe4\xb8\xbd.txt" }, // CJK Compat Supplement U+2F800 -> U+4E3D
+        &.{ "\xf0\xaf\xa8\x9d.txt", "\xf0\xaa\x98\x80.txt" }, // CJK Compat Supplement U+2FA1D -> U+2A600
+        &.{ "\xf0\x9d\x85\x9e.txt", "\xf0\x9d\x85\x97\xf0\x9d\x85\xa5.txt" }, // Musical U+1D15E -> U+1D157 + U+1D165
+        &.{ "\xf0\x9d\x85\xa0.txt", "\xf0\x9d\x85\x98\xf0\x9d\x85\xa5\xf0\x9d\x85\xae.txt" }, // 3-part Musical U+1D160
+        &.{ "m\xf0\x9d\x85\xad\xf0\x9d\x85\xa5.txt", "m\xf0\x9d\x85\xa5\xf0\x9d\x85\xad.txt" }, // SMP CCC (226 vs 216)
     }) |pair| {
         try CheckHelper.check(gpa, pair, false, false);
         try std.testing.expectError(error.UnrepresentableTargetTree, CheckHelper.check(gpa, pair, false, true));
@@ -6064,13 +6078,23 @@ test "P0-3 & P1-2: checkTargetTreeRepresentable rejects case/Unicode collisions 
     try CheckHelper.check(gpa, &.{ "raw_\xfe.bin", "raw_\xff.bin" }, true, true);
     try std.testing.expectError(error.UnrepresentableTargetTree, CheckHelper.check(gpa, &.{ "raw_\xff_A.bin", "raw_\xff_a.bin" }, true, true));
 
-    // 2. Real `rollbackWorkspace` preflight test on APFS/macOS (or any case-insensitive filesystem).
+    // 2. Real `rollbackWorkspace` preflight test on APFS/macOS (incl. SMP U+2F800 vs U+4E3D probe,
+    //    case/Unicode-aliased `.ENV` seed preservation under `clean_ignored`, pre-existing hardlinks,
+    //    and `verifyIndexWriteTreeMatches` tree parity).
     {
         var repo = try TestRepo.init(gpa, io);
         defer repo.deinit(gpa);
         const head_sha = try setupBaseRepo(&repo, gpa, io);
+        try repo.writeHostFile(gpa, io, ".gitignore", ".env\n*.ignored\ncfg/\n");
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "add", ".gitignore" });
+        try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "add gitignore" });
+        var rev_h = try git.runBareGit(gpa, io, repo.git_dir, &.{ "rev-parse", "HEAD" }, true, null);
+        defer rev_h.deinit(gpa);
+        const head_sha2 = git.parseShaHex(rev_h.stdout).?;
+        _ = head_sha;
+
         try repo.copyHostToWs(gpa, io);
-        const b0 = try git.freezeBase(gpa, io, repo.env, "ws_p0_3", repo.host_path, head_sha, null);
+        const b0 = try git.freezeBase(gpa, io, repo.env, "ws_p0_3", repo.host_path, head_sha2, null);
 
         const readme_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "README.md" });
         defer gpa.free(readme_abs);
@@ -6086,6 +6110,10 @@ test "P0-3 & P1-2: checkTargetTreeRepresentable rejects case/Unicode collisions 
                     .{ .mode = "100644", .path = "bar", .content = "file-bar\n" },
                     .{ .mode = "100644", .path = "BAR/x", .content = "under-BAR\n" },
                 },
+                &.{
+                    .{ .mode = "100644", .path = "\xf0\x90\x90\x80.txt", .content = "deseret-upper\n" },
+                    .{ .mode = "100644", .path = "\xf0\x90\x90\xa8.txt", .content = "deseret-lower\n" },
+                },
             }) |colliding_tree| {
                 const c_bad = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, colliding_tree, "colliding case tree");
                 var mutated = true;
@@ -6096,19 +6124,91 @@ test "P0-3 & P1-2: checkTargetTreeRepresentable rejects case/Unicode collisions 
                 try std.testing.expect(!mutated);
                 try std.testing.expect(git.runner.pathExistsNoFollow(io, readme_abs));
             }
+
+            // [P0-1] Inherited ignored seeds `.env` -> `.ENV` and `cfg/seed.json` -> `CFG/SEED.JSON`
+            // MUST survive `rollbackWorkspace(..., .{ .clean_ignored = true, .clean_build = true })`!
+            try repo.writeWsFile(gpa, io, ".ENV", "RENAMED_UPPER_SEED=1\n");
+            try repo.writeWsFile(gpa, io, "CFG/SEED.JSON", "{\"seed\":true}\n");
+            try repo.writeWsFile(gpa, io, "junk.ignored", "delete-me\n");
+            var rb_seed = try git.rollbackWorkspace(
+                gpa,
+                io,
+                repo.env,
+                .{ .target_commit_sha = &b0.base_commit_sha, .clean_ignored = true, .clean_build = true },
+                &.{ ".env", "cfg/seed.json" },
+                git.default_ephemeral_patterns,
+            );
+            defer rb_seed.deinit(gpa);
+            try std.testing.expectEqual(@as(u64, 2), rb_seed.seeds_preserved);
+            try std.testing.expectEqual(@as(u64, 1), rb_seed.post_clone_ignored_deleted);
+            const upper_env_abs = try Dir.path.join(gpa, &.{ repo.ws_path, ".ENV" });
+            defer gpa.free(upper_env_abs);
+            const upper_cfg_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "CFG", "SEED.JSON" });
+            defer gpa.free(upper_cfg_abs);
+            const junk_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "junk.ignored" });
+            defer gpa.free(junk_abs);
+            try std.testing.expect(git.runner.pathExistsNoFollow(io, upper_env_abs));
+            try std.testing.expect(git.runner.pathExistsNoFollow(io, upper_cfg_abs));
+            try std.testing.expect(!git.runner.pathExistsNoFollow(io, junk_abs));
+            try Dir.cwd().deleteFile(io, upper_env_abs);
+            const upper_cfg_dir = try Dir.path.join(gpa, &.{ repo.ws_path, "CFG" });
+            defer gpa.free(upper_cfg_dir);
+            try Dir.cwd().deleteTree(io, upper_cfg_dir);
         }
         if (builtin.os.tag == .macos) {
-            const c_nfc_nfd = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, &.{
-                .{ .mode = "100644", .path = "caf\xc3\xa9.txt", .content = "nfc\n" },
-                .{ .mode = "100644", .path = "cafe\xcc\x81.txt", .content = "nfd\n" },
-            }, "colliding nfc+nfd tree");
-            var mutated = true;
+            // Confirm APFS kernel genuinely aliases U+2F800 and U+4E3D to the exact same inode.
+            const smp_a_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "probe_\xf0\xaf\xa0\x80.tmp" });
+            defer gpa.free(smp_a_abs);
+            const smp_b_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "probe_\xe4\xb8\xbd.tmp" });
+            defer gpa.free(smp_b_abs);
+            try Dir.cwd().writeFile(io, .{ .sub_path = smp_a_abs, .data = "smp" });
+            const st_a = try Dir.cwd().statFile(io, smp_a_abs, .{ .follow_symlinks = false });
+            const st_b = try Dir.cwd().statFile(io, smp_b_abs, .{ .follow_symlinks = false });
+            try std.testing.expectEqual(st_a.inode, st_b.inode);
+            try Dir.cwd().deleteFile(io, smp_a_abs);
+
+            for ([_][]const SynthTreeEntry{
+                &.{
+                    .{ .mode = "100644", .path = "caf\xc3\xa9.txt", .content = "nfc\n" },
+                    .{ .mode = "100644", .path = "cafe\xcc\x81.txt", .content = "nfd\n" },
+                },
+                &.{
+                    .{ .mode = "100644", .path = "\xf0\xaf\xa0\x80.txt", .content = "smp-compat-2f800\n" },
+                    .{ .mode = "100644", .path = "\xe4\xb8\xbd.txt", .content = "bmp-canon-4e3d\n" },
+                },
+            }) |u_tree| {
+                const c_u = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, u_tree, "colliding unicode tree");
+                var mutated = true;
+                try std.testing.expectError(
+                    error.UnrepresentableTargetTree,
+                    git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_u, .out_mutated = &mutated }, &.{}, git.default_ephemeral_patterns),
+                );
+                try std.testing.expect(!mutated);
+                try std.testing.expect(git.runner.pathExistsNoFollow(io, readme_abs));
+            }
+        }
+
+        // Verify post-checkout `write-tree == <target_sha>^{tree}` parity AND pre-existing hardlinks pass `(dev, ino)` verification.
+        if (builtin.os.tag != .windows) {
+            const hl1_abs = try std.fmt.allocPrintSentinel(gpa, "{s}/hl_one.txt", .{repo.ws_path}, 0);
+            defer gpa.free(hl1_abs);
+            const hl2_abs = try std.fmt.allocPrintSentinel(gpa, "{s}/hl_two.txt", .{repo.ws_path}, 0);
+            defer gpa.free(hl2_abs);
+            try repo.writeWsFile(gpa, io, "hl_one.txt", "shared-hardlink-payload\n");
+            try std.testing.expectEqual(@as(c_int, 0), std.c.link(hl1_abs.ptr, hl2_abs.ptr));
+            var c_hl = try git.createCheckpoint(gpa, io, repo.env, "ws_p0_3", 1, &b0.base_commit_sha, "hardlinked pair");
+            defer c_hl.deinit(gpa);
+
+            try repo.writeWsFile(gpa, io, "README.md", "dirty-before-hl-restore\n");
+            var rb_hl = try git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_hl.commit_sha }, &.{}, git.default_ephemeral_patterns);
+            defer rb_hl.deinit(gpa);
+            try git.rollback.verifyIndexWriteTreeMatches(gpa, io, repo.env, c_hl.tree_sha);
+            var wrong_tree = c_hl.tree_sha;
+            wrong_tree[0] = if (wrong_tree[0] == 'a') 'b' else 'a';
             try std.testing.expectError(
-                error.UnrepresentableTargetTree,
-                git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_nfc_nfd, .out_mutated = &mutated }, &.{}, git.default_ephemeral_patterns),
+                error.RestoreTreeMismatch,
+                git.rollback.verifyIndexWriteTreeMatches(gpa, io, repo.env, wrong_tree),
             );
-            try std.testing.expect(!mutated);
-            try std.testing.expect(git.runner.pathExistsNoFollow(io, readme_abs));
         }
     }
 

@@ -9,12 +9,19 @@ pub const sqlite3_stmt = opaque {};
 pub const sqlite3_destructor_type = usize;
 
 pub const SQLITE_OK: c_int = 0;
+pub const SQLITE_ERROR: c_int = 1;
 pub const SQLITE_BUSY: c_int = 5;
 pub const SQLITE_LOCKED: c_int = 6;
+pub const SQLITE_NOMEM: c_int = 7;
+pub const SQLITE_READONLY: c_int = 8;
+pub const SQLITE_IOERR: c_int = 10;
+pub const SQLITE_NOTFOUND: c_int = 12;
+pub const SQLITE_CANTOPEN: c_int = 14;
 pub const SQLITE_CONSTRAINT: c_int = 19;
 pub const SQLITE_ROW: c_int = 100;
 pub const SQLITE_DONE: c_int = 101;
 
+pub const SQLITE_IOERR_DELETE: c_int = SQLITE_IOERR | (10 << 8);
 pub const SQLITE_CONSTRAINT_CHECK: c_int = SQLITE_CONSTRAINT | (1 << 8);
 pub const SQLITE_CONSTRAINT_FOREIGNKEY: c_int = SQLITE_CONSTRAINT | (3 << 8);
 pub const SQLITE_CONSTRAINT_NOTNULL: c_int = SQLITE_CONSTRAINT | (5 << 8);
@@ -30,13 +37,94 @@ pub const SQLITE_NULL: c_int = 5;
 pub const SQLITE_OPEN_READONLY: c_int = 0x00000001;
 pub const SQLITE_OPEN_READWRITE: c_int = 0x00000002;
 pub const SQLITE_OPEN_CREATE: c_int = 0x00000004;
+pub const SQLITE_OPEN_DELETEONCLOSE: c_int = 0x00000008;
+pub const SQLITE_OPEN_EXCLUSIVE: c_int = 0x00000010;
 pub const SQLITE_OPEN_URI: c_int = 0x00000040;
 pub const SQLITE_OPEN_MEMORY: c_int = 0x00000080;
+pub const SQLITE_OPEN_MAIN_DB: c_int = 0x00000100;
+pub const SQLITE_OPEN_MAIN_JOURNAL: c_int = 0x00000800;
+pub const SQLITE_OPEN_WAL: c_int = 0x00080000;
+
+const SQLITE_LOCK_NONE: c_int = 0;
+const SQLITE_LOCK_SHARED: c_int = 1;
+const SQLITE_ACCESS_READWRITE: c_int = 1;
+const SQLITE_SHM_UNLOCK: c_int = 1;
+const SQLITE_SHM_LOCK: c_int = 2;
+const SQLITE_SHM_SHARED: c_int = 4;
+const SQLITE_SHM_EXCLUSIVE: c_int = 8;
+const SQLITE_SHM_NLOCK: c_int = 8;
+const SQLITE_FCNTL_LOCKSTATE: c_int = 1;
+const SQLITE_FCNTL_LAST_ERRNO: c_int = 4;
+const SQLITE_FCNTL_PERSIST_WAL: c_int = 10;
+const SQLITE_FCNTL_HAS_MOVED: c_int = 20;
+const SQLITE_FCNTL_NULL_IO: c_int = 43;
+const SQLITE_IOCAP_IMMUTABLE: c_int = 0x00002000;
+const SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE: c_int = 1006;
+
+const sqlite3_file = extern struct {
+    pMethods: ?*const sqlite3_io_methods,
+};
+
+const sqlite3_io_methods = extern struct {
+    iVersion: c_int,
+    xClose: ?*const fn (*sqlite3_file) callconv(.c) c_int,
+    xRead: ?*const fn (*sqlite3_file, *anyopaque, c_int, i64) callconv(.c) c_int,
+    xWrite: ?*const fn (*sqlite3_file, *const anyopaque, c_int, i64) callconv(.c) c_int,
+    xTruncate: ?*const fn (*sqlite3_file, i64) callconv(.c) c_int,
+    xSync: ?*const fn (*sqlite3_file, c_int) callconv(.c) c_int,
+    xFileSize: ?*const fn (*sqlite3_file, *i64) callconv(.c) c_int,
+    xLock: ?*const fn (*sqlite3_file, c_int) callconv(.c) c_int,
+    xUnlock: ?*const fn (*sqlite3_file, c_int) callconv(.c) c_int,
+    xCheckReservedLock: ?*const fn (*sqlite3_file, *c_int) callconv(.c) c_int,
+    xFileControl: ?*const fn (*sqlite3_file, c_int, ?*anyopaque) callconv(.c) c_int,
+    xSectorSize: ?*const fn (*sqlite3_file) callconv(.c) c_int,
+    xDeviceCharacteristics: ?*const fn (*sqlite3_file) callconv(.c) c_int,
+    xShmMap: ?*const fn (*sqlite3_file, c_int, c_int, c_int, *?*volatile anyopaque) callconv(.c) c_int,
+    xShmLock: ?*const fn (*sqlite3_file, c_int, c_int, c_int) callconv(.c) c_int,
+    xShmBarrier: ?*const fn (*sqlite3_file) callconv(.c) void,
+    xShmUnmap: ?*const fn (*sqlite3_file, c_int) callconv(.c) c_int,
+    xFetch: ?*const fn (*sqlite3_file, i64, c_int, *?*anyopaque) callconv(.c) c_int = null,
+    xUnfetch: ?*const fn (*sqlite3_file, i64, ?*anyopaque) callconv(.c) c_int = null,
+};
+
+const sqlite3_syscall_ptr = *const fn () callconv(.c) void;
+const sqlite3_dl_sym_ptr = *const fn () callconv(.c) void;
+
+const sqlite3_vfs = extern struct {
+    iVersion: c_int,
+    szOsFile: c_int,
+    mxPathname: c_int,
+    pNext: ?*sqlite3_vfs,
+    zName: [*:0]const u8,
+    pAppData: ?*anyopaque,
+    xOpen: ?*const fn (*sqlite3_vfs, ?[*:0]const u8, *sqlite3_file, c_int, ?*c_int) callconv(.c) c_int,
+    xDelete: ?*const fn (*sqlite3_vfs, [*:0]const u8, c_int) callconv(.c) c_int,
+    xAccess: ?*const fn (*sqlite3_vfs, [*:0]const u8, c_int, *c_int) callconv(.c) c_int,
+    xFullPathname: ?*const fn (*sqlite3_vfs, [*:0]const u8, c_int, [*]u8) callconv(.c) c_int,
+    xDlOpen: ?*const fn (*sqlite3_vfs, [*:0]const u8) callconv(.c) ?*anyopaque,
+    xDlError: ?*const fn (*sqlite3_vfs, c_int, [*]u8) callconv(.c) void,
+    xDlSym: ?*const fn (*sqlite3_vfs, ?*anyopaque, [*:0]const u8) callconv(.c) ?sqlite3_dl_sym_ptr,
+    xDlClose: ?*const fn (*sqlite3_vfs, ?*anyopaque) callconv(.c) void,
+    xRandomness: ?*const fn (*sqlite3_vfs, c_int, [*]u8) callconv(.c) c_int,
+    xSleep: ?*const fn (*sqlite3_vfs, c_int) callconv(.c) c_int,
+    xCurrentTime: ?*const fn (*sqlite3_vfs, *f64) callconv(.c) c_int,
+    xGetLastError: ?*const fn (*sqlite3_vfs, c_int, [*]u8) callconv(.c) c_int,
+    xCurrentTimeInt64: ?*const fn (*sqlite3_vfs, *i64) callconv(.c) c_int,
+    xSetSystemCall: ?*const fn (*sqlite3_vfs, ?[*:0]const u8, ?sqlite3_syscall_ptr) callconv(.c) c_int = null,
+    xGetSystemCall: ?*const fn (*sqlite3_vfs, [*:0]const u8) callconv(.c) ?sqlite3_syscall_ptr = null,
+    xNextSystemCall: ?*const fn (*sqlite3_vfs, ?[*:0]const u8) callconv(.c) ?[*:0]const u8 = null,
+};
 
 pub const SQLITE_STATIC: sqlite3_destructor_type = 0;
 /// `(sqlite3_destructor_type)-1` passed as `usize` because aarch64 function pointers require alignment > 1.
 pub const SQLITE_TRANSIENT: sqlite3_destructor_type = std.math.maxInt(usize);
 
+extern "c" fn sqlite3_initialize() c_int;
+extern "c" fn sqlite3_malloc64(n: u64) ?*anyopaque;
+extern "c" fn sqlite3_realloc64(ptr: ?*anyopaque, n: u64) ?*anyopaque;
+extern "c" fn sqlite3_vfs_find(zVfsName: ?[*:0]const u8) ?*sqlite3_vfs;
+extern "c" fn sqlite3_vfs_register(pVfs: *sqlite3_vfs, makeDflt: c_int) c_int;
+extern "c" fn sqlite3_db_config(db: *sqlite3, op: c_int, ...) c_int;
 extern "c" fn sqlite3_libversion() [*:0]const u8;
 extern "c" fn sqlite3_compileoption_used(zOptName: [*:0]const u8) c_int;
 extern "c" fn sqlite3_open_v2(
@@ -481,15 +569,448 @@ fn isRootEuid() bool {
     return if (@hasDecl(std.c, "geteuid")) std.c.geteuid() == 0 else false;
 }
 
-pub const EphemeralSnapshot = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    dir_path: []u8,
+// ---------------------------------------------------------------------------
+// Zero-disk-write read-only WAL VFS ("metafs-ro-wal") with private heap SHM
+// ---------------------------------------------------------------------------
+
+const ro_wal_vfs_name: [:0]const u8 = "metafs-ro-wal";
+
+const RoWalFile = extern struct {
+    base: sqlite3_file,
+    shm_regions: ?[*]?[*]u8,
+    shm_region_count: c_int,
+    shm_region_size: c_int,
+    lock_level: c_int,
+    shm_shared_mask: u16,
+    shm_excl_mask: u16,
+
+    const parent_offset: usize = std.mem.alignForward(usize, @sizeOf(RoWalFile), 16);
+
+    inline fn fromBase(pFile: *sqlite3_file) *RoWalFile {
+        return @ptrCast(@alignCast(pFile));
+    }
+
+    inline fn parentFile(self: *RoWalFile) *sqlite3_file {
+        return @ptrFromInt(@intFromPtr(self) + parent_offset);
+    }
+
+    fn freeHeapShm(self: *RoWalFile) void {
+        if (self.shm_regions) |regions| {
+            const count: usize = if (self.shm_region_count > 0) @intCast(self.shm_region_count) else 0;
+            for (0..count) |idx| {
+                if (regions[idx]) |page| {
+                    sqlite3_free(page);
+                    regions[idx] = null;
+                }
+            }
+            sqlite3_free(@ptrCast(regions));
+            self.shm_regions = null;
+        }
+        self.shm_region_count = 0;
+        self.shm_region_size = 0;
+        self.shm_shared_mask = 0;
+        self.shm_excl_mask = 0;
+    }
 };
+
+fn roWalIoClose(pFile: *sqlite3_file) callconv(.c) c_int {
+    const self = RoWalFile.fromBase(pFile);
+    self.freeHeapShm();
+    const pSub = self.parentFile();
+    var rc: c_int = SQLITE_OK;
+    if (pSub.pMethods) |pm| {
+        if (pm.xClose) |close_fn| rc = close_fn(pSub);
+        pSub.pMethods = null;
+    }
+    return rc;
+}
+
+fn roWalIoRead(pFile: *sqlite3_file, zBuf: *anyopaque, iAmt: c_int, iOfst: i64) callconv(.c) c_int {
+    const pSub = RoWalFile.fromBase(pFile).parentFile();
+    const pm = pSub.pMethods orelse return SQLITE_IOERR;
+    const read_fn = pm.xRead orelse return SQLITE_IOERR;
+    return read_fn(pSub, zBuf, iAmt, iOfst);
+}
+
+fn roWalIoWrite(_: *sqlite3_file, _: *const anyopaque, _: c_int, _: i64) callconv(.c) c_int {
+    return SQLITE_READONLY;
+}
+
+fn roWalIoTruncate(_: *sqlite3_file, _: i64) callconv(.c) c_int {
+    return SQLITE_READONLY;
+}
+
+fn roWalIoSync(_: *sqlite3_file, _: c_int) callconv(.c) c_int {
+    return SQLITE_OK;
+}
+
+fn roWalIoFileSize(pFile: *sqlite3_file, pSize: *i64) callconv(.c) c_int {
+    const pSub = RoWalFile.fromBase(pFile).parentFile();
+    const pm = pSub.pMethods orelse return SQLITE_IOERR;
+    const size_fn = pm.xFileSize orelse return SQLITE_IOERR;
+    return size_fn(pSub, pSize);
+}
+
+fn roWalIoLock(pFile: *sqlite3_file, eLock: c_int) callconv(.c) c_int {
+    const self = RoWalFile.fromBase(pFile);
+    if (eLock <= SQLITE_LOCK_SHARED) {
+        if (eLock > self.lock_level) self.lock_level = eLock;
+        return SQLITE_OK;
+    }
+    return SQLITE_BUSY;
+}
+
+fn roWalIoUnlock(pFile: *sqlite3_file, eLock: c_int) callconv(.c) c_int {
+    const self = RoWalFile.fromBase(pFile);
+    if (eLock < self.lock_level) self.lock_level = @max(eLock, SQLITE_LOCK_NONE);
+    return SQLITE_OK;
+}
+
+fn roWalIoCheckReservedLock(_: *sqlite3_file, pResOut: *c_int) callconv(.c) c_int {
+    pResOut.* = 0;
+    return SQLITE_OK;
+}
+
+fn roWalIoFileControl(pFile: *sqlite3_file, op: c_int, pArg: ?*anyopaque) callconv(.c) c_int {
+    const self = RoWalFile.fromBase(pFile);
+    switch (op) {
+        SQLITE_FCNTL_LOCKSTATE => {
+            if (pArg) |arg| {
+                const out: *c_int = @ptrCast(@alignCast(arg));
+                out.* = self.lock_level;
+                return SQLITE_OK;
+            }
+            return SQLITE_NOTFOUND;
+        },
+        SQLITE_FCNTL_PERSIST_WAL => {
+            if (pArg) |arg| {
+                const val: *c_int = @ptrCast(@alignCast(arg));
+                if (val.* < 0) val.* = 1;
+            }
+            return SQLITE_OK;
+        },
+        SQLITE_FCNTL_HAS_MOVED => {
+            if (pArg) |arg| {
+                const out: *c_int = @ptrCast(@alignCast(arg));
+                out.* = 0;
+                return SQLITE_OK;
+            }
+            return SQLITE_NOTFOUND;
+        },
+        SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_NULL_IO => {
+            const pSub = self.parentFile();
+            if (pSub.pMethods) |pm| {
+                if (pm.xFileControl) |fc_fn| return fc_fn(pSub, op, pArg);
+            }
+            return SQLITE_NOTFOUND;
+        },
+        else => return SQLITE_NOTFOUND,
+    }
+}
+
+fn roWalIoSectorSize(pFile: *sqlite3_file) callconv(.c) c_int {
+    const pSub = RoWalFile.fromBase(pFile).parentFile();
+    if (pSub.pMethods) |pm| {
+        if (pm.xSectorSize) |ss_fn| return ss_fn(pSub);
+    }
+    return 4096;
+}
+
+fn roWalIoDeviceCharacteristics(pFile: *sqlite3_file) callconv(.c) c_int {
+    const pSub = RoWalFile.fromBase(pFile).parentFile();
+    if (pSub.pMethods) |pm| {
+        if (pm.xDeviceCharacteristics) |dc_fn| {
+            return dc_fn(pSub) & ~SQLITE_IOCAP_IMMUTABLE;
+        }
+    }
+    return 0;
+}
+
+fn roWalIoShmMap(
+    pFile: *sqlite3_file,
+    iRegion: c_int,
+    szRegion: c_int,
+    bExtend: c_int,
+    pp: *?*volatile anyopaque,
+) callconv(.c) c_int {
+    const self = RoWalFile.fromBase(pFile);
+    if (iRegion < 0 or szRegion <= 0) {
+        pp.* = null;
+        return SQLITE_IOERR;
+    }
+    if (self.shm_region_size == 0) {
+        self.shm_region_size = szRegion;
+    } else if (self.shm_region_size != szRegion) {
+        pp.* = null;
+        return SQLITE_IOERR;
+    }
+
+    if (iRegion >= self.shm_region_count) {
+        if (bExtend == 0) {
+            pp.* = null;
+            return SQLITE_OK;
+        }
+        const old_count: usize = if (self.shm_region_count > 0) @intCast(self.shm_region_count) else 0;
+        const new_count: usize = @as(usize, @intCast(iRegion)) + 1;
+        const table_bytes: u64 = @intCast(new_count * @sizeOf(?[*]u8));
+        const raw_arr = sqlite3_realloc64(@ptrCast(self.shm_regions), table_bytes) orelse {
+            pp.* = null;
+            return SQLITE_NOMEM;
+        };
+        const arr: [*]?[*]u8 = @ptrCast(@alignCast(raw_arr));
+        for (old_count..new_count) |idx| arr[idx] = null;
+        self.shm_regions = arr;
+
+        const page_bytes: usize = @intCast(szRegion);
+        var allocated_up_to: usize = old_count;
+        while (allocated_up_to < new_count) : (allocated_up_to += 1) {
+            const raw_page = sqlite3_malloc64(@intCast(page_bytes)) orelse {
+                for (old_count..allocated_up_to) |cleanup_idx| {
+                    if (arr[cleanup_idx]) |pg| {
+                        sqlite3_free(pg);
+                        arr[cleanup_idx] = null;
+                    }
+                }
+                pp.* = null;
+                return SQLITE_NOMEM;
+            };
+            const page_ptr: [*]u8 = @ptrCast(raw_page);
+            @memset(page_ptr[0..page_bytes], 0);
+            arr[allocated_up_to] = page_ptr;
+        }
+        self.shm_region_count = @intCast(new_count);
+    }
+
+    const regions = self.shm_regions orelse {
+        pp.* = null;
+        return SQLITE_IOERR;
+    };
+    const region_ptr = regions[@intCast(iRegion)] orelse {
+        pp.* = null;
+        return SQLITE_IOERR;
+    };
+    pp.* = @ptrCast(region_ptr);
+    return SQLITE_OK;
+}
+
+fn roWalIoShmLock(pFile: *sqlite3_file, offset: c_int, n: c_int, flags: c_int) callconv(.c) c_int {
+    const self = RoWalFile.fromBase(pFile);
+    if (offset < 0 or n <= 0 or offset + n > SQLITE_SHM_NLOCK) return SQLITE_IOERR;
+    const shift: u4 = @intCast(offset);
+    const width: u5 = @intCast(n);
+    const mask: u16 = ((@as(u16, 1) << @intCast(width)) - 1) << shift;
+
+    if ((flags & SQLITE_SHM_UNLOCK) != 0) {
+        if ((flags & SQLITE_SHM_EXCLUSIVE) != 0) self.shm_excl_mask &= ~mask;
+        if ((flags & SQLITE_SHM_SHARED) != 0) self.shm_shared_mask &= ~mask;
+        return SQLITE_OK;
+    }
+    if ((flags & SQLITE_SHM_LOCK) != 0) {
+        if ((flags & SQLITE_SHM_EXCLUSIVE) != 0) {
+            if (((self.shm_excl_mask | self.shm_shared_mask) & mask) != 0) return SQLITE_BUSY;
+            self.shm_excl_mask |= mask;
+            return SQLITE_OK;
+        }
+        if ((flags & SQLITE_SHM_SHARED) != 0) {
+            if ((self.shm_excl_mask & mask) != 0) return SQLITE_BUSY;
+            self.shm_shared_mask |= mask;
+            return SQLITE_OK;
+        }
+    }
+    return SQLITE_IOERR;
+}
+
+var ro_wal_shm_barrier_seq: std.atomic.Value(u32) = .init(0);
+
+fn roWalIoShmBarrier(_: *sqlite3_file) callconv(.c) void {
+    _ = ro_wal_shm_barrier_seq.fetchAdd(1, .seq_cst);
+}
+
+fn roWalIoShmUnmap(pFile: *sqlite3_file, _: c_int) callconv(.c) c_int {
+    RoWalFile.fromBase(pFile).freeHeapShm();
+    return SQLITE_OK;
+}
+
+const ro_wal_io_methods: sqlite3_io_methods = .{
+    .iVersion = 2,
+    .xClose = roWalIoClose,
+    .xRead = roWalIoRead,
+    .xWrite = roWalIoWrite,
+    .xTruncate = roWalIoTruncate,
+    .xSync = roWalIoSync,
+    .xFileSize = roWalIoFileSize,
+    .xLock = roWalIoLock,
+    .xUnlock = roWalIoUnlock,
+    .xCheckReservedLock = roWalIoCheckReservedLock,
+    .xFileControl = roWalIoFileControl,
+    .xSectorSize = roWalIoSectorSize,
+    .xDeviceCharacteristics = roWalIoDeviceCharacteristics,
+    .xShmMap = roWalIoShmMap,
+    .xShmLock = roWalIoShmLock,
+    .xShmBarrier = roWalIoShmBarrier,
+    .xShmUnmap = roWalIoShmUnmap,
+};
+
+inline fn roWalParentVfs(pVfs: *sqlite3_vfs) *sqlite3_vfs {
+    return @ptrCast(@alignCast(pVfs.pAppData.?));
+}
+
+fn roWalVfsOpen(
+    pVfs: *sqlite3_vfs,
+    zName: ?[*:0]const u8,
+    pFile: *sqlite3_file,
+    flags: c_int,
+    pOutFlags: ?*c_int,
+) callconv(.c) c_int {
+    const self = RoWalFile.fromBase(pFile);
+    self.* = .{
+        .base = .{ .pMethods = null },
+        .shm_regions = null,
+        .shm_region_count = 0,
+        .shm_region_size = 0,
+        .lock_level = SQLITE_LOCK_NONE,
+        .shm_shared_mask = 0,
+        .shm_excl_mask = 0,
+    };
+    const pSub = self.parentFile();
+    pSub.pMethods = null;
+
+    if (zName == null) return SQLITE_CANTOPEN;
+    const allowed_types = SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_WAL | SQLITE_OPEN_MAIN_JOURNAL;
+    if ((flags & allowed_types) == 0) return SQLITE_CANTOPEN;
+
+    const parent = roWalParentVfs(pVfs);
+    const open_fn = parent.xOpen orelse return SQLITE_CANTOPEN;
+    const ro_flags = (flags & ~(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_EXCLUSIVE | SQLITE_OPEN_DELETEONCLOSE)) | SQLITE_OPEN_READONLY;
+
+    var sub_out: c_int = 0;
+    const rc = open_fn(parent, zName, pSub, ro_flags, &sub_out);
+    if (rc != SQLITE_OK) {
+        if (pSub.pMethods) |pm| {
+            if (pm.xClose) |close_fn| _ = close_fn(pSub);
+            pSub.pMethods = null;
+        }
+        return rc;
+    }
+
+    if (pOutFlags) |out| {
+        out.* = (sub_out & ~SQLITE_OPEN_READWRITE) | SQLITE_OPEN_READONLY;
+    }
+    self.base.pMethods = &ro_wal_io_methods;
+    return SQLITE_OK;
+}
+
+fn roWalVfsDelete(_: *sqlite3_vfs, _: [*:0]const u8, _: c_int) callconv(.c) c_int {
+    return SQLITE_IOERR_DELETE;
+}
+
+fn roWalVfsAccess(pVfs: *sqlite3_vfs, zName: [*:0]const u8, flags: c_int, pResOut: *c_int) callconv(.c) c_int {
+    if (flags == SQLITE_ACCESS_READWRITE) {
+        pResOut.* = 0;
+        return SQLITE_OK;
+    }
+    const parent = roWalParentVfs(pVfs);
+    const access_fn = parent.xAccess orelse return SQLITE_IOERR;
+    return access_fn(parent, zName, flags, pResOut);
+}
+
+fn roWalVfsFullPathname(pVfs: *sqlite3_vfs, zName: [*:0]const u8, nOut: c_int, zOut: [*]u8) callconv(.c) c_int {
+    const parent = roWalParentVfs(pVfs);
+    const fp_fn = parent.xFullPathname orelse return SQLITE_CANTOPEN;
+    return fp_fn(parent, zName, nOut, zOut);
+}
+
+fn roWalVfsDlOpen(pVfs: *sqlite3_vfs, zFilename: [*:0]const u8) callconv(.c) ?*anyopaque {
+    const parent = roWalParentVfs(pVfs);
+    return if (parent.xDlOpen) |fn_ptr| fn_ptr(parent, zFilename) else null;
+}
+
+fn roWalVfsDlError(pVfs: *sqlite3_vfs, nByte: c_int, zErrMsg: [*]u8) callconv(.c) void {
+    const parent = roWalParentVfs(pVfs);
+    if (parent.xDlError) |fn_ptr| fn_ptr(parent, nByte, zErrMsg);
+}
+
+fn roWalVfsDlSym(pVfs: *sqlite3_vfs, pHandle: ?*anyopaque, zSymbol: [*:0]const u8) callconv(.c) ?sqlite3_dl_sym_ptr {
+    const parent = roWalParentVfs(pVfs);
+    return if (parent.xDlSym) |fn_ptr| fn_ptr(parent, pHandle, zSymbol) else null;
+}
+
+fn roWalVfsDlClose(pVfs: *sqlite3_vfs, pHandle: ?*anyopaque) callconv(.c) void {
+    const parent = roWalParentVfs(pVfs);
+    if (parent.xDlClose) |fn_ptr| fn_ptr(parent, pHandle);
+}
+
+fn roWalVfsRandomness(pVfs: *sqlite3_vfs, nByte: c_int, zOut: [*]u8) callconv(.c) c_int {
+    const parent = roWalParentVfs(pVfs);
+    return if (parent.xRandomness) |fn_ptr| fn_ptr(parent, nByte, zOut) else 0;
+}
+
+fn roWalVfsSleep(pVfs: *sqlite3_vfs, microseconds: c_int) callconv(.c) c_int {
+    const parent = roWalParentVfs(pVfs);
+    return if (parent.xSleep) |fn_ptr| fn_ptr(parent, microseconds) else 0;
+}
+
+fn roWalVfsCurrentTime(pVfs: *sqlite3_vfs, pTimeOut: *f64) callconv(.c) c_int {
+    const parent = roWalParentVfs(pVfs);
+    return if (parent.xCurrentTime) |fn_ptr| fn_ptr(parent, pTimeOut) else SQLITE_ERROR;
+}
+
+fn roWalVfsGetLastError(pVfs: *sqlite3_vfs, nByte: c_int, zErrMsg: [*]u8) callconv(.c) c_int {
+    const parent = roWalParentVfs(pVfs);
+    return if (parent.xGetLastError) |fn_ptr| fn_ptr(parent, nByte, zErrMsg) else 0;
+}
+
+fn roWalVfsCurrentTimeInt64(pVfs: *sqlite3_vfs, pTimeOut: *i64) callconv(.c) c_int {
+    const parent = roWalParentVfs(pVfs);
+    if (parent.iVersion >= 2) {
+        if (parent.xCurrentTimeInt64) |fn_ptr| return fn_ptr(parent, pTimeOut);
+    }
+    return SQLITE_ERROR;
+}
+
+var ro_wal_vfs_instance: sqlite3_vfs = undefined;
+var ro_wal_vfs_state: std.atomic.Value(u8) = .init(0); // 0 = uninit, 1 = registering, 2 = registered
+
+fn ensureRoWalVfsRegistered() Error!void {
+    while (true) {
+        const st = ro_wal_vfs_state.load(.acquire);
+        if (st == 2) return;
+        if (st == 0 and ro_wal_vfs_state.cmpxchgWeak(0, 1, .acq_rel, .acquire) == null) {
+            errdefer ro_wal_vfs_state.store(0, .release);
+            if (sqlite3_initialize() != SQLITE_OK) return error.OpenFailed;
+            const parent = sqlite3_vfs_find("unix") orelse sqlite3_vfs_find(null) orelse return error.OpenFailed;
+            const has_time64 = parent.iVersion >= 2 and parent.xCurrentTimeInt64 != null;
+            ro_wal_vfs_instance = .{
+                .iVersion = if (has_time64) 2 else 1,
+                .szOsFile = @intCast(RoWalFile.parent_offset + @as(usize, @intCast(parent.szOsFile))),
+                .mxPathname = parent.mxPathname,
+                .pNext = null,
+                .zName = ro_wal_vfs_name.ptr,
+                .pAppData = parent,
+                .xOpen = roWalVfsOpen,
+                .xDelete = roWalVfsDelete,
+                .xAccess = roWalVfsAccess,
+                .xFullPathname = roWalVfsFullPathname,
+                .xDlOpen = roWalVfsDlOpen,
+                .xDlError = roWalVfsDlError,
+                .xDlSym = roWalVfsDlSym,
+                .xDlClose = roWalVfsDlClose,
+                .xRandomness = roWalVfsRandomness,
+                .xSleep = roWalVfsSleep,
+                .xCurrentTime = roWalVfsCurrentTime,
+                .xGetLastError = roWalVfsGetLastError,
+                .xCurrentTimeInt64 = if (has_time64) roWalVfsCurrentTimeInt64 else null,
+            };
+            if (sqlite3_vfs_register(&ro_wal_vfs_instance, 0) != SQLITE_OK) return error.OpenFailed;
+            ro_wal_vfs_state.store(2, .release);
+            return;
+        }
+        std.atomic.spinLoopHint();
+    }
+}
 
 pub const Db = struct {
     handle: *sqlite3,
-    ephemeral_snapshot: ?EphemeralSnapshot = null,
 
     /// Opens an in-memory SQLite connection with mandatory PRAGMAs initialized and verified.
     pub fn openMemory() Error!Db {
@@ -631,84 +1152,103 @@ pub const Db = struct {
         return db;
     }
 
-    /// Copies `<path_plain>` and non-empty `<wal_path>` into a private ephemeral OS temp directory
-    /// (deleted automatically on `Db.close()`) and opens that snapshot read-only so `--dry-run`
-    /// reads 100% of committed WAL frames while creating/modifying ZERO sidecars or timestamps
-    /// inside `<repo>/.metafs/` or `$METAFS_HOME` even when `<path_plain>-shm` is absent.
-    fn openFileReadOnlyEphemeralWalSnapshot(
+    /// Opens an existing WAL database strictly read-only via `"metafs-ro-wal"`, reconstructing
+    /// the WAL index inside private in-process heap 32KB pages so 100% of committed `<path>-wal`
+    /// frames are read via SQLite's native `wal.c` with ZERO disk writes anywhere (no `-shm`,
+    /// no lock files, no `/tmp` copies — works inside `0o555` directories and `/tmp`-less sandboxes).
+    pub fn openFileReadOnlyHeapWal(path_z: [:0]const u8) Error!Db {
+        try ensureRoWalVfsRegistered();
+
+        var handle: ?*sqlite3 = null;
+        const rc = sqlite3_open_v2(
+            path_z.ptr,
+            &handle,
+            SQLITE_OPEN_READONLY,
+            ro_wal_vfs_name.ptr,
+        );
+        if (rc != SQLITE_OK or handle == null) {
+            if (handle) |h| _ = sqlite3_close_v2(h);
+            return error.OpenFailed;
+        }
+        _ = sqlite3_db_config(handle.?, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        var db: Db = .{ .handle = handle.? };
+        errdefer db.close();
+        db.exec("PRAGMA temp_store = MEMORY;") catch return error.PragmaInitFailed;
+        db.exec("PRAGMA query_only = ON;") catch return error.PragmaInitFailed;
+        const qo = db.queryInt("PRAGMA query_only;") catch return error.PragmaInitFailed;
+        if (qo != 1) return error.PragmaInitFailed;
+        return db;
+    }
+
+    /// Returns `true` when `<path_plain>-wal` exists on disk with `size > 0`, or when its state
+    /// cannot be proven absent/empty (fail-closed: callers must never fall back to `immutable=1`
+    /// when this returns `true`).
+    pub fn walFileHasFramesOrUncertain(
         allocator: std.mem.Allocator,
         io: std.Io,
         path_plain: []const u8,
-        wal_path: []const u8,
-    ) Error!Db {
-        const tmp_env = if (@hasDecl(std.c, "getenv")) std.c.getenv("TMPDIR") else null;
-        const tmp_raw: []const u8 = if (tmp_env) |p| blk: {
-            const s = std.mem.span(p);
-            break :blk if (s.len > 0) s else "/tmp";
-        } else "/tmp";
-        const tmp_base = if (tmp_raw.len > 1) std.mem.trimEnd(u8, tmp_raw, "/") else tmp_raw;
-
-        var snap_dir_opt: ?[]u8 = null;
-        var attempt: usize = 0;
-        while (attempt < 8) : (attempt += 1) {
-            var raw: [8]u8 = undefined;
-            io.random(&raw);
-            const hex = std.fmt.bytesToHex(raw, .lower);
-            const cand = std.fmt.allocPrint(allocator, "{s}/metafs-ro-{s}", .{ tmp_base, &hex }) catch return error.OutOfMemory;
-            std.Io.Dir.cwd().createDir(io, cand, .fromMode(0o700)) catch |err| {
-                allocator.free(cand);
-                if (err == error.PathAlreadyExists) continue;
-                return error.OpenFailed;
-            };
-            snap_dir_opt = cand;
-            break;
-        }
-        const snap_dir = snap_dir_opt orelse return error.OpenFailed;
-        errdefer {
-            std.Io.Dir.cwd().deleteTree(io, snap_dir) catch {};
-            allocator.free(snap_dir);
-        }
-
-        const snap_db_z = std.fmt.allocPrintSentinel(allocator, "{s}/snapshot.db", .{snap_dir}, 0) catch return error.OutOfMemory;
-        defer allocator.free(snap_db_z);
-        const snap_wal = std.fmt.allocPrint(allocator, "{s}/snapshot.db-wal", .{snap_dir}) catch return error.OutOfMemory;
-        defer allocator.free(snap_wal);
-
-        std.Io.Dir.copyFile(std.Io.Dir.cwd(), path_plain, std.Io.Dir.cwd(), snap_db_z, io, .{
-            .replace = true,
-            .permissions = .fromMode(0o600),
-        }) catch return error.OpenFailed;
-        std.Io.Dir.copyFile(std.Io.Dir.cwd(), wal_path, std.Io.Dir.cwd(), snap_wal, io, .{
-            .replace = true,
-            .permissions = .fromMode(0o600),
-        }) catch return error.OpenFailed;
-
-        var db = try openFileReadOnly(snap_db_z);
-        db.ephemeral_snapshot = .{
-            .allocator = allocator,
-            .io = io,
-            .dir_path = snap_dir,
+    ) Error!bool {
+        const wal_path = std.fmt.allocPrint(allocator, "{s}-wal", .{path_plain}) catch return error.OutOfMemory;
+        defer allocator.free(wal_path);
+        return if (std.Io.Dir.cwd().statFile(io, wal_path, .{ .follow_symlinks = true })) |wal_st|
+            wal_st.size > 0
+        else |err| switch (err) {
+            error.FileNotFound => false,
+            else => true,
         };
-        return db;
     }
 
     pub const ReadOnlyOpenResult = struct {
         db: Db,
-        /// `true` iff standard WAL read-only open failed (e.g. `0o555` / Seatbelt dir where
-        /// `-shm` cannot be created) and we fell back to `immutable=1`.
+        /// `true` iff standard WAL read-only open could not run in a read-only directory AND
+        /// `<path_plain>-wal` was confirmed absent or 0-byte so we safely opened `immutable=1`.
         degraded_immutable: bool,
     };
 
     /// Opens an existing SQLite DB strictly read-only without mutating schema or data.
+    /// - Enforces fail-closed WAL consistency: whenever `<path_plain>-wal` exists on disk with
+    ///   `size > 0`, `immutable=1` is NEVER used (preventing silent stale pre-WAL reads).
     /// - When `prefer_immutable_when_no_wal` is true (`--dry-run` strict zero-write mode):
-    ///   - If `<path_plain>-wal` is absent or 0 bytes, opens with `immutable=1` directly (zero sidecars).
-    ///   - If `<path_plain>-wal` is non-empty and `<path_plain>-shm` exists (non-root), opens with
-    ///     `readonly_shm=1` (zero `-shm` creation or truncation, full WAL visibility).
-    ///   - Otherwise (e.g. non-empty `<path_plain>-wal` without `<path_plain>-shm`), reads from an
-    ///     ephemeral temp snapshot copy cleaned on `Db.close()` so `<repo>/.metafs/` and `$METAFS_HOME`
-    ///     have 100% zero file/mtime/ctime mutations while seeing every committed WAL frame.
-    /// - When `prefer_immutable_when_no_wal` is false, uses standard `openFileReadOnly` when writable,
-    ///   falling back to `openFileReadOnlyImmutable` (`degraded_immutable = true`) in read-only dirs.
+    ///   - If `<path_plain>-wal` is non-empty, opens via `readonly_shm=1` when `-shm` exists
+    ///     (non-root) or via `"metafs-ro-wal"` in-memory heap-SHM VFS (zero disk writes anywhere,
+    ///     even in `0o555` directories with `TMPDIR` absent/read-only); fails closed with
+    ///     `error.OpenFailed` if neither succeeds.
+    ///   - If `<path_plain>-wal` is absent or 0 bytes, opens with `immutable=1` directly.
+    /// - When `prefer_immutable_when_no_wal` is false:
+    ///   - Uses standard `openFileReadOnly` when writable; in `0o555`/sandboxed directories,
+    ///     uses `"metafs-ro-wal"` when `<path_plain>-wal` is non-empty (failing closed with
+    ///     `error.OpenFailed` on error), and falls back to `immutable=1` (`degraded_immutable = true`)
+    ///     only when `<path_plain>-wal` is confirmed absent or 0 bytes.
+    fn openFileReadOnlyWithWalRequired(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        path_z: [:0]const u8,
+        path_plain: []const u8,
+    ) Error!ReadOnlyOpenResult {
+        const shm_exists = blk_s: {
+            const shm_path = std.fmt.allocPrint(allocator, "{s}-shm", .{path_plain}) catch break :blk_s false;
+            defer allocator.free(shm_path);
+            _ = std.Io.Dir.cwd().statFile(io, shm_path, .{ .follow_symlinks = true }) catch break :blk_s false;
+            break :blk_s true;
+        };
+        if (shm_exists and !isRootEuid()) {
+            if (openFileReadOnlyShmReadOnly(allocator, path_plain)) |db_val| {
+                var db = db_val;
+                if (db.getUserVersion()) |_| {
+                    return .{ .db = db, .degraded_immutable = false };
+                } else |_| {
+                    db.close();
+                }
+            } else |_| {}
+        }
+        var heap_db = try openFileReadOnlyHeapWal(path_z);
+        errdefer heap_db.close();
+        _ = heap_db.getUserVersion() catch |err| {
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.OpenFailed;
+        };
+        return .{ .db = heap_db, .degraded_immutable = false };
+    }
+
     pub fn openFileReadOnlyAuto(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -721,49 +1261,17 @@ pub const Db = struct {
             std.Io.Dir.cwd().access(io, parent_dir, .{ .write = true }) catch break :blk_w false;
             break :blk_w true;
         };
+        const wal_has_frames = try walFileHasFramesOrUncertain(allocator, io, path_plain);
 
         if (prefer_immutable_when_no_wal) {
-            const wal_path = std.fmt.allocPrint(allocator, "{s}-wal", .{path_plain}) catch return error.OutOfMemory;
-            defer allocator.free(wal_path);
-            const wal_has_frames = if (std.Io.Dir.cwd().statFile(io, wal_path, .{ .follow_symlinks = true })) |wal_st|
-                wal_st.size > 0
-            else |err| switch (err) {
-                error.FileNotFound => false,
-                else => true,
-            };
-
             if (wal_has_frames) {
-                const shm_exists = blk_s: {
-                    const shm_path = std.fmt.allocPrint(allocator, "{s}-shm", .{path_plain}) catch break :blk_s false;
-                    defer allocator.free(shm_path);
-                    _ = std.Io.Dir.cwd().statFile(io, shm_path, .{ .follow_symlinks = true }) catch break :blk_s false;
-                    break :blk_s true;
-                };
-                if (shm_exists and !isRootEuid()) {
-                    if (openFileReadOnlyShmReadOnly(allocator, path_plain)) |db_val| {
-                        var db = db_val;
-                        if (db.getUserVersion()) |_| {
-                            return .{ .db = db, .degraded_immutable = false };
-                        } else |_| {
-                            db.close();
-                        }
-                    } else |_| {}
-                }
-                if (openFileReadOnlyEphemeralWalSnapshot(allocator, io, path_plain, wal_path)) |db_val| {
-                    var db = db_val;
-                    if (db.getUserVersion()) |_| {
-                        return .{ .db = db, .degraded_immutable = false };
-                    } else |_| {
-                        db.close();
-                    }
-                } else |_| {}
+                return openFileReadOnlyWithWalRequired(allocator, io, path_z, path_plain);
             }
 
             var imm_db = try openFileReadOnlyImmutable(allocator, path_plain);
             errdefer imm_db.close();
             _ = try imm_db.getUserVersion();
-            const planned_immutable = !wal_has_frames and dir_writable;
-            return .{ .db = imm_db, .degraded_immutable = !planned_immutable };
+            return .{ .db = imm_db, .degraded_immutable = !dir_writable };
         }
 
         if (dir_writable) {
@@ -775,6 +1283,10 @@ pub const Db = struct {
                     db.close();
                 }
             } else |_| {}
+        }
+
+        if (wal_has_frames) {
+            return openFileReadOnlyWithWalRequired(allocator, io, path_z, path_plain);
         }
 
         var imm_db = try openFileReadOnlyImmutable(allocator, path_plain);
@@ -802,11 +1314,6 @@ pub const Db = struct {
 
     pub fn close(self: *Db) void {
         _ = sqlite3_close_v2(self.handle);
-        if (self.ephemeral_snapshot) |snap| {
-            std.Io.Dir.cwd().deleteTree(snap.io, snap.dir_path) catch {};
-            snap.allocator.free(snap.dir_path);
-            self.ephemeral_snapshot = null;
-        }
     }
 
     pub fn lastError(self: *const Db) []const u8 {
@@ -1142,9 +1649,15 @@ pub const Db = struct {
     }
 };
 
-test "openFileReadOnlyAuto reads uncheckpointed WAL without -shm with zero sidecar/mtime/ctime mutations and cleans ephemeral temp dir" {
+test "openFileReadOnlyAuto reads uncheckpointed WAL without -shm via heap-SHM VFS in 0o555 dir with TMPDIR=/nonexistent_ro_dir and fails closed on unreadable non-empty WAL" {
+    const builtin = @import("builtin");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
+
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1157,9 +1670,12 @@ test "openFileReadOnlyAuto reads uncheckpointed WAL without -shm with zero sidec
     defer gpa.free(crashed_dir);
     const empty_wal_dir = try std.Io.Dir.path.join(gpa, &.{ root, "empty_wal_no_shm" });
     defer gpa.free(empty_wal_dir);
+    const broken_wal_dir = try std.Io.Dir.path.join(gpa, &.{ root, "broken_wal_no_shm" });
+    defer gpa.free(broken_wal_dir);
     try std.Io.Dir.cwd().createDirPath(io, src_dir);
     try std.Io.Dir.cwd().createDirPath(io, crashed_dir);
     try std.Io.Dir.cwd().createDirPath(io, empty_wal_dir);
+    try std.Io.Dir.cwd().createDirPath(io, broken_wal_dir);
 
     const src_db_z = try std.fmt.allocPrintSentinel(gpa, "{s}/state.db", .{src_dir}, 0);
     defer gpa.free(src_db_z);
@@ -1182,38 +1698,64 @@ test "openFileReadOnlyAuto reads uncheckpointed WAL without -shm with zero sidec
         try wdb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
         try wdb.exec("PRAGMA wal_autocheckpoint = 0;");
         try wdb.exec("INSERT INTO global_config (key, value_json) VALUES ('wal_only_key', '\"from_wal\"');");
+        try wdb.exec("INSERT INTO global_config (key, value_json) VALUES ('wal_only_key_2', '\"from_wal_2\"');");
 
         // Copy `state.db` + uncheckpointed `state.db-wal` WITHOUT `state.db-shm` while `wdb` is open.
         try std.Io.Dir.copyFile(std.Io.Dir.cwd(), src_db_z, std.Io.Dir.cwd(), crashed_db_plain, io, .{ .replace = true });
         try std.Io.Dir.copyFile(std.Io.Dir.cwd(), src_wal, std.Io.Dir.cwd(), crashed_wal, io, .{ .replace = true });
     }
 
-    // Confirm row genuinely lives ONLY in `state.db-wal` (not yet checkpointed into `state.db`) and `-shm` is absent.
+    // Confirm rows genuinely live ONLY in `state.db-wal` (not yet checkpointed into `state.db`) and `-shm` is absent.
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, crashed_shm, .{}));
     {
         var imm = try Db.openFileReadOnlyImmutable(gpa, crashed_db_plain);
         defer imm.close();
-        try std.testing.expectEqual(@as(i64, 0), try imm.queryInt("SELECT COUNT(*) FROM global_config WHERE key = 'wal_only_key';"));
+        try std.testing.expectEqual(@as(i64, 0), try imm.queryInt("SELECT COUNT(*) FROM global_config WHERE key LIKE 'wal_only_%';"));
     }
+
+    // Poison TMPDIR=/nonexistent_ro_dir AND lock down `crashed_dir` to `0o555` read-only!
+    const saved_tmpdir: ?[:0]u8 = if (builtin.os.tag != .windows) blk: {
+        if (std.c.getenv("TMPDIR")) |p| break :blk try gpa.dupeZ(u8, std.mem.span(p));
+        break :blk null;
+    } else null;
+    defer if (builtin.os.tag != .windows) {
+        if (saved_tmpdir) |s| {
+            _ = c_env.setenv("TMPDIR", s.ptr, 1);
+            gpa.free(s);
+        } else {
+            _ = c_env.unsetenv("TMPDIR");
+        }
+    };
+    if (builtin.os.tag != .windows) {
+        _ = c_env.setenv("TMPDIR", "/nonexistent_ro_dir", 1);
+    }
+
+    const crashed_dir_z = try gpa.dupeZ(u8, crashed_dir);
+    defer gpa.free(crashed_dir_z);
+    if (@hasDecl(std.c, "chmod")) {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(crashed_dir_z.ptr, 0o555));
+    }
+    defer if (@hasDecl(std.c, "chmod")) {
+        _ = std.c.chmod(crashed_dir_z.ptr, 0o755);
+    };
 
     const dir_st_before = try std.Io.Dir.cwd().statFile(io, crashed_dir, .{});
     const db_st_before = try std.Io.Dir.cwd().statFile(io, crashed_db_plain, .{});
     const wal_st_before = try std.Io.Dir.cwd().statFile(io, crashed_wal, .{});
     try std.testing.expect(wal_st_before.size > 0);
 
-    var snap_tmp_copy: ?[]u8 = null;
-    defer if (snap_tmp_copy) |p| gpa.free(p);
-    {
-        var ro = try Db.openFileReadOnlyAuto(gpa, io, crashed_db_z, crashed_db_plain, true);
+    // Both `--dry-run` (`true`) and live read-only (`false`) must read 100% of committed WAL rows in `0o555` dir with 0 disk writes!
+    for ([_]bool{ true, false }) |prefer_imm| {
+        var ro = try Db.openFileReadOnlyAuto(gpa, io, crashed_db_z, crashed_db_plain, prefer_imm);
         defer ro.db.close();
         try std.testing.expect(!ro.degraded_immutable);
-        try std.testing.expect(ro.db.ephemeral_snapshot != null);
-        snap_tmp_copy = try gpa.dupe(u8, ro.db.ephemeral_snapshot.?.dir_path);
-        try std.testing.expectEqual(@as(i64, 1), try ro.db.queryInt("SELECT COUNT(*) FROM global_config WHERE key = 'wal_only_key';"));
+        try std.testing.expectEqual(
+            @as(i64, 2),
+            try ro.db.queryInt("SELECT COUNT(*) FROM (SELECT key FROM global_config WHERE key LIKE 'wal_only_%' ORDER BY key DESC);"),
+        );
     }
 
-    // Ephemeral temp dir cleaned on close(), zero `-shm` created, and zero size/mtime mutations!
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, snap_tmp_copy.?, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "/nonexistent_ro_dir", .{}));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, crashed_shm, .{}));
     const dir_st_after = try std.Io.Dir.cwd().statFile(io, crashed_dir, .{});
     const db_st_after = try std.Io.Dir.cwd().statFile(io, crashed_db_plain, .{});
@@ -1224,7 +1766,43 @@ test "openFileReadOnlyAuto reads uncheckpointed WAL without -shm with zero sidec
     try std.testing.expectEqual(wal_st_before.size, wal_st_after.size);
     try std.testing.expectEqual(wal_st_before.mtime.toNanoseconds(), wal_st_after.mtime.toNanoseconds());
 
-    // 0-byte `state.db-wal` uses `immutable=1` directly without creating `-shm` or ephemeral snapshot.
+    // Fail-closed WAL consistency: when `-wal` is non-empty/unopenable (e.g. `0o000` permissions or symlink loop),
+    // `openFileReadOnlyAuto` MUST return `error.OpenFailed` and NEVER silently fall back to stale `immutable=1`!
+    const broken_db_plain = try std.Io.Dir.path.join(gpa, &.{ broken_wal_dir, "state.db" });
+    defer gpa.free(broken_db_plain);
+    const broken_db_z = try gpa.dupeZ(u8, broken_db_plain);
+    defer gpa.free(broken_db_z);
+    const broken_wal = try std.fmt.allocPrint(gpa, "{s}-wal", .{broken_db_plain});
+    defer gpa.free(broken_wal);
+    try std.Io.Dir.copyFile(std.Io.Dir.cwd(), crashed_db_plain, std.Io.Dir.cwd(), broken_db_plain, io, .{ .replace = true });
+
+    if (builtin.os.tag != .windows) {
+        try std.Io.Dir.cwd().symLink(io, "state.db-wal", broken_wal, .{});
+        for ([_]bool{ true, false }) |prefer_imm| {
+            try std.testing.expectError(
+                error.OpenFailed,
+                Db.openFileReadOnlyAuto(gpa, io, broken_db_z, broken_db_plain, prefer_imm),
+            );
+        }
+        try std.Io.Dir.cwd().deleteFile(io, broken_wal);
+
+        if (@hasDecl(std.c, "chmod") and !isRootEuid()) {
+            try std.Io.Dir.copyFile(std.Io.Dir.cwd(), crashed_wal, std.Io.Dir.cwd(), broken_wal, io, .{ .replace = true });
+            const broken_wal_z = try gpa.dupeZ(u8, broken_wal);
+            defer gpa.free(broken_wal_z);
+            try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(broken_wal_z.ptr, 0o000));
+            defer _ = std.c.chmod(broken_wal_z.ptr, 0o644);
+
+            for ([_]bool{ true, false }) |prefer_imm| {
+                try std.testing.expectError(
+                    error.OpenFailed,
+                    Db.openFileReadOnlyAuto(gpa, io, broken_db_z, broken_db_plain, prefer_imm),
+                );
+            }
+        }
+    }
+
+    // 0-byte `state.db-wal` uses `immutable=1` directly without creating `-shm`.
     const empty_db_plain = try std.Io.Dir.path.join(gpa, &.{ empty_wal_dir, "state.db" });
     defer gpa.free(empty_db_plain);
     const empty_db_z = try gpa.dupeZ(u8, empty_db_plain);
@@ -1239,7 +1817,6 @@ test "openFileReadOnlyAuto reads uncheckpointed WAL without -shm with zero sidec
         var ro_empty = try Db.openFileReadOnlyAuto(gpa, io, empty_db_z, empty_db_plain, true);
         defer ro_empty.db.close();
         try std.testing.expect(!ro_empty.degraded_immutable);
-        try std.testing.expect(ro_empty.db.ephemeral_snapshot == null);
     }
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, empty_shm, .{}));
 }

@@ -482,34 +482,24 @@ pub fn openHostResourceLedgerWithOptions(
                 break :blk_w true;
             };
             if (rdb_writable) {
-                if (blk_ro: {
-                    const host_home = realPathOwned(allocator, io, raw_home) catch break :blk_ro null;
-                    errdefer allocator.free(host_home);
-                    const locks = store.hostResourcesLocksDir(allocator, host_home) catch {
-                        allocator.free(host_home);
-                        break :blk_ro null;
-                    };
-                    errdefer allocator.free(locks);
-                    const rdb_path = allocator.dupeZ(u8, rdb_plain) catch {
-                        allocator.free(locks);
-                        allocator.free(host_home);
-                        break :blk_ro null;
-                    };
-                    errdefer allocator.free(rdb_path);
-                    const ro = store.Db.openFileReadOnlyAuto(allocator, io, rdb_path, rdb_plain, prefer_immutable_when_no_wal) catch {
-                        allocator.free(rdb_path);
-                        allocator.free(locks);
-                        allocator.free(host_home);
-                        break :blk_ro null;
-                    };
-                    break :blk_ro @as(?HostLedgerOpen, .{
-                        .host_home = host_home,
-                        .res_locks_dir = locks,
-                        .res_db_path = rdb_path,
-                        .res_db_opt = ro.db,
-                        .fallback_local = false,
-                    });
-                }) |hl_ro| return hl_ro;
+                const host_home = try realPathOwned(allocator, io, raw_home);
+                errdefer allocator.free(host_home);
+                const locks = try store.hostResourcesLocksDir(allocator, host_home);
+                errdefer allocator.free(locks);
+                const rdb_path = try allocator.dupeZ(u8, rdb_plain);
+                errdefer allocator.free(rdb_path);
+                var ro = try store.Db.openFileReadOnlyAuto(allocator, io, rdb_path, rdb_plain, prefer_immutable_when_no_wal);
+                errdefer ro.db.close();
+                if (ro.degraded_immutable and try store.Db.walFileHasFramesOrUncertain(allocator, io, rdb_plain)) {
+                    return error.OpenFailed;
+                }
+                return .{
+                    .host_home = host_home,
+                    .res_locks_dir = locks,
+                    .res_db_path = rdb_path,
+                    .res_db_opt = ro.db,
+                    .fallback_local = false,
+                };
             }
 
             return .{
@@ -609,6 +599,9 @@ pub fn openProjectStoreAndDbReadOnly(
 
     var ro = try store.Db.openFileReadOnlyAuto(allocator, io, db_path, db_plain, prefer_immutable_when_no_wal);
     errdefer ro.db.close();
+    if (ro.degraded_immutable and try store.Db.walFileHasFramesOrUncertain(allocator, io, db_plain)) {
+        return error.OpenFailed;
+    }
     try ro.db.validateSchemaV2ReadOnly();
 
     return .{ .repo_store = repo_store, .locks = locks, .db_path = db_path, .db = ro.db };
