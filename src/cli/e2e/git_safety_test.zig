@@ -1175,3 +1175,480 @@ test "E2E Issue #1: APFS NFC/NFD snap deduplication, dir<->file/symlink restore 
 
     try h.assertGlobalInvariants(host_snap, .{ .run_fsck = true });
 }
+
+fn createSyntheticExternalCommit(
+    gpa: std.mem.Allocator,
+    h: *Harness,
+    git_dir: []const u8,
+    parent_sha: [40]u8,
+    ref_name: []const u8,
+    entries: []const struct { mode: []const u8, path: []const u8, content: []const u8 },
+    msg: []const u8,
+) ![40]u8 {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try Dir.realPathFileAlloc(tmp.dir, h.io, ".", gpa);
+    defer gpa.free(tmp_root);
+    const tmp_idx = try Dir.path.join(gpa, &.{ tmp_root, "ext_synth_idx" });
+    defer gpa.free(tmp_idx);
+
+    const tmp_env: git.GitEnv = .{
+        .git_dir = git_dir,
+        .work_tree = tmp_root,
+        .index_file = tmp_idx,
+        .base_environ = &h.env_map,
+    };
+
+    var info_buf: std.ArrayList(u8) = .empty;
+    defer info_buf.deinit(gpa);
+    for (entries) |e| {
+        if (std.mem.eql(u8, e.mode, "160000")) {
+            const sub_sha = git.parseShaHex(e.content).?;
+            try info_buf.print(gpa, "160000 commit {s}\t{s}\x00", .{ &sub_sha, e.path });
+        } else {
+            var ho = try git.runBareGitWithStdin(gpa, h.io, git_dir, &.{ "hash-object", "-w", "--stdin" }, e.content, false, &h.env_map);
+            defer ho.deinit(gpa);
+            try std.testing.expectEqual(@as(u8, 0), ho.exit_code);
+            const blob_sha = git.parseShaHex(ho.stdout).?;
+            try info_buf.print(gpa, "{s} blob {s}\t{s}\x00", .{ e.mode, &blob_sha, e.path });
+        }
+    }
+
+    var ui = try git.runExtGitWithStdin(gpa, h.io, tmp_env, &.{ "update-index", "-z", "--index-info" }, info_buf.items, false);
+    defer ui.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), ui.exit_code);
+
+    var wt = try git.runExtGit(gpa, h.io, tmp_env, &.{"write-tree"}, false);
+    defer wt.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), wt.exit_code);
+    const tree_sha = git.parseShaHex(wt.stdout).?;
+
+    var ct = try git.runBareGit(gpa, h.io, git_dir, &.{ "commit-tree", &tree_sha, "-p", &parent_sha, "-m", msg }, false, &h.env_map);
+    defer ct.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), ct.exit_code);
+    const commit_sha = git.parseShaHex(ct.stdout).?;
+
+    try git.updateRefCas(gpa, h.io, git_dir, ref_name, commit_sha, git.zero_sha, &h.env_map);
+    return commit_sha;
+}
+
+test "E2E Wave 2 P0-1 & P0-3: external restore protects preserved seeds/ignored/build, unpins cursor refs on preflight abort, and rejects APFS colliding target trees" {
+    const builtin = @import("builtin");
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    // Seed `.gitignore`, `.metafs.json` (`exclude_dirs: ["dist"]`), and ignored `.env` + `vendor/lib` seeds on host.
+    try h.writeFile(h.repo_root, ".gitignore", ".env\n*.ignored\ndist/\nvendor/lib\n");
+    try h.writeFile(h.repo_root, ".metafs.json", "{\"version\":2,\"exclude_dirs\":[\"dist\"]}\n");
+    try h.writeFile(h.repo_root, "src.txt", "base-v1\n");
+    {
+        var r_add = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", "." }, false);
+        defer r_add.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_add.exit_code);
+        var r_cm = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "base with gitignore and exclude_dirs",
+        }, false);
+        defer r_cm.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_cm.exit_code);
+    }
+    try h.writeFile(h.repo_root, ".env", "HOST_SEED_SECRET=never-overwrite\n");
+    try h.writeFile(h.repo_root, "vendor/lib", "SEED_FILE_AT_SUBMOD_PATH=keep\n");
+
+    var head_res = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "rev-parse", "HEAD" }, true);
+    defer head_res.deinit(gpa);
+    const base_sha = git.parseShaHex(head_res.stdout).?;
+    const git_dir = try Dir.path.join(gpa, &.{ h.repo_root, ".git" });
+    defer gpa.free(git_dir);
+
+    // Author external host branches (via bare/temp-index plumbing so host worktree & HEAD stay untouched!).
+    const ext_safe_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/safe", &.{
+        .{ .mode = "100644", .path = ".gitignore", .content = ".env\n*.ignored\ndist/\nvendor/lib\n" },
+        .{ .mode = "100644", .path = ".metafs.json", .content = "{\"version\":2,\"exclude_dirs\":[\"dist\"]}\n" },
+        .{ .mode = "100644", .path = "src.txt", .content = "external-safe-v2\n" },
+    }, "external safe commit");
+    const ext_env_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/tracks-env", &.{
+        .{ .mode = "100644", .path = ".gitignore", .content = "*.ignored\ndist/\n" },
+        .{ .mode = "100644", .path = "src.txt", .content = "clobber-attempt\n" },
+        .{ .mode = "100644", .path = ".env", .content = "TRACKED_PLACEHOLDER=clobbered\n" },
+    }, "external commit tracking .env");
+    const ext_env_v2_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, ext_env_sha, "refs/heads/ext/tracks-env-v2", &.{
+        .{ .mode = "100644", .path = ".gitignore", .content = "*.ignored\ndist/\n" },
+        .{ .mode = "100644", .path = "src.txt", .content = "tracked-env-v2\n" },
+        .{ .mode = "100644", .path = ".env", .content = "TRACKED_ENV=v2-updated\n" },
+    }, "external commit tracking .env v2");
+    const ext_env_upper_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/tracks-env-upper", &.{
+        .{ .mode = "100644", .path = "src.txt", .content = "clobber-upper\n" },
+        .{ .mode = "100644", .path = ".ENV", .content = "UPPER_ENV=clobbered\n" },
+    }, "external commit tracking .ENV");
+    const ext_ign_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/tracks-ignored", &.{
+        .{ .mode = "100644", .path = ".gitignore", .content = ".env\n*.ignored\ndist/\nvendor/lib\n" },
+        .{ .mode = "100644", .path = ".metafs.json", .content = "{\"version\":2,\"exclude_dirs\":[\"dist\"]}\n" },
+        .{ .mode = "100644", .path = "src.txt", .content = "with-tracked-ignored\n" },
+        .{ .mode = "100644", .path = "local.ignored", .content = "TRACKED_IGNORED=from-ext\n" },
+    }, "external commit tracking local.ignored");
+    const ext_build_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/tracks-dist", &.{
+        .{ .mode = "100644", .path = ".gitignore", .content = ".env\n*.ignored\ndist/\nvendor/lib\n" },
+        .{ .mode = "100644", .path = ".metafs.json", .content = "{\"version\":2,\"exclude_dirs\":[\"dist\"]}\n" },
+        .{ .mode = "100644", .path = "src.txt", .content = "with-tracked-dist\n" },
+        .{ .mode = "100644", .path = "dist/bundle.js", .content = "console.log('tracked-dist');\n" },
+    }, "external commit tracking dist/bundle.js");
+    const ext_case_collide_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/collide-case", &.{
+        .{ .mode = "100644", .path = "Foo.txt", .content = "upper\n" },
+        .{ .mode = "100644", .path = "foo.txt", .content = "lower\n" },
+    }, "external commit with Foo.txt + foo.txt");
+    const ext_df_collide_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/collide-df", &.{
+        .{ .mode = "100644", .path = "bar", .content = "bar-file\n" },
+        .{ .mode = "100644", .path = "BAR/x.txt", .content = "BAR-dir-child\n" },
+    }, "external commit with bar + BAR/x.txt");
+    const ext_unicode_collide_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/collide-nfc-nfd", &.{
+        .{ .mode = "100644", .path = "caf\xc3\xa9.txt", .content = "nfc\n" },
+        .{ .mode = "100644", .path = "cafe\xcc\x81.txt", .content = "nfd\n" },
+    }, "external commit with NFC + NFD");
+    const ext_submod_dir_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/submod-as-dir", &.{
+        .{ .mode = "100644", .path = ".gitignore", .content = ".env\n*.ignored\ndist/\nvendor/lib\n" },
+        .{ .mode = "100644", .path = "src.txt", .content = "vendor-as-tracked-dir\n" },
+        .{ .mode = "100644", .path = "vendor/lib/foo.c", .content = "int foo(void) { return 42; }\n" },
+    }, "external commit with tracked vendor/lib/foo.c");
+    const ext_submod_file_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/submod-as-file", &.{
+        .{ .mode = "100644", .path = ".gitignore", .content = ".env\n*.ignored\ndist/\n" },
+        .{ .mode = "100644", .path = "src.txt", .content = "vendor-as-regular-file\n" },
+        .{ .mode = "100644", .path = "vendor/lib", .content = "VENDOR_LIB_AS_FILE=1\n" },
+    }, "external commit with regular file vendor/lib");
+    const ext_submod_gitlink_sha = try createSyntheticExternalCommit(gpa, &h, git_dir, base_sha, "refs/heads/ext/submod-gitlink", &.{
+        .{ .mode = "100644", .path = ".gitignore", .content = ".env\n*.ignored\ndist/\n" },
+        .{ .mode = "100644", .path = "src.txt", .content = "vendor-as-gitlink\n" },
+        .{ .mode = "160000", .path = "vendor/lib", .content = &base_sha },
+    }, "external commit with 160000 gitlink vendor/lib");
+
+    var host_snap = try hmod.HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
+    defer host_snap.deinit(gpa);
+
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    var work_dir: []u8 = undefined;
+    var node_id: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w-p0", "--from", "host", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        work_dir = try gpa.dupe(u8, data.get("work_path").?.string);
+        node_id = try gpa.dupe(u8, data.get("node_id").?.string);
+    }
+    defer gpa.free(work_dir);
+    defer gpa.free(node_id);
+
+    // Add post-clone gitignored file and ephemeral build artifact inside `w-p0`.
+    try h.writeFile(work_dir, "local.ignored", "POST_CLONE_SECRET=keep\n");
+    try h.writeFile(work_dir, "dist/bundle.js", "EPHEMERAL_BUNDLE=keep\n");
+
+    const cursor_ref = try git.formatCursorRef(gpa, node_id);
+    defer gpa.free(cursor_ref);
+    const cursor_next_ref = try git.formatCursorNextRef(gpa, node_id);
+    defer gpa.free(cursor_next_ref);
+
+    const ext_env_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_env_sha}, 0);
+    defer gpa.free(ext_env_spec);
+    const ext_env_upper_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_env_upper_sha}, 0);
+    defer gpa.free(ext_env_upper_spec);
+    const ext_safe_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_safe_sha}, 0);
+    defer gpa.free(ext_safe_spec);
+    const ext_ign_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_ign_sha}, 0);
+    defer gpa.free(ext_ign_spec);
+    const ext_build_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_build_sha}, 0);
+    defer gpa.free(ext_build_spec);
+    const ext_case_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_case_collide_sha}, 0);
+    defer gpa.free(ext_case_spec);
+    const ext_df_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_df_collide_sha}, 0);
+    defer gpa.free(ext_df_spec);
+    const ext_unicode_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_unicode_collide_sha}, 0);
+    defer gpa.free(ext_unicode_spec);
+
+    // 1. P0-1 (direct `cursor` pin unpin path, `existing_cursor == null`):
+    //    External restore to `ext_env_sha` MUST fail closed in preflight (both `--dry-run` and real,
+    //    even with `--clean-ignored --clean-build`), preserve `.env`, unpin `cursor_ref`, and leave
+    //    `w-p0` in `ready` state (zero `needs_doctor` / `NODE_BUSY`).
+    for ([_][]const [:0]const u8{
+        &.{ "metafs", "restore", "w-p0", ext_env_spec, "--dry-run", "--json" },
+        &.{ "metafs", "restore", "w-p0", ext_env_spec, "--json" },
+        &.{ "metafs", "restore", "w-p0", ext_env_spec, "--clean-ignored", "--clean-build", "--json" },
+    }) |argv| {
+        const r = try h.runCli(argv);
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.git_conflict, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const err_obj = j.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("GIT_FAILED", err_obj.get("code").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "seed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("hint").?.string, ".env") != null);
+    }
+    try std.testing.expect((try git.readRefIfExists(gpa, h.io, git_dir, cursor_ref, &h.env_map)) == null);
+    try std.testing.expect((try git.readRefIfExists(gpa, h.io, git_dir, cursor_next_ref, &h.env_map)) == null);
+    {
+        const env_data = try h.readFile(work_dir, ".env");
+        defer gpa.free(env_data);
+        try std.testing.expectEqualStrings("HOST_SEED_SECRET=never-overwrite\n", env_data);
+        const src_data = try h.readFile(work_dir, "src.txt");
+        defer gpa.free(src_data);
+        try std.testing.expectEqualStrings("base-v1\n", src_data);
+    }
+
+    // 2. Restore to safe external commit `ext_safe_sha` so `cursor_ref` IS now populated (`existing_cursor != null`),
+    //    then verify preflight aborts ALSO unpin `cursor_next_ref` cleanly!
+    {
+        const r = try h.runCli(&.{ "metafs", "restore", "w-p0", ext_safe_spec, "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        try std.testing.expectEqual(ext_safe_sha, (try git.readRefIfExists(gpa, h.io, git_dir, cursor_ref, &h.env_map)).?);
+    }
+
+    // Re-test `.env` seed protection (and `.ENV` case-alias on macOS) along the `cursor-next` pin path!
+    try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "restore", "w-p0", ext_env_spec, "--json" }, .git_conflict, "GIT_FAILED");
+    if (builtin.os.tag == .macos) {
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "restore", "w-p0", ext_env_upper_spec, "--json" }, .git_conflict, "GIT_FAILED");
+    }
+    try std.testing.expectEqual(ext_safe_sha, (try git.readRefIfExists(gpa, h.io, git_dir, cursor_ref, &h.env_map)).?);
+    try std.testing.expect((try git.readRefIfExists(gpa, h.io, git_dir, cursor_next_ref, &h.env_map)) == null);
+
+    // 3. Post-clone gitignored (`local.ignored`) and ephemeral build (`dist/bundle.js`) protection + flag unlock.
+    {
+        const r_ign_fail = try h.runCli(&.{ "metafs", "restore", "w-p0", ext_ign_spec, "--json" });
+        defer gpa.free(r_ign_fail.stdout);
+        defer gpa.free(r_ign_fail.stderr);
+        try std.testing.expectEqual(core.ExitCode.git_conflict, r_ign_fail.code);
+        var j = try parseJsonTree(gpa, r_ign_fail.stdout);
+        defer j.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, j.value.object.get("error").?.object.get("hint").?.string, "--clean-ignored") != null);
+        try std.testing.expect((try git.readRefIfExists(gpa, h.io, git_dir, cursor_next_ref, &h.env_map)) == null);
+
+        const r_ign_ok = try h.runCli(&.{ "metafs", "restore", "w-p0", ext_ign_spec, "--clean-ignored", "--json" });
+        defer gpa.free(r_ign_ok.stdout);
+        defer gpa.free(r_ign_ok.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r_ign_ok.code);
+        const ign_after = try h.readFile(work_dir, "local.ignored");
+        defer gpa.free(ign_after);
+        try std.testing.expectEqualStrings("TRACKED_IGNORED=from-ext\n", ign_after);
+    }
+    {
+        const r_bld_fail = try h.runCli(&.{ "metafs", "restore", "w-p0", ext_build_spec, "--json" });
+        defer gpa.free(r_bld_fail.stdout);
+        defer gpa.free(r_bld_fail.stderr);
+        try std.testing.expectEqual(core.ExitCode.git_conflict, r_bld_fail.code);
+        var j = try parseJsonTree(gpa, r_bld_fail.stdout);
+        defer j.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, j.value.object.get("error").?.object.get("hint").?.string, "--clean-build") != null);
+        try std.testing.expect((try git.readRefIfExists(gpa, h.io, git_dir, cursor_next_ref, &h.env_map)) == null);
+
+        const r_bld_ok = try h.runCli(&.{ "metafs", "restore", "w-p0", ext_build_spec, "--clean-build", "--json" });
+        defer gpa.free(r_bld_ok.stdout);
+        defer gpa.free(r_bld_ok.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r_bld_ok.code);
+        const bld_after = try h.readFile(work_dir, "dist/bundle.js");
+        defer gpa.free(bld_after);
+        try std.testing.expectEqualStrings("console.log('tracked-dist');\n", bld_after);
+    }
+
+    // 4. P0-3: Unrepresentable colliding target trees (`Foo.txt` + `foo.txt`, `bar` + `BAR/x.txt`, `NFC` + `NFD`)
+    //    reject cleanly in preflight before mutating `work/` and unpin `cursor_next_ref`.
+    if (git.runner.probeWorkTreeIgnoreCase(h.io, work_dir)) {
+        for ([_][:0]const u8{ ext_case_spec, ext_df_spec }) |bad_spec| {
+            const r_bad = try h.runCli(&.{ "metafs", "restore", "w-p0", bad_spec, "--json" });
+            defer gpa.free(r_bad.stdout);
+            defer gpa.free(r_bad.stderr);
+            try std.testing.expectEqual(core.ExitCode.git_conflict, r_bad.code);
+            var j = try parseJsonTree(gpa, r_bad.stdout);
+            defer j.deinit();
+            try std.testing.expectEqualStrings("GIT_FAILED", j.value.object.get("error").?.object.get("code").?.string);
+            try std.testing.expect(std.mem.indexOf(u8, j.value.object.get("error").?.object.get("message").?.string, "colliding") != null);
+            try std.testing.expect(!h.fileExists(work_dir, "Foo.txt"));
+            try std.testing.expect(!h.fileExists(work_dir, "bar"));
+            try std.testing.expect((try git.readRefIfExists(gpa, h.io, git_dir, cursor_next_ref, &h.env_map)) == null);
+        }
+    }
+    if (builtin.os.tag == .macos) {
+        for ([_][]const [:0]const u8{
+            &.{ "metafs", "restore", "w-p0", ext_unicode_spec, "--dry-run", "--json" },
+            &.{ "metafs", "restore", "w-p0", ext_unicode_spec, "--json" },
+        }) |argv| {
+            const r_u = try h.runCli(argv);
+            defer gpa.free(r_u.stdout);
+            defer gpa.free(r_u.stderr);
+            try std.testing.expectEqual(core.ExitCode.git_conflict, r_u.code);
+            try std.testing.expect(!h.fileExists(work_dir, "caf\xc3\xa9.txt"));
+            try std.testing.expect((try git.readRefIfExists(gpa, h.io, git_dir, cursor_next_ref, &h.env_map)) == null);
+        }
+    }
+
+    // 5. Positive control: workspace created from a commit that ALREADY tracks `.env` restores `.env` normally!
+    const from_env_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_env_sha}, 0);
+    defer gpa.free(from_env_spec);
+    const to_env_v2_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_env_v2_sha}, 0);
+    defer gpa.free(to_env_v2_spec);
+    var tracked_env_work: []u8 = undefined;
+    {
+        const rc = try h.runCli(&.{ "metafs", "create", "w-tracked-env", "--from", from_env_spec, "--seeds", "none", "--json" });
+        defer gpa.free(rc.stdout);
+        defer gpa.free(rc.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rc.code);
+        var j = try parseJsonTree(gpa, rc.stdout);
+        defer j.deinit();
+        tracked_env_work = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(tracked_env_work);
+    {
+        const rr = try h.runCli(&.{ "metafs", "restore", "w-tracked-env", to_env_v2_spec, "--json" });
+        defer gpa.free(rr.stdout);
+        defer gpa.free(rr.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rr.code);
+        const env_v2 = try h.readFile(tracked_env_work, ".env");
+        defer gpa.free(env_v2);
+        try std.testing.expectEqualStrings("TRACKED_ENV=v2-updated\n", env_v2);
+    }
+
+    // 6. Full 4-way `160000` gitlink round-trip E2E regression:
+    //    (a) `100644 vendor/lib/foo.c` <-> `160000 vendor/lib` (both directions, without `--clean-ignored`).
+    //    (b) `160000 vendor/lib` <-> `100644 vendor/lib` (regular file, plus fail-closed when `vendor/lib/` is populated).
+    //    (c) `160000 vendor/lib` -> `absent` (`ext_safe_spec`): preserves populated `vendor/lib/keep.txt` and prunes empty `vendor/lib` + `vendor`.
+    //    (d) Preserved non-dir seed file at `vendor/lib` -> `160000 vendor/lib` rejects in preflight and unpins `cursor_next_ref`.
+    {
+        const sub_dir_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_submod_dir_sha}, 0);
+        defer gpa.free(sub_dir_spec);
+        const sub_file_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_submod_file_sha}, 0);
+        defer gpa.free(sub_file_spec);
+        const sub_gl_spec = try std.fmt.allocPrintSentinel(gpa, "host@{s}", .{&ext_submod_gitlink_sha}, 0);
+        defer gpa.free(sub_gl_spec);
+
+        var sub_work: []u8 = undefined;
+        var sub_node_id: []u8 = undefined;
+        {
+            const rc = try h.runCli(&.{ "metafs", "create", "w-submod", "--from", sub_dir_spec, "--seeds", "none", "--json" });
+            defer gpa.free(rc.stdout);
+            defer gpa.free(rc.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rc.code);
+            var j = try parseJsonTree(gpa, rc.stdout);
+            defer j.deinit();
+            const data = j.value.object.get("data").?.object;
+            sub_work = try gpa.dupe(u8, data.get("work_path").?.string);
+            sub_node_id = try gpa.dupe(u8, data.get("node_id").?.string);
+        }
+        defer gpa.free(sub_work);
+        defer gpa.free(sub_node_id);
+
+        const sub_cursor_next = try git.formatCursorNextRef(gpa, sub_node_id);
+        defer gpa.free(sub_cursor_next);
+
+        // (a) `100644 vendor/lib/foo.c -> 160000 vendor/lib -> 100644 vendor/lib/foo.c`.
+        {
+            const rr_gl = try h.runCli(&.{ "metafs", "restore", "w-submod", sub_gl_spec, "--json" });
+            defer gpa.free(rr_gl.stdout);
+            defer gpa.free(rr_gl.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rr_gl.code);
+            try std.testing.expect(!h.fileExists(sub_work, "vendor/lib/foo.c"));
+        }
+        {
+            const rr_dir_dry = try h.runCli(&.{ "metafs", "restore", "w-submod", sub_dir_spec, "--dry-run", "--json" });
+            defer gpa.free(rr_dir_dry.stdout);
+            defer gpa.free(rr_dir_dry.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rr_dir_dry.code);
+            try std.testing.expect(!h.fileExists(sub_work, "vendor/lib/foo.c"));
+
+            const rr_dir = try h.runCli(&.{ "metafs", "restore", "w-submod", sub_dir_spec, "--json" });
+            defer gpa.free(rr_dir.stdout);
+            defer gpa.free(rr_dir.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rr_dir.code);
+            const foo_c = try h.readFile(sub_work, "vendor/lib/foo.c");
+            defer gpa.free(foo_c);
+            try std.testing.expectEqualStrings("int foo(void) { return 42; }\n", foo_c);
+        }
+
+        // (b) `100644 vendor/lib/foo.c -> 160000 vendor/lib <-> 100644 vendor/lib` (regular file).
+        {
+            const rr_gl = try h.runCli(&.{ "metafs", "restore", "w-submod", sub_gl_spec, "--json" });
+            defer gpa.free(rr_gl.stdout);
+            defer gpa.free(rr_gl.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rr_gl.code);
+
+            const rr_file = try h.runCli(&.{ "metafs", "restore", "w-submod", sub_file_spec, "--json" });
+            defer gpa.free(rr_file.stdout);
+            defer gpa.free(rr_file.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rr_file.code);
+            const vfile = try h.readFile(sub_work, "vendor/lib");
+            defer gpa.free(vfile);
+            try std.testing.expectEqualStrings("VENDOR_LIB_AS_FILE=1\n", vfile);
+
+            const rr_back_gl = try h.runCli(&.{ "metafs", "restore", "w-submod", sub_gl_spec, "--json" });
+            defer gpa.free(rr_back_gl.stdout);
+            defer gpa.free(rr_back_gl.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rr_back_gl.code);
+        }
+
+        // Populate `160000 vendor/lib` with `vendor/lib/keep.txt`:
+        // - `160000 vendor/lib -> 100644 vendor/lib` MUST fail closed in preflight and unpin `cursor_next_ref`!
+        // - `160000 vendor/lib -> absent` (`ext_safe_spec`) MUST succeed and preserve `vendor/lib/keep.txt`!
+        try h.writeFile(sub_work, "vendor/lib/keep.txt", "SUBMOD_POPULATED=keep\n");
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "restore", "w-submod", sub_file_spec, "--discard-changes", "--json" }, .git_conflict, "GIT_FAILED");
+        try std.testing.expect((try git.readRefIfExists(gpa, h.io, git_dir, sub_cursor_next, &h.env_map)) == null);
+        {
+            const rr_abs_pop = try h.runCli(&.{ "metafs", "restore", "w-submod", ext_safe_spec, "--discard-changes", "--json" });
+            defer gpa.free(rr_abs_pop.stdout);
+            defer gpa.free(rr_abs_pop.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rr_abs_pop.code);
+            const keep_txt = try h.readFile(sub_work, "vendor/lib/keep.txt");
+            defer gpa.free(keep_txt);
+            try std.testing.expectEqualStrings("SUBMOD_POPULATED=keep\n", keep_txt);
+        }
+
+        // (c) Clean empty `160000 vendor/lib -> absent` (`ext_safe_spec`) prunes empty `vendor/lib` and `vendor`!
+        {
+            const sub_vendor_abs = try Dir.path.join(gpa, &.{ sub_work, "vendor" });
+            defer gpa.free(sub_vendor_abs);
+            Dir.cwd().deleteTree(h.io, sub_vendor_abs) catch {};
+
+            const rr_gl_empty = try h.runCli(&.{ "metafs", "restore", "w-submod", sub_gl_spec, "--json" });
+            defer gpa.free(rr_gl_empty.stdout);
+            defer gpa.free(rr_gl_empty.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rr_gl_empty.code);
+            try std.testing.expect(h.fileExists(sub_work, "vendor/lib"));
+
+            const rr_abs_empty = try h.runCli(&.{ "metafs", "restore", "w-submod", ext_safe_spec, "--json" });
+            defer gpa.free(rr_abs_empty.stdout);
+            defer gpa.free(rr_abs_empty.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rr_abs_empty.code);
+            try std.testing.expect(!h.fileExists(sub_work, "vendor/lib"));
+            try std.testing.expect(!h.fileExists(sub_work, "vendor"));
+        }
+
+        // (d) Preserved non-dir seed file at `vendor/lib` inside `w-p0` -> `160000 vendor/lib` rejects in preflight and unpins `cursor_next_ref`.
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "restore", "w-p0", sub_gl_spec, "--clean-ignored", "--json" }, .git_conflict, "GIT_FAILED");
+        const seed_vlib = try h.readFile(work_dir, "vendor/lib");
+        defer gpa.free(seed_vlib);
+        try std.testing.expectEqualStrings("SEED_FILE_AT_SUBMOD_PATH=keep\n", seed_vlib);
+        try std.testing.expect((try git.readRefIfExists(gpa, h.io, git_dir, cursor_next_ref, &h.env_map)) == null);
+    }
+
+    // Verify zero `needs_doctor`/`pending` ops in `op_journal`, `.env` seed in `w-p0` still intact, and global invariants pass!
+    {
+        const env_final = try h.readFile(work_dir, ".env");
+        defer gpa.free(env_final);
+        try std.testing.expectEqualStrings("HOST_SEED_SECRET=never-overwrite\n", env_final);
+
+        const st_res = try h.runCli(&.{ "metafs", "status", "w-p0", "--json" });
+        defer gpa.free(st_res.stdout);
+        defer gpa.free(st_res.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, st_res.code);
+    }
+
+    try h.assertGlobalInvariants(host_snap, .{ .run_fsck = true });
+}

@@ -698,7 +698,14 @@ pub fn restoreWorkspaceInternal(
     var step3_committed = false;
     var pinned_direct = false;
     var pinned_next = false;
+    var work_mutated = false;
     defer if (!dry_run and !op_done and op_id_owned != null) {
+        if (!step3_committed and !work_mutated and (pinned_direct or pinned_next)) {
+            const ref_to_unpin = if (pinned_next) cursor_next_ref else cursor_ref;
+            if (git.deleteRefCas(allocator, env.io, ctx.repo.git_dir_path, ref_to_unpin, target_sha, env.environ_map)) |_| {
+                if (pinned_next) pinned_next = false else pinned_direct = false;
+            } else |_| {}
+        }
         const status: store.OpStatus = if (step3_committed or pinned_direct or pinned_next) .needs_doctor else .aborted;
         const msg = if (step3_committed) "restore committed in DB; cursor promotion pending sys doctor --repair" else "restore failed before cursor commit";
         store.finishOp(&ctx.db, op_id_owned.?, status, msg, nowMs(env.io)) catch {};
@@ -903,6 +910,8 @@ pub fn restoreWorkspaceInternal(
             .clean_ignored = clean_ignored,
             .dry_run = dry_run,
             .artifact_max_mtime_ns = effective_artifact_max_mtime_ns,
+            .ephemeral_policy_paths = eph_list.items,
+            .out_mutated = &work_mutated,
         },
         seed_paths,
         cleanable_eph_list.items,
@@ -919,6 +928,62 @@ pub fn restoreWorkspaceInternal(
                 "restore aborted: a symlink inside work/ replaces an expected directory or escapes workspace root",
                 false,
                 "remove or replace unexpected symlinks inside the workspace work/ tree before retrying restore",
+            ) };
+        },
+        error.PreservedSeedConflict => {
+            return .{ .exit_code = json_mod.emitErrorDry(
+                env.stdout,
+                env.stderr,
+                env.json,
+                .git_conflict,
+                cmd_label,
+                dry_run,
+                "GIT_FAILED",
+                "restore refused: target snapshot tracks a path that would overwrite a preserved workspace seed file",
+                false,
+                "move or back up the conflicting seed file (e.g. .env) out of work/ before restoring to a snapshot that tracks that path",
+            ) };
+        },
+        error.PreservedIgnoredConflict => {
+            return .{ .exit_code = json_mod.emitErrorDry(
+                env.stdout,
+                env.stderr,
+                env.json,
+                .git_conflict,
+                cmd_label,
+                dry_run,
+                "GIT_FAILED",
+                "restore refused: target snapshot tracks a path that would overwrite a preserved gitignored file",
+                false,
+                "pass --clean-ignored to allow replacing post-clone gitignored files, or move the conflicting file out of work/",
+            ) };
+        },
+        error.PreservedBuildConflict => {
+            return .{ .exit_code = json_mod.emitErrorDry(
+                env.stdout,
+                env.stderr,
+                env.json,
+                .git_conflict,
+                cmd_label,
+                dry_run,
+                "GIT_FAILED",
+                "restore refused: target snapshot tracks a path that would overwrite a preserved ephemeral build file",
+                false,
+                "pass --clean-build to allow replacing ephemeral build files, or move the conflicting file out of work/",
+            ) };
+        },
+        error.UnrepresentableTargetTree => {
+            return .{ .exit_code = json_mod.emitErrorDry(
+                env.stdout,
+                env.stderr,
+                env.json,
+                .git_conflict,
+                cmd_label,
+                dry_run,
+                "GIT_FAILED",
+                "restore refused: target snapshot contains case- or Unicode-colliding paths that cannot coexist on this filesystem",
+                false,
+                "rename the colliding paths on a case-sensitive filesystem before restoring on case-insensitive or APFS volumes",
             ) };
         },
         error.UnexpectedDirectory => {

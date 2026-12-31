@@ -5603,3 +5603,569 @@ test "Issue #1C: deterministic OOM fault injection verifies zero double-free or 
     }
 }
 
+const SynthTreeEntry = struct { mode: []const u8, path: []const u8, content: []const u8 };
+
+fn commitSyntheticTreeEntries(
+    gpa: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    parent_sha: [40]u8,
+    entries: []const SynthTreeEntry,
+    msg: []const u8,
+) ![40]u8 {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try Dir.realPathFileAlloc(tmp.dir, io, ".", gpa);
+    defer gpa.free(tmp_root);
+    const tmp_idx = try Dir.path.join(gpa, &.{ tmp_root, "synth_index" });
+    defer gpa.free(tmp_idx);
+
+    const tmp_env: git.GitEnv = .{
+        .git_dir = git_dir,
+        .work_tree = tmp_root,
+        .index_file = tmp_idx,
+    };
+
+    var info_buf: std.ArrayList(u8) = .empty;
+    defer info_buf.deinit(gpa);
+    for (entries) |e| {
+        if (std.mem.eql(u8, e.mode, "160000")) {
+            const sub_sha = git.parseShaHex(e.content).?;
+            try info_buf.print(gpa, "160000 commit {s}\t{s}\x00", .{ &sub_sha, e.path });
+        } else {
+            var ho = try git.runBareGitWithStdin(gpa, io, git_dir, &.{ "hash-object", "-w", "--stdin" }, e.content, false, null);
+            defer ho.deinit(gpa);
+            try std.testing.expectEqual(@as(u8, 0), ho.exit_code);
+            const blob_sha = git.parseShaHex(ho.stdout).?;
+            try info_buf.print(gpa, "{s} blob {s}\t{s}\x00", .{ e.mode, &blob_sha, e.path });
+        }
+    }
+
+    var ui = try git.runExtGitWithStdin(gpa, io, tmp_env, &.{ "update-index", "-z", "--index-info" }, info_buf.items, false);
+    defer ui.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), ui.exit_code);
+
+    var wt = try git.runExtGit(gpa, io, tmp_env, &.{"write-tree"}, false);
+    defer wt.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), wt.exit_code);
+    const tree_sha = git.parseShaHex(wt.stdout).?;
+
+    var ct = try git.runBareGit(gpa, io, git_dir, &.{ "commit-tree", &tree_sha, "-p", &parent_sha, "-m", msg }, false, null);
+    defer ct.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), ct.exit_code);
+    return git.parseShaHex(ct.stdout).?;
+}
+
+test "P0-1: rollbackWorkspace protects preserved seeds, post-clone ignored, and ephemeral build files from target clobber" {
+    const builtin = @import("builtin");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.writeHostFile(gpa, io, ".gitignore", ".env\n*.env\nsecrets_dir/\n*.ignored\nign_blocker\nbuild/\n");
+    try repo.writeHostFile(gpa, io, "src/app.zig", "pub const v = 1;\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", "." });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "base without .env" });
+    const head_sha = (try git.readHeadSha(gpa, io, repo.host_path, repo.git_dir, null)).?;
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "ws_p0_1", repo.host_path, head_sha, null);
+
+    // Populate preserved workspace seeds, post-clone ignored entries, and ephemeral build artifacts.
+    try repo.writeWsFile(gpa, io, ".env", "PROD_SECRET=keep-me\n");
+    try repo.writeWsFile(gpa, io, "cafe\xcc\x81.env", "NFD_SEED=keep\n");
+    try repo.writeWsFile(gpa, io, "secrets_dir/api.key", "DIR_SEED_KEY=keep\n");
+    try repo.writeWsFile(gpa, io, "post.ignored", "POST_CLONE_IGNORED=keep\n");
+    try repo.writeWsFile(gpa, io, "ign_blocker", "IGNORED_FILE_AT_PARENT\n");
+    try repo.writeWsFile(gpa, io, "build/app.o", "EPHEMERAL_BUILD=keep\n");
+
+    const seed_list: []const []const u8 = &.{ ".env", "caf\xc3\xa9.env", "secrets_dir" };
+    const env_abs = try Dir.path.join(gpa, &.{ repo.ws_path, ".env" });
+    defer gpa.free(env_abs);
+    const env_st_before = try Dir.cwd().statFile(io, env_abs, .{ .follow_symlinks = false });
+    const idx_st_before = try Dir.cwd().statFile(io, repo.index_path, .{ .follow_symlinks = false });
+
+    // 1. Target commit tracking `.env` MUST reject with `error.PreservedSeedConflict` (even with clean_ignored + clean_build!)
+    //    in both dry_run and live mode with `out_mutated == false`.
+    const c_tracks_env = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, &.{
+        .{ .mode = "100644", .path = "src/app.zig", .content = "pub const v = 2;\n" },
+        .{ .mode = "100644", .path = ".env", .content = "CLOBBERED=bad\n" },
+    }, "external commit tracking .env");
+
+    for ([_]bool{ true, false }) |dry| {
+        var mutated = true;
+        try std.testing.expectError(
+            error.PreservedSeedConflict,
+            git.rollbackWorkspace(
+                gpa,
+                io,
+                repo.env,
+                .{
+                    .target_commit_sha = &c_tracks_env,
+                    .clean_ignored = true,
+                    .clean_build = true,
+                    .dry_run = dry,
+                    .out_mutated = &mutated,
+                },
+                seed_list,
+                git.default_ephemeral_patterns,
+            ),
+        );
+        try std.testing.expect(!mutated);
+    }
+    const env_bytes = try Dir.cwd().readFileAlloc(io, env_abs, gpa, .limited(128));
+    defer gpa.free(env_bytes);
+    try std.testing.expectEqualStrings("PROD_SECRET=keep-me\n", env_bytes);
+    try std.testing.expectEqual(env_st_before.inode, (try Dir.cwd().statFile(io, env_abs, .{ .follow_symlinks = false })).inode);
+    try std.testing.expectEqual(idx_st_before.mtime.toNanoseconds(), (try Dir.cwd().statFile(io, repo.index_path, .{ .follow_symlinks = false })).mtime.toNanoseconds());
+
+    // 2. Target commit expecting `.env` as a parent directory (`.env/child.txt`) also rejects with `error.PreservedSeedConflict`.
+    const c_env_parent = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, &.{
+        .{ .mode = "100644", .path = ".env/child.txt", .content = "under-seed-file\n" },
+    }, "target expects .env as dir");
+    try std.testing.expectError(
+        error.PreservedSeedConflict,
+        git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_env_parent, .clean_ignored = true }, seed_list, git.default_ephemeral_patterns),
+    );
+
+    // 3. On macOS APFS: case-aliased `.ENV`, NFC `caf\xc3\xa9.env` vs NFD disk seed, and `SECRETS_DIR/API.KEY`
+    //    inside a seed directory MUST all reject with `error.PreservedSeedConflict`!
+    if (builtin.os.tag == .macos) {
+        for ([_][]const u8{ ".ENV", "caf\xc3\xa9.env", "CAF\xc3\x89.ENV", "SECRETS_DIR/API.KEY" }) |alias_path| {
+            const c_alias = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, &.{
+                .{ .mode = "100644", .path = alias_path, .content = "clobber-via-alias\n" },
+            }, "alias seed clobber");
+            var mutated = true;
+            try std.testing.expectError(
+                error.PreservedSeedConflict,
+                git.rollbackWorkspace(
+                    gpa,
+                    io,
+                    repo.env,
+                    .{ .target_commit_sha = &c_alias, .clean_ignored = true, .clean_build = true, .out_mutated = &mutated },
+                    seed_list,
+                    git.default_ephemeral_patterns,
+                ),
+            );
+            try std.testing.expect(!mutated);
+        }
+    }
+
+    // 4. Hardlinking a tracked file to an untracked seed (`ln src/app.zig hardlink.env`) must STILL protect the seed!
+    if (builtin.os.tag != .windows) {
+        try runChecked(gpa, io, repo.ws_path, &.{ "ln", "src/app.zig", "hardlink.env" });
+        const hl_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "hardlink.env" });
+        defer gpa.free(hl_abs);
+        defer Dir.cwd().deleteFile(io, hl_abs) catch {};
+        const c_hl = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, &.{
+            .{ .mode = "100644", .path = "src/app.zig", .content = "pub const v = 1;\n" },
+            .{ .mode = "100644", .path = "hardlink.env", .content = "overwrite-hardlink-seed\n" },
+        }, "hardlink seed clobber");
+        try std.testing.expectError(
+            error.PreservedSeedConflict,
+            git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_hl }, &.{"hardlink.env"}, git.default_ephemeral_patterns),
+        );
+    }
+
+    // 5. Post-clone gitignored leaf (`post.ignored`) and parent blocker (`ign_blocker/sub.txt`):
+    //    reject with `error.PreservedIgnoredConflict` when `!clean_ignored`, succeed when `clean_ignored = true`.
+    const c_tracks_ign = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, &.{
+        .{ .mode = "100644", .path = "src/app.zig", .content = "pub const v = 1;\n" },
+        .{ .mode = "100644", .path = "post.ignored", .content = "TRACKED_POST_IGNORED\n" },
+        .{ .mode = "100644", .path = "ign_blocker/sub.txt", .content = "TRACKED_UNDER_BLOCKER\n" },
+    }, "tracks post.ignored and ign_blocker/sub.txt");
+    try std.testing.expectError(
+        error.PreservedIgnoredConflict,
+        git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_tracks_ign, .clean_ignored = false }, seed_list, git.default_ephemeral_patterns),
+    );
+    {
+        var rb_ci = try git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{ .target_commit_sha = &c_tracks_ign, .clean_ignored = true },
+            seed_list,
+            git.default_ephemeral_patterns,
+        );
+        defer rb_ci.deinit(gpa);
+        const post_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "post.ignored" });
+        defer gpa.free(post_abs);
+        const post_data = try Dir.cwd().readFileAlloc(io, post_abs, gpa, .limited(128));
+        defer gpa.free(post_data);
+        try std.testing.expectEqualStrings("TRACKED_POST_IGNORED\n", post_data);
+        // Preserved `.env` seed still survived `--clean-ignored` untouched!
+        const env_after = try Dir.cwd().readFileAlloc(io, env_abs, gpa, .limited(128));
+        defer gpa.free(env_after);
+        try std.testing.expectEqualStrings("PROD_SECRET=keep-me\n", env_after);
+    }
+
+    // Roll back to `b0` before testing ephemeral build conflict.
+    {
+        var rb_b0 = try git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &b0.base_commit_sha }, seed_list, git.default_ephemeral_patterns);
+        defer rb_b0.deinit(gpa);
+    }
+
+    // 6. Ephemeral build file (`build/app.o`): rejects with `error.PreservedBuildConflict` when `!clean_build`,
+    //    succeeds when `clean_build = true` (including when `ephemeral_rel_paths` omits `"build/"` while
+    //    `ephemeral_policy_paths` retains `git.default_ephemeral_patterns`, matching `cmd_snap_restore.zig`).
+    const c_tracks_build = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, &.{
+        .{ .mode = "100644", .path = "src/app.zig", .content = "pub const v = 1;\n" },
+        .{ .mode = "100644", .path = "build/app.o", .content = "TRACKED_BUILD_OBJ\n" },
+    }, "tracks build/app.o");
+    try std.testing.expectError(
+        error.PreservedBuildConflict,
+        git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_tracks_build, .clean_build = false }, seed_list, git.default_ephemeral_patterns),
+    );
+    {
+        var rb_cb = try git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{
+                .target_commit_sha = &c_tracks_build,
+                .clean_build = true,
+                .ephemeral_policy_paths = git.default_ephemeral_patterns,
+            },
+            seed_list,
+            &.{},
+        );
+        defer rb_cb.deinit(gpa);
+        const build_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "build", "app.o" });
+        defer gpa.free(build_abs);
+        const build_data = try Dir.cwd().readFileAlloc(io, build_abs, gpa, .limited(128));
+        defer gpa.free(build_data);
+        try std.testing.expectEqualStrings("TRACKED_BUILD_OBJ\n", build_data);
+    }
+
+    // 7. Positive control: when `.env` is ALREADY tracked in `current_tracked_map`, restoring another commit
+    //    that tracks `.env` succeeds normally even if `.env` is also listed in `seed_rel_paths`!
+    {
+        var rm_env = try Dir.cwd().deleteFile(io, env_abs);
+        _ = &rm_env;
+        var rb_adopt_env = try git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_tracks_env }, &.{}, git.default_ephemeral_patterns);
+        defer rb_adopt_env.deinit(gpa);
+
+        const c_tracks_env_v2 = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, c_tracks_env, &.{
+            .{ .mode = "100644", .path = "src/app.zig", .content = "pub const v = 3;\n" },
+            .{ .mode = "100644", .path = ".env", .content = "TRACKED_ENV_V2=ok\n" },
+        }, "tracked .env v2");
+
+        var rb_tracked_env = try git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{ .target_commit_sha = &c_tracks_env_v2 },
+            seed_list,
+            git.default_ephemeral_patterns,
+        );
+        defer rb_tracked_env.deinit(gpa);
+        const env_v2 = try Dir.cwd().readFileAlloc(io, env_abs, gpa, .limited(128));
+        defer gpa.free(env_v2);
+        try std.testing.expectEqualStrings("TRACKED_ENV_V2=ok\n", env_v2);
+    }
+
+    // 8. Full 4-way `160000` gitlink round-trip transitions:
+    //    (a) `100644 vendor/lib/foo.c` <-> `160000 vendor/lib` (both directions, `clean_ignored = false`).
+    //    (b) `100644 vendor/lib` (regular file) <-> `160000 vendor/lib` (both directions + fail-closed `UnexpectedDirectory` when populated).
+    //    (c) `160000 vendor/lib` -> `absent` (`b0`): preserves populated `vendor/lib/keep.txt` without failing, and prunes empty `vendor/lib` + `vendor`.
+    //    (d) Preserved non-dir seed file at `vendor/lib` -> `160000 vendor/lib` fails closed with `error.PreservedSeedConflict`.
+    {
+        const c_with_tracked_dir = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, &.{
+            .{ .mode = "100644", .path = ".gitignore", .content = ".env\n*.env\nsecrets_dir/\n*.ignored\nign_blocker\nbuild/\n" },
+            .{ .mode = "100644", .path = "src/app.zig", .content = "pub const v = 1;\n" },
+            .{ .mode = "100644", .path = "vendor/lib/foo.c", .content = "int foo(void) { return 0; }\n" },
+        }, "vendor/lib as regular tracked dir");
+        const c_with_regular_file = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, &.{
+            .{ .mode = "100644", .path = ".gitignore", .content = ".env\n*.env\nsecrets_dir/\n*.ignored\nign_blocker\nbuild/\n" },
+            .{ .mode = "100644", .path = "src/app.zig", .content = "pub const v = 1;\n" },
+            .{ .mode = "100644", .path = "vendor/lib", .content = "regular-file-at-vendor-lib\n" },
+        }, "vendor/lib as regular tracked file");
+        const c_with_gitlink = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, &.{
+            .{ .mode = "100644", .path = ".gitignore", .content = ".env\n*.env\nsecrets_dir/\n*.ignored\nign_blocker\nbuild/\n" },
+            .{ .mode = "100644", .path = "src/app.zig", .content = "pub const v = 1;\n" },
+            .{ .mode = "160000", .path = "vendor/lib", .content = &head_sha },
+        }, "vendor/lib as 160000 gitlink");
+
+        const vendor_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "vendor" });
+        defer gpa.free(vendor_abs);
+        const vlib_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "vendor", "lib" });
+        defer gpa.free(vlib_abs);
+        const foo_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "vendor", "lib", "foo.c" });
+        defer gpa.free(foo_abs);
+        const keep_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "vendor", "lib", "keep.txt" });
+        defer gpa.free(keep_abs);
+
+        // (a) `absent -> 100644 vendor/lib/foo.c -> 160000 vendor/lib -> 100644 vendor/lib/foo.c -> 160000 vendor/lib`.
+        var rb_to_dir = try git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_with_tracked_dir }, &.{}, git.default_ephemeral_patterns);
+        defer rb_to_dir.deinit(gpa);
+        try std.testing.expect(git.runner.pathExistsNoFollow(io, foo_abs));
+
+        var rb_dir_to_gl = try git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{ .target_commit_sha = &c_with_gitlink, .clean_ignored = false },
+            &.{},
+            git.default_ephemeral_patterns,
+        );
+        defer rb_dir_to_gl.deinit(gpa);
+        try std.testing.expect(!git.runner.pathExistsNoFollow(io, foo_abs));
+        try std.testing.expectEqual(Io.File.Kind.directory, (try Dir.cwd().statFile(io, vlib_abs, .{ .follow_symlinks = false })).kind);
+
+        // Reverse (`160000 vendor/lib -> 100644 vendor/lib/foo.c`, both dry_run and real!).
+        var rb_gl_to_dir_dry = try git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{ .target_commit_sha = &c_with_tracked_dir, .dry_run = true, .clean_ignored = false },
+            &.{},
+            git.default_ephemeral_patterns,
+        );
+        defer rb_gl_to_dir_dry.deinit(gpa);
+        try std.testing.expect(!git.runner.pathExistsNoFollow(io, foo_abs));
+
+        var rb_gl_to_dir = try git.rollbackWorkspace(
+            gpa,
+            io,
+            repo.env,
+            .{ .target_commit_sha = &c_with_tracked_dir, .clean_ignored = false },
+            &.{},
+            git.default_ephemeral_patterns,
+        );
+        defer rb_gl_to_dir.deinit(gpa);
+        const foo_restored = try Dir.cwd().readFileAlloc(io, foo_abs, gpa, .limited(128));
+        defer gpa.free(foo_restored);
+        try std.testing.expectEqualStrings("int foo(void) { return 0; }\n", foo_restored);
+
+        // Back to `160000 vendor/lib` for (b) `160000 vendor/lib <-> 100644 vendor/lib` (regular file).
+        var rb_back_to_gl = try git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_with_gitlink }, &.{}, git.default_ephemeral_patterns);
+        defer rb_back_to_gl.deinit(gpa);
+
+        // (b) `160000 vendor/lib` (empty dir) -> `100644 vendor/lib` (regular file) -> `160000 vendor/lib`.
+        var rb_gl_to_file = try git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_with_regular_file }, &.{}, git.default_ephemeral_patterns);
+        defer rb_gl_to_file.deinit(gpa);
+        try std.testing.expectEqual(Io.File.Kind.file, (try Dir.cwd().statFile(io, vlib_abs, .{ .follow_symlinks = false })).kind);
+        const reg_data = try Dir.cwd().readFileAlloc(io, vlib_abs, gpa, .limited(128));
+        defer gpa.free(reg_data);
+        try std.testing.expectEqualStrings("regular-file-at-vendor-lib\n", reg_data);
+
+        var rb_file_to_gl = try git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_with_gitlink }, &.{}, git.default_ephemeral_patterns);
+        defer rb_file_to_gl.deinit(gpa);
+        try std.testing.expectEqual(Io.File.Kind.directory, (try Dir.cwd().statFile(io, vlib_abs, .{ .follow_symlinks = false })).kind);
+
+        // Populated `160000 vendor/lib` (`vendor/lib/keep.txt`) -> `100644 vendor/lib` MUST fail closed with `error.UnexpectedDirectory`!
+        try repo.writeWsFile(gpa, io, "vendor/lib/keep.txt", "SUBMOD_CONTENT=preserve\n");
+        var pop_mutated = true;
+        try std.testing.expectError(
+            error.UnexpectedDirectory,
+            git.rollbackWorkspace(
+                gpa,
+                io,
+                repo.env,
+                .{ .target_commit_sha = &c_with_regular_file, .out_mutated = &pop_mutated },
+                &.{},
+                git.default_ephemeral_patterns,
+            ),
+        );
+        try std.testing.expect(!pop_mutated);
+
+        // (c) `160000 vendor/lib -> absent`:
+        //     - With `vendor/lib/keep.txt` present: succeeds and preserves `vendor/lib/keep.txt`!
+        var rb_pop_to_b0 = try git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &b0.base_commit_sha }, &.{}, git.default_ephemeral_patterns);
+        defer rb_pop_to_b0.deinit(gpa);
+        const keep_after = try Dir.cwd().readFileAlloc(io, keep_abs, gpa, .limited(128));
+        defer gpa.free(keep_after);
+        try std.testing.expectEqualStrings("SUBMOD_CONTENT=preserve\n", keep_after);
+
+        //     - With empty `vendor/lib/`: prunes both `vendor/lib` and empty parent `vendor`!
+        Dir.cwd().deleteTree(io, vendor_abs) catch {};
+        var rb_empty_gl = try git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_with_gitlink }, &.{}, git.default_ephemeral_patterns);
+        defer rb_empty_gl.deinit(gpa);
+        try std.testing.expect(git.runner.pathExistsNoFollow(io, vlib_abs));
+
+        var rb_empty_to_b0 = try git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &b0.base_commit_sha }, &.{}, git.default_ephemeral_patterns);
+        defer rb_empty_to_b0.deinit(gpa);
+        try std.testing.expect(!git.runner.pathExistsNoFollow(io, vlib_abs));
+        try std.testing.expect(!git.runner.pathExistsNoFollow(io, vendor_abs));
+
+        // (d) Place a preserved seed FILE at `vendor/lib` and verify `160000 vendor/lib` rejects with `error.PreservedSeedConflict`!
+        try repo.writeWsFile(gpa, io, "vendor/lib", "SEED_AT_GITLINK_PATH=keep\n");
+
+        var mutated = true;
+        try std.testing.expectError(
+            error.PreservedSeedConflict,
+            git.rollbackWorkspace(
+                gpa,
+                io,
+                repo.env,
+                .{ .target_commit_sha = &c_with_gitlink, .clean_ignored = true, .out_mutated = &mutated },
+                &.{"vendor/lib"},
+                git.default_ephemeral_patterns,
+            ),
+        );
+        try std.testing.expect(!mutated);
+        const seed_vlib = try Dir.cwd().readFileAlloc(io, vlib_abs, gpa, .limited(128));
+        defer gpa.free(seed_vlib);
+        try std.testing.expectEqualStrings("SEED_AT_GITLINK_PATH=keep\n", seed_vlib);
+    }
+}
+
+test "P0-3 & P1-2: checkTargetTreeRepresentable rejects case/Unicode collisions and 40k-entry O(1) ancestor lookup runs in milliseconds" {
+    const builtin = @import("builtin");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Direct unit matrix for `foldUnicodeComponent` & `checkTargetTreeRepresentable`.
+    const CheckHelper = struct {
+        fn check(alloc: std.mem.Allocator, paths: []const []const u8, icase: bool, inorm: bool) !void {
+            var raw: std.ArrayList(u8) = .empty;
+            defer raw.deinit(alloc);
+            for (paths) |p| {
+                try raw.print(alloc, "100644 blob 0123456789abcdef0123456789abcdef01234567\t{s}\x00", .{p});
+            }
+            var tmap = try git.rollback.parseLsTreeZ(alloc, raw.items);
+            defer git.rollback.freeTargetMap(alloc, &tmap);
+            var tanc = try git.rollback.buildAncestorDirSet(git.rollback.TargetEntry, alloc, &tmap);
+            defer tanc.deinit(alloc);
+            try git.rollback.checkTargetTreeRepresentable(alloc, &tmap, &tanc, icase, inorm);
+        }
+    };
+
+    // Case-only collisions: allowed when `ignore_case = false`, rejected when `ignore_case = true`.
+    for ([_][]const []const u8{
+        &.{ "Foo.txt", "foo.txt" },
+        &.{ "src/Readme.md", "src/README.md" },
+        &.{ "bar", "BAR/x.txt" },
+        &.{ "dir/a.txt", "DIR/b.txt" },
+        &.{ "CAF\xc3\x89.txt", "cafe\xcc\x81.txt" },
+        &.{ "\xe2\x84\xaa.txt", "k.txt" }, // Kelvin sign U+212A vs 'k'
+        &.{ "\xc3\x9f.txt", "ss.txt" }, // sharp-s U+00DF vs "ss"
+        &.{ "\xef\xac\x81.txt", "fi.txt" }, // ligature U+FB01 vs "fi"
+    }) |pair| {
+        try CheckHelper.check(gpa, pair, false, false);
+        try CheckHelper.check(gpa, pair, false, true);
+        try std.testing.expectError(error.UnrepresentableTargetTree, CheckHelper.check(gpa, pair, true, true));
+    }
+
+    // Unicode NFD canonical equivalence collisions: rejected whenever `ignore_unicode_norm = true`.
+    for ([_][]const []const u8{
+        &.{ "caf\xc3\xa9.txt", "cafe\xcc\x81.txt" },
+        &.{ "dir_caf\xc3\xa9/a.txt", "dir_cafe\xcc\x81/b.txt" },
+        &.{ "\xea\xb0\x80.txt", "\xe1\x84\x80\xe1\x85\xa1.txt" }, // Hangul U+AC00 vs Jamo NFD
+        &.{ "\xe3\x81\x8c.txt", "\xe3\x81\x8b\xe3\x82\x99.txt" }, // Hiragana ga vs ka + dakuten
+        &.{ "e\xcc\x81\xcc\xa7.txt", "e\xcc\xa7\xcc\x81.txt" }, // Canonical combining class ordering (230 vs 202)
+    }) |pair| {
+        try CheckHelper.check(gpa, pair, false, false);
+        try std.testing.expectError(error.UnrepresentableTargetTree, CheckHelper.check(gpa, pair, false, true));
+        try std.testing.expectError(error.UnrepresentableTargetTree, CheckHelper.check(gpa, pair, true, true));
+    }
+
+    // Distinct invalid UTF-8 bytes must NOT falsely collide on U+FFFD, while invalid+case collision IS caught.
+    try CheckHelper.check(gpa, &.{ "raw_\xfe.bin", "raw_\xff.bin" }, true, true);
+    try std.testing.expectError(error.UnrepresentableTargetTree, CheckHelper.check(gpa, &.{ "raw_\xff_A.bin", "raw_\xff_a.bin" }, true, true));
+
+    // 2. Real `rollbackWorkspace` preflight test on APFS/macOS (or any case-insensitive filesystem).
+    {
+        var repo = try TestRepo.init(gpa, io);
+        defer repo.deinit(gpa);
+        const head_sha = try setupBaseRepo(&repo, gpa, io);
+        try repo.copyHostToWs(gpa, io);
+        const b0 = try git.freezeBase(gpa, io, repo.env, "ws_p0_3", repo.host_path, head_sha, null);
+
+        const readme_abs = try Dir.path.join(gpa, &.{ repo.ws_path, "README.md" });
+        defer gpa.free(readme_abs);
+
+        const icase_fs = git.runner.probeWorkTreeIgnoreCase(io, repo.ws_path);
+        if (icase_fs) {
+            for ([_][]const SynthTreeEntry{
+                &.{
+                    .{ .mode = "100644", .path = "Foo", .content = "upper\n" },
+                    .{ .mode = "100644", .path = "foo", .content = "lower\n" },
+                },
+                &.{
+                    .{ .mode = "100644", .path = "bar", .content = "file-bar\n" },
+                    .{ .mode = "100644", .path = "BAR/x", .content = "under-BAR\n" },
+                },
+            }) |colliding_tree| {
+                const c_bad = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, colliding_tree, "colliding case tree");
+                var mutated = true;
+                try std.testing.expectError(
+                    error.UnrepresentableTargetTree,
+                    git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_bad, .out_mutated = &mutated }, &.{}, git.default_ephemeral_patterns),
+                );
+                try std.testing.expect(!mutated);
+                try std.testing.expect(git.runner.pathExistsNoFollow(io, readme_abs));
+            }
+        }
+        if (builtin.os.tag == .macos) {
+            const c_nfc_nfd = try commitSyntheticTreeEntries(gpa, io, repo.git_dir, b0.base_commit_sha, &.{
+                .{ .mode = "100644", .path = "caf\xc3\xa9.txt", .content = "nfc\n" },
+                .{ .mode = "100644", .path = "cafe\xcc\x81.txt", .content = "nfd\n" },
+            }, "colliding nfc+nfd tree");
+            var mutated = true;
+            try std.testing.expectError(
+                error.UnrepresentableTargetTree,
+                git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_nfc_nfd, .out_mutated = &mutated }, &.{}, git.default_ephemeral_patterns),
+            );
+            try std.testing.expect(!mutated);
+            try std.testing.expect(git.runner.pathExistsNoFollow(io, readme_abs));
+        }
+    }
+
+    // 3. P1-2 benchmark: 40,000 target entries + 40,000 outgoing tracked entries ($O(1)$ ancestor sets vs old $O(N^2)$).
+    {
+        const n_entries: usize = 40_000;
+        var target_raw: std.ArrayList(u8) = .empty;
+        defer target_raw.deinit(gpa);
+        var outgoing_raw: std.ArrayList(u8) = .empty;
+        defer outgoing_raw.deinit(gpa);
+
+        for (0..n_entries) |idx| {
+            try target_raw.print(
+                gpa,
+                "100644 blob 0123456789abcdef0123456789abcdef01234567\tpkg_{d}/mod_{d}/file_{d}.zig\x00",
+                .{ idx / 400, (idx / 20) % 20, idx },
+            );
+            try outgoing_raw.print(
+                gpa,
+                "100644 89abcdef0123456789abcdef0123456789abcdef 0\tout_{d}/sub_{d}/added_{d}.zig\x00",
+                .{ idx / 400, (idx / 20) % 20, idx },
+            );
+        }
+
+        var tmap = try git.rollback.parseLsTreeZ(gpa, target_raw.items);
+        defer git.rollback.freeTargetMap(gpa, &tmap);
+        var cmap = try git.rollback.parseLsFilesStageZ(gpa, outgoing_raw.items);
+        defer git.rollback.freeTrackedModeMap(gpa, &cmap);
+
+        const t0_ns = Io.Clock.awake.now(io).toNanoseconds();
+
+        var tanc = try git.rollback.buildAncestorDirSet(git.rollback.TargetEntry, gpa, &tmap);
+        defer tanc.deinit(gpa);
+        try git.rollback.checkTargetTreeRepresentable(gpa, &tmap, &tanc, true, true);
+        var ticase = try git.rollback.buildTargetICaseDirIndex(gpa, &tmap, &tanc, true);
+        defer ticase.deinit(gpa);
+
+        var canc = try git.rollback.buildAncestorDirSet(bool, gpa, &cmap);
+        defer canc.deinit(gpa);
+
+        var outgoing_non_ancestors: usize = 0;
+        var cit = cmap.keyIterator();
+        while (cit.next()) |k_ptr| {
+            const rel = k_ptr.*;
+            if (!tmap.contains(rel) and !tanc.contains(rel) and !ticase.set.contains(rel)) {
+                outgoing_non_ancestors += 1;
+            }
+        }
+        const elapsed_ms = @divTrunc(Io.Clock.awake.now(io).toNanoseconds() - t0_ns, std.time.ns_per_ms);
+
+        try std.testing.expectEqual(n_entries, outgoing_non_ancestors);
+        try std.testing.expect(tanc.contains("pkg_0/mod_0"));
+        try std.testing.expect(ticase.set.contains("PKG_99/MOD_19"));
+        try std.testing.expect(canc.contains("out_50/sub_10"));
+        // 40k O(1) build + representability check + 40k lookups completes in ~5-30ms (vs >12,000ms quadratic scan).
+        try std.testing.expect(elapsed_ms < 500);
+    }
+}
+
+
