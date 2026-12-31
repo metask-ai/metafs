@@ -24,7 +24,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^(Bash|shell|exec_command|local_shell|Edit|Write|MultiEdit)$",
+        "matcher": "^(Bash|shell|exec_command|local_shell|Edit|Write|MultiEdit|NotebookEdit)$",
         "hooks": [
           {
             "type": "command",

@@ -9,7 +9,7 @@ Requires `git` and a repo with >=1 commit (skip for single-agent edits). State l
 
 ## Three Primitives
 
-- **Isolation**: CoW dir at `<repo>/.metafs/nodes/<id>/work` (no `.git`). `snap` saves **tracked files only** (seeds survive `restore`); `pin` protects from `git gc`. `export` writes one commit to a host branch (detached HEAD ok; snapshots default `--onto head`, pass `--onto base` for delta). `rm` keeps pins.
+- **Isolation**: CoW dir at `<repo>/.metafs/nodes/<id>/work` (no `.git`). `snap` saves **tracked and non-ignored untracked files** (seeds survive `restore`); `pin` protects from `git gc`. `export` writes one commit to a host branch (detached HEAD ok; snapshots default `--onto head`, pass `--onto base` for delta). `rm` keeps pins.
 - **Resource**: `slots` -> `METAFS_SLOT_*`; `bindings` -> `$METAFS_BINDINGS_FILE` (`shared` untouched on `rm`; allocations freed on `rm`). Pooled `exec` sets `METAFS_BUILD_JOBS`/`CARGO_BUILD_JOBS`/`CMAKE_BUILD_PARALLEL_LEVEL`/`MAKEFLAGS`; `--lock <name>[:count]` (config `resources`) sets `METAFS_LOCKS`.
 - **Cache**: prefer gitignored `.metafs/config.json` over tracked `.metafs.json` (objects merge, arrays `exclude_dirs`/`warm_dirs` **replace** `.metafs.json`). Put disposable/path-pinned dirs (`dist`, `zig-out`, cwd-bound `.zig-cache`) in `exclude_dirs`; put **relocatable** caches (Cargo `target`, `exclude: ["debug/incremental"]`) in `warm_dirs` (`exclude` is **relative to `path`**; auto-excluded, do not duplicate in `exclude_dirs`). Even if host has the dir, `create --from host` starts cold (`miss`) until warmed via `sys warm`, `--copy-build-cache`, or clean pooled `exec` (`exit 0`). `warm_cache[].status == "hit"` means CoW seeded, **not** compiler reuse.
 

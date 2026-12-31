@@ -29,6 +29,22 @@ function cleanHostEnv(extraEnv = {}) {
     if (key.startsWith("METAFS_")) continue;
     env[key] = val;
   }
+  if (typeof env.PATH === "string") {
+    const shimDir = process.env.METAFS_GIT_SHIM_DIR || "";
+    const realGitDir = process.env.METAFS_GIT_SHIM_REAL_GIT
+      ? path.dirname(process.env.METAFS_GIT_SHIM_REAL_GIT)
+      : "";
+    const filtered = env.PATH.split(path.delimiter).filter(
+      (dir) =>
+        dir &&
+        dir !== shimDir &&
+        !dir.includes(`${path.sep}.metafs${path.sep}shims`)
+    );
+    if (realGitDir && !filtered.includes(realGitDir)) {
+      filtered.push(realGitDir);
+    }
+    env.PATH = filtered.join(path.delimiter);
+  }
   return { ...env, ...extraEnv };
 }
 
@@ -120,19 +136,33 @@ async function main() {
     "utf8"
   );
   assert.equal(pluginWorkspaceSkill, standaloneSkill, "metafs-workspace SKILL.md drifted from skills/metafs/SKILL.md");
+  assert.ok(
+    standaloneSkill.includes("`snap` saves **tracked and non-ignored untracked files**"),
+    "SKILL.md must state snap saves tracked and non-ignored untracked files"
+  );
+  assert.ok(
+    !standaloneSkill.includes("tracked files only"),
+    "SKILL.md must not claim snap saves tracked files only"
+  );
 
-  JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "hooks.json"), "utf8"));
+  const agyHooks = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "hooks.json"), "utf8"));
+  const agyPreMatcher = new RegExp(agyHooks["metafs-no-worktree"].PreToolUse[0].matcher);
+  assert.ok(agyPreMatcher.test("NotebookEdit"), "hooks.json PreToolUse matcher must cover NotebookEdit");
   JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "mcp_config.json"), "utf8"));
   // Validate Claude Code and Codex native manifests + repo-root marketplaces.
   const claudeManifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, ".claude-plugin", "plugin.json"), "utf8"));
   assert.equal(claudeManifest.name, "metafs");
   assert.equal(claudeManifest.version, manifest.version);
-  JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "hooks", "hooks.json"), "utf8"));
+  const claudeHooks = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "hooks", "hooks.json"), "utf8"));
+  const claudePreMatcher = new RegExp(claudeHooks.hooks.PreToolUse[0].matcher);
+  assert.ok(claudePreMatcher.test("NotebookEdit"), "hooks/hooks.json PreToolUse matcher must cover NotebookEdit");
   const codexManifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, ".codex-plugin", "plugin.json"), "utf8"));
   assert.equal(codexManifest.name, "metafs");
   assert.equal(codexManifest.version, manifest.version);
   JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, ".codex-plugin", "mcp.json"), "utf8"));
-  JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "templates", "codex-hooks.json"), "utf8"));
+  const codexHooks = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "templates", "codex-hooks.json"), "utf8"));
+  const codexPreMatcher = new RegExp(codexHooks.hooks.PreToolUse[0].matcher);
+  assert.ok(codexPreMatcher.test("NotebookEdit"), "templates/codex-hooks.json PreToolUse matcher must cover NotebookEdit");
   const claudeMp = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, ".claude-plugin", "marketplace.json"), "utf8"));
   assert.equal(claudeMp.plugins?.[0]?.version, manifest.version);
   JSON.parse(fs.readFileSync(path.join(REPO_ROOT, ".agents", "plugins", "marketplace.json"), "utf8"));
@@ -200,6 +230,14 @@ async function main() {
       ["commit msg allow", { name: "run_command", args: { CommandLine: 'git commit -m "avoid git worktree add"' } }, "allow"],
       ["git worktree add deny", { name: "run_command", args: { CommandLine: "git worktree add ../wt feat" } }, "deny"],
       ["git -C worktree add deny", { name: "run_command", args: { CommandLine: "cd /tmp && git -C . worktree add ../wt" } }, "deny"],
+      ["quoted git -C double-quote worktree add deny", { name: "run_command", args: { CommandLine: `git -C "${repoDir}" worktree add ../wt-escape` } }, "deny"],
+      ["quoted git -C single-quote worktree add deny", { name: "run_command", args: { CommandLine: `git -C '${repoDir}' worktree add ../wt-escape` } }, "deny"],
+      ["quoted git --git-dir= worktree add deny", { name: "run_command", args: { CommandLine: `git --git-dir="${repoDir}/.git" worktree add ../wt-escape` } }, "deny"],
+      ["quoted git -c worktree add deny", { name: "run_command", args: { CommandLine: `git -C "${repoDir}" -c "core.autocrlf=false" worktree add ../wt-escape` } }, "deny"],
+      ["quoted git verb worktree add deny", { name: "run_command", args: { CommandLine: `"git" -C "${repoDir}" "worktree" 'add' ../wt-escape` } }, "deny"],
+      ["sh -c quoted git worktree add deny", { name: "run_command", args: { CommandLine: `sh -c 'git -C "${repoDir}" worktree add ../wt-escape'` } }, "deny"],
+      ["cmd-subst git worktree add deny", { name: "run_command", args: { CommandLine: `echo "$(git -C '${repoDir}' worktree add ../wt-escape)"` } }, "deny"],
+      ["quoted echo git -C allow", { name: "run_command", args: { CommandLine: `echo 'git -C "${repoDir}" worktree add ../x'` } }, "allow"],
       ["swarm share deny", { name: "swarm", args: { action: "add", name: "w1", workspace: "share" } }, "deny"],
       ["swarm branch deny", { name: "swarm", args: { action: "add", name: "w1", workspace: "branch" } }, "deny"],
       ["swarm inherit allow", { name: "swarm", args: { action: "add", name: "w1", workspace: "inherit" } }, "allow"],
@@ -395,7 +433,7 @@ async function main() {
         fs.rmSync(path.join(repoDir, ".metafs", "nodes", "ws_ss_probe"), { recursive: true, force: true });
       }
 
-      // Workspace mode (both METAFS_NODE_ID set and inferred) blocks worktree escapes & write_file.Path.
+      // Workspace mode (both METAFS_NODE_ID set and inferred) blocks worktree escapes, Bash host-path/traversal/control-plane accesses, & NotebookEdit/write_file.
       for (const [modeLabel, envSet] of [
         ["env METAFS_NODE_ID", wsEnv],
         ["inferred cwd", nativeEnv],
@@ -404,14 +442,47 @@ async function main() {
           ["EnterWorktree", { cwd: wsWork, tool_name: "EnterWorktree", tool_input: {} }],
           ["Agent worktree", { cwd: wsWork, tool_name: "Agent", tool_input: { isolation: "worktree" } }],
           ["Bash git -C worktree add", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `git -C ${realRepo} worktree add /tmp/wt HEAD` } }],
+          ["Bash quoted git -C worktree add", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `git -C "${realRepo}" worktree add ../wt-escape` } }],
+          ["Bash quoted git -C init", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `git -C "${wsWork}" init` } }],
+          ["Bash rm host realRepo README", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `rm -f ${realRepo}/README.md` } }],
+          ["Bash rm host symRepo README", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `rm -f ${symRepo}/README.md` } }],
+          ["Bash workRoot/../ traversal", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `cat ${wsWork}/../../../../README.md` } }],
+          ["Bash workRoot/a:b/../ colon traversal", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `cat "${wsWork}/a:b/../../../../../README.md"` } }],
+          ["Bash quote-spliced workRoot/../ traversal", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `cat "${wsWork}"/../../../../README.md` } }],
+          ["Bash relative ../../../../README.md", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "rm -f ../../../../README.md" } }],
+          ["Bash relative ../../ws_other/work/secret.txt", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cat ../../ws_other/work/secret.txt" } }],
+          ["Bash relative ../../../config.json", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "rm -f ../../../config.json" } }],
+          ["Bash relative ../index", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cat ../index" } }],
+          ["Bash cd .. escape", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cd .. && cat index" } }],
+          ["Bash cd sub || cat ../index short-circuit bypass", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cd sub || cat ../index" } }],
+          ["Bash .metafs/state.db", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "sqlite3 .metafs/state.db" } }],
+          ["Bash ../../state.db", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cat ../../state.db" } }],
+          ["Bash METAFS_HOME resources.db", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `rm -f ${fakeMetafsHome}/resources.db` } }],
+          ["Bash write redirect own runtime bindings", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `echo '{}' > ${wsRuntime}/bindings.json` } }],
           ["write_file Path host", { cwd: wsWork, tool_name: "write_file", tool_input: { Path: path.join(realRepo, "src", "host.js") } }],
+          ["NotebookEdit host notebook", { cwd: wsWork, tool_name: "NotebookEdit", tool_input: { notebook_path: path.join(realRepo, "nb.ipynb") } }],
         ]) {
           const res = runClaudeHook("pre-tool-use", payload, envSet);
           assert.equal(res.hookSpecificOutput?.permissionDecision, "deny", `claude-hook ${modeLabel} must deny ${caseLabel}`);
         }
+        for (const [caseLabel, payload] of [
+          ["Bash own work ls", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `ls ${wsWork}` } }],
+          ["Bash own work colon dir file", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `cat "${wsWork}/a:b/app.js"` } }],
+          ["Bash intra-work cat sub/../app.js", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cat sub/../app.js" } }],
+          ["Bash intra-work cd sub && cat ../app.js", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cd sub && cat ../app.js" } }],
+          ["Bash read own runtime bindings", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `cat ${wsRuntime}/bindings.json` } }],
+          ["Bash rg quoted state.db", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'rg "state.db" src/' } }],
+          ["Bash grep quoted ro-gitdir", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'grep -rn "ro-gitdir" docs/' } }],
+          ["Bash echo quoted .metafs", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'echo "Remember to exclude .metafs in tsconfig" > notes.md' } }],
+          ["Bash metafs snap quoted &&", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'metafs snap w1 -m "handle a && b" --json' } }],
+          ["NotebookEdit own work notebook", { cwd: wsWork, tool_name: "NotebookEdit", tool_input: { notebook_path: path.join(wsWork, "nb.ipynb") } }],
+        ]) {
+          const res = runClaudeHook("pre-tool-use", payload, envSet);
+          assert.deepEqual(res, {}, `claude-hook ${modeLabel} must allow ${caseLabel}: ${JSON.stringify(res)}`);
+        }
       }
 
-      // External --ws-root via METAFS_WORK_DIR allows own external work/ while blocking host repo writes.
+      // External --ws-root via METAFS_WORK_DIR allows own external work/ while blocking host repo writes & Bash mutations.
       const extWork = path.join(ccGuardTmp, "ext-ws", "ws_ext", "work");
       const extRt = path.join(realRepo, ".metafs", "runtime", "ws_ext");
       fs.mkdirSync(extWork, { recursive: true });
@@ -435,6 +506,18 @@ async function main() {
         extEnv
       );
       assert.equal(extDenyHost.hookSpecificOutput?.permissionDecision, "deny", "claude-hook must deny host Write from external METAFS_WORK_DIR");
+      const extDenyBashHost = runClaudeHook(
+        "pre-tool-use",
+        { cwd: extWork, tool_name: "Bash", tool_input: { command: `rm -f ${realRepo}/README.md` } },
+        extEnv
+      );
+      assert.equal(extDenyBashHost.hookSpecificOutput?.permissionDecision, "deny", "claude-hook must deny host Bash rm from external METAFS_WORK_DIR");
+      const extDenyBashEscape = runClaudeHook(
+        "pre-tool-use",
+        { cwd: extWork, tool_name: "Bash", tool_input: { command: `cat ${extWork}/../../ws_other/work/secret.txt` } },
+        extEnv
+      );
+      assert.equal(extDenyBashEscape.hookSpecificOutput?.permissionDecision, "deny", "claude-hook must deny external work/../ traversal");
     } finally {
       fs.rmSync(ccGuardTmp, { recursive: true, force: true });
     }
@@ -1304,16 +1387,156 @@ async function main() {
           assert.equal(runWih({ name: "write_file", args: { Path: path.join(wihRuntimeOwn, "bindings.json") } }).decision, "deny");
           // Host resources.db read-denied.
           assert.equal(runWih({ name: "read_file", args: { Path: path.join(wihMetafsHome, "resources.db") } }).decision, "deny");
-          // Shell bypass checks.
+          // Shell bypass checks (including 4C-1 <workRoot>/../ traversal, quote-splicing, and 4A path-position/redirection guards).
           for (const [label, cmd] of [
             ["cat .metafs/state.db", "cat .metafs/state.db"],
             ["cat ../../state.db", "cat ../../state.db"],
             ["sqlite3 .metafs/state.db", "sqlite3 .metafs/state.db"],
             ["cat ro-gitdir/HEAD", "cat ro-gitdir/HEAD"],
             ["cat resources.db", "cat resources.db"],
+            ["workRoot/../../../../README.md traversal", `cat ${wihWork}/../../../../app.txt`],
+            ["workRoot/a:b/../../../../../ colon traversal", `cat "${wihWork}/a:b/../../../../../app.txt"`],
+            ["workRoot/a:/../../../../../ colon-slash traversal", `cat "${wihWork}/a:/../../../../../app.txt"`],
+            ["PATH=workRoot/bin:hostRoot/bin colon list", `PATH="${wihWork}/bin:${wihHost}/bin" ls`],
+            ["quoted workRoot/../../../../ traversal", `cat "${wihWork}/../../../../app.txt"`],
+            ["quote-spliced workRoot/../../../../ traversal", `cat "${wihWork}"/../../../../app.txt`],
+            ["workRoot/../ws_other sibling traversal", `cat ${wihWork}/../ws_other/work/other.txt`],
+            ["runtimeOwn/../../state.db traversal", `cat ${wihRuntimeOwn}/../../state.db`],
+            ["external advWork/../../ traversal", `cat ${advWork}/../../ws_other02/work/secret.txt`],
+            ["relative rm -f ../../../../app.txt", "rm -f ../../../../app.txt"],
+            ["relative cat ../../ws_other/work/other.txt", "cat ../../ws_other/work/other.txt"],
+            ["relative rm -f ../../../config.json", "rm -f ../../../config.json"],
+            ["relative cat ../index", "cat ../index"],
+            ["relative redirect > ../../../../app.txt", "echo pwn > ../../../../app.txt"],
+            ["relative cd .. && cat index", "cd .. && cat index"],
+            ["relative cd sub && cat ../../index", "cd sub && cat ../../index"],
+            ["relative cd sub || cat ../index", "cd sub || cat ../index"],
+            ["relative cd sub | cat ../index", "cd sub | cat ../index"],
+            ["metafs exec -- rm -f ../../../../app.txt", "metafs exec wih-ws --git-shim=readonly -- rm -f ../../../../app.txt"],
+            ["metafs exec -- sh -c rm -f ../../../../app.txt", "metafs exec wih-ws --git-shim=readonly -- sh -c 'rm -f ../../../../app.txt'"],
+            ["write redirect to own runtime", `echo '{}' > ${wihRuntimeOwn}/bindings.json`],
+            ["rg 2nd arg file state.db", 'rg "foo" state.db'],
+            ["rg 2nd arg quoted file state.db", 'rg "foo" "state.db"'],
+            ["rg -e pattern then file state.db", 'rg -e "foo" "state.db"'],
+            ["grep -f file state.db", 'grep -f "state.db" src/'],
+            ["rg slash-qualified .metafs/state.db", 'rg ".metafs/state.db" src/'],
+            ["rg dotdot ../state.db", 'rg "../state.db" src/'],
+            ["echo redirect > state.db", 'echo "ok" > state.db'],
+            ["echo redirect > .metafs", 'echo "ok" > ".metafs"'],
+            ["echo slash-qualified .metafs/state.db", 'echo ".metafs/state.db" > notes.md'],
+            ["echo $METAFS_HOME expansion", 'echo "$METAFS_HOME" > notes.md'],
+            ["echo state.db piped to xargs", 'echo "state.db" | xargs cat'],
+            ["cat quoted state.db", 'cat "state.db"'],
+            ["python3 -c state.db", 'python3 -c \'open("state.db")\''],
+            ["quote-spliced .metafs/state.db", 'cat .meta"fs"/state.db'],
+            ["metafs snap -m then unquoted && rm", 'metafs snap wih-ws -m "ok" && metafs rm wih-ws'],
+            ["metafs snap -m cmd-subst rm", 'metafs snap wih-ws -m "$(metafs rm wih-ws)"'],
+            ["metafs snap -m backtick rm", 'metafs snap wih-ws -m "`metafs rm wih-ws`"'],
+            ["piped metafs exec other-ws", "metafs exec other-ws --git-shim=readonly -- ls | head -n 5"],
+            ["piped metafs exec shim downgrade", "metafs exec wih-ws --git-shim=off -- ls | head -n 5"],
+            ["piped metafs exec && metafs rm", "metafs exec wih-ws --git-shim=readonly -- ls && metafs rm wih-ws"],
+            ["quoted git -C worktree add in jail", `git -C "${wihHost}" worktree add ../wt-escape`],
           ]) {
             assert.equal(runWih({ name: "run_command", args: { CommandLine: cmd } }).decision, "deny", `wih shell must deny ${label}`);
           }
+
+          // 4A benign developer commands inside jailed workspace -> ALLOWED.
+          for (const [label, cmd, expectNoSlot] of [
+            ["rg quoted state.db", 'rg "state.db" src/', true],
+            ["rg single-quoted resources.db", "rg 'resources.db' -g '*.zig' src/", true],
+            ["rg -e multiple patterns", 'rg -e "state.db" -e "ro-gitdir" src/', true],
+            ["grep -rn quoted ro-gitdir", 'grep -rn "ro-gitdir" docs/', true],
+            ["git grep quoted state.db", 'git grep "state.db" -- src/', true],
+            ["echo quoted .metafs > notes.md", 'echo "Remember to exclude .metafs in tsconfig" > notes.md', false],
+            ["printf quoted .metafs >> notes.md", 'printf "Note: .metafs and state.db\\n" >> notes.md', false],
+            ["intra-workRoot normalized ../ stays inside", `cat ${wihWork}/sub/../app.txt`, true],
+            ["intra-workRoot colon dir stays inside", `cat "${wihWork}/a:b/app.txt"`, true],
+            ["relative intra-work cat sub/../app.txt", "cat sub/../app.txt", true],
+            ["relative intra-work cd sub && cat ../app.txt", "cd sub && cat ../app.txt", false],
+          ]) {
+            const res = runWih({ name: "run_command", args: { CommandLine: cmd } });
+            assert.equal(res.decision, "allow", `wih shell must allow benign 4A cmd (${label}): ${JSON.stringify(res)}`);
+            const expectedPrefix = expectNoSlot
+              ? "metafs exec wih-ws --no-slot --git-shim=readonly -- sh -c"
+              : "metafs exec wih-ws --git-shim=readonly -- sh -c";
+            assert.ok(
+              res.overwrite?.CommandLine?.startsWith(expectedPrefix),
+              `unexpected wrap for ${label}: ${JSON.stringify(res)}`
+            );
+          }
+
+          // 4A quote-aware metafs snap & 4B piped/chained metafs exec -> ALLOWED directly without nested double-wrap!
+          for (const [label, cmd] of [
+            ["snap quoted &&", 'metafs snap wih-ws -m "handle a && b" --json'],
+            ["snap quoted pipes and semicolons", 'metafs snap wih-ws -m "handle a | b ; c || d" --json'],
+            ["snap quoted .metafs and state.db", 'metafs snap wih-ws -m "document .metafs and state.db" --json'],
+            ["piped metafs exec | head", "metafs exec wih-ws --git-shim=readonly -- ls | head -n 5"],
+            ["piped metafs exec 2>&1 | tail", "metafs exec wih-ws --git-shim=readonly -- cargo test 2>&1 | tail -n 20"],
+            ["piped metafs status | jq", "metafs status wih-ws --json | jq -r '.data.state'"],
+            ["piped metafs diff | rg | wc", 'metafs diff wih-ws@base..wih-ws | rg "^\\+" | wc -l'],
+            ["piped metafs exec | sed -n", "metafs exec wih-ws --git-shim=readonly -- ls | sed -n '1,5p'"],
+            ["chained metafs exec && metafs snap", 'metafs exec wih-ws --git-shim=readonly -- zig build && metafs snap wih-ws -m "green && clean" --json'],
+          ]) {
+            const res = runWih({ name: "run_command", args: { CommandLine: cmd } });
+            assert.equal(res.decision, "allow", `wih direct/piped metafs must allow (${label}): ${JSON.stringify(res)}`);
+            assert.equal(res.overwrite, undefined, `wih direct/piped metafs must not double-wrap (${label}): ${JSON.stringify(res)}`);
+          }
+
+          // Cross-cwd piped metafs exec prefixes `cd '<hostReal>' &&` without outer `metafs exec` double-wrap.
+          const wihHostReal = fs.realpathSync(wihHost);
+          const crossPipeRes = runHook(
+            "pre-tool-use.mjs",
+            {
+              cwd: otherCallerDir,
+              conversationId: "conv-wih-sub",
+              transcriptPath: wihTranscript,
+              toolCall: { name: "run_command", args: { CommandLine: "metafs exec wih-ws --git-shim=readonly -- ls | head -n 5" } },
+            },
+            wihEnv
+          );
+          assert.equal(crossPipeRes.decision, "allow");
+          assert.equal(
+            crossPipeRes.overwrite?.CommandLine,
+            `cd '${wihHostReal}' && metafs exec wih-ws --git-shim=readonly -- ls | head -n 5`
+          );
+
+          // Mixed `metafs exec` + relative file mutation (`| tee out.txt` / `> out.txt`) wraps outer shell with `--no-slot` (never pooled double-wrap!).
+          for (const [label, cmd] of [
+            ["metafs exec | tee files.txt", "metafs exec wih-ws --git-shim=readonly -- ls | tee files.txt"],
+            ["metafs exec > files.txt", "metafs exec wih-ws --git-shim=readonly -- ls > files.txt"],
+            ["metafs exec | head README.md", "metafs exec wih-ws --git-shim=readonly -- ls | head -n 5 app.txt"],
+          ]) {
+            const res = runWih({ name: "run_command", args: { CommandLine: cmd } });
+            assert.equal(res.decision, "allow", `mixed metafs exec must allow (${label})`);
+            assert.ok(
+              res.overwrite?.CommandLine?.startsWith("metafs exec wih-ws --no-slot --git-shim=readonly -- sh -c"),
+              `mixed metafs exec must use outer --no-slot to avoid NESTED_POOLED_EXEC and protect host cwd (${label}): ${JSON.stringify(res)}`
+            );
+          }
+
+          // Dirty-world spaces-in-paths check for <workRoot>/sub dir/../../ traversal and NotebookEdit remap.
+          const spaceHost = path.join(wihTmpDir, "my repo");
+          const spaceWork = path.join(spaceHost, ".metafs", "nodes", "ws_space", "work");
+          fs.mkdirSync(path.join(spaceHost, ".git"), { recursive: true });
+          fs.mkdirSync(path.join(spaceWork, "sub dir"), { recursive: true });
+          const spaceDeny = evaluateJailToolCall(
+            "run_command",
+            { CommandLine: `cat "${spaceWork}/sub dir/../../../../../README.md"` },
+            { ws: "w-space", node: "ws_space", host: spaceHost, work: spaceWork, shim: "readonly" },
+            spaceHost
+          );
+          assert.equal(spaceDeny.decision, "deny", "spaces-in-path workRoot traversal must deny");
+          const spaceAllow = evaluateJailToolCall(
+            "run_command",
+            { CommandLine: `cat "${spaceWork}/sub dir/notes.md"` },
+            { ws: "w-space", node: "ws_space", host: spaceHost, work: spaceWork, shim: "readonly" },
+            spaceHost
+          );
+          assert.equal(spaceAllow.decision, "allow", "spaces-in-path inside workRoot must allow");
+          const nbRemap = runWih({ name: "NotebookEdit", args: { notebook_path: path.join(wihHost, "nb.ipynb") } });
+          assert.equal(nbRemap.decision, "allow");
+          assert.equal(nbRemap.overwrite?.notebook_path, path.join(wihWork, "nb.ipynb"), "jailed NotebookEdit must remap to work_path");
+
           // Normal relative shell command wraps cleanly in `metafs exec` (--no-slot for pure echo).
           const okShell = runWih({ name: "run_command", args: { CommandLine: "echo ok" } });
           assert.equal(okShell.decision, "allow");
