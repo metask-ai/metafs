@@ -254,6 +254,11 @@ test "E2E Git Shim & Barrier: two-layer barrier, ro-gitdir, readonly happy path,
         try std.fmt.allocPrint(gpa, "git --git-dir='{s}' status", .{host_git_dir}),
         try std.fmt.allocPrint(gpa, "git --work-tree='{s}' status", .{h.repo_root}),
         try std.fmt.allocPrint(gpa, "git diff --output='{s}'", .{diff_out_path}),
+        try std.fmt.allocPrint(gpa, "git diff -S -- --output='{s}'", .{diff_out_path}),
+        try std.fmt.allocPrint(gpa, "git log --tags --output='{s}'", .{diff_out_path}),
+        try std.fmt.allocPrint(gpa, "git log --pretty --output='{s}'", .{diff_out_path}),
+        try std.fmt.allocPrint(gpa, "git shortlog --committer --output='{s}' HEAD", .{diff_out_path}),
+        try std.fmt.allocPrint(gpa, "git grep -e -- -Osh", .{}),
         try std.fmt.allocPrint(gpa, "git rev-list --output='{s}' HEAD", .{diff_out_path}),
         try std.fmt.allocPrint(gpa, "git shortlog --output='{s}' HEAD", .{diff_out_path}),
         try std.fmt.allocPrint(gpa, "cd '{s}' && git status", .{h.repo_root}),
@@ -277,6 +282,27 @@ test "E2E Git Shim & Barrier: two-layer barrier, ro-gitdir, readonly happy path,
     defer gpa.free(inject_cmd);
     {
         var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "shim-ws", "--git-shim=readonly", "--", "sh", "-c", inject_cmd });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+    }
+    // Issue 3D-1: separate-argument value flags (`-e --output`, `-S --help`, `--grep --ext-diff`) and post-`--` pathspecs succeed (never exit 126).
+    {
+        const val_arg_cmd = try std.fmt.allocPrint(
+            gpa,
+            \\set -eu
+            \\rc=0; git grep -e --output src.txt || rc=$?; test "$rc" -ne 126
+            \\rc=0; git grep -e --help src.txt || rc=$?; test "$rc" -ne 126
+            \\rc=0; git grep --threads 2 --max-depth 1 -e --textconv src.txt || rc=$?; test "$rc" -ne 126
+            \\git log -S --output -n 1 >/dev/null
+            \\git log --grep --ext-diff --author --output -n 1 >/dev/null
+            \\rc=0; git log -S --help -n 1 >/dev/null 2>&1 || rc=$?; test "$rc" -ne 126
+            \\git diff -- --output='{s}' >/dev/null
+            \\
+        ,
+            .{diff_out_path},
+        );
+        defer gpa.free(val_arg_cmd);
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "shim-ws", "--no-slot", "--git-shim=readonly", "--", "sh", "-c", val_arg_cmd });
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), r.exit_code);
     }

@@ -19,10 +19,8 @@ const Io = std.Io;
 const Dir = Io.Dir;
 
 var active_child_pgid: std.atomic.Value(std.posix.pid_t) = .init(0);
-var last_forwarded_sig: std.atomic.Value(c_int) = .init(0);
 
 fn forwardSignalHandler(sig: std.posix.SIG) callconv(.c) void {
-    last_forwarded_sig.store(@intCast(@intFromEnum(sig)), .release);
     const pgid = active_child_pgid.load(.acquire);
     if (pgid > 0) {
         _ = std.c.kill(-pgid, sig);
@@ -325,7 +323,6 @@ pub fn spawnWithLaunchBarrier(
     var prev_int: std.posix.Sigaction = undefined;
     var prev_term: std.posix.Sigaction = undefined;
     if (opts.install_signals) {
-        last_forwarded_sig.store(0, .release);
         const sa: std.posix.Sigaction = .{
             .handler = .{ .handler = forwardSignalHandler },
             .mask = std.posix.sigemptyset(),
@@ -382,16 +379,10 @@ pub fn spawnWithLaunchBarrier(
 
     const status = waitpidRetry(pid) orelse return error.WaitFailed;
     const dec = decodeWaitStatus(status);
-    const fwd_sig = last_forwarded_sig.load(.acquire);
-    const eff_sig: ?c_int = dec.sig orelse if (fwd_sig != 0) fwd_sig else null;
-    const eff_code: u8 = if (dec.sig == null and fwd_sig != 0)
-        @intCast(@min(@as(c_int, 255), 128 + fwd_sig))
-    else
-        dec.code;
     return .{
-        .exit_code = eff_code,
+        .exit_code = dec.code,
         .child_pgid = pgid,
-        .term_signal = eff_sig,
+        .term_signal = dec.sig,
     };
 }
 
@@ -2845,5 +2836,126 @@ test "spawnWithLaunchBarrier redirect_stdout_to_stderr keeps FD 1 clean" {
     }
     try std.testing.expect(std.mem.indexOf(u8, err_buf[0..err_len], "NOISY_OUT") != null);
     try std.testing.expect(std.mem.indexOf(u8, err_buf[0..err_len], "NOISY_ERR") != null);
+}
+
+test "spawnWithLaunchBarrier honors WIFEXITED code after caught SIGINT and reports term_signal only on WIFSIGNALED" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("PATH", "/usr/bin:/bin");
+
+    const parent_pid = std.c.getpid();
+
+    // 1. Child traps SIGINT, saves file, and exits 0 -> exit_code == 0, term_signal == null.
+    {
+        const ready_p = try Dir.path.join(gpa, &.{ tmp_abs, "trap0.ready" });
+        defer gpa.free(ready_p);
+        const saved_p = try Dir.path.join(gpa, &.{ tmp_abs, "trap0.saved" });
+        defer gpa.free(saved_p);
+        const sender_cmd = try std.fmt.allocPrint(
+            gpa,
+            "i=0; while [ $i -lt 200 ] && [ ! -f '{s}' ]; do sleep 0.01; i=$((i+1)); done; kill -INT {d}",
+            .{ ready_p, parent_pid },
+        );
+        defer gpa.free(sender_cmd);
+        var sender = try std.process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", sender_cmd },
+            .environ_map = &env_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer _ = sender.wait(io) catch {};
+
+        const child_cmd = try std.fmt.allocPrint(
+            gpa,
+            "trap 'printf graceful > \"{s}\"; exit 0' INT; : > \"{s}\"; i=0; while [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done; exit 99",
+            .{ saved_p, ready_p },
+        );
+        defer gpa.free(child_cmd);
+        const res = try spawnWithLaunchBarrier(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", child_cmd },
+            .cwd = tmp_abs,
+            .env_map = &env_map,
+            .install_signals = true,
+        });
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqual(@as(?c_int, null), res.term_signal);
+        const saved = try Dir.cwd().readFileAlloc(io, saved_p, gpa, .limited(64));
+        defer gpa.free(saved);
+        try std.testing.expectEqualStrings("graceful", saved);
+    }
+
+    // 2. Child traps SIGINT and exits 42 -> exit_code == 42, term_signal == null.
+    {
+        const ready_p = try Dir.path.join(gpa, &.{ tmp_abs, "trap42.ready" });
+        defer gpa.free(ready_p);
+        const sender_cmd = try std.fmt.allocPrint(
+            gpa,
+            "i=0; while [ $i -lt 200 ] && [ ! -f '{s}' ]; do sleep 0.01; i=$((i+1)); done; kill -INT {d}",
+            .{ ready_p, parent_pid },
+        );
+        defer gpa.free(sender_cmd);
+        var sender = try std.process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", sender_cmd },
+            .environ_map = &env_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer _ = sender.wait(io) catch {};
+
+        const child_cmd = try std.fmt.allocPrint(
+            gpa,
+            "trap 'exit 42' INT; : > \"{s}\"; i=0; while [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done; exit 99",
+            .{ready_p},
+        );
+        defer gpa.free(child_cmd);
+        const res = try spawnWithLaunchBarrier(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", child_cmd },
+            .cwd = tmp_abs,
+            .env_map = &env_map,
+            .install_signals = true,
+        });
+        try std.testing.expectEqual(@as(u8, 42), res.exit_code);
+        try std.testing.expectEqual(@as(?c_int, null), res.term_signal);
+    }
+
+    // 3. Uncaught SIGTERM kills child via signal (WIFSIGNALED) -> term_signal == SIGTERM, exit_code == 143.
+    {
+        const ready_p = try Dir.path.join(gpa, &.{ tmp_abs, "untrapped.ready" });
+        defer gpa.free(ready_p);
+        const sender_cmd = try std.fmt.allocPrint(
+            gpa,
+            "i=0; while [ $i -lt 200 ] && [ ! -f '{s}' ]; do sleep 0.01; i=$((i+1)); done; kill -TERM {d}",
+            .{ ready_p, parent_pid },
+        );
+        defer gpa.free(sender_cmd);
+        var sender = try std.process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", sender_cmd },
+            .environ_map = &env_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer _ = sender.wait(io) catch {};
+
+        const child_cmd = try std.fmt.allocPrint(gpa, ": > \"{s}\"; exec sleep 10", .{ready_p});
+        defer gpa.free(child_cmd);
+        const res = try spawnWithLaunchBarrier(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", child_cmd },
+            .cwd = tmp_abs,
+            .env_map = &env_map,
+            .install_signals = true,
+        });
+        try std.testing.expectEqual(@as(?c_int, @intCast(@intFromEnum(std.posix.SIG.TERM))), res.term_signal);
+        try std.testing.expectEqual(@as(u8, 128 + @as(u8, @intCast(@intFromEnum(std.posix.SIG.TERM)))), res.exit_code);
+    }
 }
 

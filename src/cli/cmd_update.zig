@@ -230,9 +230,147 @@ fn fetchText(
     return try Dir.cwd().readFileAlloc(io, dst, allocator, .limited(max_bytes));
 }
 
+const max_symlink_hops: usize = 32;
+
+fn pushSegmentsReversed(
+    allocator: std.mem.Allocator,
+    pending: *std.ArrayList([]u8),
+    rel_path: []const u8,
+) !void {
+    var segs: std.ArrayList([]const u8) = .empty;
+    defer segs.deinit(allocator);
+    var it = std.mem.splitScalar(u8, rel_path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        try segs.append(allocator, seg);
+    }
+    var i: usize = segs.items.len;
+    while (i > 0) {
+        i -= 1;
+        const dup = try allocator.dupe(u8, segs.items[i]);
+        errdefer allocator.free(dup);
+        try pending.append(allocator, dup);
+    }
+}
+
+/// Validates that `link_target` placed inside `rel_dir` (relative to `root_abs`) is a
+/// non-empty relative path that never escapes above `root_abs`, either lexically or
+/// through chained internal symlinks inside `root_abs`.
+fn validateSymlinkTargetWithinTree(
+    allocator: std.mem.Allocator,
+    io: Io,
+    root_abs: []const u8,
+    rel_dir: []const u8,
+    link_target: []const u8,
+) !void {
+    if (link_target.len == 0 or
+        Dir.path.isAbsolute(link_target) or
+        std.mem.indexOfScalar(u8, link_target, 0) != null)
+    {
+        return error.SymlinkEscape;
+    }
+
+    // 1. Pure lexical depth guard from `rel_dir`.
+    var depth: usize = 0;
+    if (rel_dir.len > 0) {
+        var dir_it = std.mem.splitScalar(u8, rel_dir, '/');
+        while (dir_it.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+            if (std.mem.eql(u8, seg, "..")) return error.SymlinkEscape;
+            depth += 1;
+        }
+    }
+    {
+        var tgt_it = std.mem.splitScalar(u8, link_target, '/');
+        while (tgt_it.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+            if (std.mem.eql(u8, seg, "..")) {
+                if (depth == 0) return error.SymlinkEscape;
+                depth -= 1;
+            } else {
+                depth += 1;
+            }
+        }
+    }
+
+    // 2. Tree-rooted symlink-chain walk so chained relative symlinks (e.g. `a/b/up -> ../..`
+    //    followed by `a/b/evil -> up/../outside`) cannot bounce above `root_abs`.
+    var stack: std.ArrayList([]u8) = .empty;
+    defer {
+        for (stack.items) |s| allocator.free(s);
+        stack.deinit(allocator);
+    }
+    if (rel_dir.len > 0) {
+        var dir_it = std.mem.splitScalar(u8, rel_dir, '/');
+        while (dir_it.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+            const dup = try allocator.dupe(u8, seg);
+            errdefer allocator.free(dup);
+            try stack.append(allocator, dup);
+        }
+    }
+
+    var pending: std.ArrayList([]u8) = .empty;
+    defer {
+        for (pending.items) |s| allocator.free(s);
+        pending.deinit(allocator);
+    }
+    try pushSegmentsReversed(allocator, &pending, link_target);
+
+    var hops: usize = 0;
+    while (pending.pop()) |seg| {
+        defer allocator.free(seg);
+        if (std.mem.eql(u8, seg, "..")) {
+            if (stack.items.len == 0) return error.SymlinkEscape;
+            const popped = stack.pop().?;
+            allocator.free(popped);
+            continue;
+        }
+        const seg_dup = try allocator.dupe(u8, seg);
+        errdefer allocator.free(seg_dup);
+        try stack.append(allocator, seg_dup);
+
+        var parts = try allocator.alloc([]const u8, 1 + stack.items.len);
+        defer allocator.free(parts);
+        parts[0] = root_abs;
+        for (stack.items, 0..) |item, idx| parts[1 + idx] = item;
+        const cand_abs = try Dir.path.join(allocator, parts);
+        defer allocator.free(cand_abs);
+
+        const st = Dir.cwd().statFile(io, cand_abs, .{ .follow_symlinks = false }) catch continue;
+        if (st.kind == .sym_link) {
+            hops += 1;
+            if (hops > max_symlink_hops) return error.SymlinkEscape;
+            var sub_buf: [Dir.max_path_bytes]u8 = undefined;
+            const sub_n = Dir.cwd().readLink(io, cand_abs, &sub_buf) catch return error.SymlinkEscape;
+            const sub_target = sub_buf[0..sub_n];
+            if (sub_target.len == 0 or
+                Dir.path.isAbsolute(sub_target) or
+                std.mem.indexOfScalar(u8, sub_target, 0) != null)
+            {
+                return error.SymlinkEscape;
+            }
+            const popped = stack.pop().?;
+            allocator.free(popped);
+            try pushSegmentsReversed(allocator, &pending, sub_target);
+        }
+    }
+}
+
 fn copyTreeRecursive(
     allocator: std.mem.Allocator,
     io: Io,
+    src_abs: []const u8,
+    dst_abs: []const u8,
+) !void {
+    try copyTreeRecursiveRel(allocator, io, src_abs, "", src_abs, dst_abs);
+}
+
+fn copyTreeRecursiveRel(
+    allocator: std.mem.Allocator,
+    io: Io,
+    root_abs: []const u8,
+    rel_dir: []const u8,
     src_abs: []const u8,
     dst_abs: []const u8,
 ) !void {
@@ -244,13 +382,19 @@ fn copyTreeRecursive(
     var it = src_dir.iterate();
     while (try it.next(io)) |entry| {
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        if (std.mem.indexOfScalar(u8, entry.name, '/') != null) return error.InvalidPath;
         const src_child = try Dir.path.join(allocator, &.{ src_abs, entry.name });
         defer allocator.free(src_child);
         const dst_child = try Dir.path.join(allocator, &.{ dst_abs, entry.name });
         defer allocator.free(dst_child);
+        const child_rel = if (rel_dir.len == 0)
+            try allocator.dupe(u8, entry.name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_dir, entry.name });
+        defer allocator.free(child_rel);
 
         switch (entry.kind) {
-            .directory => try copyTreeRecursive(allocator, io, src_child, dst_child),
+            .directory => try copyTreeRecursiveRel(allocator, io, root_abs, child_rel, src_child, dst_child),
             .file => {
                 const st = try Dir.cwd().statFile(io, src_child, .{ .follow_symlinks = false });
                 try Dir.copyFile(Dir.cwd(), src_child, Dir.cwd(), dst_child, io, .{
@@ -261,7 +405,9 @@ fn copyTreeRecursive(
             .sym_link => {
                 var link_buf: [Dir.max_path_bytes]u8 = undefined;
                 const n = try Dir.cwd().readLink(io, src_child, &link_buf);
-                try Dir.cwd().symLink(io, link_buf[0..n], dst_child, .{});
+                const target = link_buf[0..n];
+                try validateSymlinkTargetWithinTree(allocator, io, root_abs, rel_dir, target);
+                try Dir.cwd().symLink(io, target, dst_child, .{});
             },
             else => {},
         }
@@ -499,7 +645,11 @@ fn syncSkillAndPlugins(
             if (!dirExists(io, s)) continue;
             const d = Dir.path.join(a, &.{ stage_abs, sub }) catch continue;
             defer a.free(d);
-            copyTreeRecursive(a, io, s, d) catch {};
+            copyTreeRecursive(a, io, s, d) catch |err| {
+                appendWarning(a, warnings, "failed to stage offline plugin metadata '{s}': {s}", .{ sub, @errorName(err) });
+                a.free(mp_abs);
+                break :blk null;
+            };
         }
 
         const had_existing = (Dir.cwd().statFile(io, mp_abs, .{ .follow_symlinks = false }) catch null) != null;
@@ -970,4 +1120,113 @@ test "computeFileSha256Hex matches SHA-256 vector for abc" {
     try Dir.cwd().writeFile(io, .{ .sub_path = fpath, .data = "abc" });
     const got = try computeFileSha256Hex(io, fpath);
     try std.testing.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &got);
+}
+
+test "copyTreeRecursive allows safe intra-tree relative symlinks and rejects absolute, .., and chained symlink escapes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    // 1. Valid intra-tree relative symlinks (sibling, parent within tree, deep within tree).
+    {
+        const src = try Dir.path.join(gpa, &.{ root, "valid_src" });
+        defer gpa.free(src);
+        const dst = try Dir.path.join(gpa, &.{ root, "valid_dst" });
+        defer gpa.free(dst);
+        const sub_ab = try Dir.path.join(gpa, &.{ src, "a", "b" });
+        defer gpa.free(sub_ab);
+        try Dir.cwd().createDirPath(io, sub_ab);
+
+        const f_root = try Dir.path.join(gpa, &.{ src, "root.txt" });
+        defer gpa.free(f_root);
+        try Dir.cwd().writeFile(io, .{ .sub_path = f_root, .data = "ok\n" });
+
+        const s_same = try Dir.path.join(gpa, &.{ src, "same_link" });
+        defer gpa.free(s_same);
+        try Dir.cwd().symLink(io, "root.txt", s_same, .{});
+
+        const s_nested = try Dir.path.join(gpa, &.{ sub_ab, "up_to_root" });
+        defer gpa.free(s_nested);
+        try Dir.cwd().symLink(io, "../../root.txt", s_nested, .{});
+
+        try copyTreeRecursive(gpa, io, src, dst);
+
+        const copied_link = try Dir.path.join(gpa, &.{ dst, "a", "b", "up_to_root" });
+        defer gpa.free(copied_link);
+        var lbuf: [Dir.max_path_bytes]u8 = undefined;
+        const ln = try Dir.cwd().readLink(io, copied_link, &lbuf);
+        try std.testing.expectEqualStrings("../../root.txt", lbuf[0..ln]);
+    }
+
+    // 2. Root-level `../outside` escape rejected with error.SymlinkEscape.
+    {
+        const src = try Dir.path.join(gpa, &.{ root, "esc_root_src" });
+        defer gpa.free(src);
+        const dst = try Dir.path.join(gpa, &.{ root, "esc_root_dst" });
+        defer gpa.free(dst);
+        try Dir.cwd().createDirPath(io, src);
+        const bad = try Dir.path.join(gpa, &.{ src, "escape" });
+        defer gpa.free(bad);
+        try Dir.cwd().symLink(io, "../outside", bad, .{});
+        try std.testing.expectError(error.SymlinkEscape, copyTreeRecursive(gpa, io, src, dst));
+    }
+
+    // 3. Nested `a/../../outside` escape rejected with error.SymlinkEscape.
+    {
+        const src = try Dir.path.join(gpa, &.{ root, "esc_nested_src" });
+        defer gpa.free(src);
+        const dst = try Dir.path.join(gpa, &.{ root, "esc_nested_dst" });
+        defer gpa.free(dst);
+        const sub_a = try Dir.path.join(gpa, &.{ src, "a" });
+        defer gpa.free(sub_a);
+        try Dir.cwd().createDirPath(io, sub_a);
+        const bad = try Dir.path.join(gpa, &.{ sub_a, "escape" });
+        defer gpa.free(bad);
+        try Dir.cwd().symLink(io, "../../outside", bad, .{});
+        try std.testing.expectError(error.SymlinkEscape, copyTreeRecursive(gpa, io, src, dst));
+    }
+
+    // 4. Absolute symlink target `/etc/passwd` rejected with error.SymlinkEscape and atomicSwapDir preserves existing target.
+    {
+        const src = try Dir.path.join(gpa, &.{ root, "esc_abs_src" });
+        defer gpa.free(src);
+        const live = try Dir.path.join(gpa, &.{ root, "live_plugin" });
+        defer gpa.free(live);
+        try Dir.cwd().createDirPath(io, src);
+        try Dir.cwd().createDirPath(io, live);
+        const keep_f = try Dir.path.join(gpa, &.{ live, "keep.txt" });
+        defer gpa.free(keep_f);
+        try Dir.cwd().writeFile(io, .{ .sub_path = keep_f, .data = "untouched" });
+
+        const bad = try Dir.path.join(gpa, &.{ src, "abs_link" });
+        defer gpa.free(bad);
+        try Dir.cwd().symLink(io, "/etc/passwd", bad, .{});
+        try std.testing.expectError(error.SymlinkEscape, atomicSwapDir(gpa, io, src, live));
+
+        const kept = try Dir.cwd().readFileAlloc(io, keep_f, gpa, .limited(64));
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings("untouched", kept);
+    }
+
+    // 5. Chained relative symlink bounce (`a/b/up -> ../..` + `a/b/evil -> up/../outside`) rejected with error.SymlinkEscape.
+    {
+        const src = try Dir.path.join(gpa, &.{ root, "esc_chain_src" });
+        defer gpa.free(src);
+        const dst = try Dir.path.join(gpa, &.{ root, "esc_chain_dst" });
+        defer gpa.free(dst);
+        const sub_ab = try Dir.path.join(gpa, &.{ src, "a", "b" });
+        defer gpa.free(sub_ab);
+        try Dir.cwd().createDirPath(io, sub_ab);
+        const up = try Dir.path.join(gpa, &.{ sub_ab, "up" });
+        defer gpa.free(up);
+        try Dir.cwd().symLink(io, "../..", up, .{});
+        const evil = try Dir.path.join(gpa, &.{ sub_ab, "evil" });
+        defer gpa.free(evil);
+        try Dir.cwd().symLink(io, "up/../outside", evil, .{});
+        try std.testing.expectError(error.SymlinkEscape, copyTreeRecursive(gpa, io, src, dst));
+    }
 }

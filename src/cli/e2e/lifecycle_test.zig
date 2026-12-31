@@ -1263,3 +1263,178 @@ test "E2E Lifecycle 4: ignored nested .git and linked worktrees never clone into
     }
 }
 
+test "E2E Lifecycle 5: repo mv relocates URI-prefixed template slots, ls --json, and 0444 $METAFS_BINDINGS_FILE without corrupting sibling prefix" {
+    const gpa = std.testing.allocator;
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+    const rv_before = core.rv.snapshot();
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    const parent_dir = Dir.path.dirname(h.repo_root).?;
+    const repo_orig = try Dir.path.join(gpa, &.{ parent_dir, "repo_orig" });
+    defer gpa.free(repo_orig);
+    const repo_orig_other = try Dir.path.join(gpa, &.{ parent_dir, "repo_orig_other" });
+    defer gpa.free(repo_orig_other);
+    const repo_moved = try Dir.path.join(gpa, &.{ parent_dir, "repo_moved" });
+    defer gpa.free(repo_moved);
+
+    // Move Harness repo to `repo_orig` and create sibling `repo_orig_other` to guard prefix boundary!
+    try Dir.renameAbsolute(h.repo_root, repo_orig, h.io);
+    const saved_repo_root = h.repo_root;
+    h.repo_root = repo_orig;
+    defer h.repo_root = saved_repo_root;
+
+    try h.writeFile(repo_orig_other, "keep.txt", "external-sibling\n");
+    try h.writeFile(repo_orig, "shared_fix/seed.txt", "in-repo-shared\n");
+    const sib_keep = try Dir.path.join(gpa, &.{ repo_orig_other, "keep.txt" });
+    defer gpa.free(sib_keep);
+
+    const cfg_json = try std.fmt.allocPrint(
+        gpa,
+        \\{{
+        \\  "version": 2,
+        \\  "slots": {{
+        \\    "sock": {{ "kind": "template", "template": "unix://${{work_dir}}/app.sock" }},
+        \\    "flags": {{ "kind": "template", "template": "--sock=${{slots.sock}} --rt=${{runtime_dir}} --sib={s}" }},
+        \\    "sibling": "{s}"
+        \\  }},
+        \\  "bindings": {{
+        \\    "dirs": ["state"],
+        \\    "shared": {{
+        \\      "in_repo": {{ "path": "shared_fix", "mode": "ro" }},
+        \\      "ext_sib": {{ "path": "{s}", "mode": "ro" }}
+        \\    }},
+        \\    "env": {{
+        \\      "APP_SOCK": "unix://${{work_dir}}/app.sock",
+        \\      "APP_FLAGS": "--sock=${{slots.sock}} --sib={s}"
+        \\    }}
+        \\  }}
+        \\}}
+    ,
+        .{ sib_keep, sib_keep, repo_orig_other, sib_keep },
+    );
+    defer gpa.free(cfg_json);
+    try h.writeFile(repo_orig, ".metafs.json", cfg_json);
+    {
+        var r1 = try git.runGitInCwd(gpa, h.io, repo_orig, &.{ "add", ".metafs.json", "shared_fix/seed.txt" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, h.io, repo_orig, &.{
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "uri slots + bindings",
+        }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    var repo_id: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        repo_id = try gpa.dupe(u8, j.value.object.get("data").?.object.get("repo_id").?.string);
+    }
+    defer gpa.free(repo_id);
+
+    // Dirty host edit before create for realistic dirty-world workspace fixture.
+    try h.writeFile(repo_orig, "src.txt", "dirty-before-mv\n");
+
+    var node_id: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "mv-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        node_id = try gpa.dupe(u8, j.value.object.get("data").?.object.get("node_id").?.string);
+    }
+    defer gpa.free(node_id);
+
+    // Move repository: `mv repo_orig repo_moved`.
+    try Dir.renameAbsolute(repo_orig, repo_moved, h.io);
+    h.repo_root = repo_moved;
+    var baseline = try hmod.HostGitSnapshot.capture(gpa, h.io, repo_moved, &h.env_map);
+    defer baseline.deinit(gpa);
+
+    const orig_slash = try std.fmt.allocPrint(gpa, "{s}/", .{repo_orig});
+    defer gpa.free(orig_slash);
+    const moved_work = try Dir.path.join(gpa, &.{ repo_moved, ".metafs", "nodes", node_id, "work" });
+    defer gpa.free(moved_work);
+    const moved_rt = try Dir.path.join(gpa, &.{ repo_moved, ".metafs", "runtime", node_id });
+    defer gpa.free(moved_rt);
+    const moved_bf = try Dir.path.join(gpa, &.{ moved_rt, "bindings.json" });
+    defer gpa.free(moved_bf);
+    const moved_ef = try Dir.path.join(gpa, &.{ moved_rt, "bindings.env" });
+    defer gpa.free(moved_ef);
+    const want_sock = try std.fmt.allocPrint(gpa, "unix://{s}/app.sock", .{moved_work});
+    defer gpa.free(want_sock);
+    const want_flags = try std.fmt.allocPrint(gpa, "--sock={s} --rt={s} --sib={s}", .{ want_sock, moved_rt, sib_keep });
+    defer gpa.free(want_flags);
+
+    // 1. `metafs ls --json` immediately after `mv` (before any `exec`/`env`) emits relocated URI slots and preserves sibling path!
+    {
+        const r = try h.runCli(&.{ "metafs", "ls", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, orig_slash) == null);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const ws0 = j.value.object.get("data").?.object.get("workspaces").?.array.items[0].object;
+        const slots_obj = ws0.get("slots").?.object;
+        try std.testing.expectEqualStrings(want_sock, slots_obj.get("sock").?.string);
+        try std.testing.expectEqualStrings(want_flags, slots_obj.get("flags").?.string);
+        try std.testing.expectEqualStrings(sib_keep, slots_obj.get("sibling").?.string);
+    }
+
+    // 2. `show --json` and `status --json` also emit relocated URI slots & env with zero stale `repo_orig/`.
+    for ([_][:0]const u8{ "show", "status" }) |sub| {
+        const r = try h.runCli(&.{ "metafs", sub, "mv-ws", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, orig_slash) == null);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const b = j.value.object.get("data").?.object.get("bindings").?.object;
+        try std.testing.expectEqualStrings(want_sock, b.get("slots").?.object.get("sock").?.string);
+        try std.testing.expectEqualStrings(want_sock, b.get("env").?.object.get("APP_SOCK").?.string);
+        try std.testing.expectEqualStrings(repo_orig_other, b.get("shared").?.object.get("ext_sib").?.object.get("path").?.string);
+    }
+
+    // 3. `exec` child reading `$METAFS_BINDINGS_FILE` (mode 0444) and `$METAFS_SLOT_SOCK` sees relocated URI paths and intact sibling path.
+    {
+        var er = try hmod.runMetafsSubproc(gpa, h.io, test_bin, repo_moved, &h.env_map, &.{
+            "exec", "mv-ws", "--no-slot", "--", "sh", "-c",
+            "cat \"$METAFS_BINDINGS_FILE\" && printf '\\n===ENV===\\n%s|%s|%s' \"$METAFS_SLOT_SOCK\" \"$APP_SOCK\" \"$APP_FLAGS\"",
+        });
+        defer er.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), er.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, er.stdout, orig_slash) == null);
+        try std.testing.expect(std.mem.indexOf(u8, er.stdout, want_sock) != null);
+        try std.testing.expect(std.mem.indexOf(u8, er.stdout, sib_keep) != null);
+    }
+    const bf_stat = try Dir.cwd().statFile(h.io, moved_bf, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), bf_stat.permissions.toMode() & 0o777);
+    const ef_stat = try Dir.cwd().statFile(h.io, moved_ef, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), ef_stat.permissions.toMode() & 0o777);
+    const ef_bytes = try Dir.cwd().readFileAlloc(h.io, moved_ef, gpa, .limited(64 * 1024));
+    defer gpa.free(ef_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, ef_bytes, orig_slash) == null);
+    try std.testing.expect(std.mem.indexOf(u8, ef_bytes, want_sock) != null);
+
+    try core.rv.expectHitSince(rv_before, .bindings_relocate_mv);
+    try h.assertGlobalInvariants(baseline, .{ .repo_id = repo_id });
+
+    {
+        const r = try h.runCli(&.{ "metafs", "rm", "mv-ws", "--discard-unexported", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+}
+

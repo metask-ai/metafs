@@ -598,6 +598,12 @@ fn validateBranchArgs(rest: []const []const u8) ValidationResult {
             break;
         }
         if (std.mem.startsWith(u8, tok, "-")) {
+            if (isHelpLongFlag(tok)) {
+                return .{ .reject = "`--help` on git subcommands is blocked in readonly mode (use `-h` for inline usage)" };
+            }
+            if (isOutputFlag(tok)) {
+                return .{ .reject = "`--output` is blocked in readonly git shim mode" };
+            }
             if (isAllowedBranchZeroArgFlag(tok)) {
                 if (std.mem.eql(u8, tok, "--list")) saw_list = true;
                 continue;
@@ -659,8 +665,425 @@ fn isGrepValueShortFlag(ch: u8) bool {
     return ch == 'e' or ch == 'f' or ch == 'C' or ch == 'B' or ch == 'A' or ch == 'm';
 }
 
-fn validateStatusArgs(rest: []const []const u8) ValidationResult {
-    for (rest) |tok| {
+fn isGrepKnownZeroArgShortChar(ch: u8) bool {
+    return (ch >= '0' and ch <= '9') or switch (ch) {
+        'v', 'i', 'w', 'a', 'I', 'r', 'E', 'G', 'F', 'P', 'n', 'h', 'H', 'l', 'L', 'z', 'o', 'c', 'p', 'W', 'q' => true,
+        else => false,
+    };
+}
+
+fn isGrepValueLongFlag(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "--max-depth") or
+        std.mem.eql(u8, tok, "--threads") or
+        std.mem.eql(u8, tok, "--context") or
+        std.mem.eql(u8, tok, "--before-context") or
+        std.mem.eql(u8, tok, "--after-context") or
+        std.mem.eql(u8, tok, "--max-count");
+}
+
+fn isGrepKnownZeroArgLongFlag(tok: []const u8) bool {
+    const base = if (std.mem.startsWith(u8, tok, "--no-")) tok["--no-".len..] else if (std.mem.startsWith(u8, tok, "--")) tok[2..] else return false;
+    return std.mem.eql(u8, base, "cached") or
+        std.mem.eql(u8, base, "index") or
+        std.mem.eql(u8, base, "untracked") or
+        std.mem.eql(u8, base, "exclude-standard") or
+        std.mem.eql(u8, base, "recurse-submodules") or
+        std.mem.eql(u8, base, "invert-match") or
+        std.mem.eql(u8, base, "ignore-case") or
+        std.mem.eql(u8, base, "word-regexp") or
+        std.mem.eql(u8, base, "text") or
+        std.mem.eql(u8, base, "recursive") or
+        std.mem.eql(u8, base, "extended-regexp") or
+        std.mem.eql(u8, base, "basic-regexp") or
+        std.mem.eql(u8, base, "fixed-strings") or
+        std.mem.eql(u8, base, "perl-regexp") or
+        std.mem.eql(u8, base, "line-number") or
+        std.mem.eql(u8, base, "column") or
+        std.mem.eql(u8, base, "full-name") or
+        std.mem.eql(u8, base, "files-with-matches") or
+        std.mem.eql(u8, base, "name-only") or
+        std.mem.eql(u8, base, "files-without-match") or
+        std.mem.eql(u8, base, "null") or
+        std.mem.eql(u8, base, "only-matching") or
+        std.mem.eql(u8, base, "count") or
+        std.mem.eql(u8, base, "color") or
+        std.mem.eql(u8, base, "break") or
+        std.mem.eql(u8, base, "heading") or
+        std.mem.eql(u8, base, "show-function") or
+        std.mem.eql(u8, base, "function-context") or
+        std.mem.eql(u8, base, "and") or
+        std.mem.eql(u8, base, "or") or
+        std.mem.eql(u8, base, "not") or
+        std.mem.eql(u8, base, "quiet") or
+        std.mem.eql(u8, base, "all-match");
+}
+
+fn validateGrepArgs(rest: []const []const u8) ValidationResult {
+    var prev_was_unknown_flag = false;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const tok = rest[i];
+        if (std.mem.eql(u8, tok, "--")) {
+            if (!prev_was_unknown_flag) break;
+            prev_was_unknown_flag = false;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, tok, "-") or std.mem.eql(u8, tok, "-")) {
+            prev_was_unknown_flag = false;
+            continue;
+        }
+        if (isHelpLongFlag(tok)) {
+            return .{ .reject = "`--help` on git subcommands is blocked in readonly mode (use `-h` for inline usage)" };
+        }
+        if (isOutputFlag(tok)) {
+            return .{ .reject = "`--output` is blocked in readonly git shim mode" };
+        }
+        if (isLongOptPrefix(tok, "--open-files-in-pager", "--op".len)) {
+            return .{ .reject = "`git grep -O/--open-files-in-pager` is blocked in readonly git shim mode (pass patterns via `git grep -e <pattern>`)" };
+        }
+        if (isNoIndexFlag(tok)) {
+            return .{ .reject = "`git grep --no-index` is blocked in readonly git shim mode (pass patterns via `git grep -e <pattern>`)" };
+        }
+        if (isTextconvFlag(tok, "--textc".len)) {
+            return .{ .reject = "`git grep --textconv` is blocked in readonly git shim mode (pass patterns via `git grep -e <pattern>`)" };
+        }
+        if (isGrepValueLongFlag(tok)) {
+            if (i + 1 < rest.len) i += 1;
+            prev_was_unknown_flag = false;
+            continue;
+        }
+        if (tok.len >= 2 and tok[0] == '-' and tok[1] != '-') {
+            var all_known = true;
+            var j: usize = 1;
+            while (j < tok.len) : (j += 1) {
+                const ch = tok[j];
+                if (ch == 'O') {
+                    return .{ .reject = "`git grep -O/--open-files-in-pager` is blocked in readonly git shim mode (pass patterns via `git grep -e <pattern>`)" };
+                }
+                if (isGrepValueShortFlag(ch)) {
+                    if (j + 1 == tok.len and i + 1 < rest.len) {
+                        i += 1;
+                    }
+                    break;
+                }
+                if (!isGrepKnownZeroArgShortChar(ch)) all_known = false;
+            }
+            prev_was_unknown_flag = !all_known;
+            continue;
+        }
+        if (std.mem.indexOfScalar(u8, tok, '=') != null or isGrepKnownZeroArgLongFlag(tok)) {
+            prev_was_unknown_flag = false;
+        } else {
+            prev_was_unknown_flag = true;
+        }
+    }
+    return .allow;
+}
+
+fn isDiffRevFamilySeparateValueFlag(subcmd: []const u8, tok: []const u8) bool {
+    if (std.mem.eql(u8, tok, "-S") or
+        std.mem.eql(u8, tok, "-G") or
+        std.mem.eql(u8, tok, "-O") or
+        std.mem.eql(u8, tok, "-l") or
+        std.mem.eql(u8, tok, "--grep") or
+        std.mem.eql(u8, tok, "--author") or
+        std.mem.eql(u8, tok, "--date") or
+        std.mem.eql(u8, tok, "--glob") or
+        std.mem.eql(u8, tok, "--exclude") or
+        std.mem.eql(u8, tok, "--max-count") or
+        std.mem.eql(u8, tok, "--skip") or
+        std.mem.eql(u8, tok, "--since") or
+        std.mem.eql(u8, tok, "--after") or
+        std.mem.eql(u8, tok, "--until") or
+        std.mem.eql(u8, tok, "--before") or
+        std.mem.eql(u8, tok, "--encoding") or
+        std.mem.eql(u8, tok, "--inter-hunk-context") or
+        std.mem.eql(u8, tok, "--find-object") or
+        std.mem.eql(u8, tok, "--src-prefix") or
+        std.mem.eql(u8, tok, "--dst-prefix") or
+        std.mem.eql(u8, tok, "--line-prefix") or
+        std.mem.eql(u8, tok, "--word-diff-regex") or
+        std.mem.eql(u8, tok, "--anchored") or
+        std.mem.eql(u8, tok, "--diff-filter"))
+    {
+        return true;
+    }
+    // Note: in `git shortlog`, `-c/--committer` and `-n/--numbered` are zero-arg flags!
+    if (!std.mem.eql(u8, subcmd, "shortlog")) {
+        if (std.mem.eql(u8, tok, "-n") or std.mem.eql(u8, tok, "--committer")) return true;
+    }
+    if (std.mem.eql(u8, subcmd, "log") or std.mem.eql(u8, subcmd, "show")) {
+        if (std.mem.eql(u8, tok, "-L") or
+            std.mem.eql(u8, tok, "--decorate-refs") or
+            std.mem.eql(u8, tok, "--decorate-refs-exclude"))
+        {
+            return true;
+        }
+    }
+    if (std.mem.eql(u8, subcmd, "shortlog")) {
+        if (std.mem.eql(u8, tok, "--group")) return true;
+    }
+    return false;
+}
+
+fn isSubcmdSeparateValueFlag(subcmd: []const u8, tok: []const u8) bool {
+    if (isDiffFamilySubcommand(subcmd)) {
+        return isDiffRevFamilySeparateValueFlag(subcmd, tok);
+    }
+    if (std.mem.eql(u8, subcmd, "blame")) {
+        return std.mem.eql(u8, tok, "-L") or
+            std.mem.eql(u8, tok, "-G") or
+            std.mem.eql(u8, tok, "--ignore-rev") or
+            std.mem.eql(u8, tok, "--since") or
+            std.mem.eql(u8, tok, "--after") or
+            std.mem.eql(u8, tok, "--until") or
+            std.mem.eql(u8, tok, "--before") or
+            std.mem.eql(u8, tok, "--author") or
+            std.mem.eql(u8, tok, "--committer") or
+            std.mem.eql(u8, tok, "--grep") or
+            std.mem.eql(u8, tok, "--date") or
+            std.mem.eql(u8, tok, "--encoding");
+    }
+    if (std.mem.eql(u8, subcmd, "describe")) {
+        return std.mem.eql(u8, tok, "--candidates") or
+            std.mem.eql(u8, tok, "--match") or
+            std.mem.eql(u8, tok, "--exclude");
+    }
+    if (std.mem.eql(u8, subcmd, "cat-file")) {
+        return std.mem.eql(u8, tok, "--filter");
+    }
+    if (std.mem.eql(u8, subcmd, "ls-files")) {
+        return std.mem.eql(u8, tok, "-x") or
+            std.mem.eql(u8, tok, "--exclude") or
+            std.mem.eql(u8, tok, "-X") or
+            std.mem.eql(u8, tok, "--exclude-from") or
+            std.mem.eql(u8, tok, "--exclude-per-directory") or
+            std.mem.eql(u8, tok, "--with-tree") or
+            std.mem.eql(u8, tok, "--format");
+    }
+    if (std.mem.eql(u8, subcmd, "ls-tree")) {
+        return std.mem.eql(u8, tok, "--format");
+    }
+    if (std.mem.eql(u8, subcmd, "for-each-ref")) {
+        return std.mem.eql(u8, tok, "--count") or
+            std.mem.eql(u8, tok, "--format") or
+            std.mem.eql(u8, tok, "--start-after") or
+            std.mem.eql(u8, tok, "--exclude") or
+            std.mem.eql(u8, tok, "--sort") or
+            std.mem.eql(u8, tok, "--points-at");
+    }
+    if (std.mem.eql(u8, subcmd, "show-ref")) {
+        return std.mem.eql(u8, tok, "--exists");
+    }
+    if (std.mem.eql(u8, subcmd, "rev-parse")) {
+        return std.mem.eql(u8, tok, "--prefix") or
+            std.mem.eql(u8, tok, "--default");
+    }
+    return false;
+}
+
+fn isAllDigits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |ch| {
+        if (ch < '0' or ch > '9') return false;
+    }
+    return true;
+}
+
+fn isKnownZeroArgSubcmdFlag(subcmd: []const u8, tok: []const u8) bool {
+    if (std.mem.eql(u8, tok, "-h")) return true;
+    if (isDiffFamilySubcommand(subcmd)) {
+        if (tok.len > 1 and tok[0] == '-' and tok[1] != '-' and isAllDigits(tok[1..])) return true;
+        if (std.mem.eql(u8, tok, "-p") or std.mem.eql(u8, tok, "-u") or std.mem.eql(u8, tok, "-s") or
+            std.mem.eql(u8, tok, "-q") or std.mem.eql(u8, tok, "-r") or std.mem.eql(u8, tok, "-t") or
+            std.mem.eql(u8, tok, "-m") or std.mem.eql(u8, tok, "-c") or std.mem.eql(u8, tok, "--cc") or
+            std.mem.eql(u8, tok, "-z") or std.mem.eql(u8, tok, "-w") or std.mem.eql(u8, tok, "-b") or
+            std.mem.eql(u8, tok, "-a") or std.mem.eql(u8, tok, "-U") or std.mem.eql(u8, tok, "-B") or
+            std.mem.eql(u8, tok, "-M") or std.mem.eql(u8, tok, "-C") or std.mem.eql(u8, tok, "-D"))
+        {
+            return true;
+        }
+        if (std.mem.eql(u8, subcmd, "shortlog") and
+            (std.mem.eql(u8, tok, "-n") or std.mem.eql(u8, tok, "-e") or
+                std.mem.eql(u8, tok, "-sn") or std.mem.eql(u8, tok, "-ns") or
+                std.mem.eql(u8, tok, "--committer") or std.mem.eql(u8, tok, "--numbered") or
+                std.mem.eql(u8, tok, "--summary") or std.mem.eql(u8, tok, "--email")))
+        {
+            return true;
+        }
+        const base = if (std.mem.startsWith(u8, tok, "--no-")) tok["--no-".len..] else if (std.mem.startsWith(u8, tok, "--")) tok[2..] else return false;
+        return std.mem.eql(u8, base, "stat") or std.mem.eql(u8, base, "numstat") or
+            std.mem.eql(u8, base, "shortstat") or std.mem.eql(u8, base, "dirstat") or
+            std.mem.eql(u8, base, "summary") or std.mem.eql(u8, base, "patch") or
+            std.mem.eql(u8, base, "name-only") or std.mem.eql(u8, base, "name-status") or
+            std.mem.eql(u8, base, "raw") or std.mem.eql(u8, base, "cached") or
+            std.mem.eql(u8, base, "staged") or std.mem.eql(u8, base, "check") or
+            std.mem.eql(u8, base, "exit-code") or std.mem.eql(u8, base, "quiet") or
+            std.mem.eql(u8, base, "oneline") or std.mem.eql(u8, base, "graph") or
+            std.mem.eql(u8, base, "decorate") or std.mem.eql(u8, base, "all") or
+            std.mem.eql(u8, base, "branches") or std.mem.eql(u8, base, "tags") or
+            std.mem.eql(u8, base, "remotes") or std.mem.eql(u8, base, "first-parent") or
+            std.mem.eql(u8, base, "merges") or std.mem.eql(u8, base, "reverse") or
+            std.mem.eql(u8, base, "walk-reflogs") or std.mem.eql(u8, base, "topo-order") or
+            std.mem.eql(u8, base, "date-order") or std.mem.eql(u8, base, "author-date-order") or
+            std.mem.eql(u8, base, "full-history") or std.mem.eql(u8, base, "simplify-merges") or
+            std.mem.eql(u8, base, "ancestry-path") or std.mem.eql(u8, base, "count") or
+            std.mem.eql(u8, base, "objects") or std.mem.eql(u8, base, "left-right") or
+            std.mem.eql(u8, base, "cherry-pick") or std.mem.eql(u8, base, "cherry-mark") or
+            std.mem.eql(u8, base, "cherry") or std.mem.eql(u8, base, "boundary") or
+            std.mem.eql(u8, base, "abbrev-commit") or std.mem.eql(u8, base, "abbrev") or
+            std.mem.eql(u8, base, "full-index") or std.mem.eql(u8, base, "binary") or
+            std.mem.eql(u8, base, "text") or std.mem.eql(u8, base, "color") or
+            std.mem.eql(u8, base, "ext-diff") or std.mem.eql(u8, base, "textconv") or
+            std.mem.eql(u8, base, "renames") or std.mem.eql(u8, base, "full-diff") or
+            std.mem.eql(u8, base, "follow") or std.mem.eql(u8, base, "source") or
+            std.mem.eql(u8, base, "notes") or std.mem.eql(u8, base, "unified") or
+            std.mem.eql(u8, base, "relative") or std.mem.eql(u8, base, "mailmap") or
+            std.mem.eql(u8, base, "use-mailmap");
+    }
+    if (std.mem.eql(u8, subcmd, "status")) {
+        return std.mem.eql(u8, tok, "-s") or std.mem.eql(u8, tok, "--short") or
+            std.mem.eql(u8, tok, "-b") or std.mem.eql(u8, tok, "--branch") or
+            std.mem.eql(u8, tok, "--show-stash") or std.mem.eql(u8, tok, "--no-show-stash") or
+            std.mem.eql(u8, tok, "--ahead-behind") or std.mem.eql(u8, tok, "--no-ahead-behind") or
+            std.mem.eql(u8, tok, "--porcelain") or std.mem.eql(u8, tok, "--long") or
+            std.mem.eql(u8, tok, "-z") or std.mem.eql(u8, tok, "--null") or
+            std.mem.startsWith(u8, tok, "-u") or std.mem.eql(u8, tok, "--untracked-files") or
+            std.mem.eql(u8, tok, "--ignored") or std.mem.eql(u8, tok, "--no-renames") or
+            std.mem.eql(u8, tok, "--renames") or std.mem.eql(u8, tok, "--column") or
+            std.mem.eql(u8, tok, "--no-column");
+    }
+    if (std.mem.eql(u8, subcmd, "blame")) {
+        return std.mem.eql(u8, tok, "-b") or std.mem.eql(u8, tok, "--root") or
+            std.mem.eql(u8, tok, "-c") or std.mem.eql(u8, tok, "-t") or
+            std.mem.eql(u8, tok, "-l") or std.mem.eql(u8, tok, "-s") or
+            std.mem.eql(u8, tok, "-e") or std.mem.eql(u8, tok, "-w") or
+            std.mem.eql(u8, tok, "-p") or std.mem.eql(u8, tok, "-f") or
+            std.mem.eql(u8, tok, "-n") or std.mem.eql(u8, tok, "--porcelain") or
+            std.mem.eql(u8, tok, "--line-porcelain") or std.mem.eql(u8, tok, "--incremental") or
+            std.mem.eql(u8, tok, "--show-stats") or std.mem.eql(u8, tok, "--show-name") or
+            std.mem.eql(u8, tok, "--show-number") or std.mem.eql(u8, tok, "--show-email") or
+            std.mem.eql(u8, tok, "--abbrev") or std.mem.eql(u8, tok, "--no-abbrev") or
+            std.mem.eql(u8, tok, "--color-lines") or std.mem.eql(u8, tok, "--color-by-age") or
+            std.mem.eql(u8, tok, "--first-parent") or std.mem.eql(u8, tok, "--reverse");
+    }
+    if (std.mem.eql(u8, subcmd, "describe")) {
+        return std.mem.eql(u8, tok, "--contains") or std.mem.eql(u8, tok, "--debug") or
+            std.mem.eql(u8, tok, "--all") or std.mem.eql(u8, tok, "--tags") or
+            std.mem.eql(u8, tok, "--long") or std.mem.eql(u8, tok, "--first-parent") or
+            std.mem.eql(u8, tok, "--abbrev") or std.mem.eql(u8, tok, "--exact-match") or
+            std.mem.eql(u8, tok, "--always");
+    }
+    if (std.mem.eql(u8, subcmd, "cat-file")) {
+        return std.mem.eql(u8, tok, "-e") or std.mem.eql(u8, tok, "-p") or
+            std.mem.eql(u8, tok, "-t") or std.mem.eql(u8, tok, "-s") or
+            std.mem.eql(u8, tok, "-Z") or std.mem.eql(u8, tok, "--batch") or
+            std.mem.eql(u8, tok, "--batch-check") or std.mem.eql(u8, tok, "--batch-command") or
+            std.mem.eql(u8, tok, "--batch-all-objects") or std.mem.eql(u8, tok, "--buffer") or
+            std.mem.eql(u8, tok, "--no-buffer") or std.mem.eql(u8, tok, "--follow-symlinks") or
+            std.mem.eql(u8, tok, "--unordered") or std.mem.eql(u8, tok, "--use-mailmap") or
+            std.mem.eql(u8, tok, "--mailmap");
+    }
+    if (std.mem.eql(u8, subcmd, "ls-files")) {
+        return std.mem.eql(u8, tok, "-z") or std.mem.eql(u8, tok, "-t") or
+            std.mem.eql(u8, tok, "-v") or std.mem.eql(u8, tok, "-f") or
+            std.mem.eql(u8, tok, "-c") or std.mem.eql(u8, tok, "--cached") or
+            std.mem.eql(u8, tok, "-d") or std.mem.eql(u8, tok, "--deleted") or
+            std.mem.eql(u8, tok, "-m") or std.mem.eql(u8, tok, "--modified") or
+            std.mem.eql(u8, tok, "-o") or std.mem.eql(u8, tok, "--others") or
+            std.mem.eql(u8, tok, "-i") or std.mem.eql(u8, tok, "--ignored") or
+            std.mem.eql(u8, tok, "-s") or std.mem.eql(u8, tok, "--stage") or
+            std.mem.eql(u8, tok, "-k") or std.mem.eql(u8, tok, "--killed") or
+            std.mem.eql(u8, tok, "-u") or std.mem.eql(u8, tok, "--unmerged") or
+            std.mem.eql(u8, tok, "--directory") or std.mem.eql(u8, tok, "--eol") or
+            std.mem.eql(u8, tok, "--empty-directory") or std.mem.eql(u8, tok, "--resolve-undo") or
+            std.mem.eql(u8, tok, "--exclude-standard") or std.mem.eql(u8, tok, "--full-name") or
+            std.mem.eql(u8, tok, "--recurse-submodules") or std.mem.eql(u8, tok, "--error-unmatch") or
+            std.mem.eql(u8, tok, "--debug") or std.mem.eql(u8, tok, "--deduplicate") or
+            std.mem.eql(u8, tok, "--sparse");
+    }
+    if (std.mem.eql(u8, subcmd, "ls-tree")) {
+        return std.mem.eql(u8, tok, "-d") or std.mem.eql(u8, tok, "-r") or
+            std.mem.eql(u8, tok, "-t") or std.mem.eql(u8, tok, "-z") or
+            std.mem.eql(u8, tok, "-l") or std.mem.eql(u8, tok, "--long") or
+            std.mem.eql(u8, tok, "--name-only") or std.mem.eql(u8, tok, "--name-status") or
+            std.mem.eql(u8, tok, "--object-only") or std.mem.eql(u8, tok, "--full-name") or
+            std.mem.eql(u8, tok, "--full-tree") or std.mem.eql(u8, tok, "--abbrev");
+    }
+    if (std.mem.eql(u8, subcmd, "for-each-ref")) {
+        return std.mem.eql(u8, tok, "-s") or std.mem.eql(u8, tok, "--shell") or
+            std.mem.eql(u8, tok, "-p") or std.mem.eql(u8, tok, "--perl") or
+            std.mem.eql(u8, tok, "--python") or std.mem.eql(u8, tok, "--tcl") or
+            std.mem.eql(u8, tok, "--omit-empty") or std.mem.eql(u8, tok, "--color") or
+            std.mem.eql(u8, tok, "--no-color") or std.mem.eql(u8, tok, "--ignore-case") or
+            std.mem.eql(u8, tok, "--stdin") or std.mem.eql(u8, tok, "--include-root-refs") or
+            std.mem.eql(u8, tok, "--merged") or std.mem.eql(u8, tok, "--no-merged") or
+            std.mem.eql(u8, tok, "--contains") or std.mem.eql(u8, tok, "--no-contains");
+    }
+    if (std.mem.eql(u8, subcmd, "show-ref")) {
+        return std.mem.eql(u8, tok, "--tags") or std.mem.eql(u8, tok, "--branches") or
+            std.mem.eql(u8, tok, "--verify") or std.mem.eql(u8, tok, "--head") or
+            std.mem.eql(u8, tok, "-d") or std.mem.eql(u8, tok, "--dereference") or
+            std.mem.eql(u8, tok, "-s") or std.mem.eql(u8, tok, "--hash") or
+            std.mem.eql(u8, tok, "--abbrev") or std.mem.eql(u8, tok, "-q") or
+            std.mem.eql(u8, tok, "--quiet") or std.mem.eql(u8, tok, "--exclude-existing");
+    }
+    if (std.mem.eql(u8, subcmd, "merge-base")) {
+        return std.mem.eql(u8, tok, "-a") or std.mem.eql(u8, tok, "--all") or
+            std.mem.eql(u8, tok, "--octopus") or std.mem.eql(u8, tok, "--independent") or
+            std.mem.eql(u8, tok, "--is-ancestor") or std.mem.eql(u8, tok, "--fork-point");
+    }
+    if (std.mem.eql(u8, subcmd, "check-ignore")) {
+        return std.mem.eql(u8, tok, "-q") or std.mem.eql(u8, tok, "--quiet") or
+            std.mem.eql(u8, tok, "-v") or std.mem.eql(u8, tok, "--verbose") or
+            std.mem.eql(u8, tok, "--stdin") or std.mem.eql(u8, tok, "-z") or
+            std.mem.eql(u8, tok, "-n") or std.mem.eql(u8, tok, "--non-matching") or
+            std.mem.eql(u8, tok, "--no-index") or std.mem.eql(u8, tok, "--index");
+    }
+    if (std.mem.eql(u8, subcmd, "rev-parse")) {
+        return std.mem.eql(u8, tok, "--show-toplevel") or std.mem.eql(u8, tok, "--git-dir") or
+            std.mem.eql(u8, tok, "--git-common-dir") or std.mem.eql(u8, tok, "--is-inside-work-tree") or
+            std.mem.eql(u8, tok, "--is-inside-git-dir") or std.mem.eql(u8, tok, "--is-bare-repository") or
+            std.mem.eql(u8, tok, "--is-shallow-repository") or std.mem.eql(u8, tok, "--symbolic") or
+            std.mem.eql(u8, tok, "--symbolic-full-name") or std.mem.eql(u8, tok, "--abbrev-ref") or
+            std.mem.eql(u8, tok, "--verify") or std.mem.eql(u8, tok, "-q") or
+            std.mem.eql(u8, tok, "--quiet") or std.mem.eql(u8, tok, "--sq") or
+            std.mem.eql(u8, tok, "--sq-quote") or std.mem.eql(u8, tok, "--not") or
+            std.mem.eql(u8, tok, "--all") or std.mem.eql(u8, tok, "--branches") or
+            std.mem.eql(u8, tok, "--tags") or std.mem.eql(u8, tok, "--remotes");
+    }
+    return false;
+}
+
+fn checkSubcmdOptionBlocked(subcmd: []const u8, tok: []const u8) ValidationResult {
+    if (isHelpLongFlag(tok)) {
+        return .{ .reject = "`--help` on git subcommands is blocked in readonly mode (use `-h` for inline usage)" };
+    }
+    if (isOutputFlag(tok)) {
+        return .{ .reject = "`--output` is blocked in readonly git shim mode" };
+    }
+
+    if (std.mem.eql(u8, subcmd, "describe")) {
+        if (isLongOptPrefix(tok, "--dirty", "--di".len)) {
+            return .{ .reject = "`git describe --dirty` is blocked in readonly git shim mode" };
+        }
+        if (isLongOptPrefix(tok, "--broken", "--b".len)) {
+            return .{ .reject = "`git describe --broken` is blocked in readonly git shim mode" };
+        }
+        return .allow;
+    }
+
+    if (std.mem.eql(u8, subcmd, "rev-list") or std.mem.eql(u8, subcmd, "shortlog")) {
+        if (isExtDiffFlag(tok)) {
+            return .{ .reject = "`--ext-diff` is blocked in readonly git shim mode" };
+        }
+        if (isTextconvFlag(tok, "--textc".len)) {
+            return .{ .reject = "`--textconv` is blocked in readonly git shim mode" };
+        }
+        return .allow;
+    }
+
+    if (std.mem.eql(u8, subcmd, "status")) {
         if (isLongOptPrefix(tok, "--verbose", "--v".len)) {
             return .{ .reject = "`git status -v/--verbose` is blocked in readonly git shim mode (use `git status` and `git diff`)" };
         }
@@ -675,37 +1098,76 @@ fn validateStatusArgs(rest: []const []const u8) ValidationResult {
                 if (ch == 'u') break;
             }
         }
+        return .allow;
     }
+
+    if (std.mem.eql(u8, subcmd, "diff") or
+        std.mem.eql(u8, subcmd, "log") or
+        std.mem.eql(u8, subcmd, "show") or
+        std.mem.eql(u8, subcmd, "diff-tree"))
+    {
+        if (isExtDiffFlag(tok)) {
+            return .{ .reject = "`--ext-diff` is blocked in readonly git shim mode" };
+        }
+        if (isTextconvFlag(tok, "--textc".len)) {
+            return .{ .reject = "`--textconv` is blocked in readonly git shim mode" };
+        }
+        if (std.mem.eql(u8, subcmd, "diff") and isNoIndexFlag(tok)) {
+            return .{ .reject = "`git diff --no-index` is blocked in readonly git shim mode" };
+        }
+        return .allow;
+    }
+
+    if (std.mem.eql(u8, subcmd, "blame")) {
+        if (isTextconvFlag(tok, "--textc".len)) {
+            return .{ .reject = "`git blame --textconv` is blocked in readonly git shim mode" };
+        }
+        return .allow;
+    }
+
+    if (std.mem.eql(u8, subcmd, "cat-file")) {
+        if (isTextconvFlag(tok, "--t".len)) {
+            return .{ .reject = "`git cat-file --textconv` is blocked in readonly git shim mode" };
+        }
+        if (isLongOptPrefix(tok, "--filters", "--filters".len)) {
+            return .{ .reject = "`git cat-file --filters` is blocked in readonly git shim mode" };
+        }
+        return .allow;
+    }
+
     return .allow;
 }
 
-fn validateGrepArgs(rest: []const []const u8) ValidationResult {
+fn validateOptionAwareSubcmdArgs(subcmd: []const u8, rest: []const []const u8) ValidationResult {
+    var prev_was_unknown_flag = false;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const tok = rest[i];
-        if (isLongOptPrefix(tok, "--open-files-in-pager", "--op".len)) {
-            return .{ .reject = "`git grep -O/--open-files-in-pager` is blocked in readonly git shim mode (pass patterns via `git grep -e <pattern>`)" };
+        if (std.mem.eql(u8, tok, "--")) {
+            // Only honor `--` as end-of-options when it was not swallowed as the argument to a
+            // preceding value-taking option (known value-taking flags already skipped `i += 1`;
+            // unrecognized flags without `=` stay fail-closed and continue scanning past `--`).
+            if (!prev_was_unknown_flag) break;
+            prev_was_unknown_flag = false;
+            continue;
         }
-        if (isNoIndexFlag(tok)) {
-            return .{ .reject = "`git grep --no-index` is blocked in readonly git shim mode (pass patterns via `git grep -e <pattern>`)" };
+        if (!std.mem.startsWith(u8, tok, "-") or std.mem.eql(u8, tok, "-")) {
+            prev_was_unknown_flag = false;
+            continue;
         }
-        if (isTextconvFlag(tok, "--textc".len)) {
-            return .{ .reject = "`git grep --textconv` is blocked in readonly git shim mode (pass patterns via `git grep -e <pattern>`)" };
+        switch (checkSubcmdOptionBlocked(subcmd, tok)) {
+            .allow => {},
+            .reject => |reason| return .{ .reject = reason },
         }
-        if (tok.len >= 2 and tok[0] == '-' and tok[1] != '-') {
-            var j: usize = 1;
-            while (j < tok.len) : (j += 1) {
-                const ch = tok[j];
-                if (ch == 'O') {
-                    return .{ .reject = "`git grep -O/--open-files-in-pager` is blocked in readonly git shim mode (pass patterns via `git grep -e <pattern>`)" };
-                }
-                if (isGrepValueShortFlag(ch)) {
-                    if (j + 1 == tok.len and i + 1 < rest.len) {
-                        i += 1;
-                    }
-                    break;
-                }
-            }
+        if (isSubcmdSeparateValueFlag(subcmd, tok)) {
+            if (i + 1 < rest.len) i += 1;
+            prev_was_unknown_flag = false;
+            continue;
+        }
+        if (std.mem.indexOfScalar(u8, tok, '=') != null or isKnownZeroArgSubcmdFlag(subcmd, tok)) {
+            prev_was_unknown_flag = false;
+        } else {
+            prev_was_unknown_flag = true;
         }
     }
     return .allow;
@@ -817,97 +1279,27 @@ pub fn validateArgs(user_args: []const []const u8) ValidationResult {
     const subcmd = user_args[idx];
     const rest = user_args[idx + 1 ..];
 
-    // Defense-in-depth across ALL subcommands: block `--help` (which spawns `man`/`MANPAGER`/`web.browser`;
-    // `-h` remains allowed for inline usage) and `--output` (which writes files via revision/diff parsers,
-    // including `rev-list` and `shortlog`). Do not break on `--` because value-taking options can swallow it.
-    for (rest) |tok| {
-        if (isHelpLongFlag(tok)) {
-            return .{ .reject = "`--help` on git subcommands is blocked in readonly mode (use `-h` for inline usage)" };
-        }
-        if (isOutputFlag(tok)) {
-            return .{ .reject = "`--output` is blocked in readonly git shim mode" };
-        }
-    }
-
-    if (isPureReadonlySubcommand(subcmd)) {
-        return .allow;
-    }
-
-    if (std.mem.eql(u8, subcmd, "describe")) {
-        for (rest) |tok| {
-            if (isLongOptPrefix(tok, "--dirty", "--di".len)) {
-                return .{ .reject = "`git describe --dirty` is blocked in readonly git shim mode" };
-            }
-            if (isLongOptPrefix(tok, "--broken", "--b".len)) {
-                return .{ .reject = "`git describe --broken` is blocked in readonly git shim mode" };
-            }
-        }
-        return .allow;
-    }
-
-    if (std.mem.eql(u8, subcmd, "rev-list") or std.mem.eql(u8, subcmd, "shortlog")) {
-        for (rest) |tok| {
-            if (isExtDiffFlag(tok)) {
-                return .{ .reject = "`--ext-diff` is blocked in readonly git shim mode" };
-            }
-            if (isTextconvFlag(tok, "--textc".len)) {
-                return .{ .reject = "`--textconv` is blocked in readonly git shim mode" };
-            }
-        }
-        return .allow;
-    }
-
-    if (std.mem.eql(u8, subcmd, "status")) {
-        return validateStatusArgs(rest);
-    }
-
-    if (std.mem.eql(u8, subcmd, "diff") or
-        std.mem.eql(u8, subcmd, "log") or
-        std.mem.eql(u8, subcmd, "show") or
-        std.mem.eql(u8, subcmd, "diff-tree"))
-    {
-        const is_diff = std.mem.eql(u8, subcmd, "diff");
-        for (rest) |tok| {
-            if (isExtDiffFlag(tok)) {
-                return .{ .reject = "`--ext-diff` is blocked in readonly git shim mode" };
-            }
-            if (isTextconvFlag(tok, "--textc".len)) {
-                return .{ .reject = "`--textconv` is blocked in readonly git shim mode" };
-            }
-            if (is_diff and isNoIndexFlag(tok)) {
-                return .{ .reject = "`git diff --no-index` is blocked in readonly git shim mode" };
-            }
-        }
-        return .allow;
-    }
-
-    if (std.mem.eql(u8, subcmd, "blame")) {
-        for (rest) |tok| {
-            if (isTextconvFlag(tok, "--textc".len)) {
-                return .{ .reject = "`git blame --textconv` is blocked in readonly git shim mode" };
-            }
-        }
-        return .allow;
-    }
-
     if (std.mem.eql(u8, subcmd, "grep")) {
         return validateGrepArgs(rest);
     }
 
-    if (std.mem.eql(u8, subcmd, "cat-file")) {
-        for (rest) |tok| {
-            if (isTextconvFlag(tok, "--t".len)) {
-                return .{ .reject = "`git cat-file --textconv` is blocked in readonly git shim mode" };
-            }
-            if (isLongOptPrefix(tok, "--filters", "--filters".len)) {
-                return .{ .reject = "`git cat-file --filters` is blocked in readonly git shim mode" };
-            }
-        }
-        return .allow;
-    }
-
     if (std.mem.eql(u8, subcmd, "branch")) {
         return validateBranchArgs(rest);
+    }
+
+    if (isPureReadonlySubcommand(subcmd) or
+        std.mem.eql(u8, subcmd, "describe") or
+        std.mem.eql(u8, subcmd, "rev-list") or
+        std.mem.eql(u8, subcmd, "shortlog") or
+        std.mem.eql(u8, subcmd, "status") or
+        std.mem.eql(u8, subcmd, "diff") or
+        std.mem.eql(u8, subcmd, "log") or
+        std.mem.eql(u8, subcmd, "show") or
+        std.mem.eql(u8, subcmd, "diff-tree") or
+        std.mem.eql(u8, subcmd, "blame") or
+        std.mem.eql(u8, subcmd, "cat-file"))
+    {
+        return validateOptionAwareSubcmdArgs(subcmd, rest);
     }
 
     return .{ .reject = "git subcommand is not allowed in readonly git shim mode" };
@@ -1378,28 +1770,67 @@ test "validateArgs enforces strict fail-closed allowlist" {
     try expectReject(&.{ "diff", "--help" });
     try expectReject(&.{ "log", "--help" });
 
-    // Item E: full-token dangerous-option scan (no `--` break) + describe/rev-list/shortlog.
-    try expectReject(&.{ "diff", "--", "--output=/tmp/pwn" });
+    // Value-taking options & unswallowed `--` end-of-options allow flag-like patterns/pathspecs,
+    // while swallowed `--` or non-separate-arg flags remain strictly fail-closed.
+    try expectAllow(&.{ "grep", "-e", "--output" });
+    try expectAllow(&.{ "grep", "-e", "--help", "src.txt" });
+    try expectAllow(&.{ "grep", "-ne", "--output", "src.txt" });
+    try expectAllow(&.{ "grep", "--threads", "2", "--max-depth", "1", "-e", "--textconv" });
+    try expectAllow(&.{ "grep", "foo", "--", "-O", "--output", "--help" });
+    try expectAllow(&.{ "grep", "-n", "--", "-Osh", "--open-files-in-pager=sh" });
+    try expectAllow(&.{ "log", "-S", "--help" });
+    try expectAllow(&.{ "log", "-S", "--output=/tmp/not-a-flag", "-G", "--ext-diff" });
+    try expectAllow(&.{ "log", "--grep", "--help", "--author", "--output", "--committer", "--textconv" });
+    try expectAllow(&.{ "log", "-L", "1,10:src.zig", "--date", "--help", "--glob", "--output", "--exclude", "--ext-diff" });
+    try expectAllow(&.{ "diff", "-S", "--output", "-G", "--help" });
+    try expectAllow(&.{ "diff", "--", "--output=/tmp/pathspec" });
+    try expectAllow(&.{ "diff", "HEAD", "--", "--output=/tmp/pathspec", "--ext-diff" });
+    try expectAllow(&.{ "log", "--oneline", "--", "--ext-diff", "--help" });
+    try expectAllow(&.{ "show", "HEAD", "--", "--textconv" });
+    try expectAllow(&.{ "blame", "-L", "1,5", "--", "--textconv" });
+    try expectAllow(&.{ "cat-file", "--filter", "--textconv", "--batch-check" });
+    try expectAllow(&.{ "cat-file", "--", "--filters" });
+    try expectAllow(&.{ "cat-file", "--", "--t" });
+    try expectAllow(&.{ "status", "--", "-v", "--verbose" });
+    try expectAllow(&.{ "rev-list", "--grep", "--output", "HEAD", "--", "--output=/tmp/pathspec" });
+    try expectAllow(&.{ "shortlog", "--grep", "--output", "--group", "--help", "HEAD", "--", "--output=/tmp/pathspec" });
+    try expectAllow(&.{ "describe", "--match", "--dirty", "--exclude", "--broken", "--", "--dirty" });
+    try expectAllow(&.{ "ls-files", "-x", "--help", "--exclude", "--output", "--", "--help" });
+    try expectAllow(&.{ "for-each-ref", "--format", "--help", "--exclude", "--output" });
+    try expectAllow(&.{ "branch", "--format", "--help", "--list", "--", "--output" });
+
+    // Swallowed `--`, zero-arg/eq-only flags (`--tags`, `--pretty`, `shortlog --committer`), and unknown flags before `--` stay fail-closed!
     try expectReject(&.{ "diff", "-S", "--", "--output=/tmp/pwn" });
-    try expectReject(&.{ "log", "--", "--ext-diff" });
-    try expectReject(&.{ "show", "--", "--textconv" });
-    try expectReject(&.{ "blame", "--", "--textconv" });
-    try expectReject(&.{ "cat-file", "--", "--filters" });
-    try expectReject(&.{ "cat-file", "--", "--t" });
-    try expectReject(&.{ "status", "--", "-v" });
-    try expectReject(&.{ "status", "--", "--verbose" });
-    try expectReject(&.{ "grep", "foo", "--", "-O" });
+    try expectReject(&.{ "log", "-S", "--", "--help" });
+    try expectReject(&.{ "log", "--grep", "--", "--ext-diff" });
+    try expectReject(&.{ "log", "--tags", "--output=/tmp/pwn" });
+    try expectReject(&.{ "log", "--branches", "--output=/tmp/pwn" });
+    try expectReject(&.{ "log", "--remotes", "--output=/tmp/pwn" });
+    try expectReject(&.{ "log", "--pretty", "--output=/tmp/pwn" });
+    try expectReject(&.{ "log", "--format", "--output=/tmp/pwn" });
+    try expectReject(&.{ "shortlog", "--committer", "--output=/tmp/pwn", "HEAD" });
+    try expectReject(&.{ "shortlog", "-n", "--output=/tmp/pwn", "HEAD" });
+    try expectReject(&.{ "diff", "-L", "--output=/tmp/pwn" });
+    try expectReject(&.{ "diff", "-U", "--output=/tmp/pwn" });
+    try expectReject(&.{ "diff", "--unified", "--output=/tmp/pwn" });
+    try expectReject(&.{ "diff", "--relative", "--output=/tmp/pwn" });
+    try expectReject(&.{ "diff", "--abbrev", "--output=/tmp/pwn" });
+    try expectReject(&.{ "diff", "--unknown-future-opt", "--", "--output=/tmp/pwn" });
     try expectReject(&.{ "grep", "-e", "--", "-Osh" });
     try expectReject(&.{ "grep", "-e", "--", "--open-files-in-pager=sh" });
-    try expectReject(&.{ "rev-list", "--", "--output=/tmp/pwn" });
+    try expectReject(&.{ "grep", "-e", "--", "--output=/tmp/pwn" });
+    try expectReject(&.{ "grep", "--unknown-future-opt", "--", "-Osh" });
     try expectReject(&.{ "rev-list", "-p", "--ext-diff" });
-    try expectReject(&.{ "shortlog", "--", "--output=/tmp/pwn" });
+    try expectReject(&.{ "branch", "--help" });
+    try expectReject(&.{ "branch", "--output=/tmp/pwn" });
+    try expectReject(&.{ "branch", "--contains", "--", "--help" });
     try expectReject(&.{ "describe", "--dirty" });
     try expectReject(&.{ "describe", "--dir" });
     try expectReject(&.{ "describe", "--di" });
     try expectReject(&.{ "describe", "--broken" });
     try expectReject(&.{ "describe", "--b" });
-    try expectReject(&.{ "describe", "--", "--dirty" });
+    try expectReject(&.{ "describe", "--unknown-future-opt", "--", "--dirty" });
+    try expectAllow(&.{ "describe", "--", "--dirty" });
 
     // Branch strict read-only allowlist vs mutating / positional creates.
     try expectAllow(&.{"branch"});

@@ -103,13 +103,51 @@ pub fn cmdLs(env: ExecEnv, args: args_mod.LsArgs) core.ExitCode {
     const s_alloc = slots_arena.allocator();
     const empty_slots_obj: std.json.Value = .{ .object = .empty };
 
+    var db_repo_opt = store.getPrimaryRepo(a, &ctx.db) catch null;
+    defer if (db_repo_opt) |*dr| dr.deinit(a);
+    const fallback_old_host: []const u8 = if (db_repo_opt) |dr| dr.host_root_path else "";
+    const fallback_old_store: []const u8 = if (fallback_old_host.len > 0)
+        (store.projectStoreDir(s_alloc, fallback_old_host) catch "")
+    else
+        "";
+
     const ws_items = a.alloc(LsWorkspaceJson, wss.len) catch return .general_error;
     defer a.free(ws_items);
     for (wss, 0..) |*w, i| {
+        var parsed_meta = exec_env.decodeNodeEffectiveConfig(a, w.metadata_json) catch null;
+        defer if (parsed_meta) |*pm| pm.deinit();
+
+        var old_repo_store: []const u8 = fallback_old_store;
+        var old_host_root: []const u8 = fallback_old_host;
+        if (parsed_meta) |*pm| {
+            if (pm.value.bindings_frozen) |*frozen| {
+                if (bindings_cli.deriveOldRepoPrefixes(s_alloc, w.node_id, frozen.runtime_dir) catch null) |derived| {
+                    if (derived.old_repo_store.len > 0) old_repo_store = derived.old_repo_store;
+                    if (derived.old_host_root.len > 0) old_host_root = derived.old_host_root;
+                }
+                if (w.state == .ready and !env.dry_run) {
+                    bindings_cli.refreshExistingBindingsBestEffort(a, env.io, ctx.repo_store, w.node_id, frozen);
+                }
+            }
+        }
+
         const parsed_slots: std.json.Value = blk: {
             if (w.slot_values_json.len == 0) break :blk empty_slots_obj;
-            const pv = std.json.parseFromSliceLeaky(std.json.Value, s_alloc, w.slot_values_json, .{}) catch break :blk empty_slots_obj;
+            var pv = std.json.parseFromSliceLeaky(std.json.Value, s_alloc, w.slot_values_json, .{}) catch break :blk empty_slots_obj;
             if (pv != .object) break :blk empty_slots_obj;
+            const store_moved = old_repo_store.len > 0 and !std.mem.eql(u8, old_repo_store, ctx.repo_store);
+            const host_moved = old_host_root.len > 0 and !std.mem.eql(u8, old_host_root, ctx.repo.host_root_path);
+            if (store_moved or host_moved) {
+                const changed = bindings_cli.relocateJsonValueStrings(
+                    s_alloc,
+                    &pv,
+                    old_repo_store,
+                    ctx.repo_store,
+                    old_host_root,
+                    ctx.repo.host_root_path,
+                ) catch false;
+                if (changed) core.rv.hit(.bindings_relocate_mv);
+            }
             break :blk pv;
         };
         ws_items[i] = .{
@@ -266,6 +304,9 @@ pub fn cmdShow(env: ExecEnv, args: args_mod.ShowArgs) core.ExitCode {
                         rebound_opt = rb;
                         const probed = bindings_cli.probePorts(a, env.io, rebound_opt.?.frozen.ports) catch return .general_error;
                         probed_opt = probed;
+                        if (rb.relocated and ws.state == .ready and !env.dry_run) {
+                            bindings_cli.refreshExistingReboundBindingsBestEffort(a, env.io, &rebound_opt.?.frozen, probed_opt.?.statuses);
+                        }
                         view = .{ .frozen = &rebound_opt.?.frozen, .probes = probed_opt.?.statuses };
                         warnings = probed_opt.?.warnings;
                     }
@@ -417,6 +458,9 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
                 rebound_opt = rb;
                 const probed = bindings_cli.probePorts(a, env.io, rebound_opt.?.frozen.ports) catch return .general_error;
                 probed_opt = probed;
+                if (rb.relocated and ws.state == .ready and !env.dry_run) {
+                    bindings_cli.refreshExistingReboundBindingsBestEffort(a, env.io, &rebound_opt.?.frozen, probed_opt.?.statuses);
+                }
                 view = .{ .frozen = &rebound_opt.?.frozen, .probes = probed_opt.?.statuses };
                 warnings = probed_opt.?.warnings;
             }

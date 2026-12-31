@@ -491,6 +491,88 @@ test "E2E Exec & Lease 1: subprocess pooled/--no-slot leases, SIGKILL PGID survi
         defer gpa.free(got);
         try std.testing.expectEqualStrings("kept\n", got);
     }
+    // Issue 3C: caught SIGINT that gracefully saves work and exits 0 MUST NOT be clobbered with 130 or rolled back;
+    // caught SIGINT that exits non-zero (exit 9) MUST honor exit 9 and auto-restore!
+    {
+        const ppid0_file = try Dir.path.join(gpa, &.{ h.metafs_home, "try_trap0.ppid" });
+        defer gpa.free(ppid0_file);
+        Dir.cwd().deleteFile(h.io, ppid0_file) catch {};
+        const killer0_cmd = try std.fmt.allocPrint(
+            gpa,
+            "i=0; while [ $i -lt 300 ] && [ ! -s '{s}' ]; do sleep 0.01; i=$((i+1)); done; kill -INT \"$(cat '{s}')\"",
+            .{ ppid0_file, ppid0_file },
+        );
+        defer gpa.free(killer0_cmd);
+        var killer0 = try std.process.spawn(h.io, .{
+            .argv = &.{ "/bin/sh", "-c", killer0_cmd },
+            .environ_map = &h.env_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer _ = killer0.wait(h.io) catch {};
+
+        const trap0_cmd = try std.fmt.allocPrint(
+            gpa,
+            "trap 'printf \"graceful-sigint-save\\n\" > src.txt; exit 0' INT; printf '%s\\n' \"$PPID\" > '{s}'; i=0; while [ $i -lt 300 ]; do sleep 0.02; i=$((i+1)); done; exit 99",
+            .{ppid0_file},
+        );
+        defer gpa.free(trap0_cmd);
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "try", "exec-ws", "--no-slot", "--json", "--", "sh", "-c", trap0_cmd });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expectEqual(@as(i64, 0), data.get("exit_code").?.integer);
+        try std.testing.expect(data.get("signal").? == .null);
+        try std.testing.expect(!data.get("auto_restored").?.bool);
+
+        const got = try h.readFile(ws_work, "src.txt");
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("graceful-sigint-save\n", got);
+    }
+    {
+        const ppid9_file = try Dir.path.join(gpa, &.{ h.metafs_home, "try_trap9.ppid" });
+        defer gpa.free(ppid9_file);
+        Dir.cwd().deleteFile(h.io, ppid9_file) catch {};
+        const killer9_cmd = try std.fmt.allocPrint(
+            gpa,
+            "i=0; while [ $i -lt 300 ] && [ ! -s '{s}' ]; do sleep 0.01; i=$((i+1)); done; kill -INT \"$(cat '{s}')\"",
+            .{ ppid9_file, ppid9_file },
+        );
+        defer gpa.free(killer9_cmd);
+        var killer9 = try std.process.spawn(h.io, .{
+            .argv = &.{ "/bin/sh", "-c", killer9_cmd },
+            .environ_map = &h.env_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer _ = killer9.wait(h.io) catch {};
+
+        const trap9_cmd = try std.fmt.allocPrint(
+            gpa,
+            "trap 'printf \"aborted-sigint\\n\" > src.txt; exit 9' INT; printf '%s\\n' \"$PPID\" > '{s}'; i=0; while [ $i -lt 300 ]; do sleep 0.02; i=$((i+1)); done; exit 99",
+            .{ppid9_file},
+        );
+        defer gpa.free(trap9_cmd);
+        var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "try", "exec-ws", "--no-slot", "--json", "--", "sh", "-c", trap9_cmd });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 9), r.exit_code);
+
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const data = j.value.object.get("data").?.object;
+        try std.testing.expectEqual(@as(i64, 9), data.get("exit_code").?.integer);
+        try std.testing.expect(data.get("signal").? == .null);
+        try std.testing.expect(data.get("auto_restored").?.bool);
+
+        const got = try h.readFile(ws_work, "src.txt");
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("graceful-sigint-save\n", got);
+    }
     // Failed auto-restore emits strictly ONE JSON line + warning (E2E 59 / B.11).
     {
         const cmd_str = try std.fmt.allocPrint(gpa, "rm -f '{s}'; mkdir '{s}'; exit 7", .{ ws_rec.index_path, ws_rec.index_path });
