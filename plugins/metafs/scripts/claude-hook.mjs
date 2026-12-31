@@ -394,7 +394,13 @@ function handleWorkspacePreToolUse(toolName, toolInput, cwd, inferredWs = null, 
       }
       const absReal = absRes.real;
 
-      if (isProtectedHomeDbPath(lexicalAbs, absReal)) {
+      const inOwnWorkReal = Boolean(wsRoots?.ownWorkReal && isInsideOrEqual(absReal, wsRoots.ownWorkReal));
+      const inOwnWorkLex = Boolean(
+        wsRoots &&
+          ((wsRoots.ownWorkLex && isInsideOrEqual(lexicalAbs, wsRoots.ownWorkLex)) ||
+            wsRoots.extraWorkRoots.some((w) => isInsideOrEqual(lexicalAbs, w)))
+      );
+      if (!(inOwnWorkReal && inOwnWorkLex) && isProtectedHomeDbPath(lexicalAbs, absReal)) {
         denyPreToolUse(
           `MetaFS workspace guardrail: blocked \`${toolName}\` on MetaFS database \`${rawPath}\` — query workspace state via \`metafs status <ws> --json\` instead.`
         );
@@ -402,7 +408,7 @@ function handleWorkspacePreToolUse(toolName, toolInput, cwd, inferredWs = null, 
       }
       if (!wsRoots) continue;
 
-      const { hostRoot, hostReal, hostGitLex, hostGitReal, hostMetafsLex, hostMetafsReal, ownWorkLex, ownWorkReal, extraHostRoots, extraWorkRoots } = wsRoots;
+      const { hostRoot, hostReal, hostGitLex, hostGitReal, hostMetafsLex, hostMetafsReal, extraHostRoots } = wsRoots;
 
       if (
         isInsideOrEqual(lexicalAbs, hostGitLex) ||
@@ -414,8 +420,6 @@ function handleWorkspacePreToolUse(toolName, toolInput, cwd, inferredWs = null, 
         );
         return true;
       }
-      const inOwnWorkReal = Boolean(ownWorkReal && isInsideOrEqual(absReal, ownWorkReal));
-      const inOwnWorkLex = Boolean((ownWorkLex && isInsideOrEqual(lexicalAbs, ownWorkLex)) || extraWorkRoots.some((w) => isInsideOrEqual(lexicalAbs, w)));
       if (inOwnWorkLex && !inOwnWorkReal) {
         denyPreToolUse(
           `MetaFS workspace guardrail: blocked \`${toolName}\` on symlink \`${rawPath}\` (resolves to \`${absReal}\` outside \`${workDisplay}\`) — edit files directly inside \`${workDisplay}/\`.`

@@ -2279,7 +2279,11 @@ function maskAllowedDirs(text, guardCfg, { wholeToken = false } = {}) {
     if (!masked.includes(entry.dir)) continue;
     masked = masked.replace(wholeToken ? entry.wholeRe : entry.streamRe, (span) => {
       const normalized = path.posix.normalize(path.resolve(span));
-      return allowed.some((a) => a && isInside(normalized, a)) ? "__METAFS_WORK__" : "__METAFS_ESCAPE__";
+      const matchedAllow = allowed.find((a) => a && isInside(normalized, a));
+      if (!matchedAllow) return "__METAFS_ESCAPE__";
+      const rel = path.relative(matchedAllow, normalized);
+      if (rel && /(?:^|\/)(?:\.metafs|ro-gitdir)(?:\/|$)/.test(rel)) return "__METAFS_WORK__/.metafs";
+      return "__METAFS_WORK__";
     });
   }
   return masked;
@@ -2288,13 +2292,13 @@ function maskAllowedDirs(text, guardCfg, { wholeToken = false } = {}) {
 const pathBoundaryRe = (dir) => new RegExp(`(?:^|[\\s'"=:,;&|(<])${escapeRegExp(dir)}(?=$|[\\s/'";&|)<>:,}])`);
 const homePrefixedRelRe = (rel) => new RegExp(`(?:~|\\$HOME|\\$\\{HOME\\})\\/${escapeRegExp(rel)}(?=$|[\\s/'";&|)<>:,}])`);
 
-const hasControlPlaneKeyword = (s) => Boolean(s && (s.includes(".metafs") || s.includes(".db") || s.includes("ro-gitdir")));
+const hasControlPlaneKeyword = (s) => Boolean(s && (s.includes(".metafs") || s.includes("ro-gitdir")));
 
 const SLASH_QUALIFIED_CONTROL_PLANE_RE =
-  /(?:\/\.metafs(?:$|[\/\s'"&|;:,)>])|(?:^|[\s'"=:,;&|(<])\.metafs\/|\/(?:state|resources)\.db(?:-wal|-shm|-journal)?(?:$|[\/\s'"&|;:,)>])|(?:^|[\s'"=:,;&|(<])(?:state|resources)\.db(?:-wal|-shm|-journal)?\/|\/ro-gitdir(?:$|[\/\s'"&|;:,)>])|(?:^|[\s'"=:,;&|(<])ro-gitdir\/)/;
+  /(?:\/\.metafs(?:$|[\/\s'"&|;:,)>])|(?:^|[\s'"=:,;&|(<])(?:-[A-Za-z]+)?\.metafs\/|\/ro-gitdir(?:$|[\/\s'"&|;:,)>])|(?:^|[\s'"=:,;&|(<])(?:-[A-Za-z]+)?ro-gitdir\/)/;
 
 const BARE_CONTROL_PLANE_RE =
-  /(?:^|[\/\s'"=:,;&|(<])(?:\.metafs|state\.db(?:-wal|-shm|-journal)?|resources\.db(?:-wal|-shm|-journal)?|ro-gitdir)(?:$|[\/\s'"&|;:,)>])/;
+  /(?:(?:^|[\/\s'"=:,;&|(<])(?:\.metafs|ro-gitdir)|(?:^|[\s'"=:,;&|(<])-[A-Za-z]+(?:\.metafs|ro-gitdir))(?:$|[\/\s'"&|;:,)>])/;
 
 const RG_VALUE_SHORT_FLAGS = wordSet("f g t T A B C m M E j r");
 const GREP_VALUE_SHORT_FLAGS = wordSet("f m A B C d D");
@@ -2396,6 +2400,32 @@ function collectMessageFlagWordIndices(words, startArgIdx) {
   return msgIndices;
 }
 
+function collectTitleBodyFlagWordIndices(words, startArgIdx) {
+  const textIndices = new Set();
+  for (let i = startArgIdx; i < words.length; i += 1) {
+    const tok = words[i].value;
+    if (tok === "--") break;
+    if (tok === "-t" || tok === "--title" || tok === "-b" || tok === "--body" || tok === "-m" || tok === "--message") {
+      if (i + 1 < words.length) textIndices.add(++i);
+    } else if (
+      tok.startsWith("--title=") ||
+      tok.startsWith("--body=") ||
+      tok.startsWith("--message=") ||
+      (!tok.startsWith("--") && (tok.startsWith("-t") || tok.startsWith("-b") || tok.startsWith("-m")) && tok.length > 2)
+    ) {
+      textIndices.add(i);
+    }
+  }
+  return textIndices;
+}
+
+function hasNoUnsafeSinkRedirs(seg) {
+  for (const r of seg.redirs) {
+    if (r.dangling || typeof r.heredocBody === "string") return false;
+  }
+  return true;
+}
+
 function hasOnlySafePassthroughRedirs(seg, roots) {
   for (const r of seg.redirs) {
     if (r.dangling || typeof r.heredocBody === "string") return false;
@@ -2465,8 +2495,9 @@ function isSafeSedReadonlyScript(script) {
   return /^[0-9$,+~!\s;{}pdPDnNhHgGx=qQ]*$/.test(stripped);
 }
 
-function isSafeStdinPipeFilter(seg, roots) {
-  if (!seg || seg.substitutions.length > 0 || !hasOnlySafePassthroughRedirs(seg, roots)) return false;
+function isSafeStdinPipeFilter(seg, roots, { allowValidatedFileSinks = false } = {}) {
+  if (!seg || seg.substitutions.length > 0) return false;
+  if (allowValidatedFileSinks ? !hasNoUnsafeSinkRedirs(seg) : !hasOnlySafePassthroughRedirs(seg, roots)) return false;
   const tokens = seg.words.map((w) => w.value);
   if (tokens.length === 0) return false;
   const idx = peelCommandWrappers(tokens);
@@ -2474,6 +2505,23 @@ function isSafeStdinPipeFilter(seg, roots) {
 
   const base = path.basename(tokens[idx]);
   const args = tokens.slice(idx + 1);
+  if (allowValidatedFileSinks && base === "tee") {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === "--") break;
+      if (
+        a === "-" ||
+        /^-[aip]+$/.test(a) ||
+        a === "--append" ||
+        a === "--ignore-interrupts" ||
+        /^--output-error(?:=(?:warn|warn-nopipe|exit|exit-nopipe))?$/.test(a)
+      ) {
+        continue;
+      }
+      if (a.startsWith("-")) return false;
+    }
+    return true;
+  }
   if (base === "true" || base === "false") return args.length === 0;
   if (base === "cat") return args.every((a) => a === "-" || /^-[nbseEtTvAu]+$/.test(a));
   if (base === "wc") return args.every((a) => a === "-" || /^-[clmwL]+$/.test(a) || SAFE_WC_LONG.has(a));
@@ -2552,7 +2600,7 @@ function hasSafeDownstreamPipeChain(allSegments, segIdx, roots) {
   for (let k = segIdx; k < allSegments.length - 1; k += 1) {
     const op = allSegments[k].opAfter;
     if (op !== "|" && op !== "|&") break;
-    if (!isSafeStdinPipeFilter(allSegments[k + 1], roots)) return false;
+    if (!isSafeStdinPipeFilter(allSegments[k + 1], roots, { allowValidatedFileSinks: true })) return false;
   }
   return true;
 }
@@ -2664,8 +2712,20 @@ function classifyBenignTextWordIndices(seg, allSegments, segIdx, roots) {
     if (subIdx >= 0 && tokens[subIdx] === "grep") {
       return { patternIndices: analyzeSearchArgs(tokens, subIdx + 1, GIT_GREP_VALUE_SHORT_FLAGS).patternIndices, textIndices: new Set() };
     }
-    if (subIdx >= 0 && tokens[subIdx] === "commit") {
+    if (
+      subIdx >= 0 &&
+      (tokens[subIdx] === "commit" || tokens[subIdx] === "tag" || tokens[subIdx] === "notes" || tokens[subIdx] === "merge")
+    ) {
       return { patternIndices: new Set(), textIndices: collectMessageFlagWordIndices(seg.words, subIdx + 1) };
+    }
+    return empty;
+  }
+  if (base === "gh") {
+    let subIdx = cmdIdx + 1;
+    while (subIdx < tokens.length && (tokens[subIdx] === "-R" || tokens[subIdx] === "--repo")) subIdx += 2;
+    if (subIdx < tokens.length && tokens[subIdx].startsWith("--repo=")) subIdx += 1;
+    if (subIdx < tokens.length && (tokens[subIdx] === "pr" || tokens[subIdx] === "issue")) {
+      return { patternIndices: new Set(), textIndices: collectTitleBodyFlagWordIndices(seg.words, subIdx + 1) };
     }
     return empty;
   }
@@ -2748,7 +2808,7 @@ function buildShellGuardConfig(roots, extra = {}) {
   };
 }
 
-function findHardForbiddenMatch(maskedText, guardCfg) {
+function findHardForbiddenMatch(maskedText, guardCfg, exemptBenignText = false) {
   if (!maskedText) return null;
   if (maskedText.includes("__METAFS_ESCAPE__")) return "path traversal escaping workspace root";
   if (maskedText.includes("__METAFS_WORK__") && /__METAFS_WORK__[^\s;&|)<>:`]*\/\.\.(?:\/|$)/.test(maskedText)) {
@@ -2759,19 +2819,30 @@ function findHardForbiddenMatch(maskedText, guardCfg) {
   }
   if (maskedText.includes("metafs-jail-cache")) return "metafs-jail-cache";
   if (maskedText.includes("METAFS_HOME") && /\$METAFS_HOME\b|\$\{METAFS_HOME\}/.test(maskedText)) return "$METAFS_HOME";
-  if (maskedText.includes("~") || maskedText.includes("HOME")) {
-    for (const entry of guardCfg.homeRelEntries) {
-      if (entry.re.test(maskedText)) return entry.label;
+  if (!exemptBenignText) {
+    if (maskedText.includes("~") || maskedText.includes("HOME")) {
+      for (const entry of guardCfg.homeRelEntries) {
+        if (entry.re.test(maskedText)) return entry.label;
+      }
     }
-  }
-  if ((maskedText.includes(".metafs") || maskedText.includes(".db") || maskedText.includes("ro-gitdir")) && SLASH_QUALIFIED_CONTROL_PLANE_RE.test(maskedText)) {
-    return "MetaFS control-plane path (.metafs / state.db / resources.db / ro-gitdir)";
+    if (hasControlPlaneKeyword(maskedText) && SLASH_QUALIFIED_CONTROL_PLANE_RE.test(maskedText)) {
+      return "MetaFS control-plane path (.metafs / ro-gitdir)";
+    }
   }
   return null;
 }
 
 function isSafeBenignWord(word, { allowUnquoted = false } = {}) {
-  if (!word || (!allowUnquoted && !word.quoted) || word.hasVarExpansion || word.hasLocaleQuote) return false;
+  if (
+    !word ||
+    (!allowUnquoted && !word.quoted) ||
+    word.hasVarExpansion ||
+    word.hasLocaleQuote ||
+    word.hasUnquotedGlob ||
+    word.hasUnquotedBrace
+  ) {
+    return false;
+  }
   const checkVal = word.hasCmdSubst ? replaceCmdSubstSpans(word.value, "__METAFS_CMDSUB__") : word.value;
   return !/(?:^|[\/\s'"=:,;&|(<])\.\.(?:$|[\/\s'"&|;:,)>])/.test(checkVal);
 }
@@ -2839,8 +2910,49 @@ function checkSingleAbsPath(absCandidate, guardCfg, isWriteRedir = false) {
   return findHardForbiddenMatch(maskedReal, guardCfg) ? absCandidate : null;
 }
 
+const EMBEDDED_FILE_URI_RE = /(?:^|[\s'"`=(,:;\[\{])(file:[^\s'"`),;\]\}]+)/gi;
+
+function parseFileUriLocalPath(str) {
+  if (typeof str !== "string" || !str.includes(":") || !/^file:/i.test(str)) return null;
+  let rest = str.slice(5).replace(/[?#].*$/, "");
+  if (!rest || rest === ":memory:") return null;
+  if (rest.startsWith("//")) {
+    if (/^\/\/localhost(?=\/|$)/i.test(rest)) rest = rest.slice("//localhost".length) || "/";
+    else if (rest.startsWith("///")) rest = rest.slice(2);
+    else return null;
+  }
+  if (rest.includes("%")) {
+    try {
+      rest = decodeURIComponent(rest);
+    } catch {
+      // keep raw slice on invalid percent sequence
+    }
+  }
+  return rest || null;
+}
+
+function extractAllFileUriLocalPaths(str) {
+  if (typeof str !== "string" || !str.includes(":") || !/file:/i.test(str)) return [];
+  const direct = parseFileUriLocalPath(str);
+  if (direct) return [direct];
+  const out = [];
+  EMBEDDED_FILE_URI_RE.lastIndex = 0;
+  let m;
+  while ((m = EMBEDDED_FILE_URI_RE.exec(str)) !== null) {
+    const p = parseFileUriLocalPath(m[1]);
+    if (p && !out.includes(p)) out.push(p);
+  }
+  return out;
+}
+
 function checkResolvedAbsCandidate(rawTokenVal, guardCfg, isWriteRedir = false) {
-  if (typeof rawTokenVal !== "string" || !rawTokenVal || !rawTokenVal.includes("/")) return null;
+  if (typeof rawTokenVal !== "string" || !rawTokenVal || (!rawTokenVal.includes("/") && !rawTokenVal.includes("%"))) return null;
+  for (const uriPath of extractAllFileUriLocalPaths(rawTokenVal)) {
+    if (uriPath.startsWith("/")) {
+      const hit = checkSingleAbsPath(uriPath, guardCfg, isWriteRedir);
+      if (hit) return hit;
+    }
+  }
   const eq = rawTokenVal.indexOf("=");
   const absPart = rawTokenVal.startsWith("/")
     ? rawTokenVal
@@ -2867,28 +2979,53 @@ function checkResolvedAbsCandidate(rawTokenVal, guardCfg, isWriteRedir = false) 
     return null;
   }
   if (rawTokenVal.includes(":/")) {
-    const rhs = eq > 0 ? rawTokenVal.slice(eq + 1) : rawTokenVal;
+    const rhs = eq > 0 && !rawTokenVal.slice(0, eq).includes("?") ? rawTokenVal.slice(eq + 1) : rawTokenVal;
     for (const piece of rhs.split(":")) {
-      if (piece.startsWith("/") && checkSingleAbsPath(piece, guardCfg, isWriteRedir)) return piece;
+      const pUri = parseFileUriLocalPath(`file:${piece}`);
+      const cand = piece.startsWith("/") ? piece.replace(/[?#].*$/, "") : pUri && pUri.startsWith("/") ? pUri : null;
+      if (cand && checkSingleAbsPath(cand, guardCfg, isWriteRedir)) return cand;
     }
   }
   return null;
 }
 
+const BOUNDED_DOTDOT_SPAN_RE =
+  /(?:^|[\s'"`=(,:;\[\{])((?:[A-Za-z0-9_.-]+\/)*\.\.(?:\/[^\s'"`),;\]\}?#]*)*)(?=$|[\s'"`),;\]\}?#])/g;
+
 function extractDotDotCandidates(rawVal) {
-  if (typeof rawVal !== "string" || !rawVal.includes("..")) return [];
+  if (typeof rawVal !== "string" || (!rawVal.includes("..") && !(rawVal.includes("%") && /file:/i.test(rawVal)))) {
+    return [];
+  }
   const cands = [];
-  if (DOTDOT_PATH_SEG_RE.test(rawVal)) cands.push(rawVal);
-  if (/^-[A-Za-z](?=\.\.(?:\/|$)|\/)/.test(rawVal) && DOTDOT_PATH_SEG_RE.test(rawVal.slice(2))) cands.push(rawVal.slice(2));
+  const pushCand = (c) => {
+    if (c && DOTDOT_PATH_SEG_RE.test(c) && !cands.includes(c)) cands.push(c);
+  };
+
+  for (const uriPath of extractAllFileUriLocalPaths(rawVal)) {
+    pushCand(uriPath);
+  }
+
+  if (DOTDOT_PATH_SEG_RE.test(rawVal) && !/[='"`();[\]{}?#]/.test(rawVal) && !rawVal.includes(":")) {
+    pushCand(rawVal);
+  }
+  if (/^-[A-Za-z](?=\.\.(?:\/|$)|\/)/.test(rawVal)) {
+    pushCand(rawVal.slice(2).replace(/[?#].*$/, ""));
+  }
   const eq = rawVal.indexOf("=");
-  if (eq > 0) {
+  if (eq > 0 && !rawVal.slice(0, eq).includes("?")) {
     const rhs = rawVal.slice(eq + 1);
-    if (DOTDOT_PATH_SEG_RE.test(rhs)) cands.push(rhs);
-    if (rhs.includes(":")) {
-      for (const piece of rhs.split(":")) if (DOTDOT_PATH_SEG_RE.test(piece)) cands.push(piece);
+    const rhsUri = parseFileUriLocalPath(rhs);
+    if (rhsUri) pushCand(rhsUri);
+    else if (DOTDOT_PATH_SEG_RE.test(rhs) && !/['"`();[\]{}?#]/.test(rhs) && !rhs.includes(":")) {
+      pushCand(rhs);
     }
-  } else if (rawVal.includes(":")) {
-    for (const piece of rawVal.split(":")) if (DOTDOT_PATH_SEG_RE.test(piece)) cands.push(piece);
+  }
+  if (rawVal.includes("..")) {
+    BOUNDED_DOTDOT_SPAN_RE.lastIndex = 0;
+    let m;
+    while ((m = BOUNDED_DOTDOT_SPAN_RE.exec(rawVal)) !== null) {
+      pushCand(m[1]);
+    }
   }
   return cands;
 }
@@ -3102,48 +3239,101 @@ function mayNeedTokenPathScan(val) {
     val.includes("~") ||
     val.includes("$") ||
     val.includes(".metafs") ||
-    val.includes(".db") ||
     val.includes("ro-gitdir") ||
     val.includes("metafs-jail-cache") ||
-    val.includes("HOME")
+    val.includes("HOME") ||
+    (val.includes("%") && val.includes(":") && /file:/i.test(val))
   );
 }
 
 const HOST_CWD_BLOCKED_BINS = wordSet("git cargo npm pnpm yarn bun zig make gmake cmake ninja pytest python python3 node rm mv cp dd install patch tar unzip zip touch truncate chmod chown sed perl ruby");
+const URL_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+const OUT_CWD_REL_FILE_EXT_RE =
+  /\.(?:db|sqlite|sqlite3|wal|shm|journal|json|ya?ml|toml|lock|log|txt|md|sql|csv|tsv|xml|html|css|mj?s|cj?s|ts|tsx|jsx|py|zig|rs|go|c|cc|cpp|h|hpp|sh|tar|gz|zip)(?:-[A-Za-z0-9]+)?$/i;
+const KNOWN_PATH_EQ_LHS_RE =
+  /^(?:--(?:db|database|db-path|file|output|out|input|config|cfg|log|logfile|init|path|dir|sqlite)|of|if|DB|DB_PATH|DATABASE|SQLITE_DB)$/i;
+
+function extractOutCwdRelCandidates(val, isRedir) {
+  if (!val || path.isAbsolute(val) || val === "/dev/null") return [];
+  const directFileUri = parseFileUriLocalPath(val);
+  if (directFileUri) {
+    return path.isAbsolute(directFileUri) || directFileUri === "/dev/null" ? [] : [directFileUri];
+  }
+  if (URL_SCHEME_RE.test(val)) return [];
+  if (isRedir) return [val];
+  if (val === "__METAFS_CMDSUB__" || val === "-") return [];
+  if (!val.startsWith("-") && !val.includes("=")) return [val];
+  const eq = val.indexOf("=");
+  if (eq <= 0 || val.slice(0, eq).includes("?")) return [];
+  const lhs = val.slice(0, eq);
+  const rhs = val.slice(eq + 1);
+  if (!rhs || path.isAbsolute(rhs) || rhs === "/dev/null" || rhs === "-" || rhs === "__METAFS_CMDSUB__") {
+    return [];
+  }
+  if (!/^(?:--?[A-Za-z0-9][A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9_]*)$/.test(lhs)) return [];
+  const rhsFileUri = parseFileUriLocalPath(rhs);
+  if (rhsFileUri) {
+    return path.isAbsolute(rhsFileUri) || rhsFileUri === "/dev/null" ? [] : [rhsFileUri];
+  }
+  if (URL_SCHEME_RE.test(rhs)) return [];
+  const forceByKey = KNOWN_PATH_EQ_LHS_RE.test(lhs);
+  const pieces = rhs.includes(":") ? [rhs, ...rhs.split(":")] : [rhs];
+  const out = [];
+  for (const p of pieces) {
+    if (!p || path.isAbsolute(p) || p === "/dev/null" || p === "-" || p === "__METAFS_CMDSUB__" || URL_SCHEME_RE.test(p)) continue;
+    const pUri = parseFileUriLocalPath(p);
+    if (pUri) {
+      if (!path.isAbsolute(pUri) && pUri !== "/dev/null") out.push(pUri);
+      continue;
+    }
+    if (forceByKey || p.includes("/") || (!p.includes("@") && OUT_CWD_REL_FILE_EXT_RE.test(p))) {
+      out.push(p);
+    }
+  }
+  return out;
+}
 
 function checkCandidateValue(val, maskedWord, activeCwds, roots, guardCfg, isWriteRedir, checkOutCwdRel = true, redirPrefix = "") {
+  for (const decodedFileUri of extractAllFileUriLocalPaths(val)) {
+    if (
+      hasControlPlaneKeyword(decodedFileUri) &&
+      (SLASH_QUALIFIED_CONTROL_PLANE_RE.test(decodedFileUri) || BARE_CONTROL_PLANE_RE.test(decodedFileUri))
+    ) {
+      return {
+        reason: formatShellGuardDeny(`URI \`${fmtSnippet(val)}\` accesses MetaFS control-plane path`, roots, guardCfg),
+        maskedWord,
+      };
+    }
+  }
   const absHit = checkResolvedAbsCandidate(val, guardCfg, isWriteRedir);
   if (absHit) return { reason: formatShellGuardDeny(`path \`${fmtSnippet(absHit)}\` resolves outside allowed workspace`, roots, guardCfg), maskedWord };
   const dotHit = checkDotDotCandidates(val, activeCwds, guardCfg, isWriteRedir);
   if (dotHit) return { reason: formatShellGuardDeny(`relative traversal \`${fmtSnippet(dotHit)}\` escapes workspace \`work/\``, roots, guardCfg), maskedWord };
-  if (
-    checkOutCwdRel &&
-    activeCwds &&
-    activeCwds.length > 0 &&
-    !path.isAbsolute(val) &&
-    val !== "/dev/null" &&
-    (isWriteRedir || val !== "__METAFS_CMDSUB__") &&
-    (Boolean(redirPrefix) || isWriteRedir || (!val.startsWith("-") && !val.includes("=")))
-  ) {
-    for (const sc of activeCwds) {
-      if (guardCfg.workOnlyMasks.length > 0 && guardCfg.workOnlyMasks.some((w) => isInside(sc, w))) continue;
-      const candAbs = path.resolve(sc, val);
-      if (checkSingleAbsPath(candAbs, guardCfg, isWriteRedir)) {
-        const wsHint = guardCfg.wsLabel || "<ws>";
-        if (redirPrefix) {
-          const kind = isWriteRedir ? "write redirection" : "redirection";
-          const safeVal = fmtSnippet(val, 64);
-          const hostTarget = path.join(sc, safeVal);
-          const workTarget = roots.workRoot ? path.join(roots.workRoot, safeVal) : safeVal;
-          return {
-            reason: `MetaFS guardrail: ${kind} \`${fmtSnippet(`${redirPrefix}${val}`)}\` in outer shell directory \`${sc}\` resolves to \`${hostTarget}\` outside workspace \`${roots.workRoot}\` — \`cd "${roots.workRoot}"\` first, redirect to \`"${workTarget}"\`, or run via \`metafs exec ${wsHint} --git-shim=readonly -- sh -c '...'\`.`,
-            maskedWord,
-          };
+  if (checkOutCwdRel && activeCwds && activeCwds.length > 0) {
+    const relCands = extractOutCwdRelCandidates(val, Boolean(redirPrefix) || isWriteRedir);
+    if (relCands.length > 0) {
+      for (const sc of activeCwds) {
+        if (guardCfg.workOnlyMasks.length > 0 && guardCfg.workOnlyMasks.some((w) => isInside(sc, w))) continue;
+        for (const relCand of relCands) {
+          const candAbs = path.resolve(sc, relCand);
+          if (checkSingleAbsPath(candAbs, guardCfg, isWriteRedir)) {
+            const wsHint = guardCfg.wsLabel || "<ws>";
+            if (redirPrefix) {
+              const kind = isWriteRedir ? "write redirection" : "redirection";
+              const safeVal = fmtSnippet(relCand, 64);
+              const hostTarget = path.join(sc, safeVal);
+              const workTarget = roots.workRoot ? path.join(roots.workRoot, safeVal) : safeVal;
+              return {
+                reason: `MetaFS guardrail: ${kind} \`${fmtSnippet(`${redirPrefix}${relCand}`)}\` in outer shell directory \`${sc}\` resolves to \`${hostTarget}\` outside workspace \`${roots.workRoot}\` — \`cd "${roots.workRoot}"\` first, redirect to \`"${workTarget}"\`, or run via \`metafs exec ${wsHint} --git-shim=readonly -- sh -c '...'\`.`,
+                maskedWord,
+              };
+            }
+            return {
+              reason: `MetaFS guardrail: relative path \`${fmtSnippet(val)}\` in host directory \`${fmtSnippet(sc)}\` targets \`${fmtSnippet(candAbs)}\` outside workspace \`${roots.workRoot}\` — \`cd "${roots.workRoot}"\` first or run via \`metafs exec ${wsHint} --git-shim=readonly -- sh -c '...'\`.`,
+              maskedWord,
+            };
+          }
         }
-        return {
-          reason: `MetaFS guardrail: relative path \`${fmtSnippet(val)}\` in host directory \`${fmtSnippet(sc)}\` targets \`${fmtSnippet(candAbs)}\` outside workspace \`${roots.workRoot}\` — \`cd "${roots.workRoot}"\` first or run via \`metafs exec ${wsHint} --git-shim=readonly -- sh -c '...'\`.`,
-          maskedWord,
-        };
       }
     }
   }
@@ -3319,11 +3509,11 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
       if (exp.denyLabel) {
         return formatShellGuardDeny(`unsafe expansion \`${fmtSnippet(exp.denyLabel)}\` (locale quote or unknown OLDPWD/brace traversal)`, roots, guardCfg);
       }
-      const isSafeExempt = isExemptWord && isSafeBenignWord(w, { allowUnquoted: isPatternWord });
+      const isSafeExempt = isExemptWord && isSafeBenignWord(w, { allowUnquoted: true });
       const checkOutCwdRel =
         !wordAllInWork &&
         (wIdx < cmdIdx
-          ? false
+          ? w.value.includes("=") && cmdBase !== "metafs"
           : wIdx === cmdIdx
             ? w.value.includes("/")
             : cmdBase !== "metafs" && !isExemptWord);
@@ -3344,15 +3534,14 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
           }
         }
         const maskedWord = maskAllowedDirs(effectiveVariant, guardCfg, { wholeToken: true });
-        const hard = findHardForbiddenMatch(maskedWord, guardCfg);
+        const hard = findHardForbiddenMatch(maskedWord, guardCfg, isSafeExempt);
         if (hard) return formatShellGuardDeny(`token \`${fmtSnippet(w.raw || variant)}\` references protected path \`${fmtSnippet(hard)}\``, roots, guardCfg);
         if (!isSafeExempt) {
           const chk = checkCandidateValue(effectiveVariant, maskedWord, activeWordCwds, roots, guardCfg, false, checkOutCwdRel);
           if (chk.reason) return chk.reason;
-        }
-        if (hasControlPlaneKeyword(maskedWord) && BARE_CONTROL_PLANE_RE.test(maskedWord)) {
-          if (isSafeExempt) continue;
-          return formatShellGuardDeny(`token \`${fmtSnippet(w.raw || variant)}\` accesses MetaFS control-plane artifact directly`, roots, guardCfg);
+          if (hasControlPlaneKeyword(maskedWord) && BARE_CONTROL_PLANE_RE.test(maskedWord)) {
+            return formatShellGuardDeny(`token \`${fmtSnippet(w.raw || variant)}\` accesses MetaFS control-plane artifact directly`, roots, guardCfg);
+          }
         }
       }
     }
@@ -3375,10 +3564,8 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
           if (BARE_CONTROL_PLANE_RE.test(maskedBody)) {
             return formatShellGuardDeny(`\`${cmdBase || "command"}\` heredoc references MetaFS control-plane artifact`, roots, guardCfg);
           }
-          for (const dm of redir.heredocBody.match(/\.\.(?:\/[^\s'")\],;]+)+/g) || []) {
-            const dotHit = checkDotDotCandidates(dm, segCwds, guardCfg, false);
-            if (dotHit) return formatShellGuardDeny(`\`${cmdBase || "command"}\` heredoc path \`${fmtSnippet(dotHit)}\` escapes workspace \`work/\``, roots, guardCfg);
-          }
+          const dotHit = checkDotDotCandidates(redir.heredocBody, segCwds, guardCfg, false);
+          if (dotHit) return formatShellGuardDeny(`\`${cmdBase || "command"}\` heredoc path \`${fmtSnippet(dotHit)}\` escapes workspace \`work/\``, roots, guardCfg);
         }
         continue;
       }
@@ -3414,8 +3601,13 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
         if (isWriteRedir && path.isAbsolute(tv) && guardCfg.runtimeOnlyRoots.some((rt) => isInside(path.resolve(tv), rt))) {
           return formatShellGuardDeny(`write redirection \`${redir.op} ${fmtSnippet(tv)}\` targets read-only runtime bindings directory`, roots, guardCfg);
         }
+        const isExemptHereString =
+          isHereString &&
+          isBenignDataHeredocSink(cmdBase, seg, lex.segments, sIdx, roots) &&
+          !redir.target.hasVarExpansion &&
+          !redir.target.hasLocaleQuote;
         const maskedTv = maskAllowedDirs(tv, guardCfg, { wholeToken: !isHereString });
-        const hardTv = findHardForbiddenMatch(maskedTv, guardCfg);
+        const hardTv = findHardForbiddenMatch(maskedTv, guardCfg, isExemptHereString);
         if (hardTv) {
           return formatShellGuardDeny(`redirection \`${redir.op} ${fmtSnippet(tv)}\` references protected path \`${fmtSnippet(hardTv)}\``, roots, guardCfg);
         }
