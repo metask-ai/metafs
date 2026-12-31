@@ -1003,4 +1003,125 @@ test "E2E Doctor: surfaces .corrupted rows as unhealthy and repairs .corrupted g
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
+
+    // 5. Doctor vs live concurrent `NodeLock` + active build lease on `.corrupted` ghost:
+    //    `sys doctor --repair` MUST NOT delete or release `host_alloc_token` while an active build lease
+    //    or live `NodeLock` is held, preventing port/pool double-lease races!
+    const busy_ghost_id = "ws_busy_corrupt01";
+    const busy_ghost_wp = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, busy_ghost_id, "work" });
+    defer gpa.free(busy_ghost_wp);
+    const busy_ghost_ip = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, busy_ghost_id, "index" });
+    defer gpa.free(busy_ghost_ip);
+    try store.insertWorkspace(&db, .{
+        .node_id = busy_ghost_id,
+        .repo_id = repo_rec.repo_id,
+        .name = "w-busy-ghost",
+        .state = .corrupted,
+        .backend_used = .apfs_clonefile,
+        .work_path = busy_ghost_wp,
+        .index_path = busy_ghost_ip,
+        .origin_kind = .host,
+        .slot = 0,
+        .host_alloc_token = "tok_busy_ghost",
+        .created_at_ms = 20,
+        .updated_at_ms = 20,
+    });
+    try rdb.exec("INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, slot_key, allocated_at_ms) VALUES ('workers', '\"w-ghost\"', '\"w-ghost\"', 'tok_busy_ghost', 'worker', 20);");
+
+    var live_holder = try std.process.spawn(h.io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer {
+        _ = std.c.kill(live_holder.id.?, std.posix.SIG.KILL);
+        _ = live_holder.wait(h.io) catch {};
+    }
+    const lpid: i64 = @intCast(live_holder.id.?);
+    const lstart = store.getProcessStartTimeMs(lpid) orelse return error.TestUnexpectedResult;
+    {
+        var ins = try rdb.prepare("INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode) VALUES (?, ?, 'tok_busy_ghost', 1, 512, 20, 20, 'pooled');");
+        defer ins.deinit();
+        try ins.bindInt64(1, lpid);
+        try ins.bindInt64(2, lstart);
+        try ins.execDone();
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(!j.value.object.get("data").?.object.get("healthy").?.bool);
+    }
+    // Both `.corrupted` row and its `"w-ghost"` host allocation remain intact while lease is alive!
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM workspaces WHERE node_id = 'ws_busy_corrupt01';"));
+    try std.testing.expectEqual(@as(i64, 1), try rdb.queryInt("SELECT COUNT(*) FROM host_resource_allocations WHERE owner_token = 'tok_busy_ghost';"));
+
+    // Once lease is gone, also verify a concurrently held `NodeLock` still defers doctor cleanup;
+    // releasing `NodeLock` then lets `doctor --repair` clean both row and host token cleanly.
+    try rdb.exec("DELETE FROM build_slot_leases WHERE owner_token = 'tok_busy_ghost';");
+    const repo_locks = try h.projectLocksDir(gpa);
+    defer gpa.free(repo_locks);
+    {
+        var held_lock = try store.NodeLock.acquire(h.io, repo_locks, busy_ghost_id);
+        defer held_lock.release();
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM workspaces WHERE node_id = 'ws_busy_corrupt01';"));
+        try std.testing.expectEqual(@as(i64, 1), try rdb.queryInt("SELECT COUNT(*) FROM host_resource_allocations WHERE owner_token = 'tok_busy_ghost';"));
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "doctor", "--repair", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        try std.testing.expect(j.value.object.get("data").?.object.get("healthy").?.bool);
+    }
+    try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM workspaces WHERE node_id = 'ws_busy_corrupt01';"));
+    try std.testing.expectEqual(@as(i64, 0), try rdb.queryInt("SELECT COUNT(*) FROM host_resource_allocations WHERE owner_token = 'tok_busy_ghost';"));
+
+    // 6. Actionable self-correcting `restore` hint (#37) when an on-disk directory containing preserved ignored files blocks a target file.
+    try h.writeFile(h.repo_root, ".gitignore", "*.ign\n");
+    {
+        var g1 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", ".gitignore" }, false);
+        defer g1.deinit(gpa);
+        var g2 = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "add gitignore" }, false);
+        defer g2.deinit(gpa);
+    }
+    var w3_work: []u8 = undefined;
+    {
+        const rc = try h.runCli(&.{ "metafs", "create", "w3", "--json" });
+        defer gpa.free(rc.stdout);
+        defer gpa.free(rc.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rc.code);
+        var jc = try parseJsonTree(gpa, rc.stdout);
+        defer jc.deinit();
+        w3_work = try gpa.dupe(u8, jc.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(w3_work);
+
+    const src_txt = try Dir.path.join(gpa, &.{ w3_work, "src.txt" });
+    defer gpa.free(src_txt);
+    try Dir.cwd().deleteFile(h.io, src_txt);
+    try h.writeFile(w3_work, "src.txt/keep.ign", "preserved-ignored\n");
+    {
+        const rr = try h.runCli(&.{ "metafs", "restore", "w3", "w3@base", "--discard-changes", "--json" });
+        defer gpa.free(rr.stdout);
+        defer gpa.free(rr.stderr);
+        try std.testing.expectEqual(core.ExitCode.git_conflict, rr.code);
+        var jr = try parseJsonTree(gpa, rr.stdout);
+        defer jr.deinit();
+        const err_obj = jr.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("GIT_FAILED", err_obj.get("code").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "directory") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("hint").?.string, "--clean-ignored") != null);
+    }
+    {
+        const rr_ok = try h.runCli(&.{ "metafs", "restore", "w3", "w3@base", "--discard-changes", "--clean-ignored", "--json" });
+        defer gpa.free(rr_ok.stdout);
+        defer gpa.free(rr_ok.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rr_ok.code);
+    }
 }

@@ -1013,8 +1013,8 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             .exit_code => |code| return code,
         };
         if (ws.state != .ready) {
-            ws.deinit(a);
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "workspace is not in ready state", false, "run `metafs sys doctor --repair` or remove the workspace");
+            defer ws.deinit(a);
+            return commands.emitWorkspaceNotReadyError(a, env, t_cmd, env.dry_run, "workspace", ws.name, ws.state);
         }
         ws_opt = ws;
     }
@@ -1075,24 +1075,32 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             .t_cmd = t_cmd,
         });
         if (res.exit_code != 0) return @enumFromInt(res.exit_code);
+        const interrupted = res.term_signal != null or res.forwarded_signal != null or res.lease_retained;
+        var warm_warnings: std.ArrayList([]const u8) = .empty;
+        defer warm_warnings.deinit(a);
+        if (interrupted) {
+            warm_warnings.append(a, "skipped warm_dirs harvest because command was interrupted by signal or left background processes alive") catch {};
+        }
 
         var harvested: std.ArrayList([]const u8) = .empty;
         defer harvested.deinit(a);
-        for (cfg.warm_dirs) |wd| {
-            const did = harvestOneWarmDir(
-                a,
-                env.io,
-                ctx.repo_store,
-                ctx.locks_dir,
-                ws.work_path,
-                if (ws.cursor_commit_sha.len > 0) ws.cursor_commit_sha else null,
-                wd,
-                cfg.build.warm_max_mb,
-                backend,
-                true,
-                null,
-            ) catch false;
-            if (did) harvested.append(a, core.normalizeConfigRelPath(wd.path)) catch {};
+        if (!interrupted) {
+            for (cfg.warm_dirs) |wd| {
+                const did = harvestOneWarmDir(
+                    a,
+                    env.io,
+                    ctx.repo_store,
+                    ctx.locks_dir,
+                    ws.work_path,
+                    if (ws.cursor_commit_sha.len > 0) ws.cursor_commit_sha else null,
+                    wd,
+                    cfg.build.warm_max_mb,
+                    backend,
+                    true,
+                    null,
+                ) catch false;
+                if (did) harvested.append(a, core.normalizeConfigRelPath(wd.path)) catch {};
+            }
         }
 
         if (env.json) {
@@ -1100,8 +1108,9 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
                 .target = from_raw,
                 .warm_dirs = dir_names,
                 .harvested = harvested.items,
-            }, .{}, &.{});
+            }, .{}, warm_warnings.items);
         }
+        for (warm_warnings.items) |w| env.stderr.print("warning: {s}\n", .{w}) catch {};
         env.stdout.print("warmed {d}/{d} dir(s) from {s}\n", .{ harvested.items.len, dir_names.len, from_raw }) catch {};
         return .ok;
     }
@@ -1202,24 +1211,32 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
         .t_cmd = t_cmd,
     });
     if (res.exit_code != 0) return @enumFromInt(res.exit_code);
+    const interrupted = res.term_signal != null or res.forwarded_signal != null or res.lease_retained;
+    var warm_warnings: std.ArrayList([]const u8) = .empty;
+    defer warm_warnings.deinit(a);
+    if (interrupted) {
+        warm_warnings.append(a, "skipped warm_dirs harvest because command was interrupted by signal or left background processes alive") catch {};
+    }
 
     var harvested: std.ArrayList([]const u8) = .empty;
     defer harvested.deinit(a);
-    for (cfg.warm_dirs) |wd| {
-        const did = harvestOneWarmDir(
-            a,
-            env.io,
-            ctx.repo_store,
-            ctx.locks_dir,
-            stage_work,
-            if (head_sha_opt) |*s| s[0..] else null,
-            wd,
-            cfg.build.warm_max_mb,
-            backend,
-            true,
-            null,
-        ) catch false;
-        if (did) harvested.append(a, core.normalizeConfigRelPath(wd.path)) catch {};
+    if (!interrupted) {
+        for (cfg.warm_dirs) |wd| {
+            const did = harvestOneWarmDir(
+                a,
+                env.io,
+                ctx.repo_store,
+                ctx.locks_dir,
+                stage_work,
+                if (head_sha_opt) |*s| s[0..] else null,
+                wd,
+                cfg.build.warm_max_mb,
+                backend,
+                true,
+                null,
+            ) catch false;
+            if (did) harvested.append(a, core.normalizeConfigRelPath(wd.path)) catch {};
+        }
     }
 
     if (env.json) {
@@ -1227,8 +1244,9 @@ pub fn cmdWarm(env: commands.ExecEnv, args: args_mod.WarmArgs) core.ExitCode {
             .target = "host",
             .warm_dirs = dir_names,
             .harvested = harvested.items,
-        }, .{}, &.{});
+        }, .{}, warm_warnings.items);
     }
+    for (warm_warnings.items) |w| env.stderr.print("warning: {s}\n", .{w}) catch {};
     env.stdout.print("warmed {d}/{d} dir(s) from host\n", .{ harvested.items.len, dir_names.len }) catch {};
     return .ok;
 }

@@ -582,6 +582,63 @@ pub const Db = struct {
         return db;
     }
 
+    pub const ReadOnlyOpenResult = struct {
+        db: Db,
+        /// `true` iff standard WAL read-only open failed (e.g. `0o555` / Seatbelt dir where
+        /// `-shm` cannot be created) and we fell back to `immutable=1`.
+        degraded_immutable: bool,
+    };
+
+    /// Opens an existing SQLite DB strictly read-only without mutating schema or data.
+    /// - When `prefer_immutable_when_no_wal` is true and `<path_plain>-wal` is absent on disk,
+    ///   opens with `immutable=1` directly so `--dry-run` / read-only queries create ZERO
+    ///   `-shm`/`-wal` sidecar files while reading 100% of committed pages.
+    /// - Otherwise tries `openFileReadOnly` and probes page 1 (`getUserVersion()`) before
+    ///   returning; if WAL `-shm` creation is blocked (read-only directory / sandbox), closes
+    ///   the handle and falls back to `openFileReadOnlyImmutable` + page-1 probe.
+    pub fn openFileReadOnlyAuto(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        path_z: [:0]const u8,
+        path_plain: []const u8,
+        prefer_immutable_when_no_wal: bool,
+    ) Error!ReadOnlyOpenResult {
+        const parent_dir = std.Io.Dir.path.dirname(path_plain) orelse ".";
+        const dir_writable = blk_w: {
+            std.Io.Dir.cwd().access(io, parent_dir, .{ .write = true }) catch break :blk_w false;
+            break :blk_w true;
+        };
+        var wal_absent = false;
+        if (prefer_immutable_when_no_wal) {
+            if (std.fmt.allocPrint(allocator, "{s}-wal", .{path_plain})) |wal_path| {
+                defer allocator.free(wal_path);
+                if (std.Io.Dir.cwd().statFile(io, wal_path, .{ .follow_symlinks = true })) |_| {
+                    wal_absent = false;
+                } else |err| switch (err) {
+                    error.FileNotFound => wal_absent = true,
+                    else => wal_absent = false,
+                }
+            } else |_| {}
+        }
+
+        if (dir_writable and (!prefer_immutable_when_no_wal or !wal_absent)) {
+            if (openFileReadOnly(path_z)) |db_val| {
+                var db = db_val;
+                if (db.getUserVersion()) |_| {
+                    return .{ .db = db, .degraded_immutable = false };
+                } else |_| {
+                    db.close();
+                }
+            } else |_| {}
+        }
+
+        var imm_db = try openFileReadOnlyImmutable(allocator, path_plain);
+        errdefer imm_db.close();
+        _ = try imm_db.getUserVersion();
+        const planned_immutable = prefer_immutable_when_no_wal and wal_absent and dir_writable;
+        return .{ .db = imm_db, .degraded_immutable = !planned_immutable };
+    }
+
     fn initConnectionPragmas(self: *Db, file_backed: bool) Error!void {
         // busy_timeout MUST be installed first so WAL negotiation waits rather than failing fast.
         self.exec("PRAGMA busy_timeout = 5000;") catch return error.PragmaInitFailed;
@@ -831,9 +888,29 @@ pub const Db = struct {
         var committed = false;
         defer if (!committed) self.rollback();
         try self.exec(host_resources_schema_sql);
+        if (!(try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"))) {
+            try self.exec("ALTER TABLE host_resource_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
+        }
         try self.exec("PRAGMA user_version = 1;");
         try self.commit();
         committed = true;
+    }
+
+    /// Read-only schema validation for existing project `state.db` (`PRAGMA user_version = 5`).
+    /// Accepts pre-migration v2.0.0..v2.0.2 DBs (before additive `resource_locks` / `slot_key`
+    /// migrations) without executing DDL or mutating the database on `--dry-run` / read-only commands.
+    pub fn validateSchemaV2ReadOnly(self: *Db) Error!void {
+        const uv = try self.getUserVersion();
+        if (uv > 5) return error.UnsupportedFutureSchema;
+        if (uv == 5 and
+            (try self.hasTable("repos")) and
+            (try self.hasTable("workspaces")) and
+            (try self.hasTable("snapshot_cache")) and
+            (try self.hasTable("deleted_workspaces")))
+        {
+            return;
+        }
+        return error.UnsupportedLegacySchema;
     }
 
     /// Ensures the project database is initialized to schema v5 (`PRAGMA user_version = 5`).

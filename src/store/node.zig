@@ -209,26 +209,60 @@ pub fn insertWorkspace(db: *Db, input: types.WorkspaceInsert) Error!void {
     try stmt.execDone();
 }
 
-/// Resolves repo-relative `work_path`, `index_path`, and `ephemeral_root_path` stored in
-/// `<repo>/.metafs/state.db` against the live canonical `repo_store` directory.
+fn isExactInStoreWorkspaceTail(tail: []const u8, node_id: []const u8) bool {
+    if (node_id.len == 0) return false;
+    if (std.mem.startsWith(u8, tail, "nodes/")) {
+        const rest = tail["nodes/".len..];
+        if (!std.mem.startsWith(u8, rest, node_id)) return false;
+        const leaf = rest[node_id.len..];
+        return std.mem.eql(u8, leaf, "/work") or std.mem.eql(u8, leaf, "/index");
+    }
+    if (std.mem.startsWith(u8, tail, "ephemeral/")) {
+        const rest = tail["ephemeral/".len..];
+        return std.mem.eql(u8, rest, node_id);
+    }
+    return false;
+}
+
+fn relocateInStorePathIfNeeded(
+    allocator: std.mem.Allocator,
+    repo_store: []const u8,
+    node_id: []const u8,
+    stored: []const u8,
+) Error!?[]u8 {
+    if (!std.Io.Dir.path.isAbsolute(stored)) {
+        return try layout.resolveProjectPath(allocator, repo_store, stored);
+    }
+    const marker = "/.metafs/";
+    if (std.mem.lastIndexOf(u8, stored, marker)) |idx| {
+        const tail = stored[idx + marker.len ..];
+        if (isExactInStoreWorkspaceTail(tail, node_id)) {
+            const candidate = try layout.resolveProjectPath(allocator, repo_store, tail);
+            if (!std.mem.eql(u8, candidate, stored)) return candidate;
+            allocator.free(candidate);
+        }
+    }
+    return null;
+}
+
+/// Resolves repo-relative (or relocated in-store `<old_repo>/.metafs/...`) `work_path`,
+/// `index_path`, and `ephemeral_root_path` stored in `<repo>/.metafs/state.db` against
+/// the live canonical `repo_store` directory while leaving external `--ws-root` paths intact.
 pub fn hydrateWorkspacePaths(
     allocator: std.mem.Allocator,
     repo_store: []const u8,
     ws: *types.WorkspaceRecord,
 ) Error!void {
-    if (!std.Io.Dir.path.isAbsolute(ws.work_path)) {
-        const abs = try layout.resolveProjectPath(allocator, repo_store, ws.work_path);
+    if (try relocateInStorePathIfNeeded(allocator, repo_store, ws.node_id, ws.work_path)) |abs| {
         allocator.free(ws.work_path);
         ws.work_path = abs;
     }
-    if (!std.Io.Dir.path.isAbsolute(ws.index_path)) {
-        const abs = try layout.resolveProjectPath(allocator, repo_store, ws.index_path);
+    if (try relocateInStorePathIfNeeded(allocator, repo_store, ws.node_id, ws.index_path)) |abs| {
         allocator.free(ws.index_path);
         ws.index_path = abs;
     }
     if (ws.ephemeral_root_path) |ep| {
-        if (!std.Io.Dir.path.isAbsolute(ep)) {
-            const abs = try layout.resolveProjectPath(allocator, repo_store, ep);
+        if (try relocateInStorePathIfNeeded(allocator, repo_store, ws.node_id, ep)) |abs| {
             allocator.free(ep);
             ws.ephemeral_root_path = abs;
         }

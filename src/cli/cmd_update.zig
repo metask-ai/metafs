@@ -236,7 +236,7 @@ fn pushSegmentsReversed(
     allocator: std.mem.Allocator,
     pending: *std.ArrayList([]u8),
     rel_path: []const u8,
-) !void {
+) !usize {
     var segs: std.ArrayList([]const u8) = .empty;
     defer segs.deinit(allocator);
     var it = std.mem.splitScalar(u8, rel_path, '/');
@@ -251,6 +251,7 @@ fn pushSegmentsReversed(
         errdefer allocator.free(dup);
         try pending.append(allocator, dup);
     }
+    return segs.items.len;
 }
 
 /// Validates that `link_target` placed inside `rel_dir` (relative to `root_abs`) is a
@@ -270,31 +271,9 @@ fn validateSymlinkTargetWithinTree(
         return error.SymlinkEscape;
     }
 
-    // 1. Pure lexical depth guard from `rel_dir`.
-    var depth: usize = 0;
-    if (rel_dir.len > 0) {
-        var dir_it = std.mem.splitScalar(u8, rel_dir, '/');
-        while (dir_it.next()) |seg| {
-            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-            if (std.mem.eql(u8, seg, "..")) return error.SymlinkEscape;
-            depth += 1;
-        }
-    }
-    {
-        var tgt_it = std.mem.splitScalar(u8, link_target, '/');
-        while (tgt_it.next()) |seg| {
-            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-            if (std.mem.eql(u8, seg, "..")) {
-                if (depth == 0) return error.SymlinkEscape;
-                depth -= 1;
-            } else {
-                depth += 1;
-            }
-        }
-    }
-
-    // 2. Tree-rooted symlink-chain walk so chained relative symlinks (e.g. `a/b/up -> ../..`
-    //    followed by `a/b/evil -> up/../outside`) cannot bounce above `root_abs`.
+    // Tree-rooted symlink-chain walk so chained relative symlinks (including `./`,
+    // trailing slashes, non-existent forward targets, and intra-tree `deep -> a/b` + `..`
+    // bounces) stay strictly inside `root_abs` while failing closed on I/O errors or loops.
     var stack: std.ArrayList([]u8) = .empty;
     defer {
         for (stack.items) |s| allocator.free(s);
@@ -304,6 +283,7 @@ fn validateSymlinkTargetWithinTree(
         var dir_it = std.mem.splitScalar(u8, rel_dir, '/');
         while (dir_it.next()) |seg| {
             if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+            if (std.mem.eql(u8, seg, "..")) return error.SymlinkEscape;
             const dup = try allocator.dupe(u8, seg);
             errdefer allocator.free(dup);
             try stack.append(allocator, dup);
@@ -315,7 +295,9 @@ fn validateSymlinkTargetWithinTree(
         for (pending.items) |s| allocator.free(s);
         pending.deinit(allocator);
     }
-    try pushSegmentsReversed(allocator, &pending, link_target);
+    if ((try pushSegmentsReversed(allocator, &pending, link_target)) == 0) {
+        return error.SymlinkEscape;
+    }
 
     var hops: usize = 0;
     while (pending.pop()) |seg| {
@@ -337,7 +319,10 @@ fn validateSymlinkTargetWithinTree(
         const cand_abs = try Dir.path.join(allocator, parts);
         defer allocator.free(cand_abs);
 
-        const st = Dir.cwd().statFile(io, cand_abs, .{ .follow_symlinks = false }) catch continue;
+        const st = Dir.cwd().statFile(io, cand_abs, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return error.SymlinkEscape,
+        };
         if (st.kind == .sym_link) {
             hops += 1;
             if (hops > max_symlink_hops) return error.SymlinkEscape;
@@ -352,7 +337,9 @@ fn validateSymlinkTargetWithinTree(
             }
             const popped = stack.pop().?;
             allocator.free(popped);
-            try pushSegmentsReversed(allocator, &pending, sub_target);
+            if ((try pushSegmentsReversed(allocator, &pending, sub_target)) == 0) {
+                return error.SymlinkEscape;
+            }
         }
     }
 }
@@ -493,6 +480,24 @@ fn dirExists(io: Io, path: []const u8) bool {
     return st.kind == .directory;
 }
 
+/// Verifies `base_abs` and every intermediate component of `rel_sub` is a real non-symlink directory.
+fn isRealDirSubpath(allocator: std.mem.Allocator, io: Io, base_abs: []const u8, rel_sub: []const u8) bool {
+    if (!dirExists(io, base_abs)) return false;
+    var cur = allocator.dupe(u8, base_abs) catch return false;
+    defer allocator.free(cur);
+
+    var it = std.mem.splitScalar(u8, rel_sub, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) return false;
+        const next = Dir.path.join(allocator, &.{ cur, seg }) catch return false;
+        allocator.free(cur);
+        cur = next;
+        if (!dirExists(io, cur)) return false;
+    }
+    return true;
+}
+
 fn fileExists(io: Io, path: []const u8) bool {
     const st = Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
     return st.kind == .file;
@@ -547,9 +552,11 @@ fn syncSkillAndPlugins(
     const home = environ_map.get("HOME") orelse return;
     if (home.len == 0) return;
 
+    if (!dirExists(io, pkg_dir)) return;
+
     const src_skill = Dir.path.join(a, &.{ pkg_dir, "skills", "metafs", "SKILL.md" }) catch return;
     defer a.free(src_skill);
-    if (fileExists(io, src_skill)) {
+    if (isRealDirSubpath(a, io, pkg_dir, "skills/metafs") and fileExists(io, src_skill)) {
         const dst_skill = Dir.path.join(a, &.{ home, ".agents", "skills", "metafs", "SKILL.md" }) catch null;
         defer if (dst_skill) |p| a.free(p);
         if (dst_skill) |ds| {
@@ -563,7 +570,7 @@ fn syncSkillAndPlugins(
 
     const src_plugin = Dir.path.join(a, &.{ pkg_dir, "plugins", "metafs" }) catch return;
     defer a.free(src_plugin);
-    if (!dirExists(io, src_plugin)) return;
+    if (!isRealDirSubpath(a, io, pkg_dir, "plugins/metafs")) return;
 
     const plugin_override = environ_map.get("METAFS_PLUGIN_DIR");
     const gemini_dir = Dir.path.join(a, &.{ home, ".gemini" }) catch return;
@@ -965,6 +972,9 @@ pub fn cmdUpdate(env: commands.ExecEnv, args: args_mod.UpdateArgs) core.ExitCode
 
     const pkg_dir = Dir.path.join(a, &.{ tmp_dir, pkg_name }) catch return .general_error;
     defer a.free(pkg_dir);
+    if (!dirExists(env.io, pkg_dir)) {
+        return json_mod.emitErrorWithOp(env.stdout, env.stderr, env.json, .general_error, t_cmd, null, false, "INVALID_ARCHIVE", "release archive package root is missing or is a symlink", false, "check release package integrity", warnings.items);
+    }
     const extracted_bin = Dir.path.join(a, &.{ pkg_dir, "metafs" }) catch return .general_error;
     defer a.free(extracted_bin);
     const bin_st = Dir.cwd().statFile(env.io, extracted_bin, .{ .follow_symlinks = false }) catch {
@@ -1228,5 +1238,67 @@ test "copyTreeRecursive allows safe intra-tree relative symlinks and rejects abs
         defer gpa.free(evil);
         try Dir.cwd().symLink(io, "up/../outside", evil, .{});
         try std.testing.expectError(error.SymlinkEscape, copyTreeRecursive(gpa, io, src, dst));
+    }
+
+    // 6. `./`, trailing slashes, intra-tree chained `deep -> a/b/c` + `link -> deep/../../a/ok.txt`,
+    //    and non-existent forward symlink targets inside the same archive are allowed; dot-only `"."`/`"./"` rejected;
+    //    and `syncSkillAndPlugins` ignores symlinked `skills` / `plugins` directories outside `pkg_dir`.
+    {
+        const src = try Dir.path.join(gpa, &.{ root, "edge_valid_src" });
+        defer gpa.free(src);
+        const dst = try Dir.path.join(gpa, &.{ root, "edge_valid_dst" });
+        defer gpa.free(dst);
+        const sub_abc = try Dir.path.join(gpa, &.{ src, "a", "b", "c" });
+        defer gpa.free(sub_abc);
+        const late_dir = try Dir.path.join(gpa, &.{ src, "zz_late" });
+        defer gpa.free(late_dir);
+        try Dir.cwd().createDirPath(io, sub_abc);
+        try Dir.cwd().createDirPath(io, late_dir);
+
+        const ok_f = try Dir.path.join(gpa, &.{ src, "a", "ok.txt" });
+        defer gpa.free(ok_f);
+        try Dir.cwd().writeFile(io, .{ .sub_path = ok_f, .data = "ok\n" });
+        const late_f = try Dir.path.join(gpa, &.{ late_dir, "future.txt" });
+        defer gpa.free(late_f);
+        try Dir.cwd().writeFile(io, .{ .sub_path = late_f, .data = "future\n" });
+
+        const deep_link = try Dir.path.join(gpa, &.{ src, "deep" });
+        defer gpa.free(deep_link);
+        try Dir.cwd().symLink(io, "./a/b/c/", deep_link, .{});
+
+        const bounce_ok = try Dir.path.join(gpa, &.{ src, "bounce_ok" });
+        defer gpa.free(bounce_ok);
+        try Dir.cwd().symLink(io, "./deep/../../ok.txt", bounce_ok, .{});
+
+        const fwd_link = try Dir.path.join(gpa, &.{ src, "00_forward" });
+        defer gpa.free(fwd_link);
+        try Dir.cwd().symLink(io, "zz_late/nonexistent_forward_target", fwd_link, .{});
+
+        try copyTreeRecursive(gpa, io, src, dst);
+
+        const dot_src = try Dir.path.join(gpa, &.{ root, "dot_only_src" });
+        defer gpa.free(dot_src);
+        const dot_dst = try Dir.path.join(gpa, &.{ root, "dot_only_dst" });
+        defer gpa.free(dot_dst);
+        try Dir.cwd().createDirPath(io, dot_src);
+        const self_dot = try Dir.path.join(gpa, &.{ dot_src, "self" });
+        defer gpa.free(self_dot);
+        try Dir.cwd().symLink(io, "./", self_dot, .{});
+        try std.testing.expectError(error.SymlinkEscape, copyTreeRecursive(gpa, io, dot_src, dot_dst));
+
+        const outside_skills = try Dir.path.join(gpa, &.{ root, "outside_skills", "metafs" });
+        defer gpa.free(outside_skills);
+        try Dir.cwd().createDirPath(io, outside_skills);
+        const evil_skill = try Dir.path.join(gpa, &.{ outside_skills, "SKILL.md" });
+        defer gpa.free(evil_skill);
+        try Dir.cwd().writeFile(io, .{ .sub_path = evil_skill, .data = "pwned\n" });
+
+        const pkg_sym = try Dir.path.join(gpa, &.{ root, "pkg_sym" });
+        defer gpa.free(pkg_sym);
+        try Dir.cwd().createDirPath(io, pkg_sym);
+        const sym_skills = try Dir.path.join(gpa, &.{ pkg_sym, "skills" });
+        defer gpa.free(sym_skills);
+        try Dir.cwd().symLink(io, Dir.path.dirname(outside_skills).?, sym_skills, .{});
+        try std.testing.expect(!isRealDirSubpath(gpa, io, pkg_sym, "skills/metafs"));
     }
 }

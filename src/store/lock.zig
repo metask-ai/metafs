@@ -73,6 +73,49 @@ pub const NodeLock = struct {
         return .{ .file = file, .io = io, .locked = true };
     }
 
+    pub const ExistingLockProbe = union(enum) {
+        /// Lockfile does not exist on disk (no process can hold an active flock on it,
+        /// because MetaFS never unlinks per-node lockfiles).
+        missing_unlocked,
+        /// Lockfile exists and another open file description currently holds an exclusive flock.
+        contended,
+        /// Lockfile existed on disk and we acquired its exclusive flock without creating dirs/files.
+        acquired: NodeLock,
+    };
+
+    /// Probes/acquires an existing `<locks_dir>/nodes/<node_id>.lock` WITHOUT creating
+    /// directories or lockfiles on disk (safe for `--dry-run` and read-only `doctor`).
+    pub fn tryAcquireExisting(io: std.Io, locks_dir: []const u8, node_id: []const u8) Error!ExistingLockProbe {
+        try layout.validateIdSegment(node_id);
+        var file_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const lock_path = std.fmt.bufPrint(&file_buf, "{s}/nodes/{s}.lock", .{ locks_dir, node_id }) catch return error.InvalidInput;
+        const file = std.Io.Dir.cwd().openFile(io, lock_path, .{ .mode = .read_only }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return .missing_unlocked,
+            else => return error.IoFailed,
+        };
+        errdefer file.close(io);
+        const got = file.tryLock(io, .exclusive) catch return error.LockFailed;
+        if (!got) {
+            file.close(io);
+            return .contended;
+        }
+        return .{ .acquired = .{ .file = file, .io = io, .locked = true } };
+    }
+
+    /// Pure read-only check returning `true` iff `<locks_dir>/nodes/<node_id>.lock` exists
+    /// and is currently held by another open file description (zero disk writes).
+    pub fn isLockedByAnotherReadOnly(io: std.Io, locks_dir: []const u8, node_id: []const u8) bool {
+        return switch (tryAcquireExisting(io, locks_dir, node_id) catch return false) {
+            .missing_unlocked => false,
+            .contended => true,
+            .acquired => |lock_val| blk: {
+                var l = lock_val;
+                l.release();
+                break :blk false;
+            },
+        };
+    }
+
     pub fn release(self: *NodeLock) void {
         if (!self.locked) return;
         self.file.unlock(self.io);

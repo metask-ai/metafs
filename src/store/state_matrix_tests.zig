@@ -746,3 +746,188 @@ test "resource ledger migration adds slot_key, scopes multi-slot idempotency, ha
     try std.testing.expectEqual(@as(i64, 0), try sdb.queryInt("SELECT COUNT(*) FROM deleted_workspaces;"));
     try std.testing.expectEqual(@as(i64, 1), try sdb.queryInt("SELECT COUNT(*) FROM workspaces;"));
 }
+
+test "v2.0.2 pre-slot_key read-only open creates zero sidecars/migrations, NodeLock read-only probe creates zero files, hydrateWorkspacePaths guards nested --ws-root, and IPv6 [::1] port probe blocks in-use ports" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    // 1. Real on-disk v2.0.2 state.db (uv=5 WITHOUT slot_key or resource_locks) opened via openFileReadOnlyAuto + validateSchemaV2ReadOnly.
+    const db_dir = try std.Io.Dir.path.join(gpa, &.{ root, "v202_db" });
+    defer gpa.free(db_dir);
+    try std.Io.Dir.cwd().createDirPath(io, db_dir);
+    const db_plain = try std.Io.Dir.path.join(gpa, &.{ db_dir, "state.db" });
+    defer gpa.free(db_plain);
+    const db_z = try gpa.dupeZ(u8, db_plain);
+    defer gpa.free(db_z);
+    {
+        var wdb = try Db.openFile(db_z);
+        defer wdb.close();
+        try wdb.exec(
+            \\CREATE TABLE repos (repo_id TEXT PRIMARY KEY, host_root_path TEXT NOT NULL, git_dir_path TEXT NOT NULL, ws_root_path TEXT NOT NULL, fs_type TEXT NOT NULL, cow_capability TEXT NOT NULL, default_adapters_json TEXT NOT NULL DEFAULT '[]', default_excludes_json TEXT NOT NULL DEFAULT '[]', created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+            \\CREATE TABLE workspaces (node_id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, backend_used TEXT NOT NULL, work_path TEXT NOT NULL, ephemeral_root_path TEXT, index_path TEXT NOT NULL, base_commit_sha TEXT NOT NULL DEFAULT '', cursor_commit_sha TEXT NOT NULL DEFAULT '', public_base_sha TEXT, next_seq INTEGER NOT NULL DEFAULT 1, origin_commit_sha TEXT, origin_kind TEXT NOT NULL DEFAULT 'host', origin_source_node_id TEXT, origin_source_name TEXT, born_dirty INTEGER NOT NULL DEFAULT 0, host_dirty_state TEXT NOT NULL DEFAULT 'clean', last_export_ref TEXT, last_export_sha TEXT, last_export_tree_sha TEXT, build_generation INTEGER NOT NULL DEFAULT 0, slot INTEGER, host_alloc_token TEXT, slot_values_json TEXT NOT NULL DEFAULT '{}', created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}');
+            \\CREATE TABLE snapshot_cache (commit_sha TEXT PRIMARY KEY);
+            \\CREATE TABLE deleted_workspaces (node_id TEXT PRIMARY KEY);
+            \\CREATE TABLE node_policy_map (node_id TEXT NOT NULL, rel_path TEXT NOT NULL, PRIMARY KEY (node_id, rel_path));
+            \\CREATE TABLE node_seed_entries (node_id TEXT NOT NULL, rel_path TEXT NOT NULL, PRIMARY KEY (node_id, rel_path));
+            \\CREATE TABLE op_journal (op_id TEXT PRIMARY KEY);
+            \\CREATE TABLE build_slot_leases (slot_id INTEGER PRIMARY KEY AUTOINCREMENT, holder_pid INTEGER NOT NULL, pid_start_time_ms INTEGER NOT NULL, jobs_granted INTEGER NOT NULL, mem_budget_mb INTEGER NOT NULL, acquired_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER NOT NULL);
+            \\CREATE TABLE project_slot_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, node_id TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
+            \\CREATE TABLE host_resource_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, owner_token TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
+            \\PRAGMA user_version = 5;
+            \\PRAGMA wal_checkpoint(TRUNCATE);
+        );
+    }
+    const wal_p = try std.fmt.allocPrint(gpa, "{s}-wal", .{db_plain});
+    defer gpa.free(wal_p);
+    const shm_p = try std.fmt.allocPrint(gpa, "{s}-shm", .{db_plain});
+    defer gpa.free(shm_p);
+    std.Io.Dir.cwd().deleteFile(io, wal_p) catch {};
+    std.Io.Dir.cwd().deleteFile(io, shm_p) catch {};
+
+    {
+        var ro = try Db.openFileReadOnlyAuto(gpa, io, db_z, db_plain, true);
+        defer ro.db.close();
+        try std.testing.expect(!ro.degraded_immutable);
+        try ro.db.validateSchemaV2ReadOnly();
+        try std.testing.expect(!(try ro.db.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key")));
+        try std.testing.expect(!(try ro.db.hasTable("resource_locks")));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, wal_p, .{}));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, shm_p, .{}));
+    }
+
+    // Live non-`--dry-run` `openFileReadOnlyAuto(..., false)` on a writable dir with no initial `-wal`
+    // MUST use standard WAL-locking `openFileReadOnly` (NOT `immutable=1`) so concurrent writer WAL
+    // commits made AFTER the reader opened are visible and never clobber B-tree pages under the reader!
+    {
+        var live_ro = try Db.openFileReadOnlyAuto(gpa, io, db_z, db_plain, false);
+        defer live_ro.db.close();
+        try std.testing.expect(!live_ro.degraded_immutable);
+        try std.testing.expectEqual(@as(i64, 0), try live_ro.db.queryInt("SELECT COUNT(*) FROM host_resource_allocations;"));
+
+        var concurrent_writer = try Db.openFile(db_z);
+        defer concurrent_writer.close();
+        try concurrent_writer.exec("INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, allocated_at_ms) VALUES ('__ports__', '29999', '{\"port\":29999}', 'tok_live_wal', 1);");
+
+        // `live_ro` (opened BEFORE `-wal` was recreated by `concurrent_writer`) MUST observe the WAL commit!
+        try std.testing.expectEqual(@as(i64, 1), try live_ro.db.queryInt("SELECT COUNT(*) FROM host_resource_allocations;"));
+        try concurrent_writer.exec("DELETE FROM host_resource_allocations WHERE owner_token = 'tok_live_wal'; PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    std.Io.Dir.cwd().deleteFile(io, wal_p) catch {};
+    std.Io.Dir.cwd().deleteFile(io, shm_p) catch {};
+
+    if (@hasDecl(std.c, "chmod") and (!@hasDecl(std.c, "geteuid") or std.c.geteuid() != 0)) {
+        const db_dir_z = try gpa.dupeZ(u8, db_dir);
+        defer gpa.free(db_dir_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(db_dir_z.ptr, 0o555));
+        defer _ = std.c.chmod(db_dir_z.ptr, 0o755);
+
+        var ro_deg = try Db.openFileReadOnlyAuto(gpa, io, db_z, db_plain, false);
+        defer ro_deg.db.close();
+        try std.testing.expect(ro_deg.degraded_immutable);
+        try ro_deg.db.validateSchemaV2ReadOnly();
+    }
+
+    // 2. NodeLock read-only probes never create locks/nodes or .lock files, and detect active contention.
+    const ghost_locks = try std.Io.Dir.path.join(gpa, &.{ root, "ghost_locks" });
+    defer gpa.free(ghost_locks);
+    try std.testing.expect(!store.NodeLock.isLockedByAnotherReadOnly(io, ghost_locks, "ws_absent"));
+    try std.testing.expect((try store.NodeLock.tryAcquireExisting(io, ghost_locks, "ws_absent")) == .missing_unlocked);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, ghost_locks, .{}));
+
+    const real_locks = try std.Io.Dir.path.join(gpa, &.{ root, "real_locks" });
+    defer gpa.free(real_locks);
+    {
+        var held = try store.NodeLock.acquire(io, real_locks, "ws_busy");
+        defer held.release();
+        try std.testing.expect(store.NodeLock.isLockedByAnotherReadOnly(io, real_locks, "ws_busy"));
+        try std.testing.expect((try store.NodeLock.tryAcquireExisting(io, real_locks, "ws_busy")) == .contended);
+    }
+    try std.testing.expect(!store.NodeLock.isLockedByAnotherReadOnly(io, real_locks, "ws_busy"));
+
+    // 3. hydrateWorkspacePaths relocates legacy absolute in-store paths while keeping nested external --ws-root paths untouched.
+    {
+        var ws_in: store.WorkspaceRecord = .{
+            .node_id = try gpa.dupe(u8, "ws_inner01"),
+            .repo_id = try gpa.dupe(u8, "repo_1"),
+            .name = try gpa.dupe(u8, "w1"),
+            .state = .ready,
+            .backend_used = .apfs_clonefile,
+            .work_path = try gpa.dupe(u8, "/old/repo/.metafs/nodes/ws_inner01/work"),
+            .ephemeral_root_path = try gpa.dupe(u8, "/old/repo/.metafs/ephemeral/ws_inner01"),
+            .index_path = try gpa.dupe(u8, "/old/repo/.metafs/nodes/ws_inner01/index"),
+            .base_commit_sha = try gpa.dupe(u8, ""),
+            .cursor_commit_sha = try gpa.dupe(u8, ""),
+            .public_base_sha = null,
+            .next_seq = 1,
+            .origin_commit_sha = null,
+            .origin_kind = .host,
+            .origin_source_node_id = null,
+            .origin_source_name = null,
+            .born_dirty = false,
+            .host_dirty_state = .clean,
+            .last_export_ref = null,
+            .last_export_sha = null,
+            .last_export_tree_sha = null,
+            .build_generation = 0,
+            .slot = 0,
+            .host_alloc_token = null,
+            .slot_values_json = try gpa.dupe(u8, "{}"),
+            .created_at_ms = 1,
+            .updated_at_ms = 1,
+            .metadata_json = try gpa.dupe(u8, "{}"),
+        };
+        defer ws_in.deinit(gpa);
+        try store.hydrateWorkspacePaths(gpa, "/new/repo/.metafs", &ws_in);
+        try std.testing.expectEqualStrings("/new/repo/.metafs/nodes/ws_inner01/work", ws_in.work_path);
+        try std.testing.expectEqualStrings("/new/repo/.metafs/nodes/ws_inner01/index", ws_in.index_path);
+        try std.testing.expectEqualStrings("/new/repo/.metafs/ephemeral/ws_inner01", ws_in.ephemeral_root_path.?);
+
+        const ext_nested = "/outer/.metafs/nodes/ws_outer99/work/.zig-cache/tmp/ext_ws/ws_inner01/work";
+        gpa.free(ws_in.work_path);
+        ws_in.work_path = try gpa.dupe(u8, ext_nested);
+        try store.hydrateWorkspacePaths(gpa, "/new/repo/.metafs", &ws_in);
+        try std.testing.expectEqualStrings(ext_nested, ws_in.work_path);
+    }
+
+    // 4. IPv6 [::1] IPV6_V6ONLY=1 listener is detected by isLoopbackPortFree and skipped by claimHostPorts.
+    const posix = std.posix;
+    const v6_rc = posix.system.socket(posix.AF.INET6, posix.SOCK.STREAM, 0);
+    if (posix.errno(v6_rc) == .SUCCESS) {
+        const v6_fd: posix.fd_t = @intCast(v6_rc);
+        defer _ = posix.system.close(v6_fd);
+        const opt_v6only: ?u32 = if (@import("builtin").os.tag.isDarwin()) 27 else if (@import("builtin").os.tag == .linux) 26 else null;
+        if (opt_v6only) |opt| {
+            const one: c_int = 1;
+            _ = posix.system.setsockopt(v6_fd, posix.IPPROTO.IPV6, opt, @ptrCast(&one), @sizeOf(c_int));
+        }
+        var in6 = [_]u8{0} ** 16;
+        in6[15] = 1;
+        var bind_addr: posix.sockaddr.in6 = .{
+            .port = 0,
+            .flowinfo = 0,
+            .addr = in6,
+            .scope_id = 0,
+        };
+        if (posix.errno(posix.system.bind(v6_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in6))) == .SUCCESS and
+            posix.errno(posix.system.listen(v6_fd, 1)) == .SUCCESS)
+        {
+            var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
+            try std.testing.expectEqual(posix.E.SUCCESS, posix.errno(posix.system.getsockname(v6_fd, @ptrCast(&bind_addr), &addr_len)));
+            const v6_port = std.mem.bigToNative(u16, bind_addr.port);
+            if (v6_port >= 1024 and v6_port < 65530) {
+                try std.testing.expect(!store.isLoopbackPortFree(v6_port));
+                var rdb = try Db.openMemory();
+                defer rdb.close();
+                try rdb.initHostResourcesSchema();
+                const claimed = try store.claimHostPorts(gpa, &rdb, "tok_v6", "__ports__", "api", 1, v6_port, v6_port + 4, 10);
+                defer gpa.free(claimed);
+                try std.testing.expect(claimed[0] != v6_port);
+            }
+        }
+    }
+}

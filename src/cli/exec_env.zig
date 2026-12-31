@@ -19,8 +19,10 @@ const Io = std.Io;
 const Dir = Io.Dir;
 
 var active_child_pgid: std.atomic.Value(std.posix.pid_t) = .init(0);
+var active_forwarded_sig: std.atomic.Value(c_int) = .init(0);
 
 fn forwardSignalHandler(sig: std.posix.SIG) callconv(.c) void {
+    active_forwarded_sig.store(@intCast(@intFromEnum(sig)), .release);
     const pgid = active_child_pgid.load(.acquire);
     if (pgid > 0) {
         _ = std.c.kill(-pgid, sig);
@@ -56,7 +58,11 @@ pub const BarrierSpawnOptions = struct {
 pub const BarrierSpawnResult = struct {
     exit_code: u8,
     child_pgid: i64,
+    /// Non-null ONLY when the direct child terminated due to a signal (`WIFSIGNALED`).
     term_signal: ?c_int = null,
+    /// Non-null when `metafs` caught and forwarded `SIGINT`/`SIGTERM` to `-child_pgid`,
+    /// even if the direct child trapped the signal and exited normally (`WIFEXITED`).
+    forwarded_signal: ?c_int = null,
 };
 
 pub const BarrierSpawnError = error{
@@ -323,6 +329,9 @@ pub fn spawnWithLaunchBarrier(
     var prev_int: std.posix.Sigaction = undefined;
     var prev_term: std.posix.Sigaction = undefined;
     if (opts.install_signals) {
+        std.debug.assert(active_child_pgid.load(.acquire) == 0);
+        active_forwarded_sig.store(0, .release);
+        active_child_pgid.store(pid, .release);
         const sa: std.posix.Sigaction = .{
             .handler = .{ .handler = forwardSignalHandler },
             .mask = std.posix.sigemptyset(),
@@ -330,13 +339,12 @@ pub fn spawnWithLaunchBarrier(
         };
         std.posix.sigaction(std.posix.SIG.INT, &sa, &prev_int);
         std.posix.sigaction(std.posix.SIG.TERM, &sa, &prev_term);
-        std.debug.assert(active_child_pgid.load(.acquire) == 0);
-        active_child_pgid.store(pid, .release);
     }
     defer if (opts.install_signals) {
-        active_child_pgid.store(0, .release);
         std.posix.sigaction(std.posix.SIG.INT, &prev_int, null);
         std.posix.sigaction(std.posix.SIG.TERM, &prev_term, null);
+        active_child_pgid.store(0, .release);
+        active_forwarded_sig.store(0, .release);
     };
 
     const go_tok = [1]u8{'G'};
@@ -378,11 +386,13 @@ pub fn spawnWithLaunchBarrier(
     }
 
     const status = waitpidRetry(pid) orelse return error.WaitFailed;
+    const fwd_raw: c_int = if (opts.install_signals) active_forwarded_sig.swap(0, .acq_rel) else 0;
     const dec = decodeWaitStatus(status);
     return .{
         .exit_code = dec.code,
         .child_pgid = pgid,
         .term_signal = dec.sig,
+        .forwarded_signal = if (fwd_raw != 0) fwd_raw else null,
     };
 }
 
@@ -1064,15 +1074,28 @@ fn finalizeResources(
     forwarded_sig: ?c_int,
 ) bool {
     if (child_pgid > 0 and store.isProcessGroupAlive(child_pgid)) {
+        const neg_pgid: std.posix.pid_t = -@as(std.posix.pid_t, @intCast(child_pgid));
         if (forwarded_sig) |sig| {
             if (sig == @intFromEnum(std.posix.SIG.INT)) {
-                _ = std.c.kill(-@as(std.posix.pid_t, @intCast(child_pgid)), std.posix.SIG.INT);
+                _ = std.c.kill(neg_pgid, std.posix.SIG.INT);
             } else if (sig == @intFromEnum(std.posix.SIG.TERM)) {
-                _ = std.c.kill(-@as(std.posix.pid_t, @intCast(child_pgid)), std.posix.SIG.TERM);
+                _ = std.c.kill(neg_pgid, std.posix.SIG.TERM);
             }
         }
         var waited_ms: u32 = 0;
+        var escalated_term = false;
         while (waited_ms < 500 and store.isProcessGroupAlive(child_pgid)) {
+            // POSIX non-interactive shells (`sh -c`) start background `cmd &` jobs with
+            // `SIGINT=SIG_IGN`. If an interrupted session (`SIGINT`) still has lingering
+            // grandchildren after 150ms, escalate to `SIGTERM` to sweep them cleanly.
+            if (!escalated_term and waited_ms >= 150) {
+                if (forwarded_sig) |sig| {
+                    if (sig == @intFromEnum(std.posix.SIG.INT)) {
+                        _ = std.c.kill(neg_pgid, std.posix.SIG.TERM);
+                        escalated_term = true;
+                    }
+                }
+            }
             io.sleep(Io.Duration.fromMilliseconds(25), .awake) catch break;
             waited_ms += 25;
         }
@@ -1117,13 +1140,13 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
     defer ws.deinit(a);
 
     if (ws.state != .ready) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "env requires a ready workspace", false, "");
+        return commands.emitWorkspaceNotReadyError(a, env, t_cmd, env.dry_run, "workspace", ws.name, ws.state);
     }
 
     var eff = loadEffectiveNodeState(a, env.io, &ctx.repo, &ws) catch |err| switch (err) {
-        error.LegacyAdaptersRemoved => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "CONFIG_V1_ADAPTERS_REMOVED", "adapters were removed in v2.0.0; declare warm_dirs / exclude_dirs instead", false, "update .metafs.json to version 2"),
-        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json", false, ""),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CONFIG_READ_FAILED", "failed to read effective workspace config", false, ""),
+        error.LegacyAdaptersRemoved => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "CONFIG_V1_ADAPTERS_REMOVED", "adapters were removed in v2.0.0; declare warm_dirs / exclude_dirs instead", false, "update .metafs.json to version 2"),
+        error.InvalidConfig => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_CONFIG", "invalid .metafs.json / .metafs/config.json", false, "run `metafs help config` and fix JSON syntax or unknown fields"),
+        else => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "CONFIG_READ_FAILED", "failed to read effective workspace config", false, "check permissions on .metafs.json / .metafs/config.json"),
     };
     defer eff.deinit(a);
 
@@ -1142,7 +1165,7 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
         .ephemeral_dir = eph_dir,
         .build_jobs = eff_jobs,
     }) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to compute environment plan", false, "");
+        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "INTERNAL_ERROR", "failed to compute environment plan", false, "retry command");
     };
     defer plan.deinit(a);
 
@@ -1158,17 +1181,28 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
     defer if (shim_plan_opt) |*sp| sp.deinit(a);
     if (eff_git_shim == .readonly) {
         if (ws.index_path.len == 0) {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "MISSING_INDEX", "workspace lacks index_path required for --git-shim=readonly", false, "");
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "MISSING_INDEX", "workspace lacks index_path required for --git-shim=readonly", false, "run `metafs sys doctor` or recreate the workspace");
         }
-        const ro_dir = refreshRoGitDirForReadonlyShim(a, env.io, &ctx, &ws, env.environ_map, &shim_warnings) orelse {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "ro-gitdir unavailable for --git-shim=readonly (fail closed; never falls back to host .git)", false, "run `metafs sys doctor` or verify repository git_dir");
-        };
-        ro_gitdir_owned = ro_dir;
-        shim_plan_opt = git_shim.prepareReadonlyEnv(a, env.io, ctx.repo_store, env.environ_map, &ctx.repo, &ws, ro_dir) catch |err| {
-            const msg = std.fmt.allocPrint(a, "failed to prepare read-only git shim: {s}", .{@errorName(err)}) catch "failed to prepare read-only git shim";
-            defer if (!std.mem.eql(u8, msg, "failed to prepare read-only git shim")) a.free(msg);
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", msg, false, "ensure real git is installed and present in PATH");
-        };
+        if (env.dry_run) {
+            const nd = Dir.path.dirname(ws.work_path) orelse ctx.repo.ws_root_path;
+            const ro_dir = Dir.path.join(a, &.{ nd, "ro-gitdir" }) catch return .general_error;
+            ro_gitdir_owned = ro_dir;
+            shim_plan_opt = git_shim.planReadonlyEnvDryRun(a, env.io, ctx.repo_store, env.environ_map, &ws, ro_dir) catch |err| {
+                const msg = std.fmt.allocPrint(a, "failed to preview read-only git shim: {s}", .{@errorName(err)}) catch "failed to preview read-only git shim";
+                defer if (!std.mem.eql(u8, msg, "failed to preview read-only git shim")) a.free(msg);
+                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, true, "INTERNAL_ERROR", msg, false, "ensure real git is installed and present in PATH");
+            };
+        } else {
+            const ro_dir = refreshRoGitDirForReadonlyShim(a, env.io, &ctx, &ws, env.environ_map, &shim_warnings) orelse {
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "ro-gitdir unavailable for --git-shim=readonly (fail closed; never falls back to host .git)", false, "run `metafs sys doctor` or verify repository git_dir");
+            };
+            ro_gitdir_owned = ro_dir;
+            shim_plan_opt = git_shim.prepareReadonlyEnv(a, env.io, ctx.repo_store, env.environ_map, &ctx.repo, &ws, ro_dir) catch |err| {
+                const msg = std.fmt.allocPrint(a, "failed to prepare read-only git shim: {s}", .{@errorName(err)}) catch "failed to prepare read-only git shim";
+                defer if (!std.mem.eql(u8, msg, "failed to prepare read-only git shim")) a.free(msg);
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", msg, false, "ensure real git is installed and present in PATH");
+            };
+        }
     }
 
     var merged_entries: std.ArrayList(core.EnvEntry) = .empty;
@@ -1197,12 +1231,15 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
     for (shim_warnings.items) |sw| combined_warnings.append(a, sw) catch {};
 
     const out_entries: []const core.EnvEntry = if (eff.bindings_frozen) |*frozen| blk: {
-        const rb = bindings_cli.refreshBindingsForRelocatedRepo(a, env.io, ctx.repo_store, ws.node_id, frozen) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to refresh relocated workspace bindings", false, "");
+        const rb = (if (env.dry_run)
+            bindings_cli.rebindFrozenBindingsForRepoStore(a, ctx.repo_store, ws.node_id, frozen)
+        else
+            bindings_cli.refreshBindingsForRelocatedRepo(a, env.io, ctx.repo_store, ws.node_id, frozen)) catch {
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "INTERNAL_ERROR", "failed to refresh relocated workspace bindings", false, "check permissions on <repo>/.metafs/runtime");
         };
         rebound_opt = rb;
         const merged = bindings_cli.mergeBindingsEnv(a, base_entries, &rebound_opt.?.frozen) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to merge workspace binding environment", false, "");
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "INTERNAL_ERROR", "failed to merge workspace binding environment", false, "check bindings.env configuration in .metafs.json");
         };
         binding_env_opt = merged;
         combined_warnings.appendSlice(a, binding_env_opt.?.warnings) catch return .general_error;
@@ -1240,9 +1277,10 @@ pub fn cmdEnv(env: commands.ExecEnv, args: args_mod.EnvArgs) core.ExitCode {
 // Internal shared exec runner (reused by `exec` and `try`)
 // ---------------------------------------------------------------------------
 
-const ExecOutcome = struct {
+pub const ExecOutcome = struct {
     exit_code: u8,
     term_signal: ?c_int = null,
+    forwarded_signal: ?c_int = null,
     lease_retained: bool = false,
 };
 
@@ -1290,13 +1328,13 @@ fn runExecCore(
 
     var eff = loadEffectiveNodeState(a, env.io, &ctx.repo, ws) catch |err| switch (err) {
         error.LegacyAdaptersRemoved => {
-            return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "CONFIG_V1_ADAPTERS_REMOVED", "adapters were removed in v2.0.0; declare warm_dirs / exclude_dirs instead", false, "update .metafs.json to version 2")) };
+            return .{ .err_exit = @intFromEnum(json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, dry_run_only, "CONFIG_V1_ADAPTERS_REMOVED", "adapters were removed in v2.0.0; declare warm_dirs / exclude_dirs instead", false, "update .metafs.json to version 2")) };
         },
         error.InvalidConfig => {
-            return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json / .metafs/config.json", false, "")) };
+            return .{ .err_exit = @intFromEnum(json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, dry_run_only, "INVALID_CONFIG", "invalid .metafs.json / .metafs/config.json", false, "run `metafs help config` and fix JSON syntax or unknown fields")) };
         },
         else => {
-            return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CONFIG_READ_FAILED", "failed to read effective workspace config", false, "")) };
+            return .{ .err_exit = @intFromEnum(json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, dry_run_only, "CONFIG_READ_FAILED", "failed to read effective workspace config", false, "check permissions on .metafs.json / .metafs/config.json")) };
         },
     };
     defer eff.deinit(a);
@@ -1307,6 +1345,23 @@ fn runExecCore(
     const res_cfg_ptr: ?*const core.ResourcesConfig = if (eff.cfg.resources) |*rc| rc else null;
     const lock_specs = resolveLockSpecs(a, locks, res_cfg_ptr) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
     defer if (lock_specs.len > 0) a.free(lock_specs);
+    for (lock_specs) |lspec| {
+        if (lspec.count > lspec.capacity) {
+            const msg = std.fmt.allocPrint(
+                a,
+                "requested --lock {s}:{d} exceeds configured capacity {d}",
+                .{ lspec.name, lspec.count, lspec.capacity },
+            ) catch "requested --lock count exceeds configured resource capacity";
+            defer if (!std.mem.eql(u8, msg, "requested --lock count exceeds configured resource capacity")) a.free(msg);
+            const hint = std.fmt.allocPrint(
+                a,
+                "pass `--lock {s}:{d}` (<= {d}) or raise `\"resources\": {{ \"{s}\": {d} }}` in .metafs.json / .metafs/config.json",
+                .{ lspec.name, lspec.capacity, lspec.capacity, lspec.name, lspec.count },
+            ) catch "lower --lock count or raise capacity in .metafs.json `resources`";
+            defer if (!std.mem.eql(u8, hint, "lower --lock count or raise capacity in .metafs.json `resources`")) a.free(hint);
+            return .{ .err_exit = @intFromEnum(json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, dry_run_only, "LOCK_EXCEEDS_CAPACITY", msg, false, hint)) };
+        }
+    }
     const locks_csv_opt = formatLocksCsv(a, lock_specs) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
     defer if (locks_csv_opt) |s| a.free(s);
 
@@ -1373,7 +1428,7 @@ fn runExecCore(
             .validate_node_ready = true,
         }) catch |err| switch (err) {
             error.NodeNotReady => {
-                return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "workspace is no longer ready", false, "")) };
+                return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "workspace is no longer in ready state", false, "run `metafs sys doctor --repair` or inspect `metafs ls`")) };
             },
             error.NodeBusy => {
                 return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "another operation is pending on this workspace", true, "retry or run `metafs sys doctor --repair`")) };
@@ -1578,13 +1633,14 @@ fn runExecCore(
     };
     child_pgid = res.child_pgid;
     var lease_retained = false;
+    const sweep_sig = res.term_signal orelse res.forwarded_signal;
     if (acquired_res_opt) |*ar| {
         const sid: ?i64 = if (ar.slot) |s| s.slot_id else null;
-        lease_retained = finalizeResources(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, sid, ar.lock_ids, child_pgid, res.term_signal);
+        lease_retained = finalizeResources(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, sid, ar.lock_ids, child_pgid, sweep_sig);
         ar.deinit(a);
         acquired_res_opt = null;
     }
-    if (warm_enabled and !skip_auto_harvest and res.exit_code == 0 and res.term_signal == null and !lease_retained) {
+    if (warm_enabled and !skip_auto_harvest and res.exit_code == 0 and res.term_signal == null and res.forwarded_signal == null and !lease_retained) {
         warm_cache.autoHarvestWarmDirs(
             a,
             env.io,
@@ -1601,6 +1657,7 @@ fn runExecCore(
     return .{ .ok = .{
         .exit_code = res.exit_code,
         .term_signal = res.term_signal,
+        .forwarded_signal = res.forwarded_signal,
         .lease_retained = lease_retained,
     } };
 }
@@ -1675,6 +1732,23 @@ pub fn runCommandInStagingDir(
     const res_cfg_ptr: ?*const core.ResourcesConfig = if (cfg.resources) |*rc| rc else null;
     const lock_specs = resolveLockSpecs(a, opts.locks, res_cfg_ptr) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
     defer if (lock_specs.len > 0) a.free(lock_specs);
+    for (lock_specs) |lspec| {
+        if (lspec.count > lspec.capacity) {
+            const msg = std.fmt.allocPrint(
+                a,
+                "requested --lock {s}:{d} exceeds configured capacity {d}",
+                .{ lspec.name, lspec.count, lspec.capacity },
+            ) catch "requested --lock count exceeds configured resource capacity";
+            defer if (!std.mem.eql(u8, msg, "requested --lock count exceeds configured resource capacity")) a.free(msg);
+            const hint = std.fmt.allocPrint(
+                a,
+                "pass `--lock {s}:{d}` (<= {d}) or raise `\"resources\": {{ \"{s}\": {d} }}` in .metafs.json / .metafs/config.json",
+                .{ lspec.name, lspec.capacity, lspec.capacity, lspec.name, lspec.count },
+            ) catch "lower --lock count or raise capacity in .metafs.json `resources`";
+            defer if (!std.mem.eql(u8, hint, "lower --lock count or raise capacity in .metafs.json `resources`")) a.free(hint);
+            return .{ .exit_code = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, opts.t_cmd, "LOCK_EXCEEDS_CAPACITY", msg, false, hint)) };
+        }
+    }
     const locks_csv_opt = formatLocksCsv(a, lock_specs) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
     defer if (locks_csv_opt) |s| a.free(s);
 
@@ -1806,13 +1880,19 @@ pub fn runCommandInStagingDir(
     };
     child_pgid = res.child_pgid;
     var retained = false;
+    const sweep_sig = res.term_signal orelse res.forwarded_signal;
     if (acquired_res_opt) |*ar| {
         const sid: ?i64 = if (ar.slot) |s| s.slot_id else null;
-        retained = finalizeResources(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, sid, ar.lock_ids, child_pgid, res.term_signal);
+        retained = finalizeResources(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, sid, ar.lock_ids, child_pgid, sweep_sig);
         ar.deinit(a);
         acquired_res_opt = null;
     }
-    return .{ .exit_code = res.exit_code, .term_signal = res.term_signal, .lease_retained = retained };
+    return .{
+        .exit_code = res.exit_code,
+        .term_signal = res.term_signal,
+        .forwarded_signal = res.forwarded_signal,
+        .lease_retained = retained,
+    };
 }
 
 pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
@@ -1831,7 +1911,7 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
     defer ws.deinit(a);
 
     if (ws.state != .ready) {
-        return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "exec requires a ready workspace", false, ""));
+        return @intFromEnum(commands.emitWorkspaceNotReadyError(a, env, t_cmd, env.dry_run, "workspace", ws.name, ws.state));
     }
 
     const out = switch (runExecCore(
@@ -1876,7 +1956,7 @@ pub fn cmdTry(env: commands.ExecEnv, args: args_mod.TryArgs) u8 {
     defer ws.deinit(a);
 
     if (ws.state != .ready) {
-        return @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "try requires a ready workspace", false, ""));
+        return @intFromEnum(commands.emitWorkspaceNotReadyError(a, env, t_cmd, env.dry_run, "workspace", ws.name, ws.state));
     }
 
     var effects: core.EffectsBuilder = .empty;
@@ -2146,10 +2226,8 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
                 if (store.projectStateDbPath(a, rstore) catch null) |lp| {
                     if (a.dupeZ(u8, lp) catch null) |lpz| {
                         defer a.free(lpz);
-                        const opened_opt = (store.Db.openFileReadOnly(lpz) catch null) orelse
-                            (store.Db.openFileReadOnlyImmutable(a, lp) catch null);
-                        if (opened_opt) |ldb_val| {
-                            var ldb = ldb_val;
+                        if (store.Db.openFileReadOnlyAuto(a, env.io, lpz, lp, env.dry_run)) |ro_val| {
+                            var ldb = ro_val.db;
                             if (store.getPrimaryRepo(a, &ldb) catch null) |r_val| {
                                 var r = r_val;
                                 local_repo_id_opt = a.dupe(u8, r.repo_id) catch null;
@@ -2160,7 +2238,7 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
                                 ldb.close();
                                 a.free(lp);
                             }
-                        } else {
+                        } else |_| {
                             a.free(lp);
                         }
                     } else {
@@ -2213,13 +2291,11 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
                     host_db_plain = db_plain;
                     const db_path = a.dupeZ(u8, db_plain) catch return .general_error;
                     defer a.free(db_path);
-                    host_db_opt = store.Db.openFileReadOnly(db_path) catch null;
-                    if (host_db_opt == null) {
-                        host_db_opt = store.Db.openFileReadOnlyImmutable(a, db_plain) catch {
-                            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open METAFS_HOME/resources.db read-only", false, "");
-                        };
-                        immutable_warning = true;
-                    }
+                    const ro = store.Db.openFileReadOnlyAuto(a, env.io, db_path, db_plain, env.dry_run) catch {
+                        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open METAFS_HOME/resources.db read-only", false, "check permissions on $METAFS_HOME/resources.db");
+                    };
+                    host_db_opt = ro.db;
+                    immutable_warning = ro.degraded_immutable;
                 } else {
                     a.free(db_plain);
                 }
@@ -2252,18 +2328,7 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
     var host_rows_owned = false;
     defer if (host_rows_owned) store.freeRecords(store.BuildSlotLeaseRecord, a, host_rows);
     if (host_db_opt) |*hdb| {
-        host_rows = store.listActiveBuildSlotsReadOnly(a, hdb) catch blk: {
-            if (!immutable_warning and host_db_plain != null) {
-                host_db_opt.?.close();
-                host_db_opt = null;
-                host_db_opt = store.Db.openFileReadOnlyImmutable(a, host_db_plain.?) catch {
-                    return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
-                };
-                immutable_warning = true;
-                break :blk store.listActiveBuildSlotsReadOnly(a, &host_db_opt.?) catch {
-                    return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
-                };
-            }
+        host_rows = store.listActiveBuildSlotsReadOnly(a, hdb) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
         };
         host_rows_owned = true;

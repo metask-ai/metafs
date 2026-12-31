@@ -928,3 +928,278 @@ test "E2E Bindings & Slots 3: multi-slot same-pool/port isolation (2A), >128B sh
         try std.testing.expect(std.mem.indexOf(u8, tbytes, "\"ws_state\":\"absent\"") != null);
     }
 }
+
+test "E2E Upgrade & IPv6 Port Probe: v2.0.2 pre-slot_key read-only dry-run purity, IPv6 [::1] port skip/probe, and actionable create diagnostics" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    // Occupy an IPv6-only `[::1]:v6_port` (`IPV6_V6ONLY = 1`) TCP socket so IPv4 127.0.0.1:<v6_port> remains unbound!
+    const posix = std.posix;
+    const v6_rc = posix.system.socket(posix.AF.INET6, posix.SOCK.STREAM, 0);
+    if (posix.errno(v6_rc) != .SUCCESS) return;
+    const v6_fd: posix.fd_t = @intCast(v6_rc);
+    defer _ = posix.system.close(v6_fd);
+    const opt_v6only: ?u32 = if (@import("builtin").os.tag.isDarwin()) 27 else if (@import("builtin").os.tag == .linux) 26 else null;
+    if (opt_v6only) |opt| {
+        const one: c_int = 1;
+        _ = posix.system.setsockopt(v6_fd, posix.IPPROTO.IPV6, opt, @ptrCast(&one), @sizeOf(c_int));
+    }
+    var in6 = [_]u8{0} ** 16;
+    in6[15] = 1;
+    var v6_addr: posix.sockaddr.in6 = .{ .port = 0, .flowinfo = 0, .addr = in6, .scope_id = 0 };
+    if (posix.errno(posix.system.bind(v6_fd, @ptrCast(&v6_addr), @sizeOf(posix.sockaddr.in6))) != .SUCCESS) return;
+    if (posix.errno(posix.system.listen(v6_fd, 1)) != .SUCCESS) return;
+    var v6_len: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
+    if (posix.errno(posix.system.getsockname(v6_fd, @ptrCast(&v6_addr), &v6_len)) != .SUCCESS) return;
+    const v6_port = std.mem.bigToNative(u16, v6_addr.port);
+    if (v6_port < 1024 or v6_port > 65520) return;
+
+    const res_cfg = try std.fmt.allocPrint(gpa,
+        \\{{
+        \\  "port_range": {{ "min": {d}, "max": {d} }},
+        \\  "pools": {{ "gpus": ["gpu0"] }}
+        \\}}
+    , .{ v6_port, v6_port + 12 });
+    defer gpa.free(res_cfg);
+    try h.writeFile(h.metafs_home, "resources.json", res_cfg);
+
+    const metafs_cfg = try std.fmt.allocPrint(gpa,
+        \\{{
+        \\  "version": 2,
+        \\  "bindings": {{
+        \\    "port_pool": {{ "base": {d}, "stride": 4 }},
+        \\    "ports": ["web6"]
+        \\  }},
+        \\  "slots": {{
+        \\    "gpu":   {{ "kind": "pool", "scope": "host", "pool": "gpus" }},
+        \\    "hport": {{ "kind": "port", "scope": "host" }},
+        \\    "pport": {{ "kind": "port", "scope": "project" }}
+        \\  }}
+        \\}}
+    , .{v6_port});
+    defer gpa.free(metafs_cfg);
+    try h.writeFile(h.repo_root, ".metafs.json", metafs_cfg);
+    {
+        var r1 = try git.runGitInCwd(gpa, io, h.repo_root, &.{ "add", ".metafs.json" }, false);
+        defer r1.deinit(gpa);
+        var r2 = try git.runGitInCwd(gpa, io, h.repo_root, &.{ "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "v2.0.2 upgrade + ipv6" }, false);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r2.exit_code);
+    }
+
+    var repo_id: []u8 = undefined;
+    {
+        const ri = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(ri.stdout);
+        defer gpa.free(ri.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, ri.code);
+        var ji = try parseJsonTree(gpa, ri.stdout);
+        defer ji.deinit();
+        repo_id = try gpa.dupe(u8, ji.value.object.get("data").?.object.get("repo_id").?.string);
+    }
+    defer gpa.free(repo_id);
+
+    var baseline = try hmod.HostGitSnapshot.capture(gpa, io, h.repo_root, &h.env_map);
+    defer baseline.deinit(gpa);
+
+    // Downgrade `state.db` and `resources.db` tables to pre-migration `v2.0.2` schema (WITHOUT `slot_key` or `resource_locks`)
+    // and remove `-wal`, `-shm`, and `locks/` to test pure read-only `--dry-run` upgrade safety!
+    const sdb_plain = try h.projectDbPath(gpa);
+    defer gpa.free(sdb_plain);
+    const sdb_z = try gpa.dupeZ(u8, sdb_plain);
+    defer gpa.free(sdb_z);
+    {
+        var sdb = try store.Db.openFile(sdb_z);
+        defer sdb.close();
+        try sdb.exec(
+            \\DROP TABLE IF EXISTS resource_locks;
+            \\DROP TABLE project_slot_allocations;
+            \\CREATE TABLE project_slot_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, node_id TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
+            \\DROP TABLE host_resource_allocations;
+            \\CREATE TABLE host_resource_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, owner_token TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
+            \\PRAGMA wal_checkpoint(TRUNCATE);
+        );
+    }
+    const rdb_plain = try h.resourcesDbPath(gpa);
+    defer gpa.free(rdb_plain);
+    const rdb_z = try gpa.dupeZ(u8, rdb_plain);
+    defer gpa.free(rdb_z);
+    {
+        var rdb = try store.Db.openFile(rdb_z);
+        defer rdb.close();
+        try rdb.exec(
+            \\CREATE TABLE IF NOT EXISTS build_slot_leases (slot_id INTEGER PRIMARY KEY AUTOINCREMENT, holder_pid INTEGER NOT NULL, pid_start_time_ms INTEGER NOT NULL, holder_pgid INTEGER NOT NULL DEFAULT 0, pgid_start_time_ms INTEGER NOT NULL DEFAULT 0, owner_token TEXT, jobs_granted INTEGER NOT NULL, mem_budget_mb INTEGER NOT NULL, acquired_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER NOT NULL, lease_mode TEXT NOT NULL DEFAULT 'pooled');
+            \\DROP TABLE IF EXISTS resource_locks;
+            \\DROP TABLE IF EXISTS host_resource_allocations;
+            \\CREATE TABLE host_resource_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, owner_token TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
+            \\INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, allocated_at_ms) VALUES ('__ports__', '19999', '{"port":19999}', 'tok_v202_legacy', 50);
+            \\PRAGMA user_version = 1;
+            \\PRAGMA wal_checkpoint(TRUNCATE);
+        );
+    }
+    const repo_store = try h.repoStorePath(gpa);
+    defer gpa.free(repo_store);
+    const repo_locks = try h.projectLocksDir(gpa);
+    defer gpa.free(repo_locks);
+    const host_locks = try h.resourcesLocksDir(gpa);
+    defer gpa.free(host_locks);
+    Dir.cwd().deleteTree(io, repo_locks) catch {};
+    Dir.cwd().deleteTree(io, host_locks) catch {};
+    inline for (.{ sdb_plain, rdb_plain }) |dbp| {
+        const wp = try std.fmt.allocPrint(gpa, "{s}-wal", .{dbp});
+        defer gpa.free(wp);
+        const sp = try std.fmt.allocPrint(gpa, "{s}-shm", .{dbp});
+        defer gpa.free(sp);
+        Dir.cwd().deleteFile(io, wp) catch {};
+        Dir.cwd().deleteFile(io, sp) catch {};
+    }
+
+    // 1. Pre-migration `--dry-run` and read-only queries succeed with exit 0, skip IPv6-bound `v6_port`,
+    //    and perform ZERO `ALTER TABLE` schema migrations or `-shm`/`-wal`/`locks/` creations!
+    {
+        const rc = try h.runCli(&.{ "metafs", "create", "w-up", "--dry-run", "--json" });
+        defer gpa.free(rc.stdout);
+        defer gpa.free(rc.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rc.code);
+        var jc = try parseJsonTree(gpa, rc.stdout);
+        defer jc.deinit();
+        const dslots = jc.value.object.get("data").?.object.get("bindings").?.object.get("slots").?.object;
+        const hp = try std.fmt.parseInt(u16, dslots.get("hport").?.string, 10);
+        const pp = try std.fmt.parseInt(u16, dslots.get("pport").?.string, 10);
+        try std.testing.expect(hp != v6_port and pp != v6_port and hp != pp);
+    }
+    for ([_][]const [:0]const u8{
+        &.{ "metafs", "sys", "init", "--dry-run", "--json" },
+        &.{ "metafs", "sys", "resources", "release", "tok_v202_legacy", "--dry-run", "--json" },
+        &.{ "metafs", "sys", "resources", "ls", "--dry-run", "--json" },
+        &.{ "metafs", "ls", "--dry-run", "--json" },
+        &.{ "metafs", "leases", "--dry-run", "--json" },
+        &.{ "metafs", "sys", "doctor", "--dry-run", "--json" },
+        &.{ "metafs", "sys", "gc", "--purge-warm-cache", "--dry-run", "--json" },
+    }) |argv| {
+        const r = try h.runCli(argv);
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+
+    // Verify `--dry-run` produced zero `slot_key` migration, zero `-wal`/`-shm` sidecars, and zero `locks/` directories!
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, repo_locks, .{}));
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, host_locks, .{}));
+    inline for (.{ sdb_plain, rdb_plain }) |dbp| {
+        const wp = try std.fmt.allocPrint(gpa, "{s}-wal", .{dbp});
+        defer gpa.free(wp);
+        const sp = try std.fmt.allocPrint(gpa, "{s}-shm", .{dbp});
+        defer gpa.free(sp);
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wp, .{}));
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, sp, .{}));
+    }
+
+    // Live non-`--dry-run` read-only commands (`ls`, `leases`, `sys resources ls`, `sys doctor`) also succeed on `v2.0.2` DBs
+    // using real WAL shared reader locks while performing ZERO `ALTER TABLE` / `CREATE TABLE` schema mutations!
+    for ([_][]const [:0]const u8{
+        &.{ "metafs", "sys", "resources", "ls", "--json" },
+        &.{ "metafs", "ls", "--json" },
+        &.{ "metafs", "leases", "--json" },
+        &.{ "metafs", "sys", "doctor", "--json" },
+    }) |argv| {
+        const r = try h.runCli(argv);
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+    }
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, repo_locks, .{}));
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, host_locks, .{}));
+    {
+        var sro = try store.Db.openFileReadOnlyAuto(gpa, io, sdb_z, sdb_plain, true);
+        defer sro.db.close();
+        try std.testing.expect(!(try sro.db.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key")));
+        try std.testing.expect(!(try sro.db.hasTable("resource_locks")));
+        var rro = try store.Db.openFileReadOnlyAuto(gpa, io, rdb_z, rdb_plain, true);
+        defer rro.db.close();
+        try std.testing.expect(!(try rro.db.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key")));
+        try std.testing.expect(!(try rro.db.hasTable("resource_locks")));
+    }
+
+    // 2. Live `create w-up` seamlessly runs `ALTER TABLE` migration, skips IPv6 `v6_port` for `kind: "port"` slots,
+    //    and marks `bindings.ports` (`web6 = v6_port`) as `probe: "in_use"` in `$METAFS_BINDINGS_FILE`!
+    var bf_path_opt: ?[]u8 = null;
+    defer if (bf_path_opt) |p| gpa.free(p);
+    var wup_id_opt: ?[]u8 = null;
+    defer if (wup_id_opt) |p| gpa.free(p);
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w-up", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const d = j.value.object.get("data").?.object;
+        wup_id_opt = try gpa.dupe(u8, d.get("node_id").?.string);
+        const b = d.get("bindings").?.object;
+        bf_path_opt = try gpa.dupe(u8, b.get("bindings_file").?.string);
+        const slots = b.get("slots").?.object;
+        const hp = try std.fmt.parseInt(u16, slots.get("hport").?.string, 10);
+        const pp = try std.fmt.parseInt(u16, slots.get("pport").?.string, 10);
+        try std.testing.expect(hp != v6_port and pp != v6_port and hp != pp);
+        try std.testing.expect(std.mem.indexOf(u8, r.stdout, "is already in use") != null);
+    }
+    const bf_path = bf_path_opt.?;
+    const wup_id = wup_id_opt.?;
+    {
+        const bf_bytes = try Dir.cwd().readFileAlloc(io, bf_path, gpa, .limited(64 * 1024));
+        defer gpa.free(bf_bytes);
+        var bfj = try parseJsonTree(gpa, bf_bytes);
+        defer bfj.deinit();
+        try std.testing.expectEqualStrings("in_use", bfj.value.object.get("ports").?.object.get("web6").?.object.get("probe").?.string);
+    }
+
+    // 3. Actionable self-correcting diagnostics (#37):
+    //    - `SLOT_RESOURCE_EXHAUSTED` names specific pool `"gpus"` and capacity (`1`).
+    //    - `NAME_CONFLICT` on a `.corrupted` workspace names `"corrupted"` state and remediation (`sys doctor --repair` / `rm ... --discard-unexported`).
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w-exhaust", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.state_conflict, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const err_obj = j.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("SLOT_RESOURCE_EXHAUSTED", err_obj.get("code").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "gpus") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("hint").?.string, "metafs sys resources ls") != null);
+    }
+    {
+        var sdb = try store.Db.openFile(sdb_z);
+        defer sdb.close();
+        try store.transitionWorkspaceState(&sdb, wup_id, .ready, .corrupted, 999);
+    }
+    {
+        const r = try h.runCli(&.{ "metafs", "create", "w-up", "--json" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.state_conflict, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const err_obj = j.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("NAME_CONFLICT", err_obj.get("code").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "corrupted") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("hint").?.string, "metafs sys doctor --repair") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("hint").?.string, "--discard-unexported") != null);
+    }
+
+    // Clean up legacy token + corrupted workspace and verify global invariants.
+    {
+        const r1 = try h.runCli(&.{ "metafs", "sys", "resources", "release", "tok_v202_legacy", "--json" });
+        defer gpa.free(r1.stdout);
+        defer gpa.free(r1.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r1.code);
+        const r2 = try h.runCli(&.{ "metafs", "rm", "w-up", "--discard-unexported", "--json" });
+        defer gpa.free(r2.stdout);
+        defer gpa.free(r2.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r2.code);
+    }
+    try h.assertGlobalInvariants(baseline, .{ .repo_id = repo_id });
+}

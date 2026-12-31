@@ -24,7 +24,9 @@ pub const PortProbeStatus = enum {
     }
 };
 
-/// Probes loopback TCP bind availability on `127.0.0.1:<port>` with `reuse_address = false`.
+/// Probes loopback TCP bind availability on BOTH IPv4 `127.0.0.1:<port>` AND IPv6 `[::1]:<port>`
+/// with `reuse_address = false`. Treats IPv6-disabled kernels (`EAFNOSUPPORT`/`EADDRNOTAVAIL`)
+/// as non-blocking when IPv4 succeeded.
 pub fn probeLoopbackPort(io: Io, port: u16) PortProbeStatus {
     const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
     var server = addr.listen(io, .{ .reuse_address = false }) catch |err| switch (err) {
@@ -32,6 +34,7 @@ pub fn probeLoopbackPort(io: Io, port: u16) PortProbeStatus {
         else => return .probe_error,
     };
     server.deinit(io);
+    if (!store.isLoopbackPortFree(port)) return .in_use;
     return .free;
 }
 
@@ -896,6 +899,10 @@ pub fn refreshExistingReboundBindingsBestEffort(
 ) void {
     const dir_st = Dir.cwd().statFile(io, frozen.runtime_dir, .{ .follow_symlinks = false }) catch return;
     if (dir_st.kind != .directory) return;
+    const bj_st = Dir.cwd().statFile(io, frozen.bindings_file, .{ .follow_symlinks = false }) catch return;
+    if (bj_st.kind != .file) return;
+    const be_st = Dir.cwd().statFile(io, frozen.env_file, .{ .follow_symlinks = false }) catch return;
+    if (be_st.kind != .file) return;
 
     const view: BindingsJsonView = .{ .frozen = frozen, .probes = probes };
     const json_bytes = std.json.Stringify.valueAlloc(allocator, view, .{ .whitespace = .indent_2 }) catch return;
@@ -1296,4 +1303,35 @@ test "replaceRepoPrefixesOwned, relocateJsonValueStrings, and refreshBindingsFor
     const want_sib = try std.fmt.allocPrint(gpa, "{s}/keep", .{old_sibling});
     defer gpa.free(want_sib);
     try std.testing.expectEqualStrings(want_sib, parsed_slots.object.get("sibling").?.string);
+}
+
+test "probePorts detects IPv6 [::1] IPV6_V6ONLY listener as in_use" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const posix = std.posix;
+
+    const rc = posix.system.socket(posix.AF.INET6, posix.SOCK.STREAM, 0);
+    if (posix.errno(rc) != .SUCCESS) return;
+    const fd: posix.fd_t = @intCast(rc);
+    defer _ = posix.system.close(fd);
+
+    const opt_v6only: ?u32 = if (builtin.os.tag.isDarwin()) 27 else if (builtin.os.tag == .linux) 26 else null;
+    if (opt_v6only) |opt| {
+        const one: c_int = 1;
+        _ = posix.system.setsockopt(fd, posix.IPPROTO.IPV6, opt, @ptrCast(&one), @sizeOf(c_int));
+    }
+    var in6 = [_]u8{0} ** 16;
+    in6[15] = 1;
+    var addr: posix.sockaddr.in6 = .{ .port = 0, .flowinfo = 0, .addr = in6, .scope_id = 0 };
+    if (posix.errno(posix.system.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in6))) != .SUCCESS) return;
+    if (posix.errno(posix.system.listen(fd, 1)) != .SUCCESS) return;
+    var len: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
+    if (posix.errno(posix.system.getsockname(fd, @ptrCast(&addr), &len)) != .SUCCESS) return;
+    const v6_port = std.mem.bigToNative(u16, addr.port);
+
+    const ports = [_]core.FrozenPort{.{ .name = "web6", .value = v6_port }};
+    var probed = try probePorts(gpa, io, &ports);
+    defer probed.deinit(gpa);
+    try std.testing.expectEqual(PortProbeStatus.in_use, probed.statuses[0]);
+    try std.testing.expectEqual(@as(usize, 1), probed.warnings.len);
 }

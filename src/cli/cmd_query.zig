@@ -8,6 +8,7 @@ const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
 const exec_env = @import("exec_env.zig");
 const bindings_cli = @import("bindings.zig");
+const git_shim = @import("git_shim.zig");
 const commands = @import("commands.zig");
 
 const Io = std.Io;
@@ -28,6 +29,100 @@ const resolveParsedTargetPreferWs = cmd_ctx.resolveParsedTargetPreferWs;
 const resolveParsedTreeOrErr = cmd_ctx.resolveParsedTreeOrErr;
 const resolveWorkspaceTargetOrErr = cmd_ctx.resolveWorkspaceTargetOrErr;
 const computeWorkspaceExportFresh = cmd_export_rm.computeWorkspaceExportFresh;
+
+fn roGitDirNeedsHeal(
+    allocator: std.mem.Allocator,
+    io: Io,
+    ws: *const store.WorkspaceRecord,
+    common_git_dir: []const u8,
+) bool {
+    if (ws.state != .ready or !core.isFullHexSha(ws.cursor_commit_sha)) return false;
+    const node_dir = Dir.path.dirname(ws.work_path) orelse return false;
+    const ro_dir = Dir.path.join(allocator, &.{ node_dir, "ro-gitdir" }) catch return false;
+    defer allocator.free(ro_dir);
+    const st = Dir.cwd().statFile(io, ro_dir, .{ .follow_symlinks = false }) catch return false;
+    if (st.kind != .directory) return false;
+
+    const head_path = Dir.path.join(allocator, &.{ ro_dir, "HEAD" }) catch return true;
+    defer allocator.free(head_path);
+    const head_raw = Dir.cwd().readFileAlloc(io, head_path, allocator, .limited(128)) catch return true;
+    defer allocator.free(head_raw);
+    if (!std.mem.eql(u8, std.mem.trimEnd(u8, head_raw, "\r\n"), ws.cursor_commit_sha)) return true;
+
+    const cd_path = Dir.path.join(allocator, &.{ ro_dir, "commondir" }) catch return true;
+    defer allocator.free(cd_path);
+    const cd_raw = Dir.cwd().readFileAlloc(io, cd_path, allocator, .limited(Dir.max_path_bytes + 4)) catch return true;
+    defer allocator.free(cd_raw);
+    return !std.mem.eql(u8, std.mem.trimEnd(u8, cd_raw, "\r\n"), common_git_dir);
+}
+
+/// Acquires and holds `NodeLock.tryAcquireExisting` (zero `.lock` creation; skips on contention),
+/// reloads the authoritative workspace row from `ctx.db` under lock, re-stats existing `ro-gitdir`
+/// and `runtime/<id>/bindings.{json,env}`, and heals stale post-`mv` paths without ever overwriting
+/// concurrent `snap`/`restore` commits or resurrecting deleted `rm` directories.
+fn healExistingRuntimeLockedBestEffort(
+    allocator: std.mem.Allocator,
+    io: Io,
+    ctx: *RepoCtx,
+    ws: *const store.WorkspaceRecord,
+    bindings_relocated: bool,
+    pre_probes_opt: ?[]const bindings_cli.PortProbeStatus,
+    environ_map: *const std.process.Environ.Map,
+) void {
+    if (ws.state != .ready) return;
+    const common_git_dir = git.resolveCommonGitDir(allocator, io, ctx.repo.git_dir_path, environ_map) catch return;
+    defer allocator.free(common_git_dir);
+
+    if (!bindings_relocated and !roGitDirNeedsHeal(allocator, io, ws, common_git_dir)) return;
+
+    var nlock = switch (store.NodeLock.tryAcquireExisting(io, ctx.locks_dir, ws.node_id) catch return) {
+        .acquired => |lk| lk,
+        .contended, .missing_unlocked => return,
+    };
+    defer nlock.release();
+
+    var fresh_ws = (store.getWorkspaceById(allocator, &ctx.db, ws.node_id) catch return) orelse return;
+    defer fresh_ws.deinit(allocator);
+    if (fresh_ws.state != .ready) return;
+    cmd_ctx.hydrateWs(allocator, ctx.repo_store, &fresh_ws);
+
+    if (core.isFullHexSha(fresh_ws.cursor_commit_sha)) {
+        if (Dir.path.dirname(fresh_ws.work_path)) |fresh_node_dir| {
+            if (Dir.path.join(allocator, &.{ fresh_node_dir, "ro-gitdir" }) catch null) |ro_dir| {
+                defer allocator.free(ro_dir);
+                if (Dir.cwd().statFile(io, ro_dir, .{ .follow_symlinks = false })) |st| {
+                    if (st.kind == .directory) {
+                        switch (git_shim.ensureRoGitDir(allocator, io, fresh_node_dir, fresh_ws.cursor_commit_sha, common_git_dir)) {
+                            .ok => |canon| allocator.free(canon),
+                            .stale, .unavailable => {},
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+    }
+
+    if (bindings_relocated and fresh_ws.slot != null) {
+        var fresh_meta = exec_env.decodeNodeEffectiveConfig(allocator, fresh_ws.metadata_json) catch null;
+        defer if (fresh_meta) |*fm| fm.deinit();
+        if (fresh_meta) |*fm| {
+            if (fm.value.bindings_frozen) |*fresh_frozen| {
+                var rb = bindings_cli.rebindFrozenBindingsForRepoStore(allocator, ctx.repo_store, fresh_ws.node_id, fresh_frozen) catch return;
+                defer rb.deinit(allocator);
+                if (!rb.relocated) return;
+                if (pre_probes_opt) |probes| {
+                    if (probes.len == rb.frozen.ports.len) {
+                        bindings_cli.refreshExistingReboundBindingsBestEffort(allocator, io, &rb.frozen, probes);
+                        return;
+                    }
+                }
+                var probed = bindings_cli.probePorts(allocator, io, rb.frozen.ports) catch return;
+                defer probed.deinit(allocator);
+                bindings_cli.refreshExistingReboundBindingsBestEffort(allocator, io, &rb.frozen, probed.statuses);
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Read-only commands: ls, show, status, diff, refs, ops
@@ -119,16 +214,19 @@ pub fn cmdLs(env: ExecEnv, args: args_mod.LsArgs) core.ExitCode {
 
         var old_repo_store: []const u8 = fallback_old_store;
         var old_host_root: []const u8 = fallback_old_host;
+        var bindings_relocated = false;
         if (parsed_meta) |*pm| {
             if (pm.value.bindings_frozen) |*frozen| {
                 if (bindings_cli.deriveOldRepoPrefixes(s_alloc, w.node_id, frozen.runtime_dir) catch null) |derived| {
                     if (derived.old_repo_store.len > 0) old_repo_store = derived.old_repo_store;
                     if (derived.old_host_root.len > 0) old_host_root = derived.old_host_root;
                 }
-                if (w.state == .ready and !env.dry_run) {
-                    bindings_cli.refreshExistingBindingsBestEffort(a, env.io, ctx.repo_store, w.node_id, frozen);
-                }
+                bindings_relocated = (old_repo_store.len > 0 and !std.mem.eql(u8, old_repo_store, ctx.repo_store)) or
+                    (old_host_root.len > 0 and !std.mem.eql(u8, old_host_root, ctx.repo.host_root_path));
             }
+        }
+        if (w.state == .ready and !env.dry_run) {
+            healExistingRuntimeLockedBestEffort(a, env.io, &ctx, w, bindings_relocated, null, env.environ_map);
         }
 
         const parsed_slots: std.json.Value = blk: {
@@ -165,7 +263,7 @@ pub fn cmdLs(env: ExecEnv, args: args_mod.LsArgs) core.ExitCode {
             .origin_commit_sha = w.origin_commit_sha,
             .origin_source_node_id = w.origin_source_node_id,
             .origin_source_name = w.origin_source_name,
-            .export_fresh = computeWorkspaceExportFresh(a, env.io, &ctx, w, env.environ_map) catch false,
+            .export_fresh = computeWorkspaceExportFresh(a, env.io, &ctx, w, env.environ_map, false) catch false,
             .last_export_ref = w.last_export_ref,
             .born_dirty = w.born_dirty,
             .host_dirty_state = w.host_dirty_state.asString(),
@@ -261,12 +359,12 @@ pub fn cmdShow(env: ExecEnv, args: args_mod.ShowArgs) core.ExitCode {
     defer ctx.deinit(a);
 
     const parsed_raw = core.parseTarget(args.target) catch |err| switch (err) {
-        error.InvalidSelector => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_SELECTOR", "invalid show target selector", false, ""),
-        error.InvalidPath => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "invalid show target path", false, ""),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_REF", "invalid show target reference", false, ""),
+        error.InvalidSelector => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_SELECTOR", "invalid show target selector", false, "use <ws>, <ws>@<base|cursor|tip|ckpt-N>, host@<rev>, pin:<name>, or <sha>"),
+        error.InvalidPath => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "invalid show target path", false, "pass an existing workspace directory path via path:<dir>"),
+        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_REF", "invalid show target reference", false, "use <ws>, <ws>@<sel>, host@<rev>, pin:<name>, or <sha>"),
     };
     const parsed = resolveParsedTargetPreferWs(a, &ctx, args.target, parsed_raw) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to resolve show target workspace", false, "");
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to resolve show target workspace", false, "run `metafs sys doctor` to check state.db integrity");
     };
 
     switch (parsed) {
@@ -277,7 +375,7 @@ pub fn cmdShow(env: ExecEnv, args: args_mod.ShowArgs) core.ExitCode {
             };
             defer resolved.deinit(a);
             if (resolved == .host) {
-                return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_NAME", "use a workspace or host@HEAD with show", false, "");
+                return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_NAME", "cannot inspect live host tree directly with show", false, "pass a workspace name (`metafs show <ws>`) or a host commit (`metafs show host@HEAD`)");
             }
             const ws = &resolved.workspace;
             const node_dir = Dir.path.dirname(ws.work_path) orelse ctx.repo.ws_root_path;
@@ -287,7 +385,7 @@ pub fn cmdShow(env: ExecEnv, args: args_mod.ShowArgs) core.ExitCode {
             defer store.freeRecords(store.SeedEntryRecord, a, seeds);
             const snaps = store.listSnapshotCache(a, &ctx.db, ws.node_id) catch return .general_error;
             defer store.freeRecords(store.SnapshotCacheRecord, a, snaps);
-            const export_fresh = computeWorkspaceExportFresh(a, env.io, &ctx, ws, env.environ_map) catch false;
+            const export_fresh = computeWorkspaceExportFresh(a, env.io, &ctx, ws, env.environ_map, false) catch false;
 
             var parsed_meta = exec_env.decodeNodeEffectiveConfig(a, ws.metadata_json) catch null;
             defer if (parsed_meta) |*pm| pm.deinit();
@@ -304,13 +402,21 @@ pub fn cmdShow(env: ExecEnv, args: args_mod.ShowArgs) core.ExitCode {
                         rebound_opt = rb;
                         const probed = bindings_cli.probePorts(a, env.io, rebound_opt.?.frozen.ports) catch return .general_error;
                         probed_opt = probed;
-                        if (rb.relocated and ws.state == .ready and !env.dry_run) {
-                            bindings_cli.refreshExistingReboundBindingsBestEffort(a, env.io, &rebound_opt.?.frozen, probed_opt.?.statuses);
-                        }
                         view = .{ .frozen = &rebound_opt.?.frozen, .probes = probed_opt.?.statuses };
                         warnings = probed_opt.?.warnings;
                     }
                 }
+            }
+            if (!env.dry_run and ws.state == .ready) {
+                healExistingRuntimeLockedBestEffort(
+                    a,
+                    env.io,
+                    &ctx,
+                    ws,
+                    if (rebound_opt) |rb| rb.relocated else false,
+                    if (probed_opt) |p| p.statuses else null,
+                    env.environ_map,
+                );
             }
 
             const data: ShowWorkspaceFields = .{
@@ -420,7 +526,7 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
     defer ws.deinit(a);
 
     if (ws.state != .ready) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "status requires a ready workspace", false, "");
+        return cmd_ctx.emitWorkspaceNotReadyError(a, env, t_cmd, env.dry_run, "workspace", ws.name, ws.state);
     }
 
     var eph = loadNodeEphemeralExcludes(a, &ctx.db, ws.node_id) catch return .general_error;
@@ -458,13 +564,21 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
                 rebound_opt = rb;
                 const probed = bindings_cli.probePorts(a, env.io, rebound_opt.?.frozen.ports) catch return .general_error;
                 probed_opt = probed;
-                if (rb.relocated and ws.state == .ready and !env.dry_run) {
-                    bindings_cli.refreshExistingReboundBindingsBestEffort(a, env.io, &rebound_opt.?.frozen, probed_opt.?.statuses);
-                }
                 view = .{ .frozen = &rebound_opt.?.frozen, .probes = probed_opt.?.statuses };
                 warnings = probed_opt.?.warnings;
             }
         }
+    }
+    if (!env.dry_run and ws.state == .ready) {
+        healExistingRuntimeLockedBestEffort(
+            a,
+            env.io,
+            &ctx,
+            &ws,
+            if (rebound_opt) |rb| rb.relocated else false,
+            if (probed_opt) |p| p.statuses else null,
+            env.environ_map,
+        );
     }
 
     if (env.json) {
@@ -580,7 +694,7 @@ fn resolveDiffSideOrErr(
                 },
                 .workspace => |*ws| {
                     if (ws.state != .ready) {
-                        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd, "INVALID_STATE", "diff requires ready workspaces", false, "") };
+                        return .{ .exit_code = cmd_ctx.emitWorkspaceNotReadyError(allocator, env, cmd, env.dry_run, "diff workspace", ws.name, ws.state) };
                     }
                     const nid = allocator.dupe(u8, ws.node_id) catch return .{ .exit_code = .general_error };
                     errdefer allocator.free(nid);

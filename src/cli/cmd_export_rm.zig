@@ -96,9 +96,9 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
     defer ctx.deinit(a);
 
     const parsed_target_raw = core.parseTarget(args.target) catch |err| switch (err) {
-        error.InvalidSelector => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_SELECTOR", "invalid export target selector", false, ""),
-        error.InvalidPath => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_PATH", "invalid export target path", false, ""),
-        else => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_REF", "invalid export target reference", false, ""),
+        error.InvalidSelector => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_SELECTOR", "invalid export target selector", false, "use <ws>, <ws>@<base|cursor|tip|ckpt-N>, host@<rev>, pin:<name>, or <sha>"),
+        error.InvalidPath => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_PATH", "invalid export target path", false, "pass an existing workspace directory path via path:<dir>"),
+        else => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_REF", "invalid export target reference", false, "use <ws>, <ws>@<sel>, host@<rev>, pin:<name>, or <sha>"),
     };
     const parsed_target = resolveParsedTargetPreferWs(a, &ctx, args.target, parsed_target_raw) catch {
         return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to resolve export target workspace", false, "");
@@ -281,7 +281,7 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
             };
             defer resolved.deinit(a);
             if (resolved == .host) {
-                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_NAME", "cannot export live host tree directly; use a workspace or host@<rev>", false, "");
+                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_NAME", "cannot export live host tree directly; use a workspace or host@<rev>", false, "pass a workspace name (`metafs export <ws> ...`) or snapshot (`metafs export host@HEAD ...`)");
             }
             var ws = resolved.workspace;
             var nlock_opt: ?store.NodeLock = null;
@@ -299,7 +299,7 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
                 resolved = .{ .workspace = ws };
             }
             if (ws.state != .ready) {
-                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "export requires a ready workspace", false, "");
+                return cmd_ctx.emitWorkspaceNotReadyError(a, env, t_cmd, env.dry_run, "workspace", ws.name, ws.state);
             }
 
             const is_private_origin = (ws.origin_kind == .snapshot or ws.origin_kind == .pin) and
@@ -309,7 +309,7 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
             }
             const is_forked = ws.origin_kind == .workspace or is_private_origin;
             if (ws.host_dirty_state != .clean and args.onto == null) {
-                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "DIRTY_HOST_ONTO_REQUIRED", "workspace was created from a dirty host; pass --onto head or --onto base explicitly", false, "");
+                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "DIRTY_HOST_ONTO_REQUIRED", "workspace was created from a dirty host; pass --onto head or --onto base explicitly", false, "pass `--onto head` to export full snapshot onto host HEAD, or `--onto base` to export only workspace delta");
             }
             if (is_forked and args.onto == .base) {
                 return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "FORK_ONTO_BASE_FORBIDDEN", "forked workspaces must flatten onto public_base_sha; --onto base is forbidden", false, "pass --onto head");
@@ -501,7 +501,7 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
 
     var discarded_unexported = false;
     if (ws.state == .ready or ws.state == .corrupted) {
-        const export_fresh = computeWorkspaceExportFresh(a, env.io, &ctx, &ws, env.environ_map) catch |err| blk: {
+        const export_fresh = computeWorkspaceExportFresh(a, env.io, &ctx, &ws, env.environ_map, !env.dry_run) catch |err| blk: {
             if (isDbQueryError(err)) {
                 return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to query metadata while checking unexported changes", false, "");
             }
@@ -918,6 +918,7 @@ pub fn computeWorkspaceExportFresh(
     ctx: *RepoCtx,
     ws: *const store.WorkspaceRecord,
     env_map: *const std.process.Environ.Map,
+    allow_object_writes: bool,
 ) !bool {
     if (ws.state != .ready and ws.state != .corrupted) return false;
 
@@ -931,13 +932,57 @@ pub fn computeWorkspaceExportFresh(
     else
         null;
 
-    // 1. Check live worktree for ready nodes.
+    // 1. Check live worktree for ready nodes using 100% read-only `isWorkTreeCleanAgainst`
+    //    first (zero temp index copies, zero `git add`/`write-tree` `.git/objects` mutations!).
     if (ws.state == .ready and ws.index_path.len > 0 and ws.base_commit_sha.len > 0) {
         var eph = try loadNodeEphemeralExcludes(allocator, &ctx.db, ws.node_id);
         defer eph.deinit(allocator);
         const g_env = makeGitEnv(ctx.repo.git_dir_path, ws.work_path, ws.index_path, env_map, eph.patterns);
-        const cur_tree = try git.currentWorkTreeSha(allocator, io, g_env);
-        if (!treeMatchesBaseOrExport(cur_tree, base_tree_opt, export_tree_opt)) return false;
+
+        var live_matches = false;
+        var checked_exclusively = false;
+        if (ws.cursor_commit_sha.len > 0) {
+            if (git.parseShaHex(ws.cursor_commit_sha)) |csha| {
+                if (try git.isWorkTreeCleanAgainst(allocator, io, g_env, &csha)) {
+                    const cur_tree = try git.resolveTreeSha(allocator, io, ctx.repo.git_dir_path, csha, env_map);
+                    live_matches = treeMatchesBaseOrExport(cur_tree, base_tree_opt, export_tree_opt);
+                    checked_exclusively = true;
+                }
+            }
+        }
+        if (!checked_exclusively) {
+            if (try git.isWorkTreeCleanAgainst(allocator, io, g_env, ws.base_commit_sha)) {
+                live_matches = true;
+                checked_exclusively = true;
+            } else {
+                if (ws.last_export_sha) |esha| {
+                    if (git.isWorkTreeCleanAgainst(allocator, io, g_env, esha)) |clean_exp| {
+                        live_matches = clean_exp;
+                        checked_exclusively = true;
+                    } else |_| {}
+                }
+                if (!checked_exclusively) {
+                    if (export_tree_opt) |et| {
+                        if (git.isWorkTreeCleanAgainst(allocator, io, g_env, &et)) |clean_et| {
+                            live_matches = clean_et;
+                            checked_exclusively = true;
+                        } else |_| {}
+                    } else {
+                        live_matches = false;
+                        checked_exclusively = true;
+                    }
+                }
+            }
+        }
+        if (!checked_exclusively) {
+            if (!allow_object_writes) {
+                live_matches = false;
+            } else {
+                const cur_tree = try git.currentWorkTreeSha(allocator, io, g_env);
+                live_matches = treeMatchesBaseOrExport(cur_tree, base_tree_opt, export_tree_opt);
+            }
+        }
+        if (!live_matches) return false;
     }
 
     // 2. Check all head and branch/* private refs for both ready and corrupted nodes.

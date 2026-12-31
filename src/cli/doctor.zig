@@ -132,20 +132,12 @@ fn scanAndRepairTempDirs(
         var nlock_opt: ?store.NodeLock = null;
         defer if (nlock_opt) |*l| l.release();
 
-        var need_lock = repair;
         if (!repair) {
-            const lfname = std.fmt.allocPrint(allocator, "{s}.lock", .{entry.name}) catch null;
-            defer if (lfname) |f| allocator.free(f);
-            if (lfname) |fname| {
-                if (Dir.path.join(allocator, &.{ locks_dir, "nodes", fname })) |lpath| {
-                    defer allocator.free(lpath);
-                    if ((Dir.cwd().statFile(io, lpath, .{ .follow_symlinks = false }) catch null) != null) {
-                        need_lock = true;
-                    }
-                } else |_| {}
+            if (store.NodeLock.isLockedByAnotherReadOnly(io, locks_dir, entry.name)) {
+                appendFmt(allocator, warnings, "skipped temp dir scan for locked workspace {s}", .{entry.name});
+                continue;
             }
-        }
-        if (need_lock) {
+        } else {
             nlock_opt = (store.NodeLock.tryAcquire(io, locks_dir, entry.name) catch {
                 appendFmt(allocator, warnings, "skipped temp dir scan for locked workspace {s}", .{entry.name});
                 continue;
@@ -264,13 +256,13 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
     const a = env.allocator;
     const t_cmd = "sys doctor";
 
-    var ctx = switch (commands.openRepoContextOrErr(env, t_cmd)) {
+    const do_repair = args.repair and !env.dry_run;
+    const do_write = do_repair or (args.rebuild_cache and !env.dry_run);
+    var ctx = switch (commands.openRepoContextWithMode(env, t_cmd, if (do_write) .auto else .auto_read_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
     };
     defer ctx.deinit(a);
-
-    const do_repair = args.repair and !env.dry_run;
     var live_pending_ops: usize = 0;
     var ops_reconciled: usize = 0;
     var cursor_next_reclaimed: usize = 0;
@@ -339,6 +331,13 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             live_pending_ops += 1;
             continue;
         }
+        if (op.status == .needs_doctor and op.node_id != null and
+            store.isOpHolderAlive(op.pid, op.pid_start_time_ms) and
+            store.NodeLock.isLockedByAnotherReadOnly(env.io, ctx.locks_dir, op.node_id.?))
+        {
+            live_pending_ops += 1;
+            continue;
+        }
         appendFmt(a, &issues, "recoverable op {s} ({s}, step={s}, status={s}, pid={d})", .{
             op.op_id, op.op_type.dbName(), op.step, op.status.dbName(), op.pid,
         });
@@ -347,7 +346,12 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
 
         var nlock_opt: ?store.NodeLock = null;
         if (op.node_id) |nid| {
-            nlock_opt = (store.NodeLock.tryAcquire(env.io, ctx.locks_dir, nid) catch null) orelse continue;
+            nlock_opt = (store.NodeLock.tryAcquire(env.io, ctx.locks_dir, nid) catch null) orelse {
+                if (store.isOpHolderAlive(op.pid, op.pid_start_time_ms)) {
+                    live_pending_ops += 1;
+                }
+                continue;
+            };
         }
         defer if (nlock_opt) |*l| l.release();
 
@@ -753,6 +757,9 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                 live_stuck_nodes += 1;
                 continue;
             }
+        } else if (store.NodeLock.isLockedByAnotherReadOnly(env.io, ctx.locks_dir, sn.node_id)) {
+            live_stuck_nodes += 1;
+            continue;
         }
         appendFmt(a, &issues, "stuck workspace {s} ({s}, state={s})", .{ sn.name, sn.node_id, sn.state.asString() });
         if (!do_repair) continue;
@@ -925,6 +932,13 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             for (wss) |w| {
                 if (w.state != .corrupted) continue;
                 if (just_marked_corrupted.contains(w.node_id)) continue;
+                if (store.NodeLock.isLockedByAnotherReadOnly(env.io, ctx.locks_dir, w.node_id)) {
+                    appendFmt(a, &warnings, "skipped corrupted workspace check for locked workspace {s} ({s})", .{ w.name, w.node_id });
+                    continue;
+                }
+
+                const w_tok: []const u8 = w.host_alloc_token orelse w.node_id;
+                const w_has_live_lease = commands.hasActiveBuildLeasesComposite(a, env.io, &ctx, w_tok, false) catch true;
 
                 const work_exists = (Dir.cwd().statFile(env.io, w.work_path, .{ .follow_symlinks = false }) catch null) != null;
                 const has_live_refs = blk_refs: {
@@ -939,9 +953,11 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                     appendFmt(a, &issues, "corrupted ghost workspace {s} ({s})", .{ w.name, w.node_id });
                     if (!do_repair) {
                         unrepaired_issues += 1;
-                        if (w.host_alloc_token) |tok| {
-                            if (tok.len > 0 and !active_non_corrupted_tokens.contains(tok) and !remaining_corrupted_tokens.contains(tok)) {
-                                if (a.dupe(u8, tok)) |td| remaining_corrupted_tokens.put(td, {}) catch a.free(td) else |_| {}
+                        if (!w_has_live_lease) {
+                            if (w.host_alloc_token) |tok| {
+                                if (tok.len > 0 and !active_non_corrupted_tokens.contains(tok) and !remaining_corrupted_tokens.contains(tok)) {
+                                    if (a.dupe(u8, tok)) |td| remaining_corrupted_tokens.put(td, {}) catch a.free(td) else |_| {}
+                                }
                             }
                         }
                         continue;
@@ -962,6 +978,13 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                     defer fresh_w.deinit(a);
                     if (fresh_w.state != .corrupted) continue;
                     commands.hydrateWs(a, ctx.repo_store, &fresh_w);
+
+                    const fresh_tok: []const u8 = fresh_w.host_alloc_token orelse fresh_w.node_id;
+                    if (commands.hasActiveBuildLeasesComposite(a, env.io, &ctx, fresh_tok, true) catch true) {
+                        appendFmt(a, &warnings, "skipped corrupted ghost cleanup for workspace {s} ({s}) with active build lease/lock", .{ fresh_w.name, fresh_w.node_id });
+                        unrepaired_issues += 1;
+                        continue;
+                    }
 
                     const fresh_work_exists = (Dir.cwd().statFile(env.io, fresh_w.work_path, .{ .follow_symlinks = false }) catch null) != null;
                     const fresh_has_refs = blk_frefs: {
@@ -1006,9 +1029,11 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                 } else {
                     appendFmt(a, &issues, "corrupted workspace {s} ({s}); inspect and run `metafs rm`", .{ w.name, w.node_id });
                     unrepaired_issues += 1;
-                    if (w.host_alloc_token) |tok| {
-                        if (tok.len > 0 and !active_non_corrupted_tokens.contains(tok) and !remaining_corrupted_tokens.contains(tok)) {
-                            if (a.dupe(u8, tok)) |td| remaining_corrupted_tokens.put(td, {}) catch a.free(td) else |_| {}
+                    if (!w_has_live_lease) {
+                        if (w.host_alloc_token) |tok| {
+                            if (tok.len > 0 and !active_non_corrupted_tokens.contains(tok) and !remaining_corrupted_tokens.contains(tok)) {
+                                if (a.dupe(u8, tok)) |td| remaining_corrupted_tokens.put(td, {}) catch a.free(td) else |_| {}
+                            }
                         }
                     }
                 }
@@ -1065,11 +1090,39 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                 var leak_it = leaked_repo_tokens.keyIterator();
                 while (leak_it.next()) |tk_ptr| {
                     const tok = tk_ptr.*;
+                    if (commands.hasActiveBuildLeasesComposite(a, env.io, &ctx, tok, do_repair) catch true) {
+                        appendFmt(a, &warnings, "skipped leaked host resource release for owner_token={s} while build lease/lock is active", .{tok});
+                        continue;
+                    }
                     appendFmt(a, &issues, "leaked host resource allocation for corrupted/aborted create (owner_token={s})", .{tok});
                     if (!do_repair) {
                         unrepaired_issues += 1;
                     } else {
-                        if (releaseHostAllocationsTx(env.io, &ctx, tok)) {
+                        // Re-verify under live DB read that no concurrent non-corrupted workspace owns `tok`,
+                        // and hold NodeLock if a corrupted workspace row still references `tok`.
+                        var tok_blocked = false;
+                        var tok_lock_opt: ?store.NodeLock = null;
+                        defer if (tok_lock_opt) |*tl| tl.release();
+                        if (store.listWorkspaces(a, &ctx.db, ctx.repo.repo_id) catch null) |cur_wss| {
+                            defer store.freeRecords(store.WorkspaceRecord, a, cur_wss);
+                            for (cur_wss) |cw| {
+                                const cwt = cw.host_alloc_token orelse continue;
+                                if (!std.mem.eql(u8, cwt, tok)) continue;
+                                if (cw.state != .corrupted) {
+                                    tok_blocked = true;
+                                    break;
+                                }
+                                if (tok_lock_opt == null) {
+                                    tok_lock_opt = (store.NodeLock.tryAcquire(env.io, ctx.locks_dir, cw.node_id) catch null) orelse {
+                                        tok_blocked = true;
+                                        break;
+                                    };
+                                }
+                            }
+                        }
+                        if (tok_blocked) {
+                            unrepaired_issues += 1;
+                        } else if (releaseHostAllocationsTx(env.io, &ctx, tok)) {
                             effects.addFacet(a, .runtime) catch {};
                         } else {
                             unrepaired_issues += 1;
@@ -1095,7 +1148,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
     var zombie_slots_reclaimed: usize = 0;
     var zombie_locks_found: usize = 0;
     var zombie_locks_reclaimed: usize = 0;
-    if (store.listActiveBuildSlots(a, ctx.resDb())) |slots_list| {
+    if (store.listActiveBuildSlotsReadOnly(a, ctx.resDb())) |slots_list| {
         defer {
             for (slots_list) |*s| s.deinit(a);
             a.free(slots_list);
@@ -1112,7 +1165,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             } else |_| {}
         }
     } else |_| {}
-    if (store.listActiveResourceLocks(a, ctx.resDb())) |locks_list| {
+    if (store.listActiveResourceLocksReadOnly(a, ctx.resDb())) |locks_list| {
         defer store.freeRecords(store.ResourceLockRecord, a, locks_list);
         for (locks_list) |lr| {
             if (!store.isLeaseRecordAlive(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms)) {
@@ -1128,7 +1181,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
     } else |_| {}
     if (ctx.hasDistinctLocalPeer()) {
         var local_zombies: usize = 0;
-        if (store.listActiveBuildSlots(a, &ctx.db)) |local_slots| {
+        if (store.listActiveBuildSlotsReadOnly(a, &ctx.db)) |local_slots| {
             defer {
                 for (local_slots) |*s| s.deinit(a);
                 a.free(local_slots);
@@ -1147,7 +1200,7 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
             }
         } else |_| {}
         var local_lock_zombies: usize = 0;
-        if (store.listActiveResourceLocks(a, &ctx.db)) |local_locks| {
+        if (store.listActiveResourceLocksReadOnly(a, &ctx.db)) |local_locks| {
             defer store.freeRecords(store.ResourceLockRecord, a, local_locks);
             for (local_locks) |lr| {
                 if (!store.isLeaseRecordAlive(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms)) {
@@ -1406,11 +1459,19 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
         if (store.listWorkspaces(a, &ctx.db, ctx.repo.repo_id)) |wss| {
             defer store.freeRecords(store.WorkspaceRecord, a, wss);
             for (wss) |w| {
-                var nlock_opt = (store.NodeLock.tryAcquire(env.io, ctx.locks_dir, w.node_id) catch null) orelse {
-                    appendFmt(a, &warnings, "skipped --rebuild-cache for locked workspace {s} ({s})", .{ w.name, w.node_id });
-                    continue;
-                };
-                defer nlock_opt.release();
+                var nlock_opt: ?store.NodeLock = null;
+                defer if (nlock_opt) |*l| l.release();
+                if (env.dry_run) {
+                    if (store.NodeLock.isLockedByAnotherReadOnly(env.io, ctx.locks_dir, w.node_id)) {
+                        appendFmt(a, &warnings, "skipped --rebuild-cache for locked workspace {s} ({s})", .{ w.name, w.node_id });
+                        continue;
+                    }
+                } else {
+                    nlock_opt = (store.NodeLock.tryAcquire(env.io, ctx.locks_dir, w.node_id) catch null) orelse {
+                        appendFmt(a, &warnings, "skipped --rebuild-cache for locked workspace {s} ({s})", .{ w.name, w.node_id });
+                        continue;
+                    };
+                }
 
                 const existing_cache = store.listSnapshotCache(a, &ctx.db, w.node_id) catch |err| {
                     appendFmt(a, &issues, "failed to load existing snapshot_cache for {s}: {s}", .{ w.node_id, @errorName(err) });
@@ -1654,8 +1715,8 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
 
     if (args.is_resource_lock) {
         if (env.dry_run) {
-            const locks_list = store.listActiveResourceLocks(a, ctx.resDb()) catch {
-                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to list resource locks", false, "");
+            const locks_list = store.listActiveResourceLocksReadOnly(a, ctx.resDb()) catch {
+                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to list resource locks", false, "run `metafs leases`");
             };
             defer store.freeRecords(store.ResourceLockRecord, a, locks_list);
             var matched: ?store.ResourceLockRecord = null;
@@ -1668,7 +1729,7 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
             var local_locks_opt: ?[]store.ResourceLockRecord = null;
             defer if (local_locks_opt) |ll| store.freeRecords(store.ResourceLockRecord, a, ll);
             if (matched == null and ctx.hasDistinctLocalPeer()) {
-                if (store.listActiveResourceLocks(a, &ctx.db) catch null) |ll| {
+                if (store.listActiveResourceLocksReadOnly(a, &ctx.db) catch null) |ll| {
                     local_locks_opt = ll;
                     for (ll) |lr| {
                         if (lr.lock_id == args.slot_id) {
@@ -1745,8 +1806,8 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
     }
 
     if (env.dry_run) {
-        const slots_list = store.listActiveBuildSlots(a, ctx.resDb()) catch {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to list build slot leases", false, "");
+        const slots_list = store.listActiveBuildSlotsReadOnly(a, ctx.resDb()) catch {
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to list build slot leases", false, "run `metafs leases`");
         };
         defer store.freeRecords(store.BuildSlotLeaseRecord, a, slots_list);
         var matched: ?store.BuildSlotLeaseRecord = null;
@@ -1759,7 +1820,7 @@ pub fn cmdLeaseRevoke(env: commands.ExecEnv, args: args_mod.LeaseRevokeArgs) cor
         var local_slots_opt: ?[]store.BuildSlotLeaseRecord = null;
         defer if (local_slots_opt) |ls| store.freeRecords(store.BuildSlotLeaseRecord, a, ls);
         if (matched == null and ctx.hasDistinctLocalPeer()) {
-            if (store.listActiveBuildSlots(a, &ctx.db) catch null) |ls| {
+            if (store.listActiveBuildSlotsReadOnly(a, &ctx.db) catch null) |ls| {
                 local_slots_opt = ls;
                 for (ls) |s| {
                     if (s.slot_id == args.slot_id) {

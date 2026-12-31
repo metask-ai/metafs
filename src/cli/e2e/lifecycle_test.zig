@@ -1354,6 +1354,31 @@ test "E2E Lifecycle 5: repo mv relocates URI-prefixed template slots, ls --json,
     }
     defer gpa.free(node_id);
 
+    // Also create a pin (`pin:p1`), a forked child workspace (`child-ws`), a pin-origin workspace (`pin-ws`),
+    // and materialize `ro-gitdir/commondir` on `mv-ws` BEFORE moving `repo_orig -> repo_moved`!
+    {
+        const rp = try h.runCli(&.{ "metafs", "pin", "mv-ws@base", "p1", "--json" });
+        defer gpa.free(rp.stdout);
+        defer gpa.free(rp.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rp.code);
+
+        const rf = try h.runCli(&.{ "metafs", "fork", "mv-ws", "child-ws", "--json" });
+        defer gpa.free(rf.stdout);
+        defer gpa.free(rf.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rf.code);
+
+        const rpin = try h.runCli(&.{ "metafs", "create", "pin-ws", "--from", "pin:p1", "--seeds", "host", "--json" });
+        defer gpa.free(rpin.stdout);
+        defer gpa.free(rpin.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rpin.code);
+
+        var er0 = try hmod.runMetafsSubproc(gpa, h.io, test_bin, repo_orig, &h.env_map, &.{
+            "exec", "mv-ws", "--no-slot", "--git-shim=readonly", "--", "git", "status", "-sb",
+        });
+        defer er0.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), er0.exit_code);
+    }
+
     // Move repository: `mv repo_orig repo_moved`.
     try Dir.renameAbsolute(repo_orig, repo_moved, h.io);
     h.repo_root = repo_moved;
@@ -1364,6 +1389,8 @@ test "E2E Lifecycle 5: repo mv relocates URI-prefixed template slots, ls --json,
     defer gpa.free(orig_slash);
     const moved_work = try Dir.path.join(gpa, &.{ repo_moved, ".metafs", "nodes", node_id, "work" });
     defer gpa.free(moved_work);
+    const moved_ro_commondir = try Dir.path.join(gpa, &.{ repo_moved, ".metafs", "nodes", node_id, "ro-gitdir", "commondir" });
+    defer gpa.free(moved_ro_commondir);
     const moved_rt = try Dir.path.join(gpa, &.{ repo_moved, ".metafs", "runtime", node_id });
     defer gpa.free(moved_rt);
     const moved_bf = try Dir.path.join(gpa, &.{ moved_rt, "bindings.json" });
@@ -1375,7 +1402,80 @@ test "E2E Lifecycle 5: repo mv relocates URI-prefixed template slots, ls --json,
     const want_flags = try std.fmt.allocPrint(gpa, "--sock={s} --rt={s} --sib={s}", .{ want_sock, moved_rt, sib_keep });
     defer gpa.free(want_flags);
 
-    // 1. `metafs ls --json` immediately after `mv` (before any `exec`/`env`) emits relocated URI slots and preserves sibling path!
+    // 0. Post-`mv` `--dry-run` ZERO-MUTATION invariant:
+    //    `exec --dry-run`, `try --dry-run`, `env --git-shim=readonly --dry-run`, `ls --dry-run`,
+    //    `show --dry-run`, `status --dry-run`, and `rm --dry-run` MUST leave `bindings.json`,
+    //    `bindings.env`, and `ro-gitdir/commondir` 100% untouched on disk (same inode & bytes)!
+    const pre_bf_st = try Dir.cwd().statFile(h.io, moved_bf, .{ .follow_symlinks = false });
+    const pre_ef_st = try Dir.cwd().statFile(h.io, moved_ef, .{ .follow_symlinks = false });
+    const pre_cd_st = try Dir.cwd().statFile(h.io, moved_ro_commondir, .{ .follow_symlinks = false });
+    const pre_bf_bytes = try Dir.cwd().readFileAlloc(h.io, moved_bf, gpa, .limited(64 * 1024));
+    defer gpa.free(pre_bf_bytes);
+    const pre_ef_bytes = try Dir.cwd().readFileAlloc(h.io, moved_ef, gpa, .limited(64 * 1024));
+    defer gpa.free(pre_ef_bytes);
+    const pre_cd_bytes = try Dir.cwd().readFileAlloc(h.io, moved_ro_commondir, gpa, .limited(4096));
+    defer gpa.free(pre_cd_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, pre_bf_bytes, orig_slash) != null);
+    try std.testing.expect(std.mem.indexOf(u8, pre_cd_bytes, orig_slash) != null);
+
+    for ([_][]const [:0]const u8{
+        &.{ "metafs", "exec", "mv-ws", "--no-slot", "--git-shim=readonly", "--dry-run", "--json", "--", "true" },
+        &.{ "metafs", "try", "mv-ws", "--no-slot", "--git-shim=readonly", "--dry-run", "--json", "--", "true" },
+        &.{ "metafs", "env", "mv-ws", "--git-shim=readonly", "--dry-run", "--json" },
+        &.{ "metafs", "ls", "--dry-run", "--json" },
+        &.{ "metafs", "show", "mv-ws", "--dry-run", "--json" },
+        &.{ "metafs", "show", "child-ws", "--dry-run", "--json" },
+        &.{ "metafs", "show", "pin-ws", "--dry-run", "--json" },
+        &.{ "metafs", "status", "mv-ws", "--dry-run", "--json" },
+        &.{ "metafs", "rm", "pin-ws", "--dry-run", "--json" },
+    }) |argv| {
+        const rd = try h.runCli(argv);
+        defer gpa.free(rd.stdout);
+        defer gpa.free(rd.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rd.code);
+        try std.testing.expect(std.mem.indexOf(u8, rd.stdout, orig_slash) == null);
+    }
+
+    const post_dry_bf_st = try Dir.cwd().statFile(h.io, moved_bf, .{ .follow_symlinks = false });
+    const post_dry_ef_st = try Dir.cwd().statFile(h.io, moved_ef, .{ .follow_symlinks = false });
+    const post_dry_cd_st = try Dir.cwd().statFile(h.io, moved_ro_commondir, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(pre_bf_st.inode, post_dry_bf_st.inode);
+    try std.testing.expectEqual(pre_ef_st.inode, post_dry_ef_st.inode);
+    try std.testing.expectEqual(pre_cd_st.inode, post_dry_cd_st.inode);
+    const post_dry_bf_bytes = try Dir.cwd().readFileAlloc(h.io, moved_bf, gpa, .limited(64 * 1024));
+    defer gpa.free(post_dry_bf_bytes);
+    const post_dry_ef_bytes = try Dir.cwd().readFileAlloc(h.io, moved_ef, gpa, .limited(64 * 1024));
+    defer gpa.free(post_dry_ef_bytes);
+    const post_dry_cd_bytes = try Dir.cwd().readFileAlloc(h.io, moved_ro_commondir, gpa, .limited(4096));
+    defer gpa.free(post_dry_cd_bytes);
+    try std.testing.expectEqualStrings(pre_bf_bytes, post_dry_bf_bytes);
+    try std.testing.expectEqualStrings(pre_ef_bytes, post_dry_ef_bytes);
+    try std.testing.expectEqualStrings(pre_cd_bytes, post_dry_cd_bytes);
+
+    // 0b. Locked TOCTOU guard: while `NodeLock` on `mv-ws` is held by a concurrent writer,
+    //     live `ls`, `show`, and `status` still return relocated JSON paths without racing
+    //     on-disk `bindings.{json,env}` or `ro-gitdir/{HEAD,commondir}`!
+    const moved_locks_dir = try h.projectLocksDir(gpa);
+    defer gpa.free(moved_locks_dir);
+    {
+        var held_mv = try store.NodeLock.acquire(h.io, moved_locks_dir, node_id);
+        defer held_mv.release();
+        for ([_][]const [:0]const u8{
+            &.{ "metafs", "ls", "--json" },
+            &.{ "metafs", "show", "mv-ws", "--json" },
+            &.{ "metafs", "status", "mv-ws", "--json" },
+        }) |argv| {
+            const rl = try h.runCli(argv);
+            defer gpa.free(rl.stdout);
+            defer gpa.free(rl.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rl.code);
+            try std.testing.expect(std.mem.indexOf(u8, rl.stdout, orig_slash) == null);
+        }
+        try std.testing.expectEqual(pre_bf_st.inode, (try Dir.cwd().statFile(h.io, moved_bf, .{ .follow_symlinks = false })).inode);
+        try std.testing.expectEqual(pre_cd_st.inode, (try Dir.cwd().statFile(h.io, moved_ro_commondir, .{ .follow_symlinks = false })).inode);
+    }
+
+    // 1. `metafs ls --json` immediately after `mv` (once unlocked) emits relocated URI slots across host, fork, and pin workspaces, preserves sibling path, and heals existing `ro-gitdir/commondir` under `NodeLock`!
     {
         const r = try h.runCli(&.{ "metafs", "ls", "--json" });
         defer gpa.free(r.stdout);
@@ -1384,11 +1484,26 @@ test "E2E Lifecycle 5: repo mv relocates URI-prefixed template slots, ls --json,
         try std.testing.expect(std.mem.indexOf(u8, r.stdout, orig_slash) == null);
         var j = try parseJsonTree(gpa, r.stdout);
         defer j.deinit();
-        const ws0 = j.value.object.get("data").?.object.get("workspaces").?.array.items[0].object;
-        const slots_obj = ws0.get("slots").?.object;
-        try std.testing.expectEqualStrings(want_sock, slots_obj.get("sock").?.string);
-        try std.testing.expectEqualStrings(want_flags, slots_obj.get("flags").?.string);
-        try std.testing.expectEqualStrings(sib_keep, slots_obj.get("sibling").?.string);
+        const wss = j.value.object.get("data").?.object.get("workspaces").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), wss.len);
+        var found_mv = false;
+        for (wss) |item| {
+            const wobj = item.object;
+            if (std.mem.eql(u8, wobj.get("name").?.string, "mv-ws")) {
+                found_mv = true;
+                const slots_obj = wobj.get("slots").?.object;
+                try std.testing.expectEqualStrings(want_sock, slots_obj.get("sock").?.string);
+                try std.testing.expectEqualStrings(want_flags, slots_obj.get("flags").?.string);
+                try std.testing.expectEqualStrings(sib_keep, slots_obj.get("sibling").?.string);
+            }
+        }
+        try std.testing.expect(found_mv);
+    }
+    {
+        const healed_cd = try Dir.cwd().readFileAlloc(h.io, moved_ro_commondir, gpa, .limited(4096));
+        defer gpa.free(healed_cd);
+        try std.testing.expect(std.mem.indexOf(u8, healed_cd, orig_slash) == null);
+        try std.testing.expect(std.mem.indexOf(u8, healed_cd, repo_moved) != null);
     }
 
     // 2. `show --json` and `status --json` also emit relocated URI slots & env with zero stale `repo_orig/`.
@@ -1409,8 +1524,8 @@ test "E2E Lifecycle 5: repo mv relocates URI-prefixed template slots, ls --json,
     // 3. `exec` child reading `$METAFS_BINDINGS_FILE` (mode 0444) and `$METAFS_SLOT_SOCK` sees relocated URI paths and intact sibling path.
     {
         var er = try hmod.runMetafsSubproc(gpa, h.io, test_bin, repo_moved, &h.env_map, &.{
-            "exec", "mv-ws", "--no-slot", "--", "sh", "-c",
-            "cat \"$METAFS_BINDINGS_FILE\" && printf '\\n===ENV===\\n%s|%s|%s' \"$METAFS_SLOT_SOCK\" \"$APP_SOCK\" \"$APP_FLAGS\"",
+            "exec", "mv-ws", "--no-slot", "--git-shim=readonly", "--", "sh", "-c",
+            "git status -sb >/dev/null && cat \"$METAFS_BINDINGS_FILE\" && printf '\\n===ENV===\\n%s|%s|%s' \"$METAFS_SLOT_SOCK\" \"$APP_SOCK\" \"$APP_FLAGS\"",
         });
         defer er.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), er.exit_code);
@@ -1427,11 +1542,83 @@ test "E2E Lifecycle 5: repo mv relocates URI-prefixed template slots, ls --json,
     try std.testing.expect(std.mem.indexOf(u8, ef_bytes, orig_slash) == null);
     try std.testing.expect(std.mem.indexOf(u8, ef_bytes, want_sock) != null);
 
-    try core.rv.expectHitSince(rv_before, .bindings_relocate_mv);
-    try h.assertGlobalInvariants(baseline, .{ .repo_id = repo_id });
-
+    // 4. Pruned `last_export_sha` commit (`git branch -D ... && git gc --prune=now`) + dirty worktree:
+    //    `rm --dry-run`, `ls`, and `show` MUST write ZERO loose objects into `<repo_moved>/.git/objects/`!
     {
-        const r = try h.runCli(&.{ "metafs", "rm", "mv-ws", "--discard-unexported", "--json" });
+        var pin_work: []u8 = undefined;
+        {
+            const rs = try h.runCli(&.{ "metafs", "show", "pin-ws", "--json" });
+            defer gpa.free(rs.stdout);
+            defer gpa.free(rs.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rs.code);
+            var js = try parseJsonTree(gpa, rs.stdout);
+            defer js.deinit();
+            pin_work = try gpa.dupe(u8, js.value.object.get("data").?.object.get("work_path").?.string);
+        }
+        defer gpa.free(pin_work);
+
+        const re = try h.runCli(&.{ "metafs", "export", "pin-ws", "--branch", "metafs/pin-pruned", "-m", "exp-pin", "--onto", "head", "--json" });
+        defer gpa.free(re.stdout);
+        defer gpa.free(re.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, re.code);
+
+        {
+            var gd = try git.runGitInCwd(gpa, h.io, repo_moved, &.{ "branch", "-D", "metafs/pin-pruned" }, false);
+            defer gd.deinit(gpa);
+            try std.testing.expectEqual(@as(u8, 0), gd.exit_code);
+            var gg = try git.runGitInCwd(gpa, h.io, repo_moved, &.{ "gc", "--prune=now", "--quiet" }, false);
+            defer gg.deinit(gpa);
+            try std.testing.expectEqual(@as(u8, 0), gg.exit_code);
+        }
+
+        // Dirty `pin-ws` after `last_export_sha` commit was pruned.
+        try h.writeFile(pin_work, "src.txt", "dirty-after-pruned-export-unique-payload\n");
+
+        const countLooseGitObjects = struct {
+            fn call(a_arg: std.mem.Allocator, io_arg: Io, repo_dir: []const u8) !usize {
+                const obj_root = try Dir.path.join(a_arg, &.{ repo_dir, ".git", "objects" });
+                defer a_arg.free(obj_root);
+                var od = try Dir.cwd().openDir(io_arg, obj_root, .{ .iterate = true, .follow_symlinks = false });
+                defer od.close(io_arg);
+                var count: usize = 0;
+                var oit = od.iterate();
+                while (try oit.next(io_arg)) |e| {
+                    if (e.kind != .directory or e.name.len != 2) continue;
+                    var sd = try od.openDir(io_arg, e.name, .{ .iterate = true, .follow_symlinks = false });
+                    defer sd.close(io_arg);
+                    var sit = sd.iterate();
+                    while (try sit.next(io_arg)) |se| {
+                        if (se.kind == .file) count += 1;
+                    }
+                }
+                return count;
+            }
+        }.call;
+
+        const loose_before = try countLooseGitObjects(gpa, h.io, repo_moved);
+        try expectCliErrorCode(gpa, &h, repo_moved, &.{ "metafs", "rm", "pin-ws", "--dry-run", "--json" }, .state_conflict, "UNEXPORTED_CHANGES");
+        for ([_][]const [:0]const u8{
+            &.{ "metafs", "rm", "pin-ws", "--discard-unexported", "--dry-run", "--json" },
+            &.{ "metafs", "ls", "--json" },
+            &.{ "metafs", "show", "pin-ws", "--json" },
+        }) |argv| {
+            const rp = try h.runCli(argv);
+            defer gpa.free(rp.stdout);
+            defer gpa.free(rp.stderr);
+            try std.testing.expectEqual(core.ExitCode.ok, rp.code);
+        }
+        const loose_after = try countLooseGitObjects(gpa, h.io, repo_moved);
+        try std.testing.expectEqual(loose_before, loose_after);
+    }
+
+    try core.rv.expectHitSince(rv_before, .bindings_relocate_mv);
+    // Re-capture host git snapshot after intentional `git branch -D` + `git gc --prune=now` above so host parity checks pass cleanly.
+    var post_gc_baseline = try hmod.HostGitSnapshot.capture(gpa, h.io, repo_moved, &h.env_map);
+    defer post_gc_baseline.deinit(gpa);
+    try h.assertGlobalInvariants(post_gc_baseline, .{ .repo_id = repo_id });
+
+    for ([_][:0]const u8{ "child-ws", "pin-ws", "mv-ws" }) |nm| {
+        const r = try h.runCli(&.{ "metafs", "rm", nm, "--discard-unexported", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);

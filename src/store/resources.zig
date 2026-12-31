@@ -7,6 +7,7 @@
 //! zero `repo_id`, `host_root_path`, repo name, or workspace `work_path`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("core");
 const sqlite = @import("sqlite.zig");
 
@@ -131,10 +132,7 @@ pub fn computePoolItemKey(val_json: []const u8, sha_buf: *[71]u8) []const u8 {
     return sha_buf[0..71];
 }
 
-/// Probes loopback TCP availability on `127.0.0.1:<port>` via `socket(AF_INET, SOCK_STREAM, 0)`
-/// + `bind(127.0.0.1, port)` (without `SO_REUSEADDR`) + `close(fd)`.
-/// Returns `false` if the port is currently bound or restricted (`EADDRINUSE` / `EACCES`).
-pub fn isLoopbackPortFree(port: u16) bool {
+fn isIpv4LoopbackPortFree(port: u16) bool {
     const posix = std.posix;
     const fd: posix.fd_t = while (true) {
         const rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
@@ -158,6 +156,54 @@ pub fn isLoopbackPortFree(port: u16) bool {
             else => return true,
         }
     }
+}
+
+fn isIpv6LoopbackPortFree(port: u16) bool {
+    const posix = std.posix;
+    const fd: posix.fd_t = while (true) {
+        const rc = posix.system.socket(posix.AF.INET6, posix.SOCK.STREAM, 0);
+        switch (posix.errno(rc)) {
+            .SUCCESS => break @intCast(rc),
+            .INTR => continue,
+            else => return true, // AFNOSUPPORT / PROTONOSUPPORT on IPv6-disabled kernels
+        }
+    };
+    defer _ = posix.system.close(fd);
+
+    const v6only_opt: ?u32 = if (builtin.os.tag.isDarwin())
+        27 // Darwin IPV6_V6ONLY (<netinet6/in6.h>)
+    else if (builtin.os.tag == .linux)
+        26 // Linux IPV6_V6ONLY
+    else
+        null;
+    if (v6only_opt) |opt_v6only| {
+        const one: c_int = 1;
+        _ = posix.system.setsockopt(fd, posix.IPPROTO.IPV6, opt_v6only, @ptrCast(&one), @sizeOf(c_int));
+    }
+
+    var in6_addr = [_]u8{0} ** 16;
+    in6_addr[15] = 1;
+    const addr_in6: posix.sockaddr.in6 = .{
+        .port = std.mem.nativeToBig(u16, port),
+        .flowinfo = 0,
+        .addr = in6_addr,
+        .scope_id = 0,
+    };
+    while (true) {
+        switch (posix.errno(posix.system.bind(fd, @ptrCast(&addr_in6), @sizeOf(posix.sockaddr.in6)))) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            .ADDRINUSE, .ACCES => return false,
+            else => return true, // ADDRNOTAVAIL / NETUNREACH when ::1 is unconfigured
+        }
+    }
+}
+
+/// Probes loopback TCP availability on BOTH IPv4 `127.0.0.1:<port>` AND IPv6 `[::1]:<port>`
+/// (without `SO_REUSEADDR`). Treats `EAFNOSUPPORT`/`EADDRNOTAVAIL` on IPv6-disabled kernels
+/// as non-blocking while returning `false` if either family reports `EADDRINUSE` or `EACCES`.
+pub fn isLoopbackPortFree(port: u16) bool {
+    return isIpv4LoopbackPortFree(port) and isIpv6LoopbackPortFree(port);
 }
 
 fn parseStoredPoolItem(allocator: std.mem.Allocator, value_json: []const u8) !core.SlotPoolItem {

@@ -122,15 +122,12 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
         if (store_db_exists) {
             const ro_db_z = a.dupeZ(u8, db_plain_probe) catch return .general_error;
             defer a.free(ro_db_z);
-            var ro_db = (store.Db.openFileReadOnly(ro_db_z) catch null) orelse
-                (store.Db.openFileReadOnlyImmutable(a, db_plain_probe) catch |err| {
-                    return emitOpenHomeDbError(env, t_cmd, err);
-                });
-            defer ro_db.close();
-            const uv = ro_db.getUserVersion() catch |err| return emitOpenHomeDbError(env, t_cmd, err);
-            if (uv > 5) return emitOpenHomeDbError(env, t_cmd, error.UnsupportedFutureSchema);
-            if (uv != 5) return emitOpenHomeDbError(env, t_cmd, error.UnsupportedLegacySchema);
-            if (store.getPrimaryRepo(a, &ro_db) catch null) |existing_val| {
+            var ro_open = store.Db.openFileReadOnlyAuto(a, env.io, ro_db_z, db_plain_probe, true) catch |err| {
+                return emitOpenHomeDbError(env, t_cmd, err);
+            };
+            defer ro_open.db.close();
+            ro_open.db.validateSchemaV2ReadOnly() catch |err| return emitOpenHomeDbError(env, t_cmd, err);
+            if (store.getPrimaryRepo(a, &ro_open.db) catch null) |existing_val| {
                 var existing = existing_val;
                 defer existing.deinit(a);
                 const resolved_ws_root = store.resolveProjectPath(a, raw_repo_store, existing.ws_root_path) catch return .general_error;
@@ -469,10 +466,16 @@ fn scanAndCleanTempDirs(
         defer sub_dir.close(io);
         var node_lock_opt: ?store.NodeLock = null;
         defer if (node_lock_opt) |*l| l.release();
+        var checked_ro_lock = false;
         var sub_it = sub_dir.iterate();
         while (sub_it.next(io) catch null) |sub_entry| {
             if (!std.mem.startsWith(u8, sub_entry.name, ".work.tmp.")) continue;
-            if (node_lock_opt == null) {
+            if (dry_run) {
+                if (!checked_ro_lock) {
+                    if (store.NodeLock.isLockedByAnotherReadOnly(io, locks_dir, entry.name)) break;
+                    checked_ro_lock = true;
+                }
+            } else if (node_lock_opt == null) {
                 const locked = (store.NodeLock.tryAcquire(io, locks_dir, entry.name) catch break) orelse break;
                 node_lock_opt = locked;
             }
@@ -613,11 +616,18 @@ fn purgeWarmCaches(
         const canon_warm_root = try realPathOwned(allocator, io, warm_root);
         defer allocator.free(canon_warm_root);
 
-        var legacy_lock_opt: ?store.NodeLock = if (!is_dirs_bucket)
+        var legacy_lock_opt: ?store.NodeLock = if (!is_dirs_bucket and !dry_run)
             (store.NodeLock.tryAcquire(io, repo_locks_dir, warm_cache.warmLockName(bucket)) catch null)
         else
             null;
         defer if (legacy_lock_opt) |*pl| pl.release();
+        const legacy_lock_busy = if (!is_dirs_bucket)
+            (if (dry_run)
+                store.NodeLock.isLockedByAnotherReadOnly(io, repo_locks_dir, warm_cache.warmLockName(bucket))
+            else
+                legacy_lock_opt == null)
+        else
+            false;
 
         var names: std.ArrayList([]u8) = .empty;
         defer {
@@ -632,13 +642,13 @@ fn purgeWarmCaches(
                 const skip = if (warm_cache.extractEmbeddedPid(entry.name)) |pid|
                     store.isProcessAlive(pid, 0)
                 else
-                    (has_active_lease or (!is_dirs_bucket and legacy_lock_opt == null));
+                    (has_active_lease or (!is_dirs_bucket and legacy_lock_busy));
                 if (skip) {
                     const msg = std.fmt.allocPrint(allocator, "skipped warm cache staging entry '{s}/{s}' while build lease or warm promote is active", .{ bucket, entry.name }) catch continue;
                     warnings.append(allocator, msg) catch allocator.free(msg);
                     continue;
                 }
-            } else if (!is_dirs_bucket and legacy_lock_opt == null) {
+            } else if (!is_dirs_bucket and legacy_lock_busy) {
                 const msg = std.fmt.allocPrint(allocator, "skipped warm cache entry '{s}/{s}' while legacy warm lock is active", .{ bucket, entry.name }) catch continue;
                 warnings.append(allocator, msg) catch allocator.free(msg);
                 continue;
@@ -653,19 +663,26 @@ fn purgeWarmCaches(
             if (is_dirs_bucket and !is_tmp) {
                 const slug_lock_name = try warm_cache.warmDirLockName(allocator, name);
                 defer allocator.free(slug_lock_name);
+                if (dry_run) {
+                    if (store.NodeLock.isLockedByAnotherReadOnly(io, repo_locks_dir, slug_lock_name)) {
+                        const msg = std.fmt.allocPrint(allocator, "skipped warm cache entry 'dirs/{s}' while harvest/promote is active", .{name}) catch continue;
+                        warnings.append(allocator, msg) catch allocator.free(msg);
+                        continue;
+                    }
+                    purged += 1;
+                    continue;
+                }
                 var slug_lock_opt = (store.NodeLock.tryAcquire(io, repo_locks_dir, slug_lock_name) catch null) orelse {
                     const msg = std.fmt.allocPrint(allocator, "skipped warm cache entry 'dirs/{s}' while harvest/promote is active", .{name}) catch continue;
                     warnings.append(allocator, msg) catch allocator.free(msg);
                     continue;
                 };
                 defer slug_lock_opt.release();
-                if (!dry_run) {
-                    cow.removeSubtree(canon_warm_root, name) catch |err| {
-                        const msg = std.fmt.allocPrint(allocator, "failed to purge warm cache entry '{s}/{s}': {s}", .{ bucket, name, @errorName(err) }) catch continue;
-                        warnings.append(allocator, msg) catch allocator.free(msg);
-                        continue;
-                    };
-                }
+                cow.removeSubtree(canon_warm_root, name) catch |err| {
+                    const msg = std.fmt.allocPrint(allocator, "failed to purge warm cache entry '{s}/{s}': {s}", .{ bucket, name, @errorName(err) }) catch continue;
+                    warnings.append(allocator, msg) catch allocator.free(msg);
+                    continue;
+                };
                 purged += 1;
                 continue;
             }
@@ -791,28 +808,13 @@ pub fn cmdSysResourcesLs(env: ExecEnv) core.ExitCode {
     const rdb_path = a.dupeZ(u8, rdb_plain) catch return .general_error;
     defer a.free(rdb_path);
     const imm_warn_msg = "host resource ledger opened immutable read-only (sandbox/read-only METAFS_HOME); uncheckpointed WAL entries may not be visible";
-    var immutable_warning: bool = false;
-    var rdb_opt: ?store.Db = store.Db.openFileReadOnly(rdb_path) catch null;
-    defer if (rdb_opt) |*r| r.close();
-    if (rdb_opt == null) {
-        rdb_opt = store.Db.openFileReadOnlyImmutable(a, rdb_plain) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open resources.db read-only", false, "");
-        };
-        immutable_warning = true;
-    }
+    var ro_open = store.Db.openFileReadOnlyAuto(a, env.io, rdb_path, rdb_plain, env.dry_run) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open resources.db read-only", false, "check permissions on $METAFS_HOME/resources.db");
+    };
+    defer ro_open.db.close();
+    const immutable_warning = ro_open.degraded_immutable;
 
-    const rows = store.listHostAllocations(a, &rdb_opt.?) catch blk: {
-        if (!immutable_warning) {
-            rdb_opt.?.close();
-            rdb_opt = null;
-            rdb_opt = store.Db.openFileReadOnlyImmutable(a, rdb_plain) catch {
-                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
-            };
-            immutable_warning = true;
-            break :blk store.listHostAllocations(a, &rdb_opt.?) catch {
-                return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
-            };
-        }
+    const rows = store.listHostAllocations(a, &ro_open.db) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
     };
     defer store.freeRecords(store.HostAllocationRecord, a, rows);
@@ -864,12 +866,25 @@ pub fn cmdSysResourcesRelease(env: ExecEnv, args: args_mod.ResourcesReleaseArgs)
     var effects: core.EffectsBuilder = .empty;
     defer effects.deinit(a);
 
+    if (args.owner_token.len == 0 or
+        std.mem.indexOfScalar(u8, args.owner_token, '/') != null or
+        std.mem.indexOfScalar(u8, args.owner_token, '\\') != null)
+    {
+        return json_mod.emitErrorDry(
+            env.stdout,
+            env.stderr,
+            env.json,
+            .general_error,
+            t_cmd,
+            env.dry_run,
+            "DB_QUERY_FAILED",
+            "invalid owner_token: host allocation tokens must be non-empty opaque identifiers without path separators",
+            false,
+            "run 'metafs sys resources ls' to inspect active owner_token values",
+        );
+    }
+
     if (env.dry_run) {
-        if (std.mem.indexOfScalar(u8, args.owner_token, '/') != null or
-            std.mem.indexOfScalar(u8, args.owner_token, '\\') != null)
-        {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, true, "DB_QUERY_FAILED", "failed to release host allocations", false, "");
-        }
         const exists = blk: {
             _ = Dir.cwd().statFile(env.io, rdb_plain, .{ .follow_symlinks = true }) catch |err| switch (err) {
                 error.FileNotFound => break :blk false,
@@ -879,26 +894,11 @@ pub fn cmdSysResourcesRelease(env: ExecEnv, args: args_mod.ResourcesReleaseArgs)
         };
         var count: u64 = 0;
         if (exists) {
-            var rdb_opt: ?store.Db = store.Db.openFileReadOnly(rdb_path) catch null;
-            defer if (rdb_opt) |*r| r.close();
-            var immutable_opened = false;
-            if (rdb_opt == null) {
-                rdb_opt = store.Db.openFileReadOnlyImmutable(a, rdb_plain) catch {
-                    return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, true, "DB_OPEN_FAILED", "failed to open resources.db read-only", false, "");
-                };
-                immutable_opened = true;
-            }
-            const rows = store.listHostAllocations(a, &rdb_opt.?) catch blk_rows: {
-                if (!immutable_opened) {
-                    rdb_opt.?.close();
-                    rdb_opt = null;
-                    rdb_opt = store.Db.openFileReadOnlyImmutable(a, rdb_plain) catch {
-                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, true, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
-                    };
-                    break :blk_rows store.listHostAllocations(a, &rdb_opt.?) catch {
-                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, true, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
-                    };
-                }
+            var ro_open = store.Db.openFileReadOnlyAuto(a, env.io, rdb_path, rdb_plain, true) catch {
+                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, true, "DB_OPEN_FAILED", "failed to open resources.db read-only", false, "check permissions on $METAFS_HOME/resources.db");
+            };
+            defer ro_open.db.close();
+            const rows = store.listHostAllocations(a, &ro_open.db) catch {
                 return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, true, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
             };
             defer store.freeRecords(store.HostAllocationRecord, a, rows);

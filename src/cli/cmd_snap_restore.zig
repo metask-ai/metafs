@@ -97,10 +97,10 @@ pub fn snapWorkspaceLocked(
     warnings: *std.ArrayList([]u8),
 ) SnapResult {
     if (ws.state != .ready) {
-        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "INVALID_STATE", "snap requires a ready workspace", false, "") };
+        return .{ .exit_code = cmd_ctx.emitWorkspaceNotReadyError(allocator, env, cmd_label, env.dry_run, "workspace", ws.name, ws.state) };
     }
     if (store.hasRecoverableOpForNode(&ctx.db, ws.node_id) catch {
-        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_QUERY_FAILED", "failed to inspect op_journal", false, "") };
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_QUERY_FAILED", "failed to inspect op_journal", false, "run `metafs sys doctor` to inspect state.db health") };
     }) {
         return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "NODE_BUSY", "workspace has a pending or needs_doctor operation", true, "run `metafs sys doctor --repair` first") };
     }
@@ -191,7 +191,7 @@ pub fn snapWorkspaceLocked(
     }, &parent_sha, message) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "failed to create snapshot ({s})", .{@errorName(err)}) catch "failed to create snapshot";
         defer if (!std.mem.eql(u8, msg, "failed to create snapshot")) allocator.free(msg);
-        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, cmd_label, "GIT_FAILED", msg, false, "") };
+        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, cmd_label, "GIT_FAILED", msg, false, "run `metafs status <ws>` and verify no nested `.git` directory or unreadable file blocks snapshot") };
     };
     defer res.deinit(allocator);
 
@@ -375,10 +375,10 @@ pub fn cmdSnap(env: ExecEnv, args: args_mod.SnapArgs) core.ExitCode {
 
     if (env.dry_run) {
         if (ws.state != .ready) {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "INVALID_STATE", "snap requires a ready workspace", false, "");
+            return cmd_ctx.emitWorkspaceNotReadyError(a, env, t_cmd, true, "workspace", ws.name, ws.state);
         }
         const cur_sha = git.parseShaHex(ws.cursor_commit_sha) orelse {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "INVALID_STATE", "workspace lacks valid cursor_commit_sha", false, "");
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "INVALID_STATE", "workspace lacks valid cursor_commit_sha", false, "run `metafs sys doctor`");
         };
         var eph = loadNodeEphemeralExcludes(a, &ctx.db, ws.node_id) catch {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to load ephemeral excludes", false, "");
@@ -601,7 +601,7 @@ pub fn restoreWorkspaceInternal(
     }
 
     if (ws.state != .ready) {
-        return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, dry_run, "INVALID_STATE", "restore requires a ready workspace", false, "") };
+        return .{ .exit_code = cmd_ctx.emitWorkspaceNotReadyError(allocator, env, cmd_label, dry_run, "workspace", ws.name, ws.state) };
     }
 
     const ws_token: []const u8 = ws.host_alloc_token orelse ws.node_id;
@@ -908,10 +908,76 @@ pub fn restoreWorkspaceInternal(
         cleanable_eph_list.items,
     ) catch |err| switch (err) {
         error.SymlinkEscape => {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, cmd_label, "SYMLINK_ESCAPE", "restore aborted due to symlink replacement inside workspace", false, "inspect workspace symlinks before retrying") };
+            return .{ .exit_code = json_mod.emitErrorDry(
+                env.stdout,
+                env.stderr,
+                env.json,
+                .usage_or_config,
+                cmd_label,
+                dry_run,
+                "SYMLINK_ESCAPE",
+                "restore aborted: a symlink inside work/ replaces an expected directory or escapes workspace root",
+                false,
+                "remove or replace unexpected symlinks inside the workspace work/ tree before retrying restore",
+            ) };
+        },
+        error.UnexpectedDirectory => {
+            return .{ .exit_code = json_mod.emitErrorDry(
+                env.stdout,
+                env.stderr,
+                env.json,
+                .git_conflict,
+                cmd_label,
+                dry_run,
+                "GIT_FAILED",
+                "restore blocked by an on-disk directory where target snapshot expects a file (directory contains preserved seed, gitignored, or build-cache files)",
+                false,
+                "pass --clean-ignored (for gitignored files) or --clean-build (for excluded build dirs), or move preserved seed files out of the blocking directory",
+            ) };
+        },
+        error.NotDir => {
+            return .{ .exit_code = json_mod.emitErrorDry(
+                env.stdout,
+                env.stderr,
+                env.json,
+                .git_conflict,
+                cmd_label,
+                dry_run,
+                "GIT_FAILED",
+                "restore blocked by a preserved non-directory file where target snapshot expects a parent directory",
+                false,
+                "pass --clean-ignored or --clean-build if a gitignored/build file blocks the directory path, or remove the conflicting seed file",
+            ) };
+        },
+        error.InvalidSha => {
+            return .{ .exit_code = json_mod.emitErrorDry(
+                env.stdout,
+                env.stderr,
+                env.json,
+                .git_conflict,
+                cmd_label,
+                dry_run,
+                "OBJECT_PRUNED",
+                "restore target commit or tree object is missing from git object store",
+                false,
+                "verify snapshot refs with `metafs refs` and pin external commits with `metafs pin` before running host `git gc`",
+            ) };
         },
         else => {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, cmd_label, "GIT_FAILED", "failed to restore workspace", false, "") };
+            const msg = std.fmt.allocPrint(allocator, "failed to restore workspace to {s} ({s})", .{ target_sha[0..12], @errorName(err) }) catch "failed to restore workspace";
+            defer if (!std.mem.eql(u8, msg, "failed to restore workspace")) allocator.free(msg);
+            return .{ .exit_code = json_mod.emitErrorDry(
+                env.stdout,
+                env.stderr,
+                env.json,
+                .git_conflict,
+                cmd_label,
+                dry_run,
+                "GIT_FAILED",
+                msg,
+                false,
+                "run `metafs status <ws>` and `metafs sys doctor` to inspect workspace and repository health",
+            ) };
         },
     };
     defer rb_report.deinit(allocator);

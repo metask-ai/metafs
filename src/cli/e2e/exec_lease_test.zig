@@ -1092,5 +1092,133 @@ test "dynamic --lock: capacity, timeout, ACTIVE_LEASE, leases JSON, zombie recla
         try std.testing.expectEqual(@as(i64, 1), d.get("zombie_locks_found").?.integer);
         try std.testing.expectEqual(@as(i64, 1), d.get("zombie_locks_reclaimed").?.integer);
     }
+
+    // 6. Actionable LOCK_EXCEEDS_CAPACITY error message & hint (#37).
+    {
+        const r = try h.runCli(&.{ "metafs", "exec", "lock-ws", "--no-slot", "--lock", "gpu:5", "--json", "--", "true" });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        const err_obj = j.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("LOCK_EXCEEDS_CAPACITY", err_obj.get("code").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "gpu:5") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "capacity 2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("hint").?.string, "--lock gpu:2") != null);
+    }
+    try h.assertGlobalInvariants(baseline, .{ .repo_id = repo_id });
+}
+
+test "E2E Caught SIGINT (exit 0): sweeps background PGID grandchildren and skips auto-harvesting partial warm_dirs" {
+    const gpa = std.testing.allocator;
+    const test_bin_c = std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin;
+    const test_bin = std.mem.span(test_bin_c);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    try h.writeFile(h.repo_root, ".metafs/config.json", "{\"version\":2,\"warm_dirs\":[{\"path\":\"bcache\"}],\"resources\":{\"db\":1}}\n");
+    var repo_id: []u8 = undefined;
+    {
+        const ri = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer gpa.free(ri.stdout);
+        defer gpa.free(ri.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, ri.code);
+        var ji = try parseJsonTree(gpa, ri.stdout);
+        defer ji.deinit();
+        repo_id = try gpa.dupe(u8, ji.value.object.get("data").?.object.get("repo_id").?.string);
+    }
+    defer gpa.free(repo_id);
+
+    var baseline = try hmod.HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
+    defer baseline.deinit(gpa);
+
+    var ws_work: []u8 = undefined;
+    {
+        const rc = try h.runCli(&.{ "metafs", "create", "sig-warm-ws", "--json" });
+        defer gpa.free(rc.stdout);
+        defer gpa.free(rc.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rc.code);
+        var jc = try parseJsonTree(gpa, rc.stdout);
+        defer jc.deinit();
+        ws_work = try gpa.dupe(u8, jc.value.object.get("data").?.object.get("work_path").?.string);
+    }
+    defer gpa.free(ws_work);
+
+    const ppid_file = try Dir.path.join(gpa, &.{ h.metafs_home, "caught_sigint_exec.ppid" });
+    defer gpa.free(ppid_file);
+    const gc_file = try Dir.path.join(gpa, &.{ h.metafs_home, "caught_sigint_exec.gcpid" });
+    defer gpa.free(gc_file);
+    Dir.cwd().deleteFile(h.io, ppid_file) catch {};
+    Dir.cwd().deleteFile(h.io, gc_file) catch {};
+
+    const killer_cmd = try std.fmt.allocPrint(
+        gpa,
+        "i=0; while [ $i -lt 300 ] && [ ! -s '{s}' ]; do sleep 0.01; i=$((i+1)); done; kill -INT \"$(cat '{s}')\"",
+        .{ ppid_file, ppid_file },
+    );
+    defer gpa.free(killer_cmd);
+    var killer = try std.process.spawn(h.io, .{
+        .argv = &.{ "/bin/sh", "-c", killer_cmd },
+        .environ_map = &h.env_map,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer _ = killer.wait(h.io) catch {};
+
+    // Child starts a background grandchild (`sleep 30 &`, which POSIX `/bin/sh` launches with `SIGINT=SIG_IGN`),
+    // writes a partial `bcache/partial.bin`, traps `INT` to `exit 0`, and lets `metafs` parent forward `SIGINT`.
+    const child_cmd = try std.fmt.allocPrint(
+        gpa,
+        "sleep 30 & gc=$!; printf '%s\\n' \"$gc\" > '{s}'; mkdir -p bcache && printf 'half-built\\n' > bcache/partial.bin; trap 'exit 0' INT; printf '%s\\n' \"$PPID\" > '{s}'; i=0; while [ $i -lt 300 ]; do sleep 0.02; i=$((i+1)); done; exit 99",
+        .{ gc_file, ppid_file },
+    );
+    defer gpa.free(child_cmd);
+
+    var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+        "exec", "sig-warm-ws", "--jobs", "1", "--lock", "db", "--", "/bin/sh", "-c", child_cmd,
+    });
+    defer r.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), r.exit_code);
+
+    const gc_raw = try Dir.cwd().readFileAlloc(h.io, gc_file, gpa, .limited(64));
+    defer gpa.free(gc_raw);
+    const gc_pid = try std.fmt.parseInt(i64, std.mem.trim(u8, gc_raw, " \t\r\n"), 10);
+    defer _ = std.c.kill(@intCast(gc_pid), std.posix.SIG.KILL);
+    try std.testing.expect(!store.isProcessAlive(gc_pid, 0));
+
+    // Zero retained pooled slot or resource lock in `leases --json`!
+    {
+        const rl = try h.runCli(&.{ "metafs", "leases", "--json" });
+        defer gpa.free(rl.stdout);
+        defer gpa.free(rl.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rl.code);
+        var jl = try parseJsonTree(gpa, rl.stdout);
+        defer jl.deinit();
+        const ld = jl.value.object.get("data").?.object;
+        try std.testing.expectEqual(@as(usize, 0), ld.get("leases").?.array.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ld.get("resource_locks").?.array.items.len);
+    }
+
+    // Partial `bcache/` MUST NOT have been auto-harvested into `<repo>/.metafs/warm/dirs`!
+    const repo_store = try h.repoStorePath(gpa);
+    defer gpa.free(repo_store);
+    const warm_dirs_root = try Dir.path.join(gpa, &.{ repo_store, "warm", "dirs" });
+    defer gpa.free(warm_dirs_root);
+    if (Dir.cwd().openDir(h.io, warm_dirs_root, .{ .iterate = true, .follow_symlinks = false })) |wd_val| {
+        var wd = wd_val;
+        defer wd.close(h.io);
+        var it = wd.iterate();
+        while (try it.next(h.io)) |entry| {
+            std.debug.print("unexpected harvested warm dir after caught SIGINT: {s}\n", .{entry.name});
+            return error.TestUnexpectedResult;
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
     try h.assertGlobalInvariants(baseline, .{ .repo_id = repo_id });
 }

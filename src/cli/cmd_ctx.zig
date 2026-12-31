@@ -79,6 +79,7 @@ pub fn freeOwnedStrs(allocator: std.mem.Allocator, owned: *std.ArrayList([]u8)) 
 pub const LedgerOpenMode = enum {
     auto,
     local_only,
+    auto_read_only,
 };
 
 pub const RepoCtx = struct {
@@ -300,6 +301,7 @@ fn tryOpenHostDbReadOnlyPeer(
     io: Io,
     raw_home: []const u8,
     repo_store: []const u8,
+    prefer_immutable_when_no_wal: bool,
 ) ?store.Db {
     if (std.mem.eql(u8, raw_home, repo_store)) return null;
     const db_plain = store.hostResourcesDbPath(allocator, raw_home) catch return null;
@@ -312,26 +314,25 @@ fn tryOpenHostDbReadOnlyPeer(
     _ = Dir.cwd().statFile(io, db_plain, .{ .follow_symlinks = true }) catch return null;
     const db_z = allocator.dupeZ(u8, db_plain) catch return null;
     defer allocator.free(db_z);
-    if (store.Db.openFileReadOnly(db_z) catch null) |db_val| {
-        var db = db_val;
-        if (db.hasTable("build_slot_leases")) |exists| {
-            if (exists) return db;
-            db.close();
-            return null;
-        } else |_| {
-            // In a 0o555 / Seatbelt directory, opening a WAL-mode DB succeeds and the
-            // first query fails when SQLite tries to create `-shm`; fall back to immutable=1.
-            db.close();
+    if (store.Db.openFileReadOnlyAuto(allocator, io, db_z, db_plain, prefer_immutable_when_no_wal)) |ro_val| {
+        var ro = ro_val;
+        if (ro.db.hasTable("build_slot_leases") catch false) {
+            return ro.db;
         }
-    }
-    if (store.Db.openFileReadOnlyImmutable(allocator, db_plain) catch null) |db_val| {
-        var db = db_val;
-        if (db.hasTable("build_slot_leases")) |exists| {
-            if (exists) return db;
-        } else |_| {}
-        db.close();
-    }
+        ro.db.close();
+    } else |_| {}
     return null;
+}
+
+fn isProjectDbReadOnlyCmd(cmd: []const u8) bool {
+    return std.mem.eql(u8, cmd, "ls") or
+        std.mem.eql(u8, cmd, "show") or
+        std.mem.eql(u8, cmd, "status") or
+        std.mem.eql(u8, cmd, "diff") or
+        std.mem.eql(u8, cmd, "refs") or
+        std.mem.eql(u8, cmd, "ops") or
+        std.mem.eql(u8, cmd, "env") or
+        std.mem.eql(u8, cmd, "leases");
 }
 
 fn isHostLedgerWriteCmd(cmd: []const u8) bool {
@@ -404,6 +405,7 @@ pub fn openHostResourceLedger(
         repo_db_path,
         create_if_missing,
         false,
+        false,
     );
 }
 
@@ -416,6 +418,7 @@ pub fn openHostResourceLedgerWithOptions(
     repo_db_path: [:0]const u8,
     create_if_missing: bool,
     read_only_existing: bool,
+    prefer_immutable_when_no_wal: bool,
 ) !HostLedgerOpen {
     const mode = environ_map.get("METAFS_HOST_RESOURCES") orelse "";
     if (std.mem.eql(u8, mode, "local")) {
@@ -493,18 +496,17 @@ pub fn openHostResourceLedgerWithOptions(
                         break :blk_ro null;
                     };
                     errdefer allocator.free(rdb_path);
-                    const rdb = (store.Db.openFileReadOnly(rdb_path) catch null) orelse
-                        (store.Db.openFileReadOnlyImmutable(allocator, rdb_plain) catch {
-                            allocator.free(rdb_path);
-                            allocator.free(locks);
-                            allocator.free(host_home);
-                            break :blk_ro null;
-                        });
+                    const ro = store.Db.openFileReadOnlyAuto(allocator, io, rdb_path, rdb_plain, prefer_immutable_when_no_wal) catch {
+                        allocator.free(rdb_path);
+                        allocator.free(locks);
+                        allocator.free(host_home);
+                        break :blk_ro null;
+                    };
                     break :blk_ro @as(?HostLedgerOpen, .{
                         .host_home = host_home,
                         .res_locks_dir = locks,
                         .res_db_path = rdb_path,
-                        .res_db_opt = rdb,
+                        .res_db_opt = ro.db,
                         .fallback_local = false,
                     });
                 }) |hl_ro| return hl_ro;
@@ -515,7 +517,7 @@ pub fn openHostResourceLedgerWithOptions(
                 .res_locks_dir = try allocator.dupe(u8, repo_locks_dir),
                 .res_db_path = try allocator.dupeZ(u8, repo_db_path),
                 .res_db_opt = null,
-                .peer_ro_res_db_opt = tryOpenHostDbReadOnlyPeer(allocator, io, raw_home, repo_store),
+                .peer_ro_res_db_opt = tryOpenHostDbReadOnlyPeer(allocator, io, raw_home, repo_store, prefer_immutable_when_no_wal),
                 .fallback_local = true,
             };
         }
@@ -576,21 +578,47 @@ pub fn openHostResourceLedgerWithOptions(
         .res_locks_dir = try allocator.dupe(u8, repo_locks_dir),
         .res_db_path = try allocator.dupeZ(u8, repo_db_path),
         .res_db_opt = null,
-        .peer_ro_res_db_opt = tryOpenHostDbReadOnlyPeer(allocator, io, raw_home, repo_store),
+        .peer_ro_res_db_opt = tryOpenHostDbReadOnlyPeer(allocator, io, raw_home, repo_store, prefer_immutable_when_no_wal),
         .fallback_local = true,
     };
+}
+
+pub const ProjectStoreAndDb = struct {
+    repo_store: []u8,
+    locks: []u8,
+    db_path: [:0]u8,
+    db: store.Db,
+};
+
+pub fn openProjectStoreAndDbReadOnly(
+    allocator: std.mem.Allocator,
+    io: Io,
+    raw_repo_store: []const u8,
+    prefer_immutable_when_no_wal: bool,
+) !ProjectStoreAndDb {
+    const repo_store = try realPathOwned(allocator, io, raw_repo_store);
+    errdefer allocator.free(repo_store);
+
+    const locks = try store.projectLocksDir(allocator, repo_store);
+    errdefer allocator.free(locks);
+
+    const db_plain = try store.projectStateDbPath(allocator, repo_store);
+    defer allocator.free(db_plain);
+    const db_path = try allocator.dupeZ(u8, db_plain);
+    errdefer allocator.free(db_path);
+
+    var ro = try store.Db.openFileReadOnlyAuto(allocator, io, db_path, db_plain, prefer_immutable_when_no_wal);
+    errdefer ro.db.close();
+    try ro.db.validateSchemaV2ReadOnly();
+
+    return .{ .repo_store = repo_store, .locks = locks, .db_path = db_path, .db = ro.db };
 }
 
 pub fn openProjectStoreAndDb(
     allocator: std.mem.Allocator,
     io: Io,
     raw_repo_store: []const u8,
-) !struct {
-    repo_store: []u8,
-    locks: []u8,
-    db_path: [:0]u8,
-    db: store.Db,
-} {
+) !ProjectStoreAndDb {
     try Dir.cwd().createDirPath(io, raw_repo_store);
     const repo_store = try realPathOwned(allocator, io, raw_repo_store);
     errdefer allocator.free(repo_store);
@@ -853,12 +881,12 @@ pub fn openRepoContextWithMode(env: ExecEnv, cmd: []const u8, mode: LedgerOpenMo
     defer info.deinit(a);
 
     const canonical_root = realPathOwned(a, env.io, info.host_root) catch {
-        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "REALPATH_FAILED", "failed to resolve repository root path", false, "") };
+        return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd, env.dry_run, "REALPATH_FAILED", "failed to resolve repository root path", false, "verify repository directory permissions and parent path accessibility") };
     };
     defer a.free(canonical_root);
 
     const canonical_git_dir = realPathOwned(a, env.io, info.git_dir) catch {
-        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "REALPATH_FAILED", "failed to resolve git directory path", false, "") };
+        return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd, env.dry_run, "REALPATH_FAILED", "failed to resolve git directory path", false, "verify .git directory or gitfile target exists and is accessible") };
     };
     defer a.free(canonical_git_dir);
 
@@ -886,10 +914,14 @@ pub fn openRepoContextWithMode(env: ExecEnv, cmd: []const u8, mode: LedgerOpenMo
                 break :blk "legacy ~/.metafs/state.db detected; run `metafs sys init` to initialize project-local <repo>/.metafs/";
             } else |_| break :blk "run `metafs sys init` first";
         };
-        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd, "REPO_NOT_INITIALIZED", "repository has not been initialized with project-local .metafs/", false, legacy_hint) };
+        return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, cmd, env.dry_run, "REPO_NOT_INITIALIZED", "repository has not been initialized with project-local .metafs/", false, legacy_hint) };
     }
 
-    var p = openProjectStoreAndDb(a, env.io, raw_repo_store) catch |err| {
+    const read_only_open = env.dry_run or mode == .auto_read_only or isProjectDbReadOnlyCmd(cmd);
+    var p = (if (read_only_open)
+        openProjectStoreAndDbReadOnly(a, env.io, raw_repo_store, env.dry_run)
+    else
+        openProjectStoreAndDb(a, env.io, raw_repo_store)) catch |err| {
         return .{ .exit_code = emitOpenHomeDbError(env, cmd, err) };
     };
     errdefer {
@@ -900,9 +932,9 @@ pub fn openRepoContextWithMode(env: ExecEnv, cmd: []const u8, mode: LedgerOpenMo
     }
 
     var repo = (store.getPrimaryRepo(a, &p.db) catch {
-        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_QUERY_FAILED", "failed to query repository record", false, "") };
+        return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd, env.dry_run, "DB_QUERY_FAILED", "failed to query repository record from state.db", false, "run `metafs sys doctor` or verify <repo>/.metafs/state.db integrity") };
     }) orelse {
-        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd, "REPO_NOT_INITIALIZED", "project-local .metafs/state.db lacks repository metadata", false, "run `metafs sys init` first") };
+        return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, cmd, env.dry_run, "REPO_NOT_INITIALIZED", "project-local .metafs/state.db lacks repository metadata", false, "run `metafs sys init` first") };
     };
     errdefer repo.deinit(a);
 
@@ -927,9 +959,9 @@ pub fn openRepoContextWithMode(env: ExecEnv, cmd: []const u8, mode: LedgerOpenMo
         .peer_ro_res_db_opt = null,
         .fallback_local = true,
     } else blk: {
-        const create_host_ledger = !env.dry_run and isHostLedgerWriteCmd(cmd);
-        break :blk openHostResourceLedgerWithOptions(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path, create_host_ledger, env.dry_run) catch {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd, "DB_OPEN_FAILED", "failed to open host resource ledger", false, "") };
+        const create_host_ledger = !read_only_open and isHostLedgerWriteCmd(cmd);
+        break :blk openHostResourceLedgerWithOptions(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path, create_host_ledger, read_only_open, env.dry_run) catch {
+            return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd, env.dry_run, "DB_OPEN_FAILED", "failed to open host resource ledger", false, "check permissions on $METAFS_HOME / ~/.metafs") };
         };
     };
 
@@ -1127,6 +1159,41 @@ pub fn resolveParsedTreeOrErr(
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd, missing_code, "path:<dir> does not match host root or any active workspace work_path", false, "check `metafs ls` for active workspace paths") };
         },
     }
+}
+
+pub fn emitWorkspaceNotReadyError(
+    allocator: std.mem.Allocator,
+    env: ExecEnv,
+    cmd: []const u8,
+    dry_run: bool,
+    role_label: []const u8,
+    ws_name: []const u8,
+    ws_state: core.NodeState,
+) core.ExitCode {
+    const msg = std.fmt.allocPrint(
+        allocator,
+        "{s} '{s}' is in '{s}' state (expected 'ready')",
+        .{ role_label, ws_name, ws_state.asString() },
+    ) catch "workspace is not in ready state";
+    defer if (!std.mem.eql(u8, msg, "workspace is not in ready state")) allocator.free(msg);
+
+    const hint_owned: ?[]u8 = switch (ws_state) {
+        .corrupted => std.fmt.allocPrint(
+            allocator,
+            "run 'metafs sys doctor --repair' to clean up ghost state, or 'metafs rm {s} --discard-unexported' to remove it",
+            .{ws_name},
+        ) catch null,
+        .creating, .deleting => std.fmt.allocPrint(
+            allocator,
+            "wait for concurrent create/rm on '{s}' to finish, or run 'metafs sys doctor --repair' if the prior process crashed",
+            .{ws_name},
+        ) catch null,
+        .ready => null,
+    };
+    defer if (hint_owned) |h| allocator.free(h);
+    const hint = hint_owned orelse "run 'metafs sys doctor --repair' or inspect 'metafs ls'";
+    const retryable = ws_state == .creating or ws_state == .deleting;
+    return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, cmd, dry_run, "INVALID_STATE", msg, retryable, hint);
 }
 
 pub fn resolveWorkspaceTargetOrErr(

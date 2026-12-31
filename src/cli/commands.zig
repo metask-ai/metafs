@@ -41,6 +41,7 @@ pub const hasActivePeerBuildLeases = cmd_ctx.hasActivePeerBuildLeases;
 pub const resolveTreeTargetOrErr = cmd_ctx.resolveTreeTargetOrErr;
 pub const resolveWorkspaceTargetOrErr = cmd_ctx.resolveWorkspaceTargetOrErr;
 pub const resolveSnapshotTargetOrErr = cmd_ctx.resolveSnapshotTargetOrErr;
+pub const emitWorkspaceNotReadyError = cmd_ctx.emitWorkspaceNotReadyError;
 pub const refreshRoGitDirLocked = cmd_ctx.refreshRoGitDirLocked;
 pub const makeGitEnv = cmd_ctx.makeGitEnv;
 pub const loadNodeEphemeralExcludes = cmd_ctx.loadNodeEphemeralExcludes;

@@ -744,7 +744,7 @@ fn resolveCreateSeedSpec(
         seed_spec = .{ .workspace = ws_hydrated };
     }
     if (seed_spec == .workspace and seed_spec.workspace.state != .ready) {
-        return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "INVALID_STATE", "seed source workspace is not ready", false, "") };
+        return .{ .exit_code = cmd_ctx.emitWorkspaceNotReadyError(a, env, t_cmd, env.dry_run, "seed source workspace", seed_spec.workspace.name, seed_spec.workspace.state) };
     }
 
     returned_ok = true;
@@ -930,7 +930,9 @@ fn previewDryRunResources(
         if (filled < bports_len) {
             for (fp[0..filled]) |p| a.free(p.name);
             a.free(fp);
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", "host port range is exhausted", false, "remove unused workspaces or widen port_range in ~/.metafs/resources.json");
+            const msg = std.fmt.allocPrint(a, "host port range [{d}..{d}] is exhausted while allocating {d} binding port(s)", .{ eff_min, eff_max, bports_len }) catch "host port range is exhausted";
+            defer if (!std.mem.eql(u8, msg, "host port range is exhausted")) a.free(msg);
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove unused workspaces with `metafs rm <ws>`, inspect `metafs sys resources ls`, or widen port_range in ~/.metafs/resources.json");
         }
         host_ports_override.* = fp;
     }
@@ -993,9 +995,9 @@ fn previewDryRunResources(
                         break;
                     }
                     const chosen = matched_item orelse {
-                        const msg = std.fmt.allocPrint(a, "project slot pool '{s}' is exhausted", .{pool_name}) catch "project slot pool exhausted";
+                        const msg = std.fmt.allocPrint(a, "project slot pool '{s}' (slot '{s}', capacity={d}) is exhausted", .{ pool_name, sname, sdef.values.len }) catch "project slot pool exhausted";
                         defer if (!std.mem.eql(u8, msg, "project slot pool exhausted")) a.free(msg);
-                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm` or expand values in .metafs.json");
+                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm <ws>` or expand `slots.<name>.values` in .metafs.json / .metafs/config.json");
                     };
                     flattenPoolItemToSlots(a, sname, chosen, slot_kvs) catch return .general_error;
                 },
@@ -1011,7 +1013,9 @@ fn previewDryRunResources(
                         break;
                     }
                     const port = chosen_port orelse {
-                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", "project port range is exhausted", false, "remove an unused workspace with `metafs rm` or widen port_range in ~/.metafs/resources.json");
+                        const msg = std.fmt.allocPrint(a, "project port range [{d}..{d}] is exhausted for slot '{s}'", .{ port_range.min, port_range.max, sname }) catch "project port range is exhausted";
+                        defer if (!std.mem.eql(u8, msg, "project port range is exhausted")) a.free(msg);
+                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm <ws>` or widen port_range in ~/.metafs/resources.json");
                     };
                     const k = a.dupe(u8, sname) catch return .general_error;
                     errdefer a.free(k);
@@ -1049,7 +1053,9 @@ fn previewDryRunResources(
                         break;
                     }
                     const port = chosen_port orelse {
-                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", "host port range is exhausted", false, "remove unused workspaces or widen port_range in ~/.metafs/resources.json");
+                        const msg = std.fmt.allocPrint(a, "host port range [{d}..{d}] is exhausted for slot '{s}'", .{ port_range.min, port_range.max, sname }) catch "host port range is exhausted";
+                        defer if (!std.mem.eql(u8, msg, "host port range is exhausted")) a.free(msg);
+                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove unused workspaces with `metafs rm <ws>`, inspect `metafs sys resources ls`, or widen port_range in ~/.metafs/resources.json");
                     };
                     const k = a.dupe(u8, sname) catch return .general_error;
                     errdefer a.free(k);
@@ -1065,7 +1071,9 @@ fn previewDryRunResources(
                             if (hc.value.pools.map.get(pn)) |items| break :blk items;
                         }
                         if (sdef.values.len > 0) break :blk sdef.values;
-                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, true, "INVALID_CONFIG", "host slot pool not defined in ~/.metafs/resources.json", false, "define the pool in ~/.metafs/resources.json or provide inline values");
+                        const msg = std.fmt.allocPrint(a, "host slot pool '{s}' (referenced by slot '{s}') is not defined in ~/.metafs/resources.json", .{ pn, sname }) catch "host slot pool not defined in ~/.metafs/resources.json";
+                        defer if (!std.mem.eql(u8, msg, "host slot pool not defined in ~/.metafs/resources.json")) a.free(msg);
+                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, true, "INVALID_CONFIG", msg, false, "define the pool under `pools` in ~/.metafs/resources.json or provide inline `values` in .metafs.json");
                     } else sdef.values;
 
                     var used_keys = std.StringHashMap(void).init(a);
@@ -1102,9 +1110,9 @@ fn previewDryRunResources(
                         break;
                     }
                     const chosen = matched_item orelse {
-                        const msg = std.fmt.allocPrint(a, "host slot pool '{s}' is exhausted", .{pool_name}) catch "host slot pool exhausted";
+                        const msg = std.fmt.allocPrint(a, "host slot pool '{s}' (slot '{s}', capacity={d}) is exhausted", .{ pool_name, sname, pool_items.len }) catch "host slot pool exhausted";
                         defer if (!std.mem.eql(u8, msg, "host slot pool exhausted")) a.free(msg);
-                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", msg, false, "release unused resources via `metafs rm` or `metafs sys resources release`");
+                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, true, "SLOT_RESOURCE_EXHAUSTED", msg, false, "release unused resources via `metafs rm <ws>`, inspect `metafs sys resources ls`, or expand `pools` in ~/.metafs/resources.json");
                     };
                     flattenPoolItemToSlots(a, sname, chosen, slot_kvs) catch return .general_error;
                 },
@@ -1408,8 +1416,12 @@ fn claimCreateHostResources(
                     break :blk port_range.min;
                 };
                 const claimed_bports = store.claimHostPortsUnprobed(a, rdb, host_alloc_token, "__ports__", "ports", bports_len, eff_min, eff_max, now_r) catch |err| switch (err) {
-                    error.SlotResourceExhausted => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", "host port range is exhausted", false, "remove unused workspaces or widen port_range in ~/.metafs/resources.json"),
-                    else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim host ports", false, ""),
+                    error.SlotResourceExhausted => {
+                        const msg = std.fmt.allocPrint(a, "host port range [{d}..{d}] is exhausted while claiming {d} binding port(s)", .{ eff_min, eff_max, bports_len }) catch "host port range is exhausted";
+                        defer if (!std.mem.eql(u8, msg, "host port range is exhausted")) a.free(msg);
+                        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove unused workspaces with `metafs rm <ws>`, inspect `metafs sys resources ls`, or widen port_range in ~/.metafs/resources.json");
+                    },
+                    else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim host ports", false, "verify $METAFS_HOME/resources.db permissions and integrity"),
                 };
                 defer a.free(claimed_bports);
 
@@ -1434,8 +1446,12 @@ fn claimCreateHostResources(
                     switch (sdef.kind) {
                         .port => {
                             const claimed_sp = store.claimHostPortsExcluding(a, rdb, host_alloc_token, "__ports__", sname, 1, port_range.min, port_range.max, now_r, proj_used_ports.items) catch |err| switch (err) {
-                                error.SlotResourceExhausted => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", "host port range is exhausted", false, "remove unused workspaces or widen port_range in ~/.metafs/resources.json"),
-                                else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim host port slot", false, ""),
+                                error.SlotResourceExhausted => {
+                                    const msg = std.fmt.allocPrint(a, "host port range [{d}..{d}] is exhausted for slot '{s}'", .{ port_range.min, port_range.max, sname }) catch "host port range is exhausted";
+                                    defer if (!std.mem.eql(u8, msg, "host port range is exhausted")) a.free(msg);
+                                    return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove unused workspaces with `metafs rm <ws>`, inspect `metafs sys resources ls`, or widen port_range in ~/.metafs/resources.json");
+                                },
+                                else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim host port slot", false, "verify $METAFS_HOME/resources.db permissions and integrity"),
                             };
                             defer a.free(claimed_sp);
                             const k = a.dupe(u8, sname) catch return .general_error;
@@ -1452,15 +1468,17 @@ fn claimCreateHostResources(
                                     if (hc.value.pools.map.get(pn)) |items| break :blk items;
                                 }
                                 if (sdef.values.len > 0) break :blk sdef.values;
-                                return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "host slot pool not defined in ~/.metafs/resources.json", false, "define the pool in ~/.metafs/resources.json or provide inline values");
+                                const msg = std.fmt.allocPrint(a, "host slot pool '{s}' (referenced by slot '{s}') is not defined in ~/.metafs/resources.json", .{ pn, sname }) catch "host slot pool not defined in ~/.metafs/resources.json";
+                                defer if (!std.mem.eql(u8, msg, "host slot pool not defined in ~/.metafs/resources.json")) a.free(msg);
+                                return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", msg, false, "define the pool under `pools` in ~/.metafs/resources.json or provide inline `values` in .metafs.json");
                             } else sdef.values;
                             const item = store.claimHostPoolItem(a, rdb, pool_name, sname, pool_items, host_alloc_token, now_r) catch |err| switch (err) {
                                 error.SlotResourceExhausted => {
-                                    const msg = std.fmt.allocPrint(a, "host slot pool '{s}' is exhausted", .{pool_name}) catch "host slot pool exhausted";
+                                    const msg = std.fmt.allocPrint(a, "host slot pool '{s}' (slot '{s}', capacity={d}) is exhausted", .{ pool_name, sname, pool_items.len }) catch "host slot pool exhausted";
                                     defer if (!std.mem.eql(u8, msg, "host slot pool exhausted")) a.free(msg);
-                                    return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "release unused resources via `metafs rm` or `metafs sys resources release`");
+                                    return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "release unused resources via `metafs rm <ws>`, inspect `metafs sys resources ls`, or expand `pools` in ~/.metafs/resources.json");
                                 },
-                                else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim host slot pool", false, ""),
+                                else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim host slot pool", false, "verify $METAFS_HOME/resources.db permissions and integrity"),
                             };
                             defer store.freePoolItem(a, item);
                             flattenPoolItemToSlots(a, sname, item, slot_kvs) catch return .general_error;
@@ -1784,7 +1802,7 @@ fn materializeFromWsTree(m: *CreateMaterializeState) ?core.ExitCode {
                 seed_ws.* = fresh_seed;
                 hydrateWs(a, ctx.repo_store, seed_ws);
                 if (seed_ws.state != .ready) {
-                    return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "seed source workspace is not ready", false, "");
+                    return cmd_ctx.emitWorkspaceNotReadyError(a, env, t_cmd, false, "seed source workspace", seed_ws.name, seed_ws.state);
                 }
                 if (store.hasRecoverableOpForNode(&ctx.db, seed_ws.node_id) catch {
                     return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to check seed workspace ops", false, "");
@@ -1846,6 +1864,46 @@ fn materializeFromSnapshot(m: *CreateMaterializeState) ?core.ExitCode {
     return null;
 }
 
+fn emitCreateNameConflictError(
+    a: std.mem.Allocator,
+    env: ExecEnv,
+    t_cmd: []const u8,
+    ws_name: []const u8,
+    existing_node_id: []const u8,
+    existing_state: core.NodeState,
+) core.ExitCode {
+    const msg = switch (existing_state) {
+        .corrupted => std.fmt.allocPrint(a, "workspace '{s}' ({s}) already exists in corrupted state", .{ ws_name, existing_node_id }) catch "workspace already exists in corrupted state",
+        .creating, .deleting => std.fmt.allocPrint(a, "workspace '{s}' ({s}) already exists in '{s}' state", .{ ws_name, existing_node_id, existing_state.asString() }) catch "workspace already exists in transitional state",
+        .ready => std.fmt.allocPrint(a, "workspace '{s}' ({s}) already exists", .{ ws_name, existing_node_id }) catch "an active workspace with this name already exists",
+    };
+    defer if (!std.mem.eql(u8, msg, "workspace already exists in corrupted state") and
+        !std.mem.eql(u8, msg, "workspace already exists in transitional state") and
+        !std.mem.eql(u8, msg, "an active workspace with this name already exists")) a.free(msg);
+
+    const hint = switch (existing_state) {
+        .corrupted => std.fmt.allocPrint(a, "run 'metafs sys doctor --repair' or 'metafs rm {s} --discard-unexported' before recreating", .{ws_name}) catch "run 'metafs sys doctor --repair' or 'metafs rm <name> --discard-unexported'",
+        .creating, .deleting => std.fmt.allocPrint(a, "wait for concurrent create/rm on '{s}' to finish, or run 'metafs sys doctor --repair' if crashed", .{ws_name}) catch "wait for concurrent create/rm to finish or run 'metafs sys doctor --repair'",
+        .ready => std.fmt.allocPrint(a, "choose another name, reuse '{s}', or remove it with 'metafs rm {s} [--discard-unexported]'", .{ ws_name, ws_name }) catch "choose another name or remove the existing workspace",
+    };
+    defer if (!std.mem.eql(u8, hint, "run 'metafs sys doctor --repair' or 'metafs rm <name> --discard-unexported'") and
+        !std.mem.eql(u8, hint, "wait for concurrent create/rm to finish or run 'metafs sys doctor --repair'") and
+        !std.mem.eql(u8, hint, "choose another name or remove the existing workspace")) a.free(hint);
+
+    return json_mod.emitErrorDry(
+        env.stdout,
+        env.stderr,
+        env.json,
+        .state_conflict,
+        t_cmd,
+        env.dry_run,
+        "NAME_CONFLICT",
+        msg,
+        existing_state == .creating or existing_state == .deleting,
+        hint,
+    );
+}
+
 fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8) core.ExitCode {
     const a = env.allocator;
     const t_start = nowMs(env.io);
@@ -1863,8 +1921,8 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     // Check name uniqueness early (and re-check inside BEGIN IMMEDIATE).
     if (store.getWorkspaceByName(a, &ctx.db, ctx.repo.repo_id, args.name) catch null) |dup_val| {
         var dup = dup_val;
-        dup.deinit(a);
-        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "NAME_CONFLICT", "an active workspace with this name already exists", false, "choose another name or remove the existing workspace");
+        defer dup.deinit(a);
+        return emitCreateNameConflictError(a, env, t_cmd, args.name, dup.node_id, dup.state);
     }
 
     const from_raw = args.from orelse "host";
@@ -1907,7 +1965,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     }
 
     if (origin_kind_internal == .ws_tree and src_ws_opt.?.state != .ready) {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "INVALID_STATE", "source workspace is not ready", false, "");
+        return cmd_ctx.emitWorkspaceNotReadyError(a, env, t_cmd, env.dry_run, "source workspace", src_ws_opt.?.name, src_ws_opt.?.state);
     }
 
     // Strict --seeds policy (Path B; zero silent ancestor/host fallback!).
@@ -2050,10 +2108,10 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         src_ws_opt = fresh_src;
         hydrateWs(a, ctx.repo_store, &src_ws_opt.?);
         if (src_ws_opt.?.state != .ready) {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "INVALID_STATE", "source workspace is not ready", false, "");
+            return cmd_ctx.emitWorkspaceNotReadyError(a, env, t_cmd, env.dry_run, "source workspace", src_ws_opt.?.name, src_ws_opt.?.state);
         }
         if (store.hasRecoverableOpForNode(&ctx.db, sid) catch {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to check source workspace ops", false, "");
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to check source workspace ops", false, "run `metafs sys doctor`");
         }) {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "NODE_BUSY", "source workspace has a pending or needs_doctor operation", true, "run `metafs sys doctor --repair` first");
         }
@@ -2064,7 +2122,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         };
         defer a.free(seed_name);
         const fresh_seed = (store.getWorkspaceById(a, &ctx.db, seed_id) catch {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to reload seed workspace", false, "");
+            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to reload seed workspace", false, "run `metafs sys doctor`");
         }) orelse {
             return emitDeletedHintOrNotFound(a, env, &ctx, t_cmd, "SEED_SOURCE_DELETED", seed_name, true);
         };
@@ -2072,7 +2130,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         seed_spec.workspace = fresh_seed;
         hydrateWs(a, ctx.repo_store, &seed_spec.workspace);
         if (seed_spec.workspace.state != .ready) {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "INVALID_STATE", "seed source workspace is not ready", false, "");
+            return cmd_ctx.emitWorkspaceNotReadyError(a, env, t_cmd, env.dry_run, "seed source workspace", seed_spec.workspace.name, seed_spec.workspace.state);
         }
         if (!env.dry_run and (store.hasRecoverableOpForNode(&ctx.db, seed_id) catch {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to check seed workspace ops", false, "");
@@ -2318,8 +2376,8 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
 
         if (store.getWorkspaceByName(a, &ctx.db, ctx.repo.repo_id, args.name) catch null) |dup_val| {
             var dup = dup_val;
-            dup.deinit(a);
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NAME_CONFLICT", "an active workspace with this name already exists", false, "choose another name");
+            defer dup.deinit(a);
+            return emitCreateNameConflictError(a, env, t_cmd, args.name, dup.node_id, dup.state);
         }
         allocated_slot = store.allocateSmallestFreeSlot(&ctx.db, ctx.repo.repo_id) catch {
             return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to allocate workspace slot", true, "retry");
@@ -2383,19 +2441,23 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
                         const pool_name = if (sdef.pool) |p| (if (p.len > 0) p else sname) else sname;
                         const item = store.claimProjectPoolItem(a, &ctx.db, pool_name, sname, sdef.values, new_node_id, now) catch |err| switch (err) {
                             error.SlotResourceExhausted => {
-                                const msg = std.fmt.allocPrint(a, "project slot pool '{s}' is exhausted", .{pool_name}) catch "project slot pool exhausted";
+                                const msg = std.fmt.allocPrint(a, "project slot pool '{s}' (slot '{s}', capacity={d}) is exhausted", .{ pool_name, sname, sdef.values.len }) catch "project slot pool exhausted";
                                 defer if (!std.mem.eql(u8, msg, "project slot pool exhausted")) a.free(msg);
-                                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm` or expand values in .metafs.json");
+                                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm <ws>` or expand `slots.<name>.values` in .metafs.json / .metafs/config.json");
                             },
-                            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim project slot pool", false, ""),
+                            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim project slot pool", false, "verify <repo>/.metafs/state.db integrity"),
                         };
                         defer store.freePoolItem(a, item);
                         flattenPoolItemToSlots(a, sname, item, &slot_kvs) catch return .general_error;
                     },
                     .port => {
                         const port = store.claimProjectPortExcluding(a, &ctx.db, "__ports__", sname, new_node_id, port_range.min, port_range.max, now, step1_exclude_ports.items) catch |err| switch (err) {
-                            error.SlotResourceExhausted => return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", "project port range is exhausted", false, "remove an unused workspace with `metafs rm` or widen port_range in ~/.metafs/resources.json"),
-                            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim project port", false, ""),
+                            error.SlotResourceExhausted => {
+                                const msg = std.fmt.allocPrint(a, "project port range [{d}..{d}] is exhausted for slot '{s}'", .{ port_range.min, port_range.max, sname }) catch "project port range is exhausted";
+                                defer if (!std.mem.eql(u8, msg, "project port range is exhausted")) a.free(msg);
+                                return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "SLOT_RESOURCE_EXHAUSTED", msg, false, "remove an unused workspace with `metafs rm <ws>` or widen port_range in ~/.metafs/resources.json");
+                            },
+                            else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to claim project port", false, "verify <repo>/.metafs/state.db integrity"),
                         };
                         const k = a.dupe(u8, sname) catch return .general_error;
                         errdefer a.free(k);
@@ -2431,12 +2493,15 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     var finalized = false;
     var base_ref_sha_written: ?[40]u8 = null;
     defer if (!finalized) {
-        // Record `CrashPendingCreate` transition BEFORE releasing allocations or deleting/mutating
-        // the `.creating` workspace row so ground-truth `METAFS_LEDGER_TRACE` satisfies TLA+
-        // `CrashPendingCreate` (`wsState \in {"creating_s1", "creating_s2"}`, `opState' = "dead_create"`).
-        const pre_fail_ts = nowMs(env.io);
-        store.finishOp(&ctx.db, op_id, .needs_doctor, "create failed; rolling back", pre_fail_ts) catch {};
-        store.ledger_trace.emitRepoPlaneEvent(a, .CrashPendingCreate, ctx.repo.repo_id, new_node_id, host_alloc_token, &ctx.db, ctx.resDb());
+        // Only record intermediate `.needs_doctor` before synchronous rollback when
+        // `METAFS_LEDGER_TRACE` is enabled (to emit TLA+ `CrashPendingCreate -> DoctorRepairCreate`);
+        // otherwise keep `op` `.pending` with live PID under `new_lock` so concurrent `sys doctor`
+        // never observes a transient `.needs_doctor` row.
+        if (store.ledger_trace.isEnabled()) {
+            const pre_fail_ts = nowMs(env.io);
+            store.finishOp(&ctx.db, op_id, .needs_doctor, "create failed; rolling back", pre_fail_ts) catch {};
+            store.ledger_trace.emitRepoPlaneEvent(a, .CrashPendingCreate, ctx.repo.repo_id, new_node_id, host_alloc_token, &ctx.db, ctx.resDb());
+        }
 
         var host_release_ok = true;
         {

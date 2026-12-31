@@ -424,12 +424,67 @@ pub fn prepareReadonlyEnvForPaths(
         return error.MissingRoGitDir;
     }
     const canon_ro_git_dir = realPathOwned(allocator, io, ro_git_dir) catch return error.MissingRoGitDir;
-    errdefer allocator.free(canon_ro_git_dir);
+    defer allocator.free(canon_ro_git_dir);
     try core.rv.require(Dir.path.isAbsolute(canon_ro_git_dir), "git_shim_ro_gitdir_abs");
 
     const shim_dir = try ensureReadonlyGitShim(allocator, io, metafs_home);
     errdefer allocator.free(shim_dir);
 
+    return finishReadonlyEnvPlan(
+        allocator,
+        io,
+        environ_map,
+        shim_dir,
+        canon_ro_git_dir,
+        work_path,
+        index_path,
+        node_id,
+        ws_name,
+    );
+}
+
+/// Pure read-only preview of `prepareReadonlyEnv` for `metafs env --git-shim=readonly --dry-run`.
+/// Performs ZERO disk writes (does not create `ro-gitdir` or `shims/readonly/git`).
+pub fn planReadonlyEnvDryRun(
+    allocator: std.mem.Allocator,
+    io: Io,
+    metafs_home: []const u8,
+    environ_map: *const std.process.Environ.Map,
+    ws: *const store.WorkspaceRecord,
+    ro_git_dir: []const u8,
+) !ReadonlyEnvPlan {
+    if (ws.index_path.len == 0) return error.MissingIndex;
+    if (ro_git_dir.len == 0 or !Dir.path.isAbsolute(ro_git_dir)) return error.MissingRoGitDir;
+
+    const ro_owned = realPathOwned(allocator, io, ro_git_dir) catch try allocator.dupe(u8, ro_git_dir);
+    defer allocator.free(ro_owned);
+    const shim_dir = try Dir.path.join(allocator, &.{ metafs_home, "shims", "readonly" });
+    errdefer allocator.free(shim_dir);
+
+    return finishReadonlyEnvPlan(
+        allocator,
+        io,
+        environ_map,
+        shim_dir,
+        ro_owned,
+        ws.work_path,
+        ws.index_path,
+        ws.node_id,
+        ws.name,
+    );
+}
+
+fn finishReadonlyEnvPlan(
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    shim_dir: []u8,
+    ro_git_dir: []const u8,
+    work_path: []const u8,
+    index_path: []const u8,
+    node_id: []const u8,
+    ws_name: []const u8,
+) !ReadonlyEnvPlan {
     const canon_self_exe = try resolveCanonSelfExe(allocator, io);
     defer allocator.free(canon_self_exe);
 
@@ -455,14 +510,12 @@ pub fn prepareReadonlyEnvForPaths(
 
     owned_values[0] = new_path;
     filled = 1;
-    // ownership transferred into owned_values[0]
     owned_values[1] = try allocator.dupe(u8, "readonly");
     filled = 2;
     owned_values[2] = try allocator.dupe(u8, shim_dir);
     filled = 3;
-    owned_values[3] = canon_ro_git_dir;
+    owned_values[3] = try allocator.dupe(u8, ro_git_dir);
     filled = 4;
-    // ownership transferred into owned_values[3]
     owned_values[4] = try allocator.dupe(u8, work_path);
     filled = 5;
     owned_values[5] = try allocator.dupe(u8, index_path);
@@ -542,15 +595,20 @@ fn isPureReadonlySubcommand(subcmd: []const u8) bool {
         std.mem.eql(u8, subcmd, "check-ignore");
 }
 
+fn isShortClusterOf(tok: []const u8, allowed_chars: []const u8) bool {
+    if (tok.len < 2 or tok[0] != '-' or tok[1] == '-') return false;
+    for (tok[1..]) |ch| {
+        if (std.mem.indexOfScalar(u8, allowed_chars, ch) == null) return false;
+    }
+    return true;
+}
+
 fn isAllowedBranchZeroArgFlag(tok: []const u8) bool {
+    if (isShortClusterOf(tok, "arviq")) return true;
     return std.mem.eql(u8, tok, "--show-current") or
         std.mem.eql(u8, tok, "--list") or
-        std.mem.eql(u8, tok, "-a") or
         std.mem.eql(u8, tok, "--all") or
-        std.mem.eql(u8, tok, "-r") or
         std.mem.eql(u8, tok, "--remotes") or
-        std.mem.eql(u8, tok, "-v") or
-        std.mem.eql(u8, tok, "-vv") or
         std.mem.eql(u8, tok, "--verbose") or
         std.mem.eql(u8, tok, "--no-color") or
         std.mem.eql(u8, tok, "--color") or
@@ -558,9 +616,7 @@ fn isAllowedBranchZeroArgFlag(tok: []const u8) bool {
         std.mem.eql(u8, tok, "--abbrev") or
         std.mem.eql(u8, tok, "--no-column") or
         std.mem.eql(u8, tok, "--column") or
-        std.mem.eql(u8, tok, "-i") or
         std.mem.eql(u8, tok, "--ignore-case") or
-        std.mem.eql(u8, tok, "-q") or
         std.mem.eql(u8, tok, "--quiet") or
         std.mem.eql(u8, tok, "--merged") or
         std.mem.eql(u8, tok, "--no-merged");
@@ -616,12 +672,12 @@ fn validateBranchArgs(rest: []const []const u8) ValidationResult {
                 i += 1;
                 continue;
             }
-            return .{ .reject = "mutating or unsupported git branch flag is blocked in readonly mode" };
+            return .{ .reject = "mutating or unsupported `git branch` flag is blocked in readonly mode (use `git branch --list`, `git branch -a/-r/-v`, or `metafs export <ws> --branch metafs/<name> -m <msg>`)" };
         }
         saw_positional_or_dd = true;
     }
     if (saw_positional_or_dd and !saw_list) {
-        return .{ .reject = "positional arguments (and `--`) to `git branch` require `--list` in readonly mode" };
+        return .{ .reject = "positional arguments (and `--`) to `git branch` create branches unless `--list` is passed; use `git branch --list <pattern>` or `metafs export <ws> --branch metafs/<name> -m <msg>`" };
     }
     return .allow;
 }
@@ -642,11 +698,11 @@ fn isLongOptPrefix(tok: []const u8, full_opt: []const u8, min_prefix_len: usize)
 }
 
 fn isOutputFlag(tok: []const u8) bool {
-    return isLongOptPrefix(tok, "--output", "--output".len);
+    return isLongOptPrefix(tok, "--output", "--o".len);
 }
 
 fn isHelpLongFlag(tok: []const u8) bool {
-    return isLongOptPrefix(tok, "--help", "--help".len);
+    return isLongOptPrefix(tok, "--help", "--h".len);
 }
 
 fn isExtDiffFlag(tok: []const u8) bool {
@@ -853,9 +909,15 @@ fn isSubcmdSeparateValueFlag(subcmd: []const u8, tok: []const u8) bool {
         return std.mem.eql(u8, tok, "--filter");
     }
     if (std.mem.eql(u8, subcmd, "ls-files")) {
-        return std.mem.eql(u8, tok, "-x") or
-            std.mem.eql(u8, tok, "--exclude") or
-            std.mem.eql(u8, tok, "-X") or
+        if (tok.len >= 2 and tok[0] == '-' and tok[1] != '-') {
+            // Bundled zero-arg short flags ending in `-x` or `-X` (e.g. `-cx '*.o'`) consume next arg;
+            // `-xc` consumes `c` inline so it does NOT consume the next arg!
+            if (isShortClusterOf(tok[0 .. tok.len - 1], "ztvfcdmosiku") or tok.len == 2) {
+                const last = tok[tok.len - 1];
+                if (last == 'x' or last == 'X') return true;
+            }
+        }
+        return std.mem.eql(u8, tok, "--exclude") or
             std.mem.eql(u8, tok, "--exclude-from") or
             std.mem.eql(u8, tok, "--exclude-per-directory") or
             std.mem.eql(u8, tok, "--with-tree") or
@@ -894,18 +956,10 @@ fn isKnownZeroArgSubcmdFlag(subcmd: []const u8, tok: []const u8) bool {
     if (std.mem.eql(u8, tok, "-h")) return true;
     if (isDiffFamilySubcommand(subcmd)) {
         if (tok.len > 1 and tok[0] == '-' and tok[1] != '-' and isAllDigits(tok[1..])) return true;
-        if (std.mem.eql(u8, tok, "-p") or std.mem.eql(u8, tok, "-u") or std.mem.eql(u8, tok, "-s") or
-            std.mem.eql(u8, tok, "-q") or std.mem.eql(u8, tok, "-r") or std.mem.eql(u8, tok, "-t") or
-            std.mem.eql(u8, tok, "-m") or std.mem.eql(u8, tok, "-c") or std.mem.eql(u8, tok, "--cc") or
-            std.mem.eql(u8, tok, "-z") or std.mem.eql(u8, tok, "-w") or std.mem.eql(u8, tok, "-b") or
-            std.mem.eql(u8, tok, "-a") or std.mem.eql(u8, tok, "-U") or std.mem.eql(u8, tok, "-B") or
-            std.mem.eql(u8, tok, "-M") or std.mem.eql(u8, tok, "-C") or std.mem.eql(u8, tok, "-D"))
-        {
-            return true;
-        }
+        if (isShortClusterOf(tok, "pusqrtmczwbaUBMCD")) return true;
+        if (std.mem.eql(u8, tok, "--cc")) return true;
         if (std.mem.eql(u8, subcmd, "shortlog") and
-            (std.mem.eql(u8, tok, "-n") or std.mem.eql(u8, tok, "-e") or
-                std.mem.eql(u8, tok, "-sn") or std.mem.eql(u8, tok, "-ns") or
+            (isShortClusterOf(tok, "sne") or
                 std.mem.eql(u8, tok, "--committer") or std.mem.eql(u8, tok, "--numbered") or
                 std.mem.eql(u8, tok, "--summary") or std.mem.eql(u8, tok, "--email")))
         {
@@ -942,24 +996,31 @@ fn isKnownZeroArgSubcmdFlag(subcmd: []const u8, tok: []const u8) bool {
             std.mem.eql(u8, base, "use-mailmap");
     }
     if (std.mem.eql(u8, subcmd, "status")) {
-        return std.mem.eql(u8, tok, "-s") or std.mem.eql(u8, tok, "--short") or
-            std.mem.eql(u8, tok, "-b") or std.mem.eql(u8, tok, "--branch") or
+        if (tok.len >= 2 and tok[0] == '-' and tok[1] != '-') {
+            var k: usize = 1;
+            while (k < tok.len) : (k += 1) {
+                const ch = tok[k];
+                if (ch == 's' or ch == 'b' or ch == 'z') continue;
+                if (ch == 'u') return true; // `-u[<mode>]` consumes remainder of cluster
+                return false;
+            }
+            return true;
+        }
+        return std.mem.eql(u8, tok, "--short") or
+            std.mem.eql(u8, tok, "--branch") or
             std.mem.eql(u8, tok, "--show-stash") or std.mem.eql(u8, tok, "--no-show-stash") or
             std.mem.eql(u8, tok, "--ahead-behind") or std.mem.eql(u8, tok, "--no-ahead-behind") or
             std.mem.eql(u8, tok, "--porcelain") or std.mem.eql(u8, tok, "--long") or
-            std.mem.eql(u8, tok, "-z") or std.mem.eql(u8, tok, "--null") or
-            std.mem.startsWith(u8, tok, "-u") or std.mem.eql(u8, tok, "--untracked-files") or
+            std.mem.eql(u8, tok, "--null") or
+            std.mem.eql(u8, tok, "--untracked-files") or
             std.mem.eql(u8, tok, "--ignored") or std.mem.eql(u8, tok, "--no-renames") or
             std.mem.eql(u8, tok, "--renames") or std.mem.eql(u8, tok, "--column") or
             std.mem.eql(u8, tok, "--no-column");
     }
     if (std.mem.eql(u8, subcmd, "blame")) {
-        return std.mem.eql(u8, tok, "-b") or std.mem.eql(u8, tok, "--root") or
-            std.mem.eql(u8, tok, "-c") or std.mem.eql(u8, tok, "-t") or
-            std.mem.eql(u8, tok, "-l") or std.mem.eql(u8, tok, "-s") or
-            std.mem.eql(u8, tok, "-e") or std.mem.eql(u8, tok, "-w") or
-            std.mem.eql(u8, tok, "-p") or std.mem.eql(u8, tok, "-f") or
-            std.mem.eql(u8, tok, "-n") or std.mem.eql(u8, tok, "--porcelain") or
+        if (isShortClusterOf(tok, "bctlsewpfn")) return true;
+        return std.mem.eql(u8, tok, "--root") or
+            std.mem.eql(u8, tok, "--porcelain") or
             std.mem.eql(u8, tok, "--line-porcelain") or std.mem.eql(u8, tok, "--incremental") or
             std.mem.eql(u8, tok, "--show-stats") or std.mem.eql(u8, tok, "--show-name") or
             std.mem.eql(u8, tok, "--show-number") or std.mem.eql(u8, tok, "--show-email") or
@@ -985,16 +1046,15 @@ fn isKnownZeroArgSubcmdFlag(subcmd: []const u8, tok: []const u8) bool {
             std.mem.eql(u8, tok, "--mailmap");
     }
     if (std.mem.eql(u8, subcmd, "ls-files")) {
-        return std.mem.eql(u8, tok, "-z") or std.mem.eql(u8, tok, "-t") or
-            std.mem.eql(u8, tok, "-v") or std.mem.eql(u8, tok, "-f") or
-            std.mem.eql(u8, tok, "-c") or std.mem.eql(u8, tok, "--cached") or
-            std.mem.eql(u8, tok, "-d") or std.mem.eql(u8, tok, "--deleted") or
-            std.mem.eql(u8, tok, "-m") or std.mem.eql(u8, tok, "--modified") or
-            std.mem.eql(u8, tok, "-o") or std.mem.eql(u8, tok, "--others") or
-            std.mem.eql(u8, tok, "-i") or std.mem.eql(u8, tok, "--ignored") or
-            std.mem.eql(u8, tok, "-s") or std.mem.eql(u8, tok, "--stage") or
-            std.mem.eql(u8, tok, "-k") or std.mem.eql(u8, tok, "--killed") or
-            std.mem.eql(u8, tok, "-u") or std.mem.eql(u8, tok, "--unmerged") or
+        if (isShortClusterOf(tok, "ztvfcdmosiku")) return true;
+        return std.mem.eql(u8, tok, "--cached") or
+            std.mem.eql(u8, tok, "--deleted") or
+            std.mem.eql(u8, tok, "--modified") or
+            std.mem.eql(u8, tok, "--others") or
+            std.mem.eql(u8, tok, "--ignored") or
+            std.mem.eql(u8, tok, "--stage") or
+            std.mem.eql(u8, tok, "--killed") or
+            std.mem.eql(u8, tok, "--unmerged") or
             std.mem.eql(u8, tok, "--directory") or std.mem.eql(u8, tok, "--eol") or
             std.mem.eql(u8, tok, "--empty-directory") or std.mem.eql(u8, tok, "--resolve-undo") or
             std.mem.eql(u8, tok, "--exclude-standard") or std.mem.eql(u8, tok, "--full-name") or
@@ -1003,9 +1063,8 @@ fn isKnownZeroArgSubcmdFlag(subcmd: []const u8, tok: []const u8) bool {
             std.mem.eql(u8, tok, "--sparse");
     }
     if (std.mem.eql(u8, subcmd, "ls-tree")) {
-        return std.mem.eql(u8, tok, "-d") or std.mem.eql(u8, tok, "-r") or
-            std.mem.eql(u8, tok, "-t") or std.mem.eql(u8, tok, "-z") or
-            std.mem.eql(u8, tok, "-l") or std.mem.eql(u8, tok, "--long") or
+        if (isShortClusterOf(tok, "drtzl")) return true;
+        return std.mem.eql(u8, tok, "--long") or
             std.mem.eql(u8, tok, "--name-only") or std.mem.eql(u8, tok, "--name-status") or
             std.mem.eql(u8, tok, "--object-only") or std.mem.eql(u8, tok, "--full-name") or
             std.mem.eql(u8, tok, "--full-tree") or std.mem.eql(u8, tok, "--abbrev");
@@ -1021,11 +1080,12 @@ fn isKnownZeroArgSubcmdFlag(subcmd: []const u8, tok: []const u8) bool {
             std.mem.eql(u8, tok, "--contains") or std.mem.eql(u8, tok, "--no-contains");
     }
     if (std.mem.eql(u8, subcmd, "show-ref")) {
+        if (isShortClusterOf(tok, "dsq")) return true;
         return std.mem.eql(u8, tok, "--tags") or std.mem.eql(u8, tok, "--branches") or
             std.mem.eql(u8, tok, "--verify") or std.mem.eql(u8, tok, "--head") or
-            std.mem.eql(u8, tok, "-d") or std.mem.eql(u8, tok, "--dereference") or
-            std.mem.eql(u8, tok, "-s") or std.mem.eql(u8, tok, "--hash") or
-            std.mem.eql(u8, tok, "--abbrev") or std.mem.eql(u8, tok, "-q") or
+            std.mem.eql(u8, tok, "--dereference") or
+            std.mem.eql(u8, tok, "--hash") or
+            std.mem.eql(u8, tok, "--abbrev") or
             std.mem.eql(u8, tok, "--quiet") or std.mem.eql(u8, tok, "--exclude-existing");
     }
     if (std.mem.eql(u8, subcmd, "merge-base")) {
@@ -1034,10 +1094,11 @@ fn isKnownZeroArgSubcmdFlag(subcmd: []const u8, tok: []const u8) bool {
             std.mem.eql(u8, tok, "--is-ancestor") or std.mem.eql(u8, tok, "--fork-point");
     }
     if (std.mem.eql(u8, subcmd, "check-ignore")) {
-        return std.mem.eql(u8, tok, "-q") or std.mem.eql(u8, tok, "--quiet") or
-            std.mem.eql(u8, tok, "-v") or std.mem.eql(u8, tok, "--verbose") or
-            std.mem.eql(u8, tok, "--stdin") or std.mem.eql(u8, tok, "-z") or
-            std.mem.eql(u8, tok, "-n") or std.mem.eql(u8, tok, "--non-matching") or
+        if (isShortClusterOf(tok, "qvzn")) return true;
+        return std.mem.eql(u8, tok, "--quiet") or
+            std.mem.eql(u8, tok, "--verbose") or
+            std.mem.eql(u8, tok, "--stdin") or
+            std.mem.eql(u8, tok, "--non-matching") or
             std.mem.eql(u8, tok, "--no-index") or std.mem.eql(u8, tok, "--index");
     }
     if (std.mem.eql(u8, subcmd, "rev-parse")) {
@@ -1302,7 +1363,19 @@ pub fn validateArgs(user_args: []const []const u8) ValidationResult {
         return validateOptionAwareSubcmdArgs(subcmd, rest);
     }
 
-    return .{ .reject = "git subcommand is not allowed in readonly git shim mode" };
+    if (std.mem.eql(u8, subcmd, "add") or std.mem.eql(u8, subcmd, "commit") or std.mem.eql(u8, subcmd, "stash")) {
+        return .{ .reject = "`git add/commit/stash` is blocked in readonly workspace mode; use `metafs snap <ws> -m \"<msg>\"` to checkpoint or `metafs export <ws> --branch metafs/<name> -m \"<msg>\"` to export a branch" };
+    }
+    if (std.mem.eql(u8, subcmd, "checkout") or std.mem.eql(u8, subcmd, "switch") or
+        std.mem.eql(u8, subcmd, "reset") or std.mem.eql(u8, subcmd, "restore") or std.mem.eql(u8, subcmd, "clean"))
+    {
+        return .{ .reject = "`git checkout/switch/reset/restore/clean` is blocked in readonly workspace mode; use `metafs restore <ws> <snapshot> [--discard-changes|--snap-first]` or `metafs fork <ws> <new>`" };
+    }
+    if (std.mem.eql(u8, subcmd, "worktree")) {
+        return .{ .reject = "`git worktree` is blocked inside MetaFS; use `metafs create <name>` or `metafs fork <src> <new>` for isolated CoW workspaces" };
+    }
+
+    return .{ .reject = "git subcommand is not allowed in readonly workspace mode (allowed read-only subcommands: status, diff, log, show, grep, blame, ls-files, ls-tree, rev-parse, rev-list, cat-file, branch --list, show-ref, for-each-ref, describe, shortlog, diff-tree, merge-base, check-ignore)" };
 }
 
 fn writeBlocked(stderr: *Io.Writer, reason: []const u8) u8 {
@@ -1868,6 +1941,49 @@ test "validateArgs enforces strict fail-closed allowlist" {
     try expectReject(&.{ "branch", "--no-track" });
     try expectReject(&.{ "branch", "-l" });
     try expectReject(&.{ "branch", "--contains" });
+
+    // Bundled short-flag ordering (`grep -ne` vs `-en`, `ls-files -cx` vs `-xc`, `status -sb`, `branch -av`),
+    // unambiguous `--hel` / `--out` prefix blocks, and self-correcting reject hints.
+    try expectAllow(&.{ "grep", "-ne", "--output" });
+    try expectAllow(&.{ "grep", "-inF", "-e", "--help" });
+    try expectReject(&.{ "grep", "-en", "--output" });
+    try expectReject(&.{ "grep", "-en", "--output=/tmp/pwn" });
+    try expectReject(&.{ "grep", "-en", "--out=/tmp/pwn" });
+    try expectReject(&.{ "grep", "-en", "-Osh" });
+    try expectReject(&.{ "grep", "-en", "--help" });
+    try expectAllow(&.{ "ls-files", "-cx", "--output" });
+    try expectAllow(&.{ "ls-files", "-co", "--", "--help" });
+    try expectReject(&.{ "ls-files", "-xc", "--output" });
+    try expectAllow(&.{ "status", "-sb", "--", "-v" });
+    try expectAllow(&.{ "status", "-szuall" });
+    try expectReject(&.{ "status", "-sbv" });
+    try expectAllow(&.{ "branch", "-avr" });
+    try expectReject(&.{ "branch", "-ad", "main" });
+    try expectAllow(&.{ "ls-tree", "-rt", "HEAD" });
+    try expectAllow(&.{ "show-ref", "-ds" });
+    try expectAllow(&.{ "check-ignore", "-qv", "foo" });
+    try expectAllow(&.{ "blame", "-ln", "--", "--textconv" });
+    try expectReject(&.{ "blame", "--hel", "src.zig" });
+    try expectReject(&.{ "branch", "--hel" });
+    try expectReject(&.{ "status", "--hel" });
+    try expectReject(&.{ "diff", "--out=/tmp/pwn" });
+
+    switch (validateArgs(&.{"commit"})) {
+        .allow => return error.TestUnexpectedResult,
+        .reject => |msg| try std.testing.expect(std.mem.indexOf(u8, msg, "metafs snap") != null),
+    }
+    switch (validateArgs(&.{"checkout"})) {
+        .allow => return error.TestUnexpectedResult,
+        .reject => |msg| try std.testing.expect(std.mem.indexOf(u8, msg, "metafs restore") != null),
+    }
+    switch (validateArgs(&.{"worktree"})) {
+        .allow => return error.TestUnexpectedResult,
+        .reject => |msg| try std.testing.expect(std.mem.indexOf(u8, msg, "metafs create") != null),
+    }
+    switch (validateArgs(&.{ "branch", "new-feat" })) {
+        .allow => return error.TestUnexpectedResult,
+        .reject => |msg| try std.testing.expect(std.mem.indexOf(u8, msg, "metafs export") != null),
+    }
 
     // All mutating / unsafe / unknown subcommands rejected.
     const blocked = [_][]const u8{
