@@ -223,30 +223,62 @@ function findGitSubcommandIndex(tokens, gitIdx) {
   return inspectGitInvocation(tokens, gitIdx).subIdx;
 }
 
+function unwrapMetafsExecSlice(tokens, words = null) {
+  let curTokens = tokens;
+  let curWords = words;
+  let enteredExec = false;
+  for (let hop = 0; hop < 6; hop += 1) {
+    const cmdIdx = peelCommandWrappers(curTokens);
+    if (cmdIdx >= curTokens.length || path.basename(curTokens[cmdIdx]) !== "metafs") {
+      return { tokens: curTokens, words: curWords, cmdIdx, enteredExec };
+    }
+    let subIdx = cmdIdx + 1;
+    while (subIdx < curTokens.length && (curTokens[subIdx] === "--json" || curTokens[subIdx] === "--dry-run")) {
+      subIdx += 1;
+    }
+    const sub = curTokens[subIdx] || "";
+    const isExecLike = sub === "exec" || sub === "try" || (sub === "sys" && curTokens[subIdx + 1] === "warm");
+    if (!isExecLike) {
+      return { tokens: curTokens, words: curWords, cmdIdx, enteredExec };
+    }
+    const sepIdx = curTokens.indexOf("--", subIdx + 1);
+    if (sepIdx < 0 || sepIdx + 1 >= curTokens.length) {
+      return { tokens: curTokens, words: curWords, cmdIdx, enteredExec };
+    }
+    curTokens = curTokens.slice(sepIdx + 1);
+    curWords = curWords ? curWords.slice(sepIdx + 1) : null;
+    enteredExec = true;
+  }
+  return { tokens: curTokens, words: curWords, cmdIdx: peelCommandWrappers(curTokens), enteredExec };
+}
+
 function extractShellHeredocScripts(seg, tokens, cmdIdx) {
-  if (cmdIdx >= tokens.length || !SHELL_BIN_NAMES.has(path.basename(tokens[cmdIdx]))) return [];
-  if (getShellCommandArg(tokens, cmdIdx) !== null) return [];
+  const u = unwrapMetafsExecSlice(tokens);
+  const effTokens = u.enteredExec ? u.tokens : tokens;
+  const effIdx = u.enteredExec ? u.cmdIdx : cmdIdx;
+  if (effIdx >= effTokens.length || !SHELL_BIN_NAMES.has(path.basename(effTokens[effIdx]))) return [];
+  if (getShellCommandArg(effTokens, effIdx) !== null) return [];
   return seg.redirs.filter((r) => typeof r.heredocBody === "string" && r.heredocBody.length > 0).map((r) => r.heredocBody);
 }
 
 function matchGitWorktreeAddInTokens(tokens, depth = 0, targetDirs = null, simCwd = "") {
   if (!tokens || tokens.length === 0) return null;
   if (depth > 6) return tokens.includes("worktree") && tokens.includes("add") ? tokens.join(" ") : null;
-  const idx = peelCommandWrappers(tokens);
-  if (idx >= tokens.length) return null;
-  const shellScript = getShellCommandArg(tokens, idx);
+  const { tokens: effTokens, cmdIdx: idx } = unwrapMetafsExecSlice(tokens);
+  if (idx >= effTokens.length) return null;
+  const shellScript = getShellCommandArg(effTokens, idx);
   if (shellScript !== null) return findGitWorktreeAddMatch(shellScript, depth + 1, targetDirs, simCwd);
-  if (path.basename(tokens[idx]) !== "git") return null;
-  const { subIdx, repoHints } = inspectGitInvocation(tokens, idx);
-  if (subIdx < 0 || tokens[subIdx] !== "worktree") return null;
-  for (let k = subIdx + 1; k < tokens.length; k += 1) {
-    if (tokens[k].startsWith("-")) continue;
-    if (tokens[k] === "add") {
+  if (path.basename(effTokens[idx]) !== "git") return null;
+  const { subIdx, repoHints } = inspectGitInvocation(effTokens, idx);
+  if (subIdx < 0 || effTokens[subIdx] !== "worktree") return null;
+  for (let k = subIdx + 1; k < effTokens.length; k += 1) {
+    if (effTokens[k].startsWith("-")) continue;
+    if (effTokens[k] === "add") {
       if (targetDirs) {
         if (simCwd) targetDirs.push(simCwd);
         for (const hint of repoHints) targetDirs.push(simCwd && !path.isAbsolute(hint) ? path.resolve(simCwd, hint) : hint);
       }
-      return tokens.slice(idx).join(" ");
+      return effTokens.slice(idx).join(" ");
     }
     return null;
   }
@@ -321,9 +353,194 @@ function isInsideMetafsWorkPath(candPath, hostRoots = []) {
   return false;
 }
 
-const GIT_INIT_VALUE_FLAGS = wordSet("-b --initial-branch --template --separate-git-dir --object-format --ref-format");
+const GIT_INIT_VALUE_FLAGS = wordSet("-b --initial-branch --template --separate-git-dir --object-format --ref-format -c");
 
-export function findGitInitMatch(rawCmd, { hostOnlyWorkTargets = false, baseDir = "", hostRoots = [], preLex = null } = {}, depth = 0) {
+function getEffectiveTmpDir() {
+  return path.resolve(process.env.TMPDIR || os.tmpdir() || "/tmp");
+}
+
+function getEffectiveHomeDir(roots = null) {
+  const raw = roots?.homeDir || process.env.HOME || os.homedir();
+  return raw ? path.resolve(raw) : "";
+}
+
+function isSafeExternalTmpPrefix(rawArg) {
+  if (typeof rawArg !== "string" || !rawArg || /(?:^|\/)\.\.(?:\/|$)/.test(rawArg)) return false;
+  return (
+    rawArg === "/tmp" ||
+    rawArg.startsWith("/tmp/") ||
+    rawArg === "/private/tmp" ||
+    rawArg.startsWith("/private/tmp/") ||
+    rawArg.startsWith("/var/folders/") ||
+    rawArg.startsWith("/private/var/folders/") ||
+    rawArg === "$TMPDIR" ||
+    rawArg.startsWith("$TMPDIR/") ||
+    rawArg === "${TMPDIR}" ||
+    rawArg.startsWith("${TMPDIR")
+  );
+}
+
+function isSafeMktempCommand(innerCmd) {
+  if (typeof innerCmd !== "string" || !innerCmd.includes("mktemp")) return false;
+  const subLex = lexShellCommand(innerCmd.trim());
+  if (!subLex.ok || subLex.segments.length !== 1 || subLex.substitutions.length > 0) return false;
+  const seg = subLex.segments[0];
+  if (seg.redirs.length > 0) return false;
+  const toks = seg.tokens;
+  const cmdIdx = peelCommandWrappers(toks);
+  if (cmdIdx >= toks.length || hasUnsafeWrapperOption(toks, cmdIdx) || path.basename(toks[cmdIdx]) !== "mktemp") return false;
+  let hasTFlag = false;
+  for (let i = cmdIdx + 1; i < toks.length; i += 1) {
+    const t = toks[i];
+    if (t === "--") continue;
+    if (t === "-d" || t === "-u" || t === "-q" || /^-[duq]+$/.test(t)) continue;
+    if (t === "-t") {
+      hasTFlag = true;
+      i += 1;
+      continue;
+    }
+    if (t.startsWith("-t") && t.length > 2) {
+      hasTFlag = true;
+      continue;
+    }
+    if (t === "--suffix") {
+      i += 1;
+      continue;
+    }
+    if (t.startsWith("--suffix=")) continue;
+    if (t === "-p" || t === "--tmpdir") {
+      const dirArg = toks[++i] || "";
+      if (!dirArg || !isSafeExternalTmpPrefix(dirArg)) return false;
+      continue;
+    }
+    if (t.startsWith("--tmpdir=")) {
+      const dirArg = t.slice("--tmpdir=".length);
+      if (dirArg && !isSafeExternalTmpPrefix(dirArg)) return false;
+      continue;
+    }
+    if (t.startsWith("-")) return false;
+    if (!hasTFlag && !isSafeExternalTmpPrefix(t)) return false;
+  }
+  return true;
+}
+
+function replaceCmdSubstSpans(str, nonMktempPlaceholder = null) {
+  if (typeof str !== "string" || (!str.includes("$(") && !str.includes("`"))) return str;
+  let out = "";
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (ch === "$" && str[i + 1] === "(") {
+      const sub = scanBalancedDelimiter(str, i + 1, "(", ")");
+      if (sub.ok) {
+        if (isSafeMktempCommand(sub.inner)) out += "/tmp/__mktemp__";
+        else if (nonMktempPlaceholder !== null) out += nonMktempPlaceholder;
+        else out += sub.raw;
+        i = sub.endIdx;
+        continue;
+      }
+    } else if (ch === "`") {
+      const bt = scanBacktickSubst(str, i);
+      if (bt.ok) {
+        if (isSafeMktempCommand(bt.inner)) out += "/tmp/__mktemp__";
+        else if (nonMktempPlaceholder !== null) out += nonMktempPlaceholder;
+        else out += bt.raw;
+        i = bt.endIdx;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function lookupTrackedOrEnvPathVar(name, varMap, roots = null, curCwd = "") {
+  if (name === "METAFS_HOME") return undefined;
+  if (varMap && varMap.has(name)) return varMap.get(name);
+  if (name === "TMPDIR") return getEffectiveTmpDir();
+  if (name === "HOME") {
+    const h = getEffectiveHomeDir(roots);
+    return h || undefined;
+  }
+  if (name === "PWD" && curCwd) return path.resolve(curCwd);
+  return undefined;
+}
+
+function expandKnownPathVarsAndTilde(rawStr, { varMap = null, roots = null, curCwd = "", hasCmdSubst = false, rawSlice = "" } = {}) {
+  if (typeof rawStr !== "string" || !rawStr) return rawStr;
+  let cur = hasCmdSubst ? replaceCmdSubstSpans(rawStr, null) : rawStr;
+  if (cur.includes("${")) {
+    cur = cur.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(?::-|-|:=|=|%%?)([^}]*))?\}/g, (orig, name, arg, offset, full) => {
+      const mapped = lookupTrackedOrEnvPathVar(name, varMap, roots, curCwd);
+      const isTrim = full.slice(offset + 2 + name.length).startsWith("%");
+      if (mapped !== undefined) return isTrim && arg === "/" ? mapped.replace(/\/+$/, "") : mapped;
+      if (!isTrim && name !== "METAFS_HOME" && arg !== undefined && arg.length > 0) return arg;
+      return orig;
+    });
+  }
+  if (/\$[A-Za-z_]/.test(cur)) {
+    cur = cur.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (orig, n) => {
+      const mapped = lookupTrackedOrEnvPathVar(n, varMap, roots, curCwd);
+      return mapped !== undefined ? mapped : orig;
+    });
+  }
+  const homeDir = getEffectiveHomeDir(roots);
+  const rawAllowsLeadingTilde = !rawSlice || (rawSlice[0] !== "'" && rawSlice[0] !== '"' && rawSlice[0] !== "\\");
+  if (homeDir && rawAllowsLeadingTilde && (cur === "~" || cur.startsWith("~/"))) {
+    cur = cur === "~" ? homeDir : path.join(homeDir, cur.slice(2));
+  }
+  return cur;
+}
+
+function extractGitInitTargets(tokens, words, cmdIdx, subIdx, repoHints, simCwd, varMap = null) {
+  let initDir = simCwd;
+  const extraGitDirs = [];
+  let unknownExpansion = false;
+  const applyDir = (rawArg, wordObj, base) => {
+    const exp = expandKnownPathVarsAndTilde(rawArg, {
+      varMap,
+      curCwd: base,
+      hasCmdSubst: Boolean(wordObj?.hasCmdSubst) || rawArg.includes("$(") || rawArg.includes("`"),
+      rawSlice: wordObj?.raw || "",
+    });
+    if (/[$`]/.test(exp)) unknownExpansion = true;
+    return base ? path.resolve(base, exp) : path.resolve(exp);
+  };
+  for (const hint of repoHints) initDir = applyDir(hint, null, initDir);
+  for (let k = subIdx + 1; k < tokens.length; k += 1) {
+    const arg = tokens[k];
+    const w = words ? words[k] : null;
+    if (arg === "--") {
+      if (k + 1 < tokens.length) initDir = applyDir(tokens[k + 1], words ? words[k + 1] : null, initDir);
+      break;
+    }
+    if (arg === "--separate-git-dir") {
+      if (k + 1 < tokens.length) extraGitDirs.push(applyDir(tokens[k + 1], words ? words[k + 1] : null, simCwd));
+      k += 1;
+      continue;
+    }
+    if (arg.startsWith("--separate-git-dir=")) {
+      const val = arg.slice("--separate-git-dir=".length);
+      const rawEq = w?.raw ? w.raw.indexOf("=") : -1;
+      const valRaw = rawEq >= 0 ? w.raw.slice(rawEq + 1) : "";
+      extraGitDirs.push(applyDir(val, { hasCmdSubst: w?.hasCmdSubst, raw: valRaw }, simCwd));
+      continue;
+    }
+    if (GIT_INIT_VALUE_FLAGS.has(arg)) {
+      k += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    initDir = applyDir(arg, w, initDir);
+    break;
+  }
+  return { initDir, extraGitDirs, unknownExpansion };
+}
+
+export function findGitInitMatch(
+  rawCmd,
+  { hostOnlyWorkTargets = false, baseDir = "", workDir = "", hostRoots = [], forbiddenRoots = null, preLex = null } = {},
+  depth = 0
+) {
   if (typeof rawCmd !== "string" || !rawCmd) return null;
   if (depth > 6) return /\bgit\b/.test(rawCmd) && /\binit\b/.test(rawCmd) ? rawCmd : null;
   const lex = preLex || lexShellCommand(rawCmd);
@@ -333,56 +550,93 @@ export function findGitInitMatch(rawCmd, { hostOnlyWorkTargets = false, baseDir 
       : /\bgit\b[^\n]*\binit\b/.test(rawCmd);
     return hit ? rawCmd : null;
   }
+  const hasScopedForbidden = Array.isArray(forbiddenRoots) && forbiddenRoots.length > 0;
+  const normForbidden = hasScopedForbidden
+    ? [...new Set(forbiddenRoots.filter(Boolean).flatMap((r) => [path.resolve(r), safeRealOrResolved(r)]))]
+    : [];
   let simCwd = baseDir ? path.resolve(baseDir) : "";
   const cwdStack = [];
+  let varMap = new Map();
   for (const seg of lex.segments) {
-    for (let k = 0; k < seg.subshellOpens; k += 1) cwdStack.push(simCwd);
+    for (let k = 0; k < seg.subshellOpens; k += 1) cwdStack.push({ cwd: simCwd, varMap: new Map(varMap) });
+    recordSegmentAssignments(seg, varMap);
     for (const sub of seg.substitutions) {
-      const m = findGitInitMatch(sub, { hostOnlyWorkTargets, baseDir: simCwd, hostRoots }, depth + 1);
+      const m = findGitInitMatch(sub, { hostOnlyWorkTargets, baseDir: simCwd, workDir, hostRoots, forbiddenRoots }, depth + 1);
       if (m) return m;
     }
     const tokens = seg.tokens;
-    const cmdIdx = peelCommandWrappers(tokens);
-    const shellScript = cmdIdx < tokens.length ? getShellCommandArg(tokens, cmdIdx) : null;
-    if (shellScript !== null) {
-      const m = findGitInitMatch(shellScript, { hostOnlyWorkTargets, baseDir: simCwd, hostRoots }, depth + 1);
-      if (m) return m;
-    }
-    for (const hdScript of extractShellHeredocScripts(seg, tokens, cmdIdx)) {
-      const m = findGitInitMatch(hdScript, { hostOnlyWorkTargets, baseDir: simCwd, hostRoots }, depth + 1);
-      if (m) return m;
-    }
-    if (cmdIdx < tokens.length && path.basename(tokens[cmdIdx]) === "git") {
-      const { subIdx, repoHints } = inspectGitInvocation(tokens, cmdIdx);
-      if (subIdx >= 0 && tokens[subIdx] === "init") {
-        if (!hostOnlyWorkTargets) return tokens.slice(cmdIdx).join(" ");
-        let initDir = simCwd;
-        for (const hint of repoHints) initDir = initDir ? path.resolve(initDir, hint) : path.resolve(hint);
-        for (let k = subIdx + 1; k < tokens.length; k += 1) {
-          const arg = tokens[k];
-          if (arg === "--") {
-            if (k + 1 < tokens.length) initDir = initDir ? path.resolve(initDir, tokens[k + 1]) : path.resolve(tokens[k + 1]);
-            break;
-          }
-          if (GIT_INIT_VALUE_FLAGS.has(arg)) {
-            k += 1;
-            continue;
-          }
-          if (arg.startsWith("-")) continue;
-          initDir = initDir ? path.resolve(initDir, arg) : path.resolve(arg);
-          break;
-        }
-        if (initDir && isInsideMetafsWorkPath(initDir, hostRoots)) return tokens.slice(cmdIdx).join(" ");
+    const unwrapped = unwrapMetafsExecSlice(tokens, seg.words);
+    const effTokens = unwrapped.tokens;
+    const effWords = unwrapped.words;
+    const cmdIdx = unwrapped.cmdIdx;
+    let activeSimCwd = simCwd;
+    if (unwrapped.enteredExec) {
+      if (workDir) {
+        activeSimCwd = path.resolve(workDir);
+      } else if (hostRoots.length > 0 && hostRoots[0]) {
+        activeSimCwd = path.join(path.resolve(hostRoots[0]), ".metafs", "nodes", "__exec__", "work");
+      } else {
+        const inferredHost = simCwd ? findInitializedMetafsHostForPath(simCwd) : null;
+        if (inferredHost) activeSimCwd = path.join(inferredHost, ".metafs", "nodes", "__exec__", "work");
       }
     }
-    if (cmdIdx < tokens.length && (tokens[cmdIdx] === "cd" || tokens[cmdIdx] === "pushd")) {
+    const shellScript = cmdIdx < effTokens.length ? getShellCommandArg(effTokens, cmdIdx) : null;
+    if (shellScript !== null) {
+      const m = findGitInitMatch(shellScript, { hostOnlyWorkTargets, baseDir: activeSimCwd, workDir, hostRoots, forbiddenRoots }, depth + 1);
+      if (m) return m;
+    }
+    for (const hdScript of extractShellHeredocScripts(seg, effTokens, cmdIdx)) {
+      const m = findGitInitMatch(hdScript, { hostOnlyWorkTargets, baseDir: activeSimCwd, workDir, hostRoots, forbiddenRoots }, depth + 1);
+      if (m) return m;
+    }
+    if (cmdIdx < effTokens.length && path.basename(effTokens[cmdIdx]) === "git") {
+      const { subIdx, repoHints } = inspectGitInvocation(effTokens, cmdIdx);
+      if (subIdx >= 0 && effTokens[subIdx] === "init") {
+        if (!hostOnlyWorkTargets && !hasScopedForbidden) return effTokens.slice(cmdIdx).join(" ");
+        const { initDir, extraGitDirs, unknownExpansion } = extractGitInitTargets(
+          effTokens,
+          effWords,
+          cmdIdx,
+          subIdx,
+          repoHints,
+          activeSimCwd,
+          varMap
+        );
+        const targetDirs = [initDir, ...extraGitDirs].filter(Boolean);
+        if (hostOnlyWorkTargets) {
+          if (targetDirs.some((d) => isInsideMetafsWorkPath(d, hostRoots))) return effTokens.slice(cmdIdx).join(" ");
+        } else if (hasScopedForbidden) {
+          if (unknownExpansion || targetDirs.length === 0) return effTokens.slice(cmdIdx).join(" ");
+          const hitsForbidden = targetDirs.some((d) => {
+            const dLex = path.resolve(d);
+            const dReal = safeRealOrResolved(dLex);
+            if (isInsideMetafsWorkPath(dLex, normForbidden)) return true;
+            return normForbidden.some((fr) => isInside(dLex, fr) || isInside(dReal, fr) || isInside(fr, dReal));
+          });
+          if (hitsForbidden) return effTokens.slice(cmdIdx).join(" ");
+        }
+      }
+    }
+    if (!unwrapped.enteredExec && cmdIdx < effTokens.length && (effTokens[cmdIdx] === "cd" || effTokens[cmdIdx] === "pushd")) {
       const cdWord = extractCdTargetWord(seg, cmdIdx);
-      if (cdWord && !cdWord.hasExpansion && cdWord.value !== "-" && seg.opAfter !== "|" && seg.opAfter !== "|&") {
-        simCwd = simCwd ? path.resolve(simCwd, cdWord.value) : path.resolve(cdWord.value);
+      if (cdWord && cdWord.value !== "-" && seg.opAfter !== "|" && seg.opAfter !== "|&") {
+        const expCd = expandKnownPathVarsAndTilde(cdWord.value, {
+          varMap,
+          curCwd: simCwd,
+          hasCmdSubst: cdWord.hasCmdSubst,
+          rawSlice: cdWord.raw,
+        });
+        if (!/[$`*?[\]]/.test(expCd)) {
+          simCwd = simCwd ? path.resolve(simCwd, expCd) : path.resolve(expCd);
+        }
       }
     }
     for (let k = 0; k < seg.subshellCloses; k += 1) {
-      if (cwdStack.length > 0) simCwd = cwdStack.pop();
+      if (cwdStack.length > 0) {
+        const snap = cwdStack.pop();
+        simCwd = snap.cwd;
+        varMap = snap.varMap;
+      }
     }
   }
   return null;
@@ -419,12 +673,42 @@ function findInitializedMetafsHostForPath(targetPath) {
   return null;
 }
 
-function isOuterHostClobberTarget(rawTarget, curCwd) {
+function isOuterHostClobberTarget(rawTarget, curCwd, opts = {}) {
   if (typeof rawTarget !== "string" || !rawTarget || rawTarget === "/dev/null" || rawTarget === "-") return null;
   const base = curCwd ? path.resolve(curCwd) : process.cwd();
-  const absLex = path.resolve(base, rawTarget);
+  const expanded = expandKnownPathVarsAndTilde(rawTarget, {
+    varMap: opts.varMap || null,
+    curCwd: base,
+    hasCmdSubst: Boolean(opts.hasCmdSubst),
+    rawSlice: opts.rawSlice || "",
+  });
+  if (!expanded || expanded === "/dev/null" || expanded === "-" || expanded === "/dev" || expanded.startsWith("/dev/")) {
+    return null;
+  }
+  const homeDir = getEffectiveHomeDir();
+  const metafsHome = path.resolve(process.env.METAFS_HOME || (homeDir ? path.join(homeDir, ".metafs") : ".metafs"));
+  if (/^\$\{?METAFS_HOME\b/.test(expanded)) {
+    return { hostRoot: metafsHome, resolvedTarget: expanded };
+  }
+  const absLex = path.resolve(base, expanded);
   const realRes = resolveRealPathFollowingDangling(absLex);
   const absReal = realRes.ok ? realRes.real : absLex;
+  const metafsHomeReal = safeRealOrResolved(metafsHome);
+  if (isInside(absLex, metafsHome) || isInside(absReal, metafsHomeReal)) {
+    return { hostRoot: metafsHome, resolvedTarget: absLex };
+  }
+  if (homeDir) {
+    const defaultHomeMetafs = path.join(homeDir, ".metafs");
+    const defaultHomeMetafsReal = safeRealOrResolved(defaultHomeMetafs);
+    if (isInside(absLex, defaultHomeMetafs) || isInside(absReal, defaultHomeMetafsReal)) {
+      return { hostRoot: defaultHomeMetafs, resolvedTarget: absLex };
+    }
+    const pluginsDir = path.join(homeDir, ".gemini", "config", "plugins");
+    const pluginsReal = safeRealOrResolved(pluginsDir);
+    if (isInside(absLex, pluginsDir) || isInside(absReal, pluginsReal)) {
+      return { hostRoot: pluginsDir, resolvedTarget: absLex };
+    }
+  }
   const hostRoot = findInitializedMetafsHostForPath(absLex) || findInitializedMetafsHostForPath(absReal) || findInitializedMetafsHostForPath(base);
   if (!hostRoot) return null;
   const hostReal = safeRealOrResolved(hostRoot);
@@ -440,11 +724,13 @@ export function findOuterMetafsExecHostWriteReason(rawCmd, baseCwd = "", preLex 
     if (!lex.ok) return null;
     let simCwd = baseCwd ? path.resolve(baseCwd) : process.cwd();
     const cwdStack = [];
+    let varMap = new Map();
     let activeExec = null;
 
     for (const seg of lex.segments) {
-      for (const g of seg.groupOpens) cwdStack.push({ kind: g, cwd: simCwd });
+      for (const g of seg.groupOpens) cwdStack.push({ kind: g, cwd: simCwd, varMap: new Map(varMap) });
       if (seg.opBefore !== "|" && seg.opBefore !== "|&" && !(seg.words.length === 0 && seg.groupCloses.length > 0)) activeExec = null;
+      recordSegmentAssignments(seg, varMap);
 
       const tokens = seg.tokens;
       const cmdIdx = peelCommandWrappers(tokens);
@@ -473,8 +759,14 @@ export function findOuterMetafsExecHostWriteReason(rawCmd, baseCwd = "", preLex 
         for (const r of seg.redirs) {
           if (r.isFdDup || !r.target || !r.op.includes(">")) continue;
           const tv = r.target.value;
-          const redirCwd = r.afterCloses > 0 && cwdStack.length >= r.afterCloses ? cwdStack[cwdStack.length - r.afterCloses].cwd : simCwd;
-          const hit = isOuterHostClobberTarget(tv, redirCwd);
+          const redirSnap = r.afterCloses > 0 && cwdStack.length >= r.afterCloses ? cwdStack[cwdStack.length - r.afterCloses] : null;
+          const redirCwd = redirSnap ? redirSnap.cwd : simCwd;
+          const redirVars = redirSnap ? redirSnap.varMap : varMap;
+          const hit = isOuterHostClobberTarget(tv, redirCwd, {
+            varMap: redirVars,
+            hasCmdSubst: r.target.hasCmdSubst,
+            rawSlice: r.target.raw,
+          });
           if (hit) {
             const fixCmd =
               activeExec.subLabel === "sys warm"
@@ -490,21 +782,47 @@ export function findOuterMetafsExecHostWriteReason(rawCmd, baseCwd = "", preLex 
               const arg = tokens[k];
               if (arg === "--") continue;
               if (arg.startsWith("-") && arg.length > 1) continue;
-              const hit = isOuterHostClobberTarget(arg, simCwd);
+              const w = seg.words[k];
+              const hit = isOuterHostClobberTarget(arg, simCwd, {
+                varMap,
+                hasCmdSubst: Boolean(w?.hasCmdSubst),
+                rawSlice: w?.raw || "",
+              });
               if (hit) {
-                return `MetaFS guardrail: piped \`tee ${fmtSnippet(arg)}\` after \`metafs ${activeExec.subLabel}\` runs in host directory \`${simCwd}\` and would clobber \`${hit.resolvedTarget}\` — wrap the pipeline inside \`sh -c\`: \`metafs ${activeExec.subLabel === "sys warm" ? "sys warm" : `${activeExec.subLabel} ${activeExec.wsName} --git-shim=readonly`} -- sh -c '<cmd> | tee ${arg}'\`.`;
+                return `MetaFS guardrail: piped \`tee ${fmtSnippet(arg)}\` after \`metafs ${activeExec.subLabel}\` runs in host directory \`${simCwd}\` and would clobber \`${hit.resolvedTarget}\` — wrap the pipeline inside \`sh -c\`: \`metafs ${activeExec.subLabel === "sys warm" ? "sys warm" : `${activeExec.subLabel} ${activeExec.wsName} --git-shim=readonly`} -- sh -c '<cmd> | tee ${w?.raw || arg}'\`.`;
               }
             }
           } else if (pipeBase === "sort") {
             for (let k = cmdIdx + 1; k < tokens.length; k += 1) {
               const a = tokens[k];
               let outArg = null;
-              if ((a === "-o" || a === "--output") && k + 1 < tokens.length) outArg = tokens[++k];
-              else if (a.startsWith("--output=")) outArg = a.slice("--output=".length);
-              else if (/^-[bcdfghiMnrsuzV]*o.+/.test(a)) outArg = a.slice(a.indexOf("o") + 1);
-              else if (/^-[bcdfghiMnrsuzV]*o$/.test(a) && k + 1 < tokens.length) outArg = tokens[++k];
+              let outWord = null;
+              let outRawSlice = "";
+              if ((a === "-o" || a === "--output") && k + 1 < tokens.length) {
+                outArg = tokens[++k];
+                outWord = seg.words[k];
+                outRawSlice = outWord?.raw || "";
+              } else if (a.startsWith("--output=")) {
+                outArg = a.slice("--output=".length);
+                outWord = seg.words[k];
+                const eqPos = outWord?.raw ? outWord.raw.indexOf("=") : -1;
+                outRawSlice = eqPos >= 0 ? outWord.raw.slice(eqPos + 1) : "";
+              } else if (/^-[bcdfghiMnrsuzV]*o.+/.test(a)) {
+                outArg = a.slice(a.indexOf("o") + 1);
+                outWord = seg.words[k];
+                const oPos = outWord?.raw ? outWord.raw.indexOf("o") : -1;
+                outRawSlice = oPos >= 0 ? outWord.raw.slice(oPos + 1) : "";
+              } else if (/^-[bcdfghiMnrsuzV]*o$/.test(a) && k + 1 < tokens.length) {
+                outArg = tokens[++k];
+                outWord = seg.words[k];
+                outRawSlice = outWord?.raw || "";
+              }
               if (outArg) {
-                const hit = isOuterHostClobberTarget(outArg, simCwd);
+                const hit = isOuterHostClobberTarget(outArg, simCwd, {
+                  varMap,
+                  hasCmdSubst: Boolean(outWord?.hasCmdSubst),
+                  rawSlice: outRawSlice,
+                });
                 if (hit) {
                   return `MetaFS guardrail: piped \`sort -o ${fmtSnippet(outArg)}\` after \`metafs ${activeExec.subLabel}\` runs in host directory \`${simCwd}\` and would clobber \`${hit.resolvedTarget}\` — move the pipeline inside \`metafs ${activeExec.subLabel} ${activeExec.wsName} -- sh -c '...'\`.`;
                 }
@@ -516,14 +834,25 @@ export function findOuterMetafsExecHostWriteReason(rawCmd, baseCwd = "", preLex 
 
       if (cmdIdx < tokens.length && (tokens[cmdIdx] === "cd" || tokens[cmdIdx] === "pushd")) {
         const cdWord = extractCdTargetWord(seg, cmdIdx);
-        if (cdWord && !cdWord.hasExpansion && cdWord.value !== "-" && seg.opAfter !== "|" && seg.opAfter !== "|&") {
-          simCwd = path.resolve(simCwd, cdWord.value);
+        if (cdWord && cdWord.value !== "-" && seg.opAfter !== "|" && seg.opAfter !== "|&") {
+          const expCd = expandKnownPathVarsAndTilde(cdWord.value, {
+            varMap,
+            curCwd: simCwd,
+            hasCmdSubst: cdWord.hasCmdSubst,
+            rawSlice: cdWord.raw,
+          });
+          if (!/[$`*?[\]]/.test(expCd)) {
+            simCwd = path.resolve(simCwd, expCd);
+          }
         }
       }
       for (const g of seg.groupCloses) {
         if (cwdStack.length > 0) {
           const snap = cwdStack.pop();
-          if (g === "(") simCwd = snap.cwd;
+          if (g === "(") {
+            simCwd = snap.cwd;
+            varMap = snap.varMap;
+          }
         }
       }
     }
@@ -1201,8 +1530,10 @@ function scanBalancedDelimiter(src, openIdx, openCh, closeCh) {
   let depth = 1;
   let quote = null;
   let ansiC = false;
+  let arithMinDepth = openCh === "(" && src[openIdx + 1] === "(" ? 1 : 0;
   const subs = [];
   const collectSubs = openCh === "{";
+  const pendingHeredocs = [];
   for (let i = openIdx + 1; i < src.length; i += 1) {
     const ch = src[i];
     if (quote) {
@@ -1224,6 +1555,29 @@ function scanBalancedDelimiter(src, openIdx, openCh, closeCh) {
       }
       continue;
     }
+    if (openCh === "(" && (ch === "\n" || ch === "\r") && pendingHeredocs.length > 0) {
+      let cursor = ch === "\r" && src[i + 1] === "\n" ? i + 2 : i + 1;
+      for (const h of pendingHeredocs) {
+        let found = false;
+        while (cursor <= src.length) {
+          const nl = src.indexOf("\n", cursor);
+          const lineEnd = nl >= 0 ? nl : src.length;
+          const rawLine = src.slice(cursor, lineEnd);
+          const cleanLine = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+          if ((h.stripTabs ? cleanLine.replace(/^\t+/, "") : cleanLine) === h.delim) {
+            cursor = nl >= 0 ? lineEnd + 1 : src.length;
+            found = true;
+            break;
+          }
+          if (nl < 0) break;
+          cursor = lineEnd + 1;
+        }
+        if (!found) return { ok: false };
+      }
+      pendingHeredocs.length = 0;
+      i = cursor - 1;
+      continue;
+    }
     if (ch === "\\" && i + 1 < src.length) {
       i += 1;
     } else if (ch === "$" && (src[i + 1] === "'" || src[i + 1] === '"')) {
@@ -1243,13 +1597,79 @@ function scanBalancedDelimiter(src, openIdx, openCh, closeCh) {
       if (!bt.ok) return { ok: false };
       if (collectSubs) subs.push(bt.inner);
       i = bt.endIdx;
+    } else if (openCh === "(" && arithMinDepth === 0 && ch === "<" && src[i + 1] === "<" && src[i + 2] !== "<") {
+      let k = i + 2;
+      let stripTabs = false;
+      if (src[k] === "-" || src[k] === "~") {
+        stripTabs = src[k] === "-";
+        k += 1;
+      }
+      while (k < src.length && (src[k] === " " || src[k] === "\t")) k += 1;
+      let delim = "";
+      let delimValid = false;
+      while (k < src.length) {
+        const dc = src[k];
+        if (
+          dc === " " ||
+          dc === "\t" ||
+          dc === "\r" ||
+          dc === "\n" ||
+          dc === ";" ||
+          dc === "&" ||
+          dc === "|" ||
+          dc === "<" ||
+          dc === ">" ||
+          dc === "(" ||
+          dc === ")"
+        ) {
+          break;
+        }
+        if (dc === "'" || dc === '"') {
+          const q = dc;
+          delimValid = true;
+          k += 1;
+          while (k < src.length && src[k] !== q && src[k] !== "\n" && src[k] !== "\r") {
+            if (q === '"' && src[k] === "\\" && k + 1 < src.length && (src[k + 1] === '"' || src[k + 1] === "\\" || src[k + 1] === "$" || src[k + 1] === "`")) {
+              delim += src[k + 1];
+              k += 2;
+            } else {
+              delim += src[k];
+              k += 1;
+            }
+          }
+          if (k >= src.length || src[k] !== q) return { ok: false };
+          k += 1;
+        } else if (dc === "\\" && k + 1 < src.length && src[k + 1] !== "\n" && src[k + 1] !== "\r") {
+          delimValid = true;
+          delim += src[k + 1];
+          k += 2;
+        } else {
+          delimValid = true;
+          delim += dc;
+          k += 1;
+        }
+      }
+      if (delimValid) {
+        pendingHeredocs.push({ delim, stripTabs });
+        i = k - 1;
+      } else {
+        i += 1;
+      }
     } else if (openCh === "(" && ch === "#" && (i === openIdx + 1 || /[\s;&|(\r\n]/.test(src[i - 1]))) {
       while (i + 1 < src.length && src[i + 1] !== "\n" && src[i + 1] !== "\r") i += 1;
+    } else if (openCh === "(" && arithMinDepth === 0 && ch === "(" && src[i + 1] === "(") {
+      arithMinDepth = depth + 1;
+      depth += 2;
+      i += 1;
     } else if (ch === openCh) {
       depth += 1;
     } else if (ch === closeCh) {
       depth -= 1;
-      if (depth === 0) return { ok: true, inner: src.slice(openIdx + 1, i), raw: src.slice(openIdx - 1, i + 1), subs, endIdx: i };
+      if (arithMinDepth > 0 && depth < arithMinDepth) arithMinDepth = 0;
+      if (depth === 0) {
+        if (pendingHeredocs.length > 0) return { ok: false };
+        return { ok: true, inner: src.slice(openIdx + 1, i), raw: src.slice(openIdx - 1, i + 1), subs, endIdx: i };
+      }
     }
   }
   return { ok: false };
@@ -2124,48 +2544,7 @@ function isSafeStdinPipeFilter(seg, roots) {
     const info = analyzeSearchArgs(args, 0, base === "rg" ? RG_VALUE_SHORT_FLAGS : GREP_VALUE_SHORT_FLAGS);
     return !info.malformed && !info.hasExternalFileFlag && info.fileTargetCount === 0;
   }
-  if (base === "sed") {
-    let hasQuiet = false;
-    let hasExplicitExpr = false;
-    let positional = 0;
-    const scripts = [];
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i];
-      if (a === "--") {
-        for (let k = i + 1; k < args.length; k += 1) {
-          positional += 1;
-          scripts.push(args[k]);
-        }
-        break;
-      }
-      if (a === "-i" || a.startsWith("-i") || a === "--in-place" || a.startsWith("--in-place=") || a === "-f" || a.startsWith("-f") || a === "--file" || a.startsWith("--file=")) return false;
-      if (a === "-n" || a === "--quiet" || a === "--silent") {
-        hasQuiet = true;
-      } else if ((a === "-e" || a === "--expression") && i + 1 < args.length) {
-        hasExplicitExpr = true;
-        scripts.push(args[++i]);
-      } else if (a.startsWith("--expression=")) {
-        hasExplicitExpr = true;
-        scripts.push(a.slice("--expression=".length));
-      } else if (a.startsWith("-") && a.length > 1) {
-        if (!/^-[nEr]+(?:e.*)?$/.test(a) && !/^-[Ern]*e/.test(a)) return false;
-        if (a.includes("n")) hasQuiet = true;
-        const ePos = a.indexOf("e");
-        if (ePos > 0) {
-          hasExplicitExpr = true;
-          if (ePos + 1 < a.length) scripts.push(a.slice(ePos + 1));
-          else if (i + 1 < args.length) scripts.push(args[++i]);
-          else return false;
-        }
-      } else if (a.startsWith("-")) {
-        return false;
-      } else {
-        positional += 1;
-        scripts.push(a);
-      }
-    }
-    return hasQuiet && (hasExplicitExpr ? positional === 0 : positional === 1) && scripts.every(isSafeSedReadonlyScript);
-  }
+  if (base === "sed") return isSafeSedQuietArgs(args).ok;
   return false;
 }
 
@@ -2178,48 +2557,131 @@ function hasSafeDownstreamPipeChain(allSegments, segIdx, roots) {
   return true;
 }
 
+function isSafeSedQuietArgs(args) {
+  let hasQuiet = false;
+  let hasExplicitExpr = false;
+  let positional = 0;
+  const scripts = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === "--") {
+      for (let k = i + 1; k < args.length; k += 1) {
+        positional += 1;
+        scripts.push(args[k]);
+      }
+      break;
+    }
+    if (
+      a === "-i" ||
+      a.startsWith("-i") ||
+      a === "--in-place" ||
+      a.startsWith("--in-place=") ||
+      a === "-f" ||
+      a.startsWith("-f") ||
+      a === "--file" ||
+      a.startsWith("--file=")
+    ) {
+      return { ok: false };
+    }
+    if (a === "-n" || a === "--quiet" || a === "--silent") {
+      hasQuiet = true;
+    } else if ((a === "-e" || a === "--expression") && i + 1 < args.length) {
+      hasExplicitExpr = true;
+      scripts.push(args[++i]);
+    } else if (a.startsWith("--expression=")) {
+      hasExplicitExpr = true;
+      scripts.push(a.slice("--expression=".length));
+    } else if (a.startsWith("-") && a.length > 1) {
+      if (!/^-[nEr]+(?:e.*)?$/.test(a) && !/^-[Ern]*e/.test(a)) return { ok: false };
+      if (a.includes("n")) hasQuiet = true;
+      const ePos = a.indexOf("e");
+      if (ePos > 0) {
+        hasExplicitExpr = true;
+        if (ePos + 1 < a.length) scripts.push(a.slice(ePos + 1));
+        else if (i + 1 < args.length) scripts.push(args[++i]);
+        else return { ok: false };
+      }
+    } else if (a.startsWith("-")) {
+      return { ok: false };
+    } else {
+      positional += 1;
+      scripts.push(a);
+    }
+  }
+  const stdinOnly = hasQuiet && (hasExplicitExpr ? positional === 0 : positional === 1) && scripts.every(isSafeSedReadonlyScript);
+  return { ok: stdinOnly };
+}
+
 function isBenignDataHeredocSink(base, seg, allSegments, segIdx, roots) {
   if (!hasSafeDownstreamPipeChain(allSegments, segIdx, roots)) return false;
+  const tokens = seg.tokens;
+  const cmdIdx = peelCommandWrappers(tokens);
+  if (cmdIdx >= tokens.length || hasUnsafeWrapperOption(tokens, cmdIdx) || getShellCommandArg(tokens, cmdIdx) !== null) {
+    return false;
+  }
+  const args = tokens.slice(cmdIdx + 1);
+  if (args.some((a) => a.startsWith("--files0-from"))) return false;
   if (base === "cat" || base === "tee") return true;
+  if (base === "wc" || base === "head" || base === "tail" || base === "nl" || base === "uniq" || base === "sort" || base === "cut" || base === "tr") {
+    return true;
+  }
+  if (base === "grep" || base === "egrep" || base === "fgrep" || base === "rg") {
+    const info = analyzeSearchArgs(args, 0, base === "rg" ? RG_VALUE_SHORT_FLAGS : GREP_VALUE_SHORT_FLAGS);
+    return !info.malformed;
+  }
+  if (base === "sed") return isSafeSedQuietArgs(args).ok;
   if (base === "git") {
-    const tokens = seg.tokens;
-    const subIdx = findGitSubcommandIndex(tokens, peelCommandWrappers(tokens));
+    const subIdx = findGitSubcommandIndex(tokens, cmdIdx);
     return subIdx >= 0 && tokens[subIdx] === "commit";
   }
   return false;
 }
 
-function getBenignTextWordIndices(seg, allSegments, segIdx, roots) {
+function classifyBenignTextWordIndices(seg, allSegments, segIdx, roots) {
+  const empty = { patternIndices: new Set(), textIndices: new Set() };
   const tokens = seg.words.map((w) => w.value);
-  const cmdIdx = peelCommandWrappers(tokens);
-  if (cmdIdx >= tokens.length || getShellCommandArg(tokens, cmdIdx) !== null) return new Set();
-  const base = path.basename(tokens[cmdIdx]);
-  if (base === "rg") return analyzeSearchArgs(tokens, cmdIdx + 1, RG_VALUE_SHORT_FLAGS).patternIndices;
-  if (base === "grep" || base === "egrep" || base === "fgrep") return analyzeSearchArgs(tokens, cmdIdx + 1, GREP_VALUE_SHORT_FLAGS).patternIndices;
-  if (base === "git") {
-    const subIdx = findGitSubcommandIndex(tokens, cmdIdx);
-    if (subIdx >= 0 && tokens[subIdx] === "grep") return analyzeSearchArgs(tokens, subIdx + 1, GIT_GREP_VALUE_SHORT_FLAGS).patternIndices;
-    if (subIdx >= 0 && tokens[subIdx] === "commit") return collectMessageFlagWordIndices(seg.words, subIdx + 1);
-    return new Set();
-  }
+  let cmdIdx = peelCommandWrappers(tokens);
+  if (cmdIdx >= tokens.length || getShellCommandArg(tokens, cmdIdx) !== null) return empty;
+  let base = path.basename(tokens[cmdIdx]);
   if (base === "metafs") {
     let subIdx = cmdIdx + 1;
     while (subIdx < tokens.length && (tokens[subIdx] === "--json" || tokens[subIdx] === "--dry-run")) subIdx += 1;
-    return subIdx < tokens.length && tokens[subIdx] === "snap" ? collectMessageFlagWordIndices(seg.words, subIdx + 1) : new Set();
+    if (subIdx < tokens.length && tokens[subIdx] === "snap") {
+      return { patternIndices: new Set(), textIndices: collectMessageFlagWordIndices(seg.words, subIdx + 1) };
+    }
+    const sepIdx = tokens.indexOf("--", subIdx + 1);
+    if (sepIdx < 0 || sepIdx + 1 >= tokens.length) return empty;
+    cmdIdx = sepIdx + 1 + peelCommandWrappers(tokens.slice(sepIdx + 1));
+    if (cmdIdx >= tokens.length || getShellCommandArg(tokens, cmdIdx) !== null) return empty;
+    base = path.basename(tokens[cmdIdx]);
+  }
+  if (base === "rg") return { patternIndices: analyzeSearchArgs(tokens, cmdIdx + 1, RG_VALUE_SHORT_FLAGS).patternIndices, textIndices: new Set() };
+  if (base === "grep" || base === "egrep" || base === "fgrep") {
+    return { patternIndices: analyzeSearchArgs(tokens, cmdIdx + 1, GREP_VALUE_SHORT_FLAGS).patternIndices, textIndices: new Set() };
+  }
+  if (base === "git") {
+    const subIdx = findGitSubcommandIndex(tokens, cmdIdx);
+    if (subIdx >= 0 && tokens[subIdx] === "grep") {
+      return { patternIndices: analyzeSearchArgs(tokens, subIdx + 1, GIT_GREP_VALUE_SHORT_FLAGS).patternIndices, textIndices: new Set() };
+    }
+    if (subIdx >= 0 && tokens[subIdx] === "commit") {
+      return { patternIndices: new Set(), textIndices: collectMessageFlagWordIndices(seg.words, subIdx + 1) };
+    }
+    return empty;
   }
   if (base === "echo" || base === "printf") {
-    if (!hasSafeDownstreamPipeChain(allSegments, segIdx, roots)) return new Set();
+    if (!hasSafeDownstreamPipeChain(allSegments, segIdx, roots)) return empty;
     if (base === "printf") {
       for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
         if (tokens[i] === "--") break;
-        if (tokens[i] === "-v" || tokens[i].startsWith("-v")) return new Set();
+        if (tokens[i] === "-v" || tokens[i].startsWith("-v")) return empty;
       }
     }
-    const indices = new Set();
-    for (let i = cmdIdx + 1; i < seg.words.length; i += 1) indices.add(i);
-    return indices;
+    const textIndices = new Set();
+    for (let i = cmdIdx + 1; i < seg.words.length; i += 1) textIndices.add(i);
+    return { patternIndices: new Set(), textIndices };
   }
-  return new Set();
+  return empty;
 }
 
 function buildShellGuardConfig(roots, extra = {}) {
@@ -2308,9 +2770,10 @@ function findHardForbiddenMatch(maskedText, guardCfg) {
   return null;
 }
 
-function isSafeBenignQuotedWord(word) {
-  if (!word || !word.quoted || word.hasCmdSubst || word.hasVarExpansion || word.hasLocaleQuote) return false;
-  return !/(?:^|[\/\s'"=:,;&|(<])\.\.(?:$|[\/\s'"&|;:,)>])/.test(word.value);
+function isSafeBenignWord(word, { allowUnquoted = false } = {}) {
+  if (!word || (!allowUnquoted && !word.quoted) || word.hasVarExpansion || word.hasLocaleQuote) return false;
+  const checkVal = word.hasCmdSubst ? replaceCmdSubstSpans(word.value, "__METAFS_CMDSUB__") : word.value;
+  return !/(?:^|[\/\s'"=:,;&|(<])\.\.(?:$|[\/\s'"&|;:,)>])/.test(checkVal);
 }
 
 const DOTDOT_PATH_SEG_RE = /(?:^|\/)\.\.(?:\/|$)/;
@@ -2484,10 +2947,17 @@ function expandSimpleBraces(str, maxOut = 16) {
 function expandWordVariants(word, varMap, roots, oldPwdSet) {
   if (!word) return { variants: [] };
   if (word.hasLocaleQuote) return { denyLabel: word.raw || word.value };
-  let seeds = [word.value];
-  if (word.hasUnquotedGlob && /[.?[\]]/.test(word.value)) {
-    const normGlob = word.value.split("/").map((s) => (s !== "." && s !== "*" && /^(?:\.|\[[^\]]*\]|\?|\*)+$/.test(s) ? ".." : s)).join("/");
-    if (normGlob !== word.value) seeds.push(normGlob);
+  let baseVal = word.value;
+  if (word.hasCmdSubst) {
+    baseVal = replaceCmdSubstSpans(baseVal, "__METAFS_CMDSUB__");
+  }
+  let seeds = [baseVal];
+  if (word.hasCmdSubst && baseVal.includes("..") && baseVal.includes("__METAFS_CMDSUB__")) {
+    seeds.push(baseVal.replace(/__METAFS_CMDSUB__/g, "."));
+  }
+  if (word.hasUnquotedGlob && baseVal.includes("[.]")) {
+    const normClass = baseVal.replace(/\[\.\]/g, ".");
+    if (normClass !== baseVal) seeds.push(normClass);
   }
   if (word.hasUnquotedBrace) {
     const next = [];
@@ -2500,14 +2970,16 @@ function expandWordVariants(word, varMap, roots, oldPwdSet) {
   }
   if (word.hasVarExpansion) {
     const expanded = [];
+    const rawAllowsLeadingTilde = !word.raw || (word.raw[0] !== "'" && word.raw[0] !== '"' && word.raw[0] !== "\\");
+    const homeDir = getEffectiveHomeDir(roots);
     for (const s of seeds) {
       if (/(?:^|[=:])~-(?=$|[/:])/.test(s)) {
         if (!oldPwdSet || oldPwdSet.length === 0) return { denyLabel: word.raw || s };
         for (const op of oldPwdSet) expanded.push(s.replace(/(^|[=:])~-(?=$|[/:])/g, `$1${op}`));
       }
       let cur = s.replace(/(^|[=:])~\+(?=$|[/:])/g, "$1.");
-      if (roots.homeDir && /(?:^|[=:])~(?=$|[/:])/.test(cur)) {
-        expanded.push(cur.replace(/(^|[=:])~(?=$|[/:])/g, `$1${roots.homeDir}`));
+      if (homeDir && /(?:^|[=:])~(?=$|[/:])/.test(cur)) {
+        cur = cur.replace(/(^|[=:])~(?=$|[/:])/g, (orig, prefix) => (prefix || rawAllowsLeadingTilde ? `${prefix}${homeDir}` : orig));
       }
       if (cur.includes("$OLDPWD") || cur.includes("${OLDPWD}")) {
         if (!oldPwdSet || oldPwdSet.length === 0) return { denyLabel: word.raw || s };
@@ -2515,36 +2987,57 @@ function expandWordVariants(word, varMap, roots, oldPwdSet) {
       }
       cur = cur.replace(/\$\{PWD\}|\$PWD\b/g, ".");
       if (cur.includes("${")) {
-        const paramDef = cur.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-|-|:=|=|:\+|\+|:\?|\?)([^}]*)\}/g, "$2");
-        if (paramDef !== cur) expanded.push(paramDef);
-        const paramMap = cur.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(?::-|-|:=|=|:\+|\+|:\?|\?)([^}]*))?\}/g, (_m, n, d) =>
-          varMap.has(n) ? varMap.get(n) : d !== undefined ? d : "."
-        );
-        if (paramMap !== cur) expanded.push(paramMap);
+        let hadUnknownParam = false;
+        const paramDef = cur.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-|-|:=|=|:\+|\+|:\?|\?)([^}]*)\}/g, (orig, n, defVal) => {
+          const v = lookupTrackedOrEnvPathVar(n, varMap, roots);
+          if (v !== undefined) return v;
+          hadUnknownParam = true;
+          return defVal;
+        });
+        if (hadUnknownParam && paramDef !== cur) expanded.push(paramDef);
+        const paramDot = cur.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(?::-|-|:=|=|:\+|\+|:\?|\?)([^}]*))?\}/g, (_m, n, d) => {
+          const v = lookupTrackedOrEnvPathVar(n, varMap, roots);
+          if (v !== undefined) return v;
+          if (n === "METAFS_HOME") return _m;
+          return d !== undefined ? d : ".";
+        });
+        if (paramDot !== cur) expanded.push(paramDot);
+        cur = cur.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(?::-|-|:=|=|%%?)([^}]*))?\}/g, (orig, n, arg, offset, full) => {
+          const v = lookupTrackedOrEnvPathVar(n, varMap, roots);
+          const isTrim = full.slice(offset + 2 + n.length).startsWith("%");
+          if (v !== undefined) return isTrim && arg === "/" ? v.replace(/\/+$/, "") : v;
+          if (!isTrim && n !== "METAFS_HOME" && arg !== undefined && arg.length > 0) return arg;
+          return orig;
+        });
       }
       if (/\$[A-Za-z_]/.test(cur)) {
-        const mapped = cur.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, n) => (varMap.has(n) ? varMap.get(n) : m));
-        if (mapped !== cur) expanded.push(mapped);
-        if (mapped.includes("..")) expanded.push(mapped.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, "."));
+        cur = cur.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, n) => {
+          const v = lookupTrackedOrEnvPathVar(n, varMap, roots);
+          return v !== undefined ? v : m;
+        });
+        if (cur.includes("..") && /\$[A-Za-z_]/.test(cur)) {
+          expanded.push(cur.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, n) => (n === "METAFS_HOME" ? m : ".")));
+        }
       }
       expanded.push(cur);
     }
     seeds = [...new Set(expanded)].slice(0, 16);
   }
-  if (word.hasCmdSubst && seeds.some((s) => s.includes(".."))) {
-    const extra = seeds.filter((s) => s.includes("..")).map((s) => s.replace(/\$\([^)]*\)|`[^`]*`/g, "."));
-    seeds = [...new Set([...seeds, ...extra])].slice(0, 16);
-  }
   return { variants: seeds };
 }
 
-function recordSegmentAssignments(seg, varMap) {
-  const first = seg.words[0]?.value;
+function recordSegmentAssignments(seg, varMap, roots = null) {
+  let startIdx = 0;
+  while (startIdx < seg.words.length && !seg.words[startIdx].quoted && SHELL_CONTROL_KEYWORDS.has(seg.words[startIdx].value)) {
+    startIdx += 1;
+  }
+  const first = seg.words[startIdx]?.value;
   if (!first) return;
-  const isDecl = first === "export" || first === "local" || first === "readonly";
+  const isDecl = first === "export" || first === "local" || first === "readonly" || first === "typeset" || first === "declare";
   if (!isDecl && !first.includes("=")) return;
-  for (let i = isDecl ? 1 : 0; i < seg.words.length; i += 1) {
-    const rawVal = seg.words[i].value;
+  for (let i = isDecl ? startIdx + 1 : startIdx; i < seg.words.length; i += 1) {
+    const w = seg.words[i];
+    const rawVal = w.value;
     if (!rawVal.includes("=")) {
       if (isDecl) continue;
       break;
@@ -2554,13 +3047,11 @@ function recordSegmentAssignments(seg, varMap) {
       if (isDecl) continue;
       break;
     }
-    varMap.set(
-      m[1],
-      m[2].replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (orig, n1, n2) => {
-        const key = n1 || n2;
-        return varMap.has(key) ? varMap.get(key) : orig;
-      })
-    );
+    let rhs = w.hasCmdSubst ? replaceCmdSubstSpans(m[2], "__METAFS_CMDSUB__") : m[2];
+    const eqPos = w.raw ? w.raw.indexOf("=") : -1;
+    const rawRhs = eqPos >= 0 ? w.raw.slice(eqPos + 1) : "";
+    rhs = expandKnownPathVarsAndTilde(rhs, { varMap, roots, hasCmdSubst: false, rawSlice: rawRhs });
+    varMap.set(m[1], rhs);
   }
 }
 
@@ -2618,7 +3109,7 @@ function mayNeedTokenPathScan(val) {
   );
 }
 
-const HOST_CWD_BLOCKED_BINS = wordSet("git cargo npm pnpm yarn bun zig make gmake cmake ninja pytest python python3 node rm mv cp dd tee install patch tar unzip zip touch truncate chmod chown sed perl ruby");
+const HOST_CWD_BLOCKED_BINS = wordSet("git cargo npm pnpm yarn bun zig make gmake cmake ninja pytest python python3 node rm mv cp dd install patch tar unzip zip touch truncate chmod chown sed perl ruby");
 
 function checkCandidateValue(val, maskedWord, activeCwds, roots, guardCfg, isWriteRedir, checkOutCwdRel = true, redirPrefix = "") {
   const absHit = checkResolvedAbsCandidate(val, guardCfg, isWriteRedir);
@@ -2631,6 +3122,7 @@ function checkCandidateValue(val, maskedWord, activeCwds, roots, guardCfg, isWri
     activeCwds.length > 0 &&
     !path.isAbsolute(val) &&
     val !== "/dev/null" &&
+    (isWriteRedir || val !== "__METAFS_CMDSUB__") &&
     (Boolean(redirPrefix) || isWriteRedir || (!val.startsWith("-") && !val.includes("=")))
   ) {
     for (const sc of activeCwds) {
@@ -2699,9 +3191,14 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
   for (let sIdx = 0; sIdx < lex.segments.length; sIdx += 1) {
     const seg = lex.segments[sIdx];
     for (const g of seg.groupOpens) {
-      groupStack.push({ cwdSet: [...cwdSet], oldPwdSet: oldPwdSet ? [...oldPwdSet] : null, dirStack: dirStack.map((d) => [...d]) });
+      groupStack.push({
+        cwdSet: [...cwdSet],
+        oldPwdSet: oldPwdSet ? [...oldPwdSet] : null,
+        dirStack: dirStack.map((d) => [...d]),
+        varMap: new Map(varMap),
+      });
     }
-    recordSegmentAssignments(seg, varMap);
+    recordSegmentAssignments(seg, varMap, roots);
 
     const tokens = seg.tokens;
     const cmdIdx = peelCommandWrappers(tokens);
@@ -2731,18 +3228,17 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
         const r = findForbiddenShellPathReason(shellScript, roots, guardCfg, depth + 1, segCwds);
         if (r) return r;
       }
-      if (path.basename(tokens[cmdIdx]) === "metafs") {
-        const sepOffset = tokens.indexOf("--", cmdIdx + 1);
-        if (sepOffset > cmdIdx && sepOffset + 1 < tokens.length) {
-          metafsExecSepWordIdx = sepOffset;
-          const execCwds = roots.workRoot ? [roots.workRoot] : segCwds;
-          const innerTokens = tokens.slice(sepOffset + 1);
-          const innerIdx = peelCommandWrappers(innerTokens);
-          const innerScript = innerIdx < innerTokens.length ? getShellCommandArg(innerTokens, innerIdx) : null;
-          if (innerScript !== null) {
-            const r = findForbiddenShellPathReason(innerScript, roots, guardCfg, depth + 1, execCwds);
-            if (r) return r;
-          }
+      const unwrappedExec = unwrapMetafsExecSlice(tokens, seg.words);
+      if (unwrappedExec.enteredExec) {
+        metafsExecSepWordIdx = tokens.length - unwrappedExec.tokens.length - 1;
+        const execCwds = roots.workRoot ? [roots.workRoot] : segCwds;
+        const innerScript =
+          unwrappedExec.cmdIdx < unwrappedExec.tokens.length
+            ? getShellCommandArg(unwrappedExec.tokens, unwrappedExec.cmdIdx)
+            : null;
+        if (innerScript !== null) {
+          const r = findForbiddenShellPathReason(innerScript, roots, guardCfg, depth + 1, execCwds);
+          if (r) return r;
         }
       }
     }
@@ -2753,6 +3249,35 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
     }
 
     const cmdBase = cmdIdx < tokens.length ? path.basename(tokens[cmdIdx]) : "";
+    if (cmdBase === "git" && segCwds.length > 0) {
+      const { subIdx, repoHints } = inspectGitInvocation(tokens, cmdIdx);
+      if (subIdx >= 0 && tokens[subIdx] === "init") {
+        const forbiddenForInit = [
+          ...guardCfg.hostCandidates,
+          ...guardCfg.workOnlyMasks,
+          roots.hostMetafsRoot,
+          roots.hostMetafsReal,
+          roots.metafsHome,
+          roots.metafsHomeReal,
+        ].filter(Boolean);
+        const externalInitDirs = [];
+        const allSafeExternal = segCwds.every((sc) => {
+          const { initDir, extraGitDirs, unknownExpansion } = extractGitInitTargets(tokens, seg.words, cmdIdx, subIdx, repoHints, sc, varMap);
+          const dirs = [initDir, ...extraGitDirs].filter(Boolean);
+          if (unknownExpansion || dirs.length === 0) return false;
+          const bad = dirs.some((d) => {
+            const dLex = path.resolve(d);
+            const dReal = safeRealOrResolved(dLex);
+            return forbiddenForInit.some((fr) => isInside(dLex, fr) || isInside(dReal, fr) || isInside(fr, dReal));
+          });
+          if (!bad && initDir) externalInitDirs.push(path.resolve(initDir));
+          return !bad;
+        });
+        if (allSafeExternal && externalInitDirs.length > 0) {
+          segCwds = [...new Set(externalInitDirs)];
+        }
+      }
+    }
     if (guardCfg.preserveInitialCwd && cmdBase && HOST_CWD_BLOCKED_BINS.has(cmdBase)) {
       const hostCwdHit = segCwds.find(
         (sc) =>
@@ -2770,12 +3295,15 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
       segCwds.length > 0 &&
       segCwds.every((sc) => guardCfg.workOnlyMasks.some((w) => isInside(sc, w)));
 
-    const exemptIndices = getBenignTextWordIndices(seg, lex.segments, sIdx, roots);
+    const { patternIndices, textIndices } = classifyBenignTextWordIndices(seg, lex.segments, sIdx, roots);
     for (let wIdx = 0; wIdx < seg.words.length; wIdx += 1) {
       const w = seg.words[wIdx];
       const postExecSep = metafsExecSepWordIdx >= 0 && wIdx > metafsExecSepWordIdx;
       const activeWordCwds = postExecSep && roots.workRoot ? [roots.workRoot] : segCwds;
       const wordAllInWork = postExecSep ? Boolean(roots.workRoot) : segAllInWork;
+      const isPatternWord = patternIndices.has(wIdx);
+      const isTextWord = textIndices.has(wIdx);
+      const isExemptWord = isPatternWord || isTextWord;
 
       if (
         wordAllInWork &&
@@ -2791,14 +3319,14 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
       if (exp.denyLabel) {
         return formatShellGuardDeny(`unsafe expansion \`${fmtSnippet(exp.denyLabel)}\` (locale quote or unknown OLDPWD/brace traversal)`, roots, guardCfg);
       }
-      const isBenignQuotedPatternOrMsg = exemptIndices.has(wIdx) && w.quoted && !w.hasCmdSubst && !w.hasVarExpansion && !w.hasLocaleQuote;
+      const isSafeExempt = isExemptWord && isSafeBenignWord(w, { allowUnquoted: isPatternWord });
       const checkOutCwdRel =
         !wordAllInWork &&
         (wIdx < cmdIdx
           ? false
           : wIdx === cmdIdx
             ? w.value.includes("/")
-            : cmdBase !== "metafs" && !exemptIndices.has(wIdx));
+            : cmdBase !== "metafs" && !isExemptWord);
 
       for (const variant of exp.variants) {
         if (wordAllInWork && !mayNeedTokenPathScan(variant)) continue;
@@ -2818,12 +3346,12 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
         const maskedWord = maskAllowedDirs(effectiveVariant, guardCfg, { wholeToken: true });
         const hard = findHardForbiddenMatch(maskedWord, guardCfg);
         if (hard) return formatShellGuardDeny(`token \`${fmtSnippet(w.raw || variant)}\` references protected path \`${fmtSnippet(hard)}\``, roots, guardCfg);
-        if (!isBenignQuotedPatternOrMsg) {
+        if (!isSafeExempt) {
           const chk = checkCandidateValue(effectiveVariant, maskedWord, activeWordCwds, roots, guardCfg, false, checkOutCwdRel);
           if (chk.reason) return chk.reason;
         }
         if (hasControlPlaneKeyword(maskedWord) && BARE_CONTROL_PLANE_RE.test(maskedWord)) {
-          if (exemptIndices.has(wIdx) && isSafeBenignQuotedWord(w)) continue;
+          if (isSafeExempt) continue;
           return formatShellGuardDeny(`token \`${fmtSnippet(w.raw || variant)}\` accesses MetaFS control-plane artifact directly`, roots, guardCfg);
         }
       }
@@ -2831,13 +3359,19 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
 
     for (const redir of seg.redirs) {
       if (typeof redir.heredocBody === "string") {
-        const maskedBody = maskAllowedDirs(redir.heredocBody, guardCfg, { wholeToken: false });
-        const hard = findHardForbiddenMatch(maskedBody, guardCfg);
-        if (hard) return formatShellGuardDeny(`heredoc body references protected path \`${fmtSnippet(hard)}\``, roots, guardCfg);
-        if (SHELL_BIN_NAMES.has(cmdBase) && getShellCommandArg(tokens, cmdIdx) === null) {
-          const r = findForbiddenShellPathReason(redir.heredocBody, roots, guardCfg, depth + 1, segCwds);
+        const hdScripts = extractShellHeredocScripts(seg, tokens, cmdIdx);
+        if (hdScripts.length > 0) {
+          const hdCwds = metafsExecSepWordIdx >= 0 && roots.workRoot ? [roots.workRoot] : segCwds;
+          const r = findForbiddenShellPathReason(redir.heredocBody, roots, guardCfg, depth + 1, hdCwds);
           if (r) return r;
-        } else if (!isBenignDataHeredocSink(cmdBase, seg, lex.segments, sIdx, roots)) {
+        } else if (isBenignDataHeredocSink(cmdBase, seg, lex.segments, sIdx, roots)) {
+          if (!redir.heredocQuoted && redir.heredocHasExpansion && /\$METAFS_HOME\b|\$\{METAFS_HOME\}/.test(redir.heredocBody)) {
+            return formatShellGuardDeny("heredoc body references protected path `$METAFS_HOME`", roots, guardCfg);
+          }
+        } else {
+          const maskedBody = maskAllowedDirs(redir.heredocBody, guardCfg, { wholeToken: false });
+          const hard = findHardForbiddenMatch(maskedBody, guardCfg);
+          if (hard) return formatShellGuardDeny(`heredoc body references protected path \`${fmtSnippet(hard)}\``, roots, guardCfg);
           if (BARE_CONTROL_PLANE_RE.test(maskedBody)) {
             return formatShellGuardDeny(`\`${cmdBase || "command"}\` heredoc references MetaFS control-plane artifact`, roots, guardCfg);
           }
@@ -2855,6 +3389,7 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
           : null;
       const redirCwds = redirFrame ? redirFrame.cwdSet : cwdSet;
       const redirOldPwds = redirFrame ? redirFrame.oldPwdSet : oldPwdSet;
+      const redirVars = redirFrame ? redirFrame.varMap : varMap;
       if (redir.target.hasCmdSubst && redirCwds !== cwdSet) {
         const subLex = lexShellCommand(redir.target.raw);
         if (subLex.ok) {
@@ -2867,7 +3402,7 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
       const isHereString = redir.op === "<<<";
       const isWriteRedir = !isHereString && redir.op.includes(">");
       const redirPrefix = isHereString ? "" : `${redir.fd && redir.fd !== "&" ? redir.fd : ""}${redir.op}`;
-      const exp = expandWordVariants(redir.target, varMap, roots, redirOldPwds);
+      const exp = expandWordVariants(redir.target, redirVars, roots, redirOldPwds);
       if (exp.denyLabel) {
         return formatShellGuardDeny(`redirection \`${redir.op} ${fmtSnippet(exp.denyLabel)}\` uses unsafe expansion`, roots, guardCfg);
       }
@@ -2964,6 +3499,8 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
           cwdSet = snap.cwdSet;
           oldPwdSet = snap.oldPwdSet;
           dirStack = snap.dirStack;
+          varMap.clear();
+          for (const [k, v] of snap.varMap) varMap.set(k, v);
         }
       }
     }
@@ -3211,6 +3748,14 @@ function isLightweightReadonlyLex(lex, jail) {
     return false;
   }
   return true;
+}
+
+function isPureQuotedCatHeredocSubst(subCmd) {
+  const subLex = lexShellCommand(subCmd);
+  if (!subLex.ok || subLex.segments.length !== 1 || subLex.substitutions.length > 0) return false;
+  const s = subLex.segments[0];
+  if (s.tokens.length !== 1 || s.tokens[0] !== "cat") return false;
+  return s.redirs.length === 1 && typeof s.redirs[0].heredocBody === "string" && s.redirs[0].heredocQuoted === true;
 }
 
 function checkChainedMetafs(rawCmd, jail, depth = 0, preLex = null) {
@@ -3479,7 +4024,22 @@ function evaluateJailToolCallUncached(toolName, args, jail, callerCwd = "") {
     const worktreeIntercept = detectWorktreeIntercept("run_command", { CommandLine: rawCmd }, "", lex);
     if (worktreeIntercept) return { decision: "deny", reason: worktreeIntercept.reason };
 
-    const gitInitMatch = findGitInitMatch(rawCmd, { preLex: lex });
+    const gitInitMatch = findGitInitMatch(rawCmd, {
+      baseDir: roots.workRoot,
+      workDir: roots.workRoot,
+      forbiddenRoots: [
+        roots.workRoot,
+        roots.workReal,
+        roots.hostRoot,
+        roots.hostReal,
+        roots.hostMetafsRoot,
+        roots.hostMetafsReal,
+        roots.metafsHome,
+        roots.metafsHomeReal,
+        roots.nodesDirReal,
+      ],
+      preLex: lex,
+    });
     if (gitInitMatch) return { decision: "deny", reason: formatGitInitDenyReason(gitInitMatch, jail.ws) };
 
     const pathDeny = findJailedShellPathDenyReason(rawCmd, jail, roots, lex);
@@ -3492,7 +4052,11 @@ function evaluateJailToolCallUncached(toolName, args, jail, callerCwd = "") {
     const chainedCheck = checkChainedMetafs(rawCmd, jail, 0, lex);
     if (chainedCheck?.deny) return { decision: "deny", reason: chainedCheck.deny };
 
-    if (lex.ok && lex.segments.length > 0 && lex.substitutions.length === 0) {
+    if (
+      lex.ok &&
+      lex.segments.length > 0 &&
+      (lex.substitutions.length === 0 || lex.substitutions.every(isPureQuotedCatHeredocSubst))
+    ) {
       const segChecks = lex.segments.map((seg) => inspectTokens(seg.tokens, jail, 0));
       if (segChecks.some((c) => c?.allow === true)) {
         let allDirectSafe = true;

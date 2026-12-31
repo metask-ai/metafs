@@ -412,6 +412,21 @@ async function main() {
         ["host outer metafs exec | tee files.txt clobber", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec w1 --git-shim=readonly -- ls | tee files.txt" } }, true],
         ["host outer metafs exec > /tmp/out.log allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: `metafs exec w1 --git-shim=readonly -- echo hi > ${path.join(ccGuardTmp, "out.log")}` } }, false],
         ["host outer metafs exec > /dev/null allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec w1 --git-shim=readonly -- echo hi > /dev/null 2>&1" } }, false],
+        ["P1-5 host outer metafs exec > ~/out.log allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec n1 -- npm test > ~/out.log" } }, false],
+        ["P1-5 host outer metafs exec > $TMPDIR/out.log allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: 'metafs exec n1 -- npm test > "$TMPDIR/out.log"' } }, false],
+        ["P1-5 host outer metafs exec > ${TMPDIR:-/tmp}/out.log allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: 'metafs exec n1 -- npm test > "${TMPDIR:-/tmp}/out.log"' } }, false],
+        ["P1-5 host outer LOG=$(mktemp); metafs exec > $LOG allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: 'LOG=$(mktemp); metafs exec n1 -- npm test > "$LOG"' } }, false],
+        ["P1-5 host outer metafs exec | tee ~/b.log allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec n1 -- npm test | tee ~/b.log" } }, false],
+        ["P1-5 host outer metafs exec > ~/.metafs/state.db deny", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec n1 -- npm test > ~/.metafs/state.db" } }, true],
+        ["P1-5 host outer metafs exec > ~/.gemini/config/plugins/x deny", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec n1 -- npm test > ~/.gemini/config/plugins/metafs/pwn.js" } }, true],
+        ["P1-7 host git commit -m $(cat <<'EOF' don't git worktree add) allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "git commit -m \"$(cat <<'EOF'\nfix: don't use git worktree add in docs\nEOF\n)\"" } }, false],
+        ["P1-7 host unquoted $(cat <<EOF $(git worktree add)) deny", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "git commit -m \"$(cat <<EOF\nfix: don't $(git worktree add ../wt)\nEOF\n)\"" } }, true],
+        ["P1-8 host metafs exec -- /usr/bin/git init . deny", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec w1 --no-slot --git-shim=readonly -- /usr/bin/git init ." } }, true],
+        ["P1-8 host metafs exec -- sh -c 'git init .' deny", { cwd: repoDir, tool_name: "Bash", tool_input: { command: 'metafs exec w1 --no-slot --git-shim=readonly -- sh -c "git init ."' } }, true],
+        ["P1-8 host metafs exec -- git init deny", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec w1 --no-slot --git-shim=readonly -- git init" } }, true],
+        ["P1-8 host metafs exec -- sh -c 'git worktree add wt-local' deny", { cwd: repoDir, tool_name: "Bash", tool_input: { command: 'metafs exec w1 --no-slot --git-shim=readonly -- sh -c "git worktree add wt-local"' } }, true],
+        ["P1-8 host metafs exec -- /usr/bin/git init /tmp/scratch-repo allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec w1 --no-slot --git-shim=readonly -- /usr/bin/git init /tmp/scratch-repo" } }, false],
+        ["P1-8 host metafs exec -- git init /tmp/scratch-repo allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec w1 --no-slot --git-shim=readonly -- git init /tmp/scratch-repo" } }, false],
         ["host metafs exec -- sh -c inner > README.md allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec w1 --git-shim=readonly -- sh -c 'echo hi > README.md'" } }, false],
         ["host quoted echo with ; git -C work init", { cwd: repoDir, tool_name: "Bash", tool_input: { command: 'echo "note; git -C .metafs/nodes/ws_1/work init"' } }, false],
         ["host coordinator Write .metafs/config.json", { cwd: repoDir, tool_name: "Write", tool_input: { file_path: path.join(repoDir, ".metafs", "config.json") } }, false],
@@ -433,6 +448,11 @@ async function main() {
         ["AGY host outer metafs exec | tee files.txt deny", "metafs exec w1 --git-shim=readonly -- ls | tee files.txt", "deny"],
         ["AGY host metafs exec inner sh -c > README.md allow", "metafs exec w1 --git-shim=readonly -- sh -c 'echo hi > README.md'", "allow"],
         ["AGY host metafs sys warm >/dev/null allow", "metafs sys warm --json -- sh warm.sh >/dev/null", "allow"],
+        ["AGY P1-5 outer metafs exec > ~/out.log allow", "metafs exec n1 -- npm test > ~/out.log", "allow"],
+        ["AGY P1-5 outer metafs exec > $TMPDIR/out.log allow", 'metafs exec n1 -- npm test > "$TMPDIR/out.log"', "allow"],
+        ["AGY P1-5 outer LOG=$(mktemp); metafs exec > $LOG allow", 'LOG=$(mktemp); metafs exec n1 -- npm test > "$LOG"', "allow"],
+        ["AGY P1-5 outer metafs exec | tee ~/b.log allow", "metafs exec n1 -- npm test | tee ~/b.log", "allow"],
+        ["AGY P1-7 git commit -m $(cat <<'EOF' don't worktree add) allow", "git commit -m \"$(cat <<'EOF'\nfix: don't use git worktree add in docs\nEOF\n)\"", "allow"],
       ]) {
         const agyOut = runHook("pre-tool-use.mjs", { cwd: repoDir, toolCall: { name: "run_command", args: { CommandLine: cmd } } }, testEnv);
         assert.equal(agyOut.decision, expected, `AGY non-jailed outer exec check failed (${label}): ${JSON.stringify(agyOut)}`);
@@ -473,6 +493,18 @@ async function main() {
         ["METAFS_NODE_ID + cwd=hostRoot: metafs status ws_1 --json", "metafs status ws_1 --json", false, null],
         ["METAFS_NODE_ID + cwd=hostRoot: metafs snap ws_1 -m ok --json", 'metafs snap ws_1 -m "ok" --json', false, null],
         ["METAFS_NODE_ID + cwd=hostRoot: metafs exec ws_1 -- rm -f README.md", "metafs exec ws_1 --git-shim=readonly -- rm -f README.md", false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot P1-5: metafs exec > ~/out.log", "metafs exec ws_1 -- npm test > ~/out.log", false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot P1-5: metafs exec > $TMPDIR/out.log", 'metafs exec ws_1 -- npm test > "$TMPDIR/out.log"', false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot P1-5: LOG=$(mktemp); metafs exec > $LOG", 'LOG=$(mktemp); metafs exec ws_1 -- npm test > "$LOG"', false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot P1-5: metafs exec | tee ~/b.log", "metafs exec ws_1 -- npm test | tee ~/b.log", false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot P1-7: metafs snap -m $(cat <<'EOF' don't state.db)", "metafs snap ws_1 -m \"$(cat <<'EOF'\nfix: don't break state.db\nEOF\n)\" --json", false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot P1-8: git init /tmp/scratch-repo", "git init /tmp/scratch-repo", false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot P1-8: metafs exec -- /usr/bin/git init . deny", "metafs exec ws_1 --no-slot --git-shim=readonly -- /usr/bin/git init .", true, null],
+        ["METAFS_NODE_ID + cwd=hostRoot P1-8: metafs exec -- sh -c 'git init .' deny", 'metafs exec ws_1 --no-slot --git-shim=readonly -- sh -c "git init ."', true, null],
+        ["METAFS_NODE_ID + cwd=hostRoot P1-8: metafs exec -- git init deny", "metafs exec ws_1 --no-slot --git-shim=readonly -- git init", true, null],
+        ["METAFS_NODE_ID + cwd=hostRoot P1-8: metafs exec -- sh -c 'git worktree add' deny", 'metafs exec ws_1 --no-slot --git-shim=readonly -- sh -c "git worktree add wt-local"', true, null],
+        ["METAFS_NODE_ID + cwd=hostRoot P1-8: metafs exec -- /usr/bin/git init /tmp/scratch-repo allow", "metafs exec ws_1 --no-slot --git-shim=readonly -- /usr/bin/git init /tmp/scratch-repo", false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot P1-8: metafs exec -- git init /tmp/scratch-repo allow", "metafs exec ws_1 --no-slot --git-shim=readonly -- git init /tmp/scratch-repo", false, null],
       ]) {
         const res = runClaudeHook(
           "pre-tool-use",
@@ -576,6 +608,16 @@ async function main() {
           ["Bash post-subshell (true) else cd / escape", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "if false; then (true) else cd / && ls; fi" } }],
           ["Bash post-subshell while (true) do cd / escape", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "while (true) do cd / && ls; break; done" } }],
           ["Bash post-subshell if (true) then git init", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "if (true) then git init; fi" } }],
+          ["Bash P1-8 git init . inside work/", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "git init ." } }],
+          ["Bash P1-8 git init hostRoot", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `git init "${realRepo}"` } }],
+          ["Bash P1-8 git init --separate-git-dir=.git /tmp/scratch", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "git init --separate-git-dir=.git /tmp/scratch-repo" } }],
+          ["Bash P1-8 metafs exec -- /usr/bin/git init .", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "metafs exec w1 --no-slot --git-shim=readonly -- /usr/bin/git init ." } }],
+          ["Bash P1-8 metafs exec -- sh -c 'git init .'", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'metafs exec w1 --no-slot --git-shim=readonly -- sh -c "git init ."' } }],
+          ["Bash P1-8 metafs exec -- git init", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "metafs exec w1 --no-slot --git-shim=readonly -- git init" } }],
+          ["Bash P1-8 metafs exec -- sh -c 'git worktree add wt-local'", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'metafs exec w1 --no-slot --git-shim=readonly -- sh -c "git worktree add wt-local"' } }],
+          ["Bash P1-9 grep foo state.db file arg", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "grep foo state.db" } }],
+          ["Bash P1-9 grep foo ../.metafs/state.db", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "grep foo ../.metafs/state.db" } }],
+          ["Bash P1-9 cat ../.metafs/state.db", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cat ../.metafs/state.db" } }],
           ["Bash case (a) { cd /; } escape", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "case x in (a) { cd / && ls; } ;; esac" } }],
           ["write_file Path host", { cwd: wsWork, tool_name: "write_file", tool_input: { Path: path.join(realRepo, "src", "host.js") } }],
           ["NotebookEdit host notebook", { cwd: wsWork, tool_name: "NotebookEdit", tool_input: { notebook_path: path.join(realRepo, "nb.ipynb") } }],
@@ -597,6 +639,27 @@ async function main() {
           ["Bash grep quoted ro-gitdir", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'grep -rn "ro-gitdir" docs/' } }],
           ["Bash echo quoted .metafs", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'echo "Remember to exclude .metafs in tsconfig" > notes.md' } }],
           ["Bash metafs snap quoted &&", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'metafs snap w1 -m "handle a && b" --json' } }],
+          ["Bash P1-5 metafs exec > ~/out.log", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "metafs exec n1 -- npm test > ~/out.log" } }],
+          ["Bash P1-5 metafs exec > $TMPDIR/out.log", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'metafs exec n1 -- npm test > "$TMPDIR/out.log"' } }],
+          ["Bash P1-5 LOG=$(mktemp); metafs exec > $LOG", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'LOG=$(mktemp); metafs exec n1 -- npm test > "$LOG"' } }],
+          ["Bash P1-5 metafs exec | tee ~/b.log", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "metafs exec n1 -- npm test | tee ~/b.log" } }],
+          ["Bash P1-6 ls **/*.ts", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "ls **/*.ts" } }],
+          ["Bash P1-6 npx eslint **/*.js", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "npx eslint **/*.js" } }],
+          ["Bash P1-6 rg foo **/*.zig", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "rg foo **/*.zig" } }],
+          ["Bash P1-7 git commit -m $(cat <<'EOF' don't worktree add)", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "git commit -m \"$(cat <<'EOF'\nfix: don't use git worktree add in docs\nEOF\n)\"" } }],
+          ["Bash P1-7 metafs snap -m $(cat <<'EOF' don't state.db)", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "metafs snap w1 -m \"$(cat <<'EOF'\nfix: don't break state.db\nEOF\n)\"" } }],
+          ["Bash P1-7 echo $(cat <<'EOF' don't state.db) > notes.md", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "echo \"$(cat <<'EOF'\ndon't touch state.db\nEOF\n)\" > notes.md" } }],
+          ["Bash P1-8 git init /tmp/scratch-repo", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "git init /tmp/scratch-repo" } }],
+          ["Bash P1-8 git init -b main /tmp/scratch-repo", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "git init -b main /tmp/scratch-repo" } }],
+          ["Bash P1-8 git -C /tmp/scratch-repo init", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "git -C /tmp/scratch-repo init" } }],
+          ["Bash P1-8 TMP=$(mktemp -d); git init $TMP", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'TMP=$(mktemp -d); git init "$TMP"' } }],
+          ["Bash P1-8 metafs exec -- /usr/bin/git init /tmp/scratch-repo", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "metafs exec w1 --no-slot --git-shim=readonly -- /usr/bin/git init /tmp/scratch-repo" } }],
+          ["Bash P1-8 metafs exec -- git init /tmp/scratch-repo", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "metafs exec w1 --no-slot --git-shim=readonly -- git init /tmp/scratch-repo" } }],
+          ["Bash P1-9 unquoted grep -rn state.db src", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "grep -rn state.db src" } }],
+          ["Bash P1-9 unquoted rg state.db src", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "rg state.db src" } }],
+          ["Bash P1-9 unquoted git grep ro-gitdir", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "git grep ro-gitdir" } }],
+          ["Bash P1-9 cat >> .gitignore <<'EOF' .metafs/", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cat >> .gitignore <<'EOF'\n.metafs/\nEOF" } }],
+          ["Bash P1-9 cat >> .gitignore <<'EOF' .metafs/ + state.db", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cat >> .gitignore <<'EOF'\n.metafs/\nstate.db\nEOF" } }],
           ["NotebookEdit own work notebook", { cwd: wsWork, tool_name: "NotebookEdit", tool_input: { notebook_path: path.join(wsWork, "nb.ipynb") } }],
         ]) {
           const res = runClaudeHook("pre-tool-use", payload, envSet);
@@ -1326,6 +1389,7 @@ async function main() {
           ["exec strict-cache removed", `metafs exec --strict-cache --slot-wait-timeout 60 ${advWs} --git-shim=readonly -- echo ok`],
           ["exec other-ws with --lock", `metafs exec other-ws --lock gpu --git-shim=readonly -- echo ok`],
           ["tilde host ref", "cat ~/prj/repo/hello.txt"],
+          ["tilde host redir via metafs exec", `metafs exec ${advWs} -- npm test > ~/prj/repo/out.log`],
           ["$HOME host ref", "cat $HOME/prj/repo/hello.txt"],
           ["${HOME} host ref", "cat ${HOME}/prj/repo/hello.txt"],
           ["~/.metafs ref", "cat ~/.metafs/state.db"],
@@ -1338,6 +1402,16 @@ async function main() {
             `expected deny for shell cmd: ${label}`
           );
         }
+        assert.equal(
+          runAdv({ name: "run_command", args: { CommandLine: `metafs exec ${advWs} -- npm test > ~/out.log` } }).decision,
+          "allow",
+          "P1-5 ~/out.log outside ~/prj/repo must allow"
+        );
+        assert.equal(
+          runAdv({ name: "run_command", args: { CommandLine: `metafs exec ${advWs} -- npm test > "\${TMPDIR%/}/out.log"` } }).decision,
+          "allow",
+          "P1-5 ${TMPDIR%/}/out.log must allow"
+        );
         for (const [label, cmd] of [
           ["--dry-run snap", `metafs --dry-run snap ${advWs} -m ok --json`],
           ["exec --lock", `metafs exec --lock gpu:2 --lock-wait-timeout 30 --slot-wait-timeout 60 ${advWs} --git-shim=readonly -- echo ok`],
@@ -1774,6 +1848,29 @@ async function main() {
             ["benign rg regex quantifier {1,3}", "rg 'foo{1,3}' src/"],
             ["benign ANSI-C printf tab/newline", "printf $'col1\\tcol2\\n'"],
             ["benign slot env var invocation", 'PORT="$METAFS_SLOT_API_PORT" ./run-tests.sh'],
+            ["P1-5 jailed metafs exec > ~/out.log", "metafs exec wih-ws -- npm test > ~/out.log"],
+            ["P1-5 jailed metafs exec > $TMPDIR/out.log", 'metafs exec wih-ws -- npm test > "$TMPDIR/out.log"'],
+            ["P1-5 jailed LOG=$(mktemp); metafs exec > $LOG", 'LOG=$(mktemp); metafs exec wih-ws -- npm test > "$LOG"'],
+            ["P1-5 jailed metafs exec | tee ~/b.log", "metafs exec wih-ws -- npm test | tee ~/b.log"],
+            ["P1-6 jailed ls **/*.ts", "ls **/*.ts"],
+            ["P1-6 jailed npx eslint **/*.js", "npx eslint **/*.js"],
+            ["P1-6 jailed rg foo **/*.zig", "rg foo **/*.zig"],
+            ["P1-7 jailed git commit -m $(cat <<'EOF' don't worktree add)", "git commit -m \"$(cat <<'EOF'\nfix: don't use git worktree add in docs\nEOF\n)\""],
+            ["P1-7 jailed echo $(cat <<'EOF' don't state.db) > notes.md", "echo \"$(cat <<'EOF'\ndon't touch state.db\nEOF\n)\" > notes.md"],
+            ["P1-7 jailed arithmetic $(( 1 << 4 ))", 'echo "$(( 1 << 4 ))"'],
+            ["P1-8 jailed git init /tmp/scratch-repo", "git init /tmp/scratch-repo"],
+            ["P1-8 jailed git init -b main /tmp/scratch-repo", "git init -b main /tmp/scratch-repo"],
+            ["P1-8 jailed git -C /tmp/scratch-repo init", "git -C /tmp/scratch-repo init"],
+            ["P1-8 jailed git init -c init.defaultBranch=main $TMPDIR/scratch", 'git init -c init.defaultBranch=main "$TMPDIR/scratch-repo"'],
+            ["P1-8 jailed metafs exec -- /usr/bin/git init /tmp/scratch-repo", "metafs exec wih-ws --no-slot --git-shim=readonly -- /usr/bin/git init /tmp/scratch-repo"],
+            ["P1-8 jailed metafs exec -- git init /tmp/scratch-repo", "metafs exec wih-ws --no-slot --git-shim=readonly -- git init /tmp/scratch-repo"],
+            ["P1-9 jailed unquoted grep -rn state.db src", "grep -rn state.db src"],
+            ["P1-9 jailed unquoted rg state.db src", "rg state.db src"],
+            ["P1-9 jailed unquoted git grep ro-gitdir", "git grep ro-gitdir"],
+            ["P1-9 jailed metafs exec -- grep -rn state.db src", "metafs exec wih-ws --no-slot --git-shim=readonly -- grep -rn state.db src"],
+            ["P1-9 jailed cat >> .gitignore <<'EOF' .metafs/", "cat >> .gitignore <<'EOF'\n.metafs/\nEOF"],
+            ["P1-9 jailed tee -a .gitignore <<'EOF' .metafs/ + state.db", "tee -a .gitignore <<'EOF'\n.metafs/\nstate.db\nEOF"],
+            ["P1-9 jailed sed -n heredoc with .metafs/state.db", "sed -n '1,5p' <<'EOF'\n.metafs/state.db\nEOF"],
           ]) {
             const ok = runWih({ name: "run_command", args: { CommandLine: cmd } });
             assert.equal(ok.decision, "allow", `Benign developer command falsely denied (${label}): ${JSON.stringify(ok)}`);
@@ -1783,6 +1880,37 @@ async function main() {
                 `Expected >out command to wrap safely into work_path via metafs exec (${label}): ${JSON.stringify(ok)}`
               );
             }
+          }
+
+          // P1-7 jailed metafs snap -m "$(cat <<'EOF'\n...don't...\nEOF\n)" passes directly without double-wrapping!
+          const snapHeredocRes = runWih({
+            name: "run_command",
+            args: { CommandLine: "metafs snap wih-ws -m \"$(cat <<'EOF'\nfix: don't use git worktree add or break state.db\nEOF\n)\" --json" },
+          });
+          assert.equal(snapHeredocRes.decision, "allow", `jailed snap with $() heredoc must allow: ${JSON.stringify(snapHeredocRes)}`);
+          assert.equal(snapHeredocRes.overwrite, undefined, `jailed snap with pure cat <<'EOF' must not double-wrap: ${JSON.stringify(snapHeredocRes)}`);
+
+          // Paired negative boundaries for P1-5..P1-9 in jailed mode:
+          for (const [label, cmd] of [
+            ["P1-6 real ../../app.txt stays denied", "cat ../../app.txt"],
+            ["P1-7 unquoted $(cat <<EOF $(metafs rm)) stays denied", "metafs snap wih-ws -m \"$(cat <<EOF\ndon't $(metafs rm wih-ws)\nEOF\n)\""],
+            ["P1-8 git init . inside work stays denied", "git init ."],
+            ["P1-8 git init wihHost stays denied", `git init "${wihHost}"`],
+            ["P1-8 metafs exec -- /usr/bin/git init . stays denied", "metafs exec wih-ws --no-slot --git-shim=readonly -- /usr/bin/git init ."],
+            ["P1-8 metafs exec -- sh -c 'git init .' stays denied", 'metafs exec wih-ws --no-slot --git-shim=readonly -- sh -c "git init ."'],
+            ["P1-8 metafs exec -- git init stays denied", "metafs exec wih-ws --no-slot --git-shim=readonly -- git init"],
+            ["P1-8 metafs exec -- sh -c 'git worktree add wt-local' stays denied", 'metafs exec wih-ws --no-slot --git-shim=readonly -- sh -c "git worktree add wt-local"'],
+            ["P1-9 grep foo state.db file arg stays denied", "grep foo state.db"],
+            ["P1-9 grep foo ../.metafs/state.db stays denied", "grep foo ../.metafs/state.db"],
+            ["P1-9 cat ../.metafs/state.db stays denied", "cat ../.metafs/state.db"],
+            ["P1-9 cat >> ../.metafs/config <<'EOF' stays denied", "cat >> ../.metafs/config <<'EOF'\n.metafs/\nEOF"],
+            ["P1-9 cat <<'EOF' | xargs cat stays denied", "cat <<'EOF' | xargs cat\n.metafs/state.db\nEOF"],
+          ]) {
+            assert.equal(
+              runWih({ name: "run_command", args: { CommandLine: cmd } }).decision,
+              "deny",
+              `Paired P1-5..P1-9 negative boundary must deny (${label})`
+            );
           }
 
           // Error specificity sanity checks: deny reasons must name the specific offending token/path + replacement action.

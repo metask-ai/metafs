@@ -331,7 +331,26 @@ function handleWorkspacePreToolUse(toolName, toolInput, cwd, inferredWs = null, 
     const cmd = extractShellCommand(toolInput);
     if (!cmd) return false;
     const lex = preLex || lexShellCommand(cmd);
-    const gitInitMatch = findGitInitMatch(cmd, { preLex: lex });
+    const metafsHome = path.resolve(process.env.METAFS_HOME || path.join(os.homedir(), ".metafs"));
+    const forbiddenInitRoots = wsRoots
+      ? [
+          wsRoots.hostRoot,
+          wsRoots.hostReal,
+          wsRoots.hostMetafsLex,
+          wsRoots.hostMetafsReal,
+          wsRoots.ownWorkLex,
+          wsRoots.ownWorkReal,
+          ...wsRoots.extraHostRoots,
+          ...wsRoots.extraWorkRoots,
+          metafsHome,
+        ]
+      : [baseDir, metafsHome];
+    const gitInitMatch = findGitInitMatch(cmd, {
+      baseDir,
+      workDir: workDisplay,
+      forbiddenRoots: forbiddenInitRoots,
+      preLex: lex,
+    });
     if (gitInitMatch) {
       denyPreToolUse(
         `MetaFS workspace guardrail: blocked \`git init\` (\`${gitInitMatch.slice(0, 80)}\`) inside \`${workDisplay}\` — MetaFS \`work/\` intentionally has no \`.git\` directory; run read-only git commands via \`metafs exec <ws> --no-slot --git-shim=readonly -- git status\` and checkpoint with \`metafs snap <ws> -m "<msg>" --json\`.`
