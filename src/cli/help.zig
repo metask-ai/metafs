@@ -169,12 +169,12 @@ const help_restore =
     "Refuses on the workspace currently hosting an active `exec` session (`ACTIVE_LEASE`).\n\n" ++
     "Key flags:\n" ++
     "  --snap-first       Snapshot current changes before restoring (safe default choice).\n" ++
-    "  --discard-changes  Discard uncommitted tracked edits.\n" ++
+    "  --discard-changes  Discard unsnapped tracked and untracked changes.\n" ++
     "  --clean-ignored    Also remove post-clone ignored files.\n" ++
     "  --clean-build      Also wipe ephemeral build dirs.\n";
 
 const help_snap =
-    "Creates an immutable Git commit snapshot of tracked and non-ignored untracked files under refs/metafs/nodes/<id>/*.\n" ++
+    "Creates an immutable Git commit snapshot of tracked and non-ignored untracked files under `refs/metafs/nodes/<id>/*`.\n" ++
     "Gitignored seeds and ephemeral build dirs are skipped.\n" ++
     "Example: metafs snap fix-a -m \"passing tests\" --json\n";
 

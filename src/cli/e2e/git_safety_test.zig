@@ -762,21 +762,48 @@ test "E2E Issue #1: APFS NFC/NFD snap deduplication, dir<->file/symlink restore 
     var h = try Harness.init(gpa);
     defer h.deinit();
 
-    // Commit an NFC non-ASCII filename on host before capturing baseline so Method B / host clone includes it.
+    // Commit NFC non-ASCII + Linux-authored NFD + ASCII case-collision candidates on host, then
+    // poison host `.git/config` with `core.ignorecase=false` and `core.precomposeUnicode=false`!
     const nfc_rel = "caf\xc3\xa9.txt";
     const nfd_rel = "cafe\xcc\x81.txt";
+    const linux_nfd_rel = "linux_cafe\xcc\x81.txt";
+    const linux_nfc_rel = "linux_caf\xc3\xa9.txt";
     try h.writeFile(h.repo_root, nfc_rel, "v1-host-nfc\n");
+    try h.writeFile(h.repo_root, "docs/\xe4\xb8\xad\xe6\x96\x87.md", "cjk-host\n");
+    try h.writeFile(h.repo_root, "case_file.txt", "ascii-v1\n");
+    try h.writeFile(h.repo_root, "src/case_dir/item.zig", "pub const k = 1;\n");
     {
         var r_cfg = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "config", "core.precomposeUnicode", "true" }, false);
         defer r_cfg.deinit(gpa);
         var r_add = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "add", "." }, false);
         defer r_add.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), r_add.exit_code);
+
+        // Inject a Linux-authored NFD path directly into the initial host commit (`Repro C`).
+        try h.writeFile(h.repo_root, linux_nfd_rel, "linux-nfd-v1\n");
+        const linux_nfd_abs = try Dir.path.join(gpa, &.{ h.repo_root, linux_nfd_rel });
+        defer gpa.free(linux_nfd_abs);
+        var r_ho = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "hash-object", "-w", linux_nfd_abs }, false);
+        defer r_ho.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_ho.exit_code);
+        const nfd_blob = git.parseShaHex(r_ho.stdout).?;
+        const cacheinfo_arg = try std.fmt.allocPrint(gpa, "100644,{s},{s}", .{ &nfd_blob, linux_nfd_rel });
+        defer gpa.free(cacheinfo_arg);
+        var r_ui = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "update-index", "--add", "--cacheinfo", cacheinfo_arg }, false);
+        defer r_ui.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_ui.exit_code);
+
         var r_cm = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{
-            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "add nfc file",
+            "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "add nfc + linux nfd files",
         }, false);
         defer r_cm.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), r_cm.exit_code);
+
+        // Poison `.git/config` (`Repro A` + `Repro B`) before `metafs sys init` / `metafs create`.
+        var r_ic = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "config", "core.ignorecase", "false" }, false);
+        defer r_ic.deinit(gpa);
+        var r_pu = try git.runGitInCwd(gpa, h.io, h.repo_root, &.{ "config", "core.precomposeUnicode", "false" }, false);
+        defer r_pu.deinit(gpa);
     }
 
     var host_snap = try hmod.HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
@@ -801,14 +828,27 @@ test "E2E Issue #1: APFS NFC/NFD snap deduplication, dir<->file/symlink restore 
     }
     defer gpa.free(work_dir);
 
-    // 1A. Atomic unlink(NFC) + recreate(NFD) on APFS followed by `metafs snap` must emit strictly ONE tree entry.
+    // 1A. Atomic unlink + recreate across BOTH NFC->NFD AND ASCII case-changes (`case_file.txt` -> `CASE_FILE.txt`,
+    //     `src/case_dir` -> `src/CASE_DIR`) followed by `metafs snap` must emit strictly ONE tree entry per item.
     {
         const nfc_abs = try Dir.path.join(gpa, &.{ work_dir, nfc_rel });
         defer gpa.free(nfc_abs);
         try Dir.cwd().deleteFile(h.io, nfc_abs);
         try h.writeFile(work_dir, nfd_rel, "v2-atomic-nfd-save\n");
 
-        const r = try h.runCli(&.{ "metafs", "snap", "w1", "-m", "snap after atomic nfd save", "--json" });
+        const cf_abs = try Dir.path.join(gpa, &.{ work_dir, "case_file.txt" });
+        defer gpa.free(cf_abs);
+        try Dir.cwd().deleteFile(h.io, cf_abs);
+        try h.writeFile(work_dir, "CASE_FILE.txt", "ascii-v2-upper\n");
+
+        const cd_abs = try Dir.path.join(gpa, &.{ work_dir, "src", "case_dir" });
+        defer gpa.free(cd_abs);
+        try Dir.cwd().deleteTree(h.io, cd_abs);
+        try h.writeFile(work_dir, "src/CASE_DIR/item.zig", "pub const k = 2;\n");
+        try h.writeFile(work_dir, "src/CASE_DIR/item2.zig", "pub const k2 = 3;\n");
+        try h.writeFile(work_dir, linux_nfd_rel, "linux-nfd-v2-edited\n");
+
+        const r = try h.runCli(&.{ "metafs", "snap", "w1", "-m", "snap after nfd and ascii case changes", "--json" });
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
@@ -821,6 +861,10 @@ test "E2E Issue #1: APFS NFC/NFD snap deduplication, dir<->file/symlink restore 
         try std.testing.expectEqual(@as(u8, 0), ls.exit_code);
 
         var cafe_entries: usize = 0;
+        var linux_cafe_entries: usize = 0;
+        var case_file_entries: usize = 0;
+        var lower_dir_entries: usize = 0;
+        var upper_dir_entries: usize = 0;
         var it = std.mem.splitScalar(u8, ls.stdout, 0);
         while (it.next()) |rec| {
             if (rec.len == 0) continue;
@@ -830,8 +874,18 @@ test "E2E Issue #1: APFS NFC/NFD snap deduplication, dir<->file/symlink restore 
                 cafe_entries += 1;
                 if (builtin.os.tag == .macos) try std.testing.expectEqualStrings(nfc_rel, path);
             }
+            if (std.mem.eql(u8, path, linux_nfd_rel) or std.mem.eql(u8, path, linux_nfc_rel)) {
+                linux_cafe_entries += 1;
+            }
+            if (std.ascii.eqlIgnoreCase(path, "case_file.txt")) case_file_entries += 1;
+            if (std.mem.startsWith(u8, path, "src/case_dir/")) lower_dir_entries += 1;
+            if (std.mem.startsWith(u8, path, "src/CASE_DIR/")) upper_dir_entries += 1;
         }
         try std.testing.expectEqual(@as(usize, 1), cafe_entries);
+        try std.testing.expectEqual(@as(usize, 1), linux_cafe_entries);
+        try std.testing.expectEqual(@as(usize, 1), case_file_entries);
+        try std.testing.expectEqual(@as(usize, 2), lower_dir_entries + upper_dir_entries);
+        try std.testing.expect(lower_dir_entries == 0 or upper_dir_entries == 0);
     }
 
     // 1B. `metafs restore --discard-changes` across `file <-> dir` and `symlink <-> dir`.
@@ -901,8 +955,33 @@ test "E2E Issue #1: APFS NFC/NFD snap deduplication, dir<->file/symlink restore 
         try std.testing.expectEqualStrings("pub const s = 2;\n", sym_inner);
     }
 
-    // Preserved ignored file under `bar/` must fail closed without `--clean-ignored`, then succeed with `--clean-ignored`.
+    // Preserved ignored file under `bar/` must fail closed without `--clean-ignored`, then succeed with `--clean-ignored`
+    // even when `bar/` also contains a bound Unix domain socket (`app.sock`) and a read-only `0o555` directory.
     try h.writeFile(work_dir, "bar/local.ignored", "keep-unless-clean-ignored\n");
+    try h.writeFile(work_dir, "bar/ro_dir/ro.txt", "ro-payload\n");
+    var sock_fd: c_int = -1;
+    defer if (builtin.os.tag != .windows and sock_fd >= 0) {
+        _ = std.c.close(sock_fd);
+    };
+    if (builtin.os.tag != .windows) {
+        const ro_dir_abs = try Dir.path.join(gpa, &.{ work_dir, "bar", "ro_dir" });
+        defer gpa.free(ro_dir_abs);
+        var ro_d = try Dir.cwd().openDir(h.io, ro_dir_abs, .{ .follow_symlinks = false });
+        defer ro_d.close(h.io);
+        try ro_d.setPermissions(h.io, .fromMode(0o555));
+
+        const sock_abs = try std.fmt.allocPrintSentinel(gpa, "{s}/bar/app.sock", .{work_dir}, 0);
+        defer gpa.free(sock_abs);
+        var sun: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
+        if (sock_abs.len < sun.path.len) {
+            sock_fd = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+            if (sock_fd >= 0) {
+                sun.family = std.c.AF.UNIX;
+                @memcpy(std.mem.asBytes(&sun.path)[0..sock_abs.len], sock_abs[0..sock_abs.len]);
+                _ = std.c.bind(sock_fd, @ptrCast(&sun), @intCast(@sizeOf(std.c.sockaddr.un)));
+            }
+        }
+    }
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "restore", "w1", ckpt_file, "--discard-changes", "--json" }, .git_conflict, "GIT_FAILED");
     try std.testing.expect(h.fileExists(work_dir, "bar/local.ignored"));
     {
@@ -915,6 +994,75 @@ test "E2E Issue #1: APFS NFC/NFD snap deduplication, dir<->file/symlink restore 
         try std.testing.expectEqualStrings("i am a file\n", bar_bytes);
     }
 
+    // 1C. Round-2 restore regressions:
+    //     - Outgoing tracked files replaced by unsnapped non-empty dir (`out_nonempty/wip.txt`),
+    //       unsnapped empty dir (`out_empty/`), and outgoing dir containing a bound `AF_UNIX` socket
+    //       (`out_sock_dir/app.sock`).
+    //     - Case-aliased target ancestor dir (`ckpt_dir` tracks `bar/mod.zig`, `s_upper` snaps uppercase
+    //       file `BAR`, unsnapped `rm BAR && mkdir bar && write bar/wip.txt` -> restore `ckpt_dir`).
+    {
+        const r0 = try h.runCli(&.{ "metafs", "restore", "w1", ckpt_dir, "--discard-changes", "--json" });
+        defer gpa.free(r0.stdout);
+        defer gpa.free(r0.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r0.code);
+
+        try Dir.cwd().deleteTree(h.io, bar_abs);
+        try h.writeFile(work_dir, "BAR", "uppercase-tracked-bar\n");
+        try h.writeFile(work_dir, "out_nonempty", "was-a-file-1\n");
+        try h.writeFile(work_dir, "out_empty", "was-a-file-2\n");
+        try h.writeFile(work_dir, "out_sock_dir/tracked.txt", "outgoing-with-socket\n");
+
+        const rs = try h.runCli(&.{ "metafs", "snap", "w1", "-m", "outgoing files + BAR + out_sock_dir", "--json" });
+        defer gpa.free(rs.stdout);
+        defer gpa.free(rs.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rs.code);
+
+        const upper_bar_abs = try Dir.path.join(gpa, &.{ work_dir, "BAR" });
+        defer gpa.free(upper_bar_abs);
+        const out_ne_abs = try Dir.path.join(gpa, &.{ work_dir, "out_nonempty" });
+        defer gpa.free(out_ne_abs);
+        const out_em_abs = try Dir.path.join(gpa, &.{ work_dir, "out_empty" });
+        defer gpa.free(out_em_abs);
+
+        try Dir.cwd().deleteFile(h.io, upper_bar_abs);
+        try h.writeFile(work_dir, "bar/wip.txt", "unsnapped-in-bar\n");
+        try Dir.cwd().deleteFile(h.io, out_ne_abs);
+        try h.writeFile(work_dir, "out_nonempty/wip.txt", "unsnapped-in-out-nonempty\n");
+        try Dir.cwd().deleteFile(h.io, out_em_abs);
+        try Dir.cwd().createDirPath(h.io, out_em_abs);
+
+        var out_sock_fd: c_int = -1;
+        defer if (builtin.os.tag != .windows and out_sock_fd >= 0) {
+            _ = std.c.close(out_sock_fd);
+        };
+        if (builtin.os.tag != .windows) {
+            const out_sock_abs = try std.fmt.allocPrintSentinel(gpa, "{s}/out_sock_dir/app.sock", .{work_dir}, 0);
+            defer gpa.free(out_sock_abs);
+            var sun2: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
+            if (out_sock_abs.len < sun2.path.len) {
+                out_sock_fd = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+                if (out_sock_fd >= 0) {
+                    sun2.family = std.c.AF.UNIX;
+                    @memcpy(std.mem.asBytes(&sun2.path)[0..out_sock_abs.len], out_sock_abs[0..out_sock_abs.len]);
+                    _ = std.c.bind(out_sock_fd, @ptrCast(&sun2), @intCast(@sizeOf(std.c.sockaddr.un)));
+                }
+            }
+        }
+
+        const rr = try h.runCli(&.{ "metafs", "restore", "w1", ckpt_dir, "--discard-changes", "--clean-ignored", "--clean-build", "--json" });
+        defer gpa.free(rr.stdout);
+        defer gpa.free(rr.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, rr.code);
+
+        try std.testing.expect(!h.fileExists(work_dir, "out_nonempty"));
+        try std.testing.expect(!h.fileExists(work_dir, "out_empty"));
+        try std.testing.expect(!h.fileExists(work_dir, "out_sock_dir"));
+        try std.testing.expect(!h.fileExists(work_dir, "bar/wip.txt"));
+        const mod_bytes = try h.readFile(work_dir, "bar/mod.zig");
+        defer gpa.free(mod_bytes);
+        try std.testing.expectEqualStrings("pub const x = 1;\n", mod_bytes);
+    }
+
     // 1D. macOS `clonefileatSafe` same-inode guard via `cow.macos`.
     if (builtin.os.tag == .macos) {
         var wd = try Dir.cwd().openDir(h.io, work_dir, .{ .iterate = true, .follow_symlinks = false });
@@ -922,6 +1070,107 @@ test "E2E Issue #1: APFS NFC/NFD snap deduplication, dir<->file/symlink restore 
         const rc = cow.macos.clonefileatSafe(wd.handle, "bar", wd.handle, "bar");
         try std.testing.expectEqual(@as(c_int, -1), rc);
         try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc));
+    }
+
+    // 1E. Round-3 regressions:
+    //     - Clean `metafs restore w1 w1@base` (WITHOUT `--discard-changes`) when `w1@base` tracks a
+    //       Linux-authored NFD path (`linux_cafe\xcc\x81.txt`) and `work_dir` has a nested empty
+    //       directory `empty_parent/empty_child` (forcing `isWorkTreeCleanAgainst` into `ls-files --others`).
+    //     - Zero-write `metafs restore w1 w1@base --discard-changes --dry-run` on a dirty worktree:
+    //       writes ZERO loose objects into `<repo>/.git/objects/` and succeeds when `nodes/<id>` and
+    //       `<repo>/.git/objects` are `0o555` read-only.
+    {
+        const r_to_base = try h.runCli(&.{ "metafs", "restore", "w1", "w1@base", "--discard-changes", "--json" });
+        defer gpa.free(r_to_base.stdout);
+        defer gpa.free(r_to_base.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r_to_base.code);
+
+        const empty_nested = try Dir.path.join(gpa, &.{ work_dir, "empty_parent", "empty_child" });
+        defer gpa.free(empty_nested);
+        try Dir.cwd().createDirPath(h.io, empty_nested);
+
+        // Must NOT fail with `DIRTY_WORKTREE` (`exit 3`) due to precomposed NFC `ls-files --others` alias.
+        const r_clean_restore = try h.runCli(&.{ "metafs", "restore", "w1", "w1@base", "--json" });
+        defer gpa.free(r_clean_restore.stdout);
+        defer gpa.free(r_clean_restore.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r_clean_restore.code);
+
+        try h.writeFile(work_dir, "dirty_dry_run.txt", "unique-dry-run-payload-zero-loose-objects\n");
+
+        const CountObjs = struct {
+            fn count(io_h: Io, p: []const u8) !usize {
+                var d = try Dir.cwd().openDir(io_h, p, .{ .iterate = true, .follow_symlinks = false });
+                defer d.close(io_h);
+                return walk(io_h, d);
+            }
+            fn walk(io_h: Io, d: Dir) !usize {
+                var n: usize = 0;
+                var it = d.iterate();
+                while (try it.next(io_h)) |ent| {
+                    if (std.mem.eql(u8, ent.name, ".") or std.mem.eql(u8, ent.name, "..")) continue;
+                    const kind = switch (ent.kind) {
+                        .unknown => (try d.statFile(io_h, ent.name, .{ .follow_symlinks = false })).kind,
+                        else => ent.kind,
+                    };
+                    if (kind == .directory) {
+                        var sub = try d.openDir(io_h, ent.name, .{ .iterate = true, .follow_symlinks = false });
+                        defer sub.close(io_h);
+                        n += try walk(io_h, sub);
+                    } else {
+                        n += 1;
+                    }
+                }
+                return n;
+            }
+        };
+
+        const git_objs_abs = try Dir.path.join(gpa, &.{ h.repo_root, ".git", "objects" });
+        defer gpa.free(git_objs_abs);
+        const node_dir_abs = Dir.path.dirname(work_dir).?;
+        const objs_before = try CountObjs.count(h.io, git_objs_abs);
+
+        if (builtin.os.tag != .windows) {
+            var nd = try Dir.cwd().openDir(h.io, node_dir_abs, .{ .follow_symlinks = false });
+            defer nd.close(h.io);
+            try nd.setPermissions(h.io, .fromMode(0o555));
+            var od = try Dir.cwd().openDir(h.io, git_objs_abs, .{ .follow_symlinks = false });
+            defer od.close(h.io);
+            try od.setPermissions(h.io, .fromMode(0o555));
+        }
+        defer if (builtin.os.tag != .windows) {
+            if (Dir.cwd().openDir(h.io, git_objs_abs, .{ .follow_symlinks = false })) |od_val| {
+                var od = od_val;
+                od.setPermissions(h.io, .fromMode(0o755)) catch {};
+                od.close(h.io);
+            } else |_| {}
+            if (Dir.cwd().openDir(h.io, node_dir_abs, .{ .follow_symlinks = false })) |nd_val| {
+                var nd = nd_val;
+                nd.setPermissions(h.io, .fromMode(0o755)) catch {};
+                nd.close(h.io);
+            } else |_| {}
+        };
+
+        const r_dry = try h.runCli(&.{ "metafs", "restore", "w1", "w1@base", "--discard-changes", "--dry-run", "--json" });
+        defer gpa.free(r_dry.stdout);
+        defer gpa.free(r_dry.stderr);
+        try std.testing.expectEqual(core.ExitCode.ok, r_dry.code);
+        try std.testing.expect(h.fileExists(work_dir, "dirty_dry_run.txt"));
+        try std.testing.expectEqual(objs_before, try CountObjs.count(h.io, git_objs_abs));
+
+        if (builtin.os.tag != .windows) {
+            var od = try Dir.cwd().openDir(h.io, git_objs_abs, .{ .follow_symlinks = false });
+            try od.setPermissions(h.io, .fromMode(0o755));
+            od.close(h.io);
+            var nd = try Dir.cwd().openDir(h.io, node_dir_abs, .{ .follow_symlinks = false });
+            try nd.setPermissions(h.io, .fromMode(0o755));
+            nd.close(h.io);
+        }
+        const dirty_abs = try Dir.path.join(gpa, &.{ work_dir, "dirty_dry_run.txt" });
+        defer gpa.free(dirty_abs);
+        try Dir.cwd().deleteFile(h.io, dirty_abs);
+        const empty_parent_abs = try Dir.path.join(gpa, &.{ work_dir, "empty_parent" });
+        defer gpa.free(empty_parent_abs);
+        try Dir.cwd().deleteTree(h.io, empty_parent_abs);
     }
 
     try h.assertGlobalInvariants(host_snap, .{ .run_fsck = true });

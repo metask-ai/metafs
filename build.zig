@@ -36,41 +36,90 @@ fn cRelPath(b: *std.Build, cwd_is_root: bool, sub_path: []const u8) std.Build.La
     return if (cwd_is_root) .{ .cwd_relative = sub_path } else b.path(sub_path);
 }
 
+fn trimTrailingPathSep(p: []const u8) []const u8 {
+    var end = p.len;
+    while (end > 1 and (p[end - 1] == '/' or (builtin.os.tag == .windows and p[end - 1] == '\\'))) : (end -= 1) {}
+    return p[0..end];
+}
+
+fn pathSegEql(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    return std.mem.eql(u8, trimTrailingPathSep(a), trimTrailingPathSep(b));
+}
+
 fn buildSanitizedTestPath(b: *std.Build) ?[]const u8 {
     const raw_path = b.graph.environ_map.get("PATH") orelse return null;
     const git_shim_dir = b.graph.environ_map.get("METAFS_GIT_SHIM_DIR") orelse "";
+    const zig_shim_dir = b.graph.environ_map.get("METAFS_ZIG_SHIM_DIR") orelse "";
     const real_git = b.graph.environ_map.get("METAFS_GIT_SHIM_REAL_GIT") orelse "";
     const real_git_dir = if (real_git.len > 0) (std.Io.Dir.path.dirname(real_git) orelse "") else "";
-    const real_zig = b.graph.environ_map.get("METAFS_ZIG_SHIM_REAL_ZIG") orelse "";
+    const real_zig = b.graph.environ_map.get("METAFS_ZIG_SHIM_REAL") orelse
+        (b.graph.environ_map.get("METAFS_ZIG_SHIM_REAL_ZIG") orelse "");
     const real_zig_dir = if (real_zig.len > 0) (std.Io.Dir.path.dirname(real_zig) orelse "") else "";
     const path_delim: u8 = if (builtin.os.tag == .windows) ';' else ':';
 
     var buf: std.ArrayList(u8) = .empty;
+    var changed = false;
     var has_real_git_dir = false;
     var has_real_zig_dir = false;
     var it = std.mem.splitScalar(u8, raw_path, path_delim);
     while (it.next()) |seg| {
         if (seg.len == 0) continue;
-        if (git_shim_dir.len > 0 and std.mem.eql(u8, seg, git_shim_dir)) continue;
+        if (pathSegEql(seg, git_shim_dir) or pathSegEql(seg, zig_shim_dir)) {
+            changed = true;
+            continue;
+        }
         if (std.mem.indexOf(u8, seg, "/.metafs/shims") != null or
             std.mem.indexOf(u8, seg, "\\.metafs\\shims") != null)
         {
+            changed = true;
             continue;
         }
-        if (real_git_dir.len > 0 and std.mem.eql(u8, seg, real_git_dir)) has_real_git_dir = true;
-        if (real_zig_dir.len > 0 and std.mem.eql(u8, seg, real_zig_dir)) has_real_zig_dir = true;
+        if (pathSegEql(seg, real_git_dir)) has_real_git_dir = true;
+        if (pathSegEql(seg, real_zig_dir)) has_real_zig_dir = true;
         if (buf.items.len > 0) buf.append(b.allocator, path_delim) catch return null;
         buf.appendSlice(b.allocator, seg) catch return null;
     }
     if (real_git_dir.len > 0 and !has_real_git_dir) {
+        changed = true;
         if (buf.items.len > 0) buf.append(b.allocator, path_delim) catch return null;
         buf.appendSlice(b.allocator, real_git_dir) catch return null;
     }
     if (real_zig_dir.len > 0 and !has_real_zig_dir) {
+        changed = true;
         if (buf.items.len > 0) buf.append(b.allocator, path_delim) catch return null;
         buf.appendSlice(b.allocator, real_zig_dir) catch return null;
     }
-    return buf.items;
+    return if (changed) buf.items else null;
+}
+
+const stripped_test_git_env_keys: []const []const u8 = &.{
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_OPTIONAL_LOCKS",
+};
+
+fn isStrippedTestGitEnvKey(key: []const u8) bool {
+    for (stripped_test_git_env_keys) |k| {
+        if (std.mem.eql(u8, key, k)) return true;
+    }
+    return std.mem.startsWith(u8, key, "GIT_CONFIG_KEY_") or
+        std.mem.startsWith(u8, key, "GIT_CONFIG_VALUE_");
 }
 
 fn configureTestRunEnv(b: *std.Build, run_step: *std.Build.Step.Run, clean_path: ?[]const u8) void {
@@ -81,7 +130,7 @@ fn configureTestRunEnv(b: *std.Build, run_step: *std.Build.Step.Run, clean_path:
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         if (std.mem.eql(u8, key, "METAFS_LEDGER_TRACE")) continue;
-        if (std.mem.startsWith(u8, key, "METAFS_") or std.mem.startsWith(u8, key, "GIT_")) {
+        if (std.mem.startsWith(u8, key, "METAFS_") or isStrippedTestGitEnvKey(key)) {
             run_step.removeEnvironmentVariable(key);
         }
     }

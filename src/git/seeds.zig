@@ -85,12 +85,11 @@ pub fn matchesAnyPattern(rel_path: []const u8, patterns: []const []const u8) boo
 }
 
 /// Root-anchored reserved metadata paths that must never be discovered, copied,
-/// or deleted as ignored seed entries.
+/// or deleted as ignored seed entries (case-insensitive for APFS/NTFS safety).
 pub fn isBuiltinReservedSeedPath(norm: []const u8) bool {
-    return std.mem.eql(u8, norm, ".git") or
-        std.mem.startsWith(u8, norm, ".git/") or
-        std.mem.eql(u8, norm, ".metafs") or
-        std.mem.startsWith(u8, norm, ".metafs/");
+    const first_seg = if (std.mem.indexOfScalar(u8, norm, '/')) |idx| norm[0..idx] else norm;
+    return std.ascii.eqlIgnoreCase(first_seg, ".git") or
+        std.ascii.eqlIgnoreCase(first_seg, ".metafs");
 }
 
 fn computeFileSha256HexAt(io: Io, parent_dir: Dir, leaf: []const u8) !?[64]u8 {

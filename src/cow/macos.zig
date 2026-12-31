@@ -171,9 +171,100 @@ pub const ApfsCloneStats = struct {
 
 var cached_clone_flags: std.atomic.Value(u32) = .init(CLONE_NOFOLLOW_ANY | CLONE_RESOLVE_BENEATH);
 
+const darwin_o_exec: i32 = 0x40000000;
+
+fn openSearchDirAt(base_fd: c_int, path_z: [*:0]const u8) c_int {
+    const rd_flags: std.c.O = .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .CLOEXEC = true,
+    };
+    const fd = std.c.openat(base_fd, path_z, rd_flags);
+    if (fd >= 0) return fd;
+    // Fallback to `O_EXEC | O_DIRECTORY | O_CLOEXEC` for execute-only (`0o711`) ancestor dirs.
+    const exec_bits: i32 = @as(i32, @bitCast(rd_flags)) | darwin_o_exec;
+    return std.c.openat(base_fd, path_z, @bitCast(exec_bits));
+}
+
+fn isDirSelfOrAncestorOfDstParent(
+    src_st: std.c.Stat,
+    dst_dirfd: c_int,
+    dst: [*:0]const u8,
+) bool {
+    var raw: []const u8 = std.mem.span(dst);
+    while (raw.len > 1 and raw[raw.len - 1] == '/') {
+        raw = raw[0 .. raw.len - 1];
+    }
+
+    var parent_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var cur_fd: c_int = -1;
+    var owns_cur = false;
+    defer if (owns_cur and cur_fd >= 0) {
+        _ = std.c.close(cur_fd);
+    };
+
+    const parent_opt: ?[]const u8 = if (std.mem.eql(u8, raw, "/")) "/" else std.Io.Dir.path.dirname(raw);
+    if (parent_opt) |parent_slice| {
+        const parent_z = posix.toCStr(&parent_buf, parent_slice) catch return false;
+        var dst_dir_st: std.c.Stat = undefined;
+        if (std.c.fstatat(dst_dirfd, parent_z, &dst_dir_st, 0) != 0) return false;
+        if (src_st.dev == dst_dir_st.dev and src_st.ino == dst_dir_st.ino) return true;
+        if (src_st.dev != dst_dir_st.dev) return false;
+        cur_fd = openSearchDirAt(dst_dirfd, parent_z);
+        if (cur_fd < 0) return false;
+        owns_cur = true;
+    } else {
+        var dst_dir_st: std.c.Stat = undefined;
+        const dir_rc = if (dst_dirfd == std.c.AT.FDCWD)
+            std.c.fstatat(std.c.AT.FDCWD, ".", &dst_dir_st, 0)
+        else if (dst_dirfd >= 0)
+            std.c.fstat(dst_dirfd, &dst_dir_st)
+        else
+            -1;
+        if (dir_rc != 0) return false;
+        if (src_st.dev == dst_dir_st.dev and src_st.ino == dst_dir_st.ino) return true;
+        if (src_st.dev != dst_dir_st.dev) return false;
+        if (dst_dirfd == std.c.AT.FDCWD) {
+            cur_fd = openSearchDirAt(std.c.AT.FDCWD, ".");
+            if (cur_fd < 0) return false;
+            owns_cur = true;
+        } else {
+            cur_fd = dst_dirfd;
+            owns_cur = false;
+        }
+    }
+
+    var cur_st: std.c.Stat = undefined;
+    if (std.c.fstat(cur_fd, &cur_st) != 0) return false;
+    var depth: usize = 0;
+    while (depth < 128) : (depth += 1) {
+        if (cur_st.dev == src_st.dev and cur_st.ino == src_st.ino) return true;
+        if (cur_st.dev != src_st.dev) return false;
+
+        const parent_fd = openSearchDirAt(cur_fd, "..");
+        if (parent_fd < 0) return false;
+        var parent_st: std.c.Stat = undefined;
+        if (std.c.fstat(parent_fd, &parent_st) != 0) {
+            _ = std.c.close(parent_fd);
+            return false;
+        }
+        if (owns_cur) _ = std.c.close(cur_fd);
+        cur_fd = parent_fd;
+        owns_cur = true;
+
+        // Filesystem root (`..` points to self).
+        if (parent_st.dev == cur_st.dev and parent_st.ino == cur_st.ino) {
+            return parent_st.dev == src_st.dev and parent_st.ino == src_st.ino;
+        }
+        cur_st = parent_st;
+    }
+    return false;
+}
+
 /// Calls `clonefileat` with the strongest kernel-supported no-follow flags.
-/// Refuses same-inode `(st_dev, st_ino)` source/destination pairs (including self-directory
-/// clones, hardlinks, and APFS normalization-colliding aliases) before invoking `clonefileat`.
+/// Refuses same-inode `(st_dev, st_ino)` source/destination pairs (including self/descendant
+/// directory clones, hardlinks, and APFS case/normalization-colliding aliases) before invoking
+/// `clonefileat`.
 /// macOS 15 (Sequoia) and earlier return `EINVAL` for `CLONE_RESOLVE_BENEATH` (added in macOS 26),
 /// so downgrade gracefully to `CLONE_NOFOLLOW_ANY` and then `CLONE_NOFOLLOW` (macOS 10.12+)
 /// and cache the supported mask to avoid repeated `EINVAL` syscalls.
@@ -193,14 +284,7 @@ pub fn clonefileatSafe(
             }
         }
         if (std.c.S.ISDIR(src_st.mode)) {
-            var dst_dir_st: std.c.Stat = undefined;
-            const dir_rc = if (dst_dirfd == std.c.AT.FDCWD)
-                std.c.fstatat(std.c.AT.FDCWD, ".", &dst_dir_st, std.c.AT.SYMLINK_NOFOLLOW)
-            else if (dst_dirfd >= 0)
-                std.c.fstat(dst_dirfd, &dst_dir_st)
-            else
-                -1;
-            if (dir_rc == 0 and src_st.dev == dst_dir_st.dev and src_st.ino == dst_dir_st.ino) {
+            if (isDirSelfOrAncestorOfDstParent(src_st, dst_dirfd, dst)) {
                 std.c._errno().* = @intFromEnum(std.c.E.EXIST);
                 return -1;
             }
@@ -448,12 +532,48 @@ test "clonefileatSafe refuses same-inode file, hardlink, APFS NFC/NFD alias, and
         try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc_nfd));
     }
 
-    // 4. Directory cloned directly into itself (src == dst_dirfd inode).
+    // 4. APFS case-insensitive alias (`same.txt` vs `SAME.txt`) when underlying volume is case-insensitive.
+    var upper_st: std.c.Stat = undefined;
+    var same_st: std.c.Stat = undefined;
+    if (std.c.fstatat(root_fd, "same.txt", &same_st, std.c.AT.SYMLINK_NOFOLLOW) == 0 and
+        std.c.fstatat(root_fd, "SAME.txt", &upper_st, std.c.AT.SYMLINK_NOFOLLOW) == 0 and
+        same_st.dev == upper_st.dev and same_st.ino == upper_st.ino)
+    {
+        const rc_case = clonefileatSafe(root_fd, "same.txt", root_fd, "SAME.txt");
+        try std.testing.expectEqual(@as(c_int, -1), rc_case);
+        try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc_case));
+    }
+
+    // 5. Directory cloned directly into itself OR into a descendant directory (fd, multi-component rel, and AT_FDCWD).
+    try tmp.dir.createDirPath(io, "self_dir/sub");
     const self_fd = try posix.openDirNoFollow(root_fd, "self_dir");
     defer posix.closeFd(self_fd);
+    const sub_fd = try posix.openDirNoFollow(self_fd, "sub");
+    defer posix.closeFd(sub_fd);
+
     const rc_self_dir = clonefileatSafe(root_fd, "self_dir", self_fd, "nested_copy");
     try std.testing.expectEqual(@as(c_int, -1), rc_self_dir);
     try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc_self_dir));
+
+    const rc_self_rel = clonefileatSafe(root_fd, "self_dir", root_fd, "self_dir/nested_rel");
+    try std.testing.expectEqual(@as(c_int, -1), rc_self_rel);
+    try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc_self_rel));
+
+    const rc_grandchild_fd = clonefileatSafe(root_fd, "self_dir", sub_fd, "nested_grand");
+    try std.testing.expectEqual(@as(c_int, -1), rc_grandchild_fd);
+    try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc_grandchild_fd));
+
+    const rc_grandchild_rel = clonefileatSafe(root_fd, "self_dir", root_fd, "self_dir/sub/nested_grand_rel");
+    try std.testing.expectEqual(@as(c_int, -1), rc_grandchild_rel);
+    try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc_grandchild_rel));
+
+    const self_abs_z = try std.fmt.allocPrintSentinel(allocator, "{s}/self_dir", .{root_abs}, 0);
+    defer allocator.free(self_abs_z);
+    const grand_abs_z = try std.fmt.allocPrintSentinel(allocator, "{s}/self_dir/sub/nested_at_fdcwd", .{root_abs}, 0);
+    defer allocator.free(grand_abs_z);
+    const rc_fdcwd = clonefileatSafe(std.c.AT.FDCWD, self_abs_z.ptr, std.c.AT.FDCWD, grand_abs_z.ptr);
+    try std.testing.expectEqual(@as(c_int, -1), rc_fdcwd);
+    try std.testing.expectEqual(std.c.E.EXIST, std.c.errno(rc_fdcwd));
 
     // Distinct destination still clones cleanly.
     const rc_ok = clonefileatSafe(root_fd, "same.txt", root_fd, "cloned_ok.txt");

@@ -154,9 +154,17 @@ fn dirName(path: []const u8) []const u8 {
 }
 
 fn isMetaConfigBasename(name: []const u8) bool {
-    return std.mem.eql(u8, name, ".gitignore") or
-        std.mem.eql(u8, name, ".gitattributes") or
-        std.mem.eql(u8, name, ".gitmodules");
+    return std.ascii.eqlIgnoreCase(name, ".gitignore") or
+        std.ascii.eqlIgnoreCase(name, ".gitattributes") or
+        std.ascii.eqlIgnoreCase(name, ".gitmodules");
+}
+
+fn isDotGitName(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, ".git");
+}
+
+fn isRootMetafsName(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, ".metafs");
 }
 
 fn hasNonAscii(s: []const u8) bool {
@@ -165,6 +173,8 @@ fn hasNonAscii(s: []const u8) bool {
     }
     return false;
 }
+
+const fs_may_normalize_unicode = (builtin.os.tag == .macos or builtin.os.tag == .windows);
 
 fn pathDepth(rel_path: []const u8) usize {
     if (rel_path.len == 0) return 0;
@@ -416,6 +426,7 @@ fn parseIndexFallible(allocator: std.mem.Allocator, io: Io, env: runner.GitEnv, 
     const entry_count: usize = entry_count_u32;
 
     const body_end = bytes.len - 20;
+    if (entry_count > (body_end - 12) / 62) return error.UnsupportedIndex;
 
     if (check_trailer) {
         var expected_trailer: [20]u8 = undefined;
@@ -470,18 +481,12 @@ fn parseIndexFallible(allocator: std.mem.Allocator, io: Io, env: runner.GitEnv, 
 
         const path = bytes[cursor..name_end];
         if (path.len == 0) return error.UnsupportedIndex;
-        if (comptime builtin.os.tag == .macos) {
-            // macOS APFS is normalization-insensitive on lookup (`stat`) but
-            // normalization-preserving on `readdir`/`getattrlistbulk`. Fall back to Git
-            // plumbing so `core.precomposeUnicode` handles NFC/NFD canonically.
-            if (hasNonAscii(path)) return error.UnsupportedIndex;
-        }
         if (prev_path) |pp| {
             if (std.mem.order(u8, pp, path) != .lt) return error.UnsupportedIndex;
         }
         prev_path = path;
 
-        if (!has_gitattributes and std.mem.eql(u8, leafName(path), ".gitattributes")) {
+        if (!has_gitattributes and std.ascii.eqlIgnoreCase(leafName(path), ".gitattributes")) {
             has_gitattributes = true;
         }
 
@@ -687,7 +692,7 @@ fn binarySearchDirectFileLocal(entries: []const IndexEntry, direct_files: []cons
     return null;
 }
 
-fn binarySearchChildDir(child_dirs: []const []const u8, name: []const u8) bool {
+fn binarySearchChildDirIdx(child_dirs: []const []const u8, name: []const u8) ?usize {
     var lo: usize = 0;
     var hi: usize = child_dirs.len;
     while (lo < hi) {
@@ -695,8 +700,29 @@ fn binarySearchChildDir(child_dirs: []const []const u8, name: []const u8) bool {
         switch (std.mem.order(u8, child_dirs[mid], name)) {
             .lt => lo = mid + 1,
             .gt => hi = mid,
-            .eq => return true,
+            .eq => return mid,
         }
+    }
+    return null;
+}
+
+/// Returns true if `name` case-insensitively matches any tracked file or child directory
+/// in `dir_info` (excluding optional self index when checking an unseen tracked entry).
+fn dirHasCaseCollision(
+    entries: []const IndexEntry,
+    dir_info: DirInfo,
+    name: []const u8,
+    skip_entry_idx: ?u32,
+    skip_child_dir_idx: ?usize,
+) bool {
+    for (dir_info.direct_files) |ei| {
+        if (skip_entry_idx != null and skip_entry_idx.? == ei) continue;
+        const leaf = leafName(entries[ei].path);
+        if (leaf.len == name.len and std.ascii.eqlIgnoreCase(leaf, name)) return true;
+    }
+    for (dir_info.child_dirs, 0..) |cd, ci| {
+        if (skip_child_dir_idx != null and skip_child_dir_idx.? == ci) continue;
+        if (cd.len == name.len and std.ascii.eqlIgnoreCase(cd, name)) return true;
     }
     return false;
 }
@@ -866,27 +892,37 @@ fn processDirEntry(
     dir: Dir,
     dir_idx: usize,
     dir_info: DirInfo,
-    seen: []bool,
+    seen_files: []bool,
+    seen_dirs: []bool,
     meta: EntryMeta,
     out: *WorkerOut,
 ) !void {
     if (std.mem.eql(u8, meta.name, ".") or std.mem.eql(u8, meta.name, "..")) return;
-    if (std.mem.eql(u8, meta.name, ".git")) {
-        if (dir_idx != 0) out.needs_fallback = true;
+    if (isDotGitName(meta.name)) {
+        if (dir_idx != 0 or !std.mem.eql(u8, meta.name, ".git")) {
+            out.needs_fallback = true;
+        }
         return;
     }
-    if (dir_idx == 0 and std.mem.eql(u8, meta.name, ".metafs")) return;
-    if (comptime builtin.os.tag == .macos) {
-        if (hasNonAscii(meta.name)) {
-            out.needs_fallback = true;
-            return;
-        }
-    }
+    if (dir_idx == 0 and isRootMetafsName(meta.name)) return;
 
     if (meta.kind == .directory) {
-        if (binarySearchChildDir(dir_info.child_dirs, meta.name)) return;
+        if (binarySearchChildDirIdx(dir_info.child_dirs, meta.name)) |c_idx| {
+            seen_dirs[c_idx] = true;
+            return;
+        }
         if (binarySearchDirectFileLocal(shared.parsed.entries, dir_info.direct_files, meta.name) != null) {
             out.needs_fallback = true; // file -> dir transition
+            return;
+        }
+        if (comptime fs_may_normalize_unicode) {
+            if (hasNonAscii(meta.name)) {
+                out.needs_fallback = true;
+                return;
+            }
+        }
+        if (dirHasCaseCollision(shared.parsed.entries, dir_info, meta.name, null, null)) {
+            out.needs_fallback = true;
             return;
         }
         const rel = try joinRel(allocator, dir_info.rel_path, meta.name);
@@ -906,7 +942,11 @@ fn processDirEntry(
 
     if (binarySearchDirectFileLocal(shared.parsed.entries, dir_info.direct_files, meta.name)) |local_idx| {
         const entry_idx = dir_info.direct_files[local_idx];
-        seen[local_idx] = true;
+        seen_files[local_idx] = true;
+        if (meta.kind != .file and meta.kind != .sym_link) {
+            out.needs_fallback = true;
+            return;
+        }
         if (try checkFileDirty(allocator, io, shared, dir, dir_info, entry_idx, meta)) |dk| {
             if (isMetaConfigBasename(meta.name)) {
                 out.needs_fallback = true;
@@ -917,12 +957,27 @@ fn processDirEntry(
         return;
     }
 
-    if (binarySearchChildDir(dir_info.child_dirs, meta.name)) {
-        out.needs_fallback = true; // dir -> file/symlink transition
+    if (binarySearchChildDirIdx(dir_info.child_dirs, meta.name) != null) {
+        out.needs_fallback = true; // dir -> file/symlink/special transition
+        return;
+    }
+
+    // Git ignores untracked FIFOs, Unix domain sockets, and device nodes in `status` and `add -A`.
+    if (meta.kind != .file and meta.kind != .sym_link) {
         return;
     }
 
     if (isMetaConfigBasename(meta.name)) {
+        out.needs_fallback = true;
+        return;
+    }
+    if (comptime fs_may_normalize_unicode) {
+        if (hasNonAscii(meta.name)) {
+            out.needs_fallback = true;
+            return;
+        }
+    }
+    if (dirHasCaseCollision(shared.parsed.entries, dir_info, meta.name, null, null)) {
         out.needs_fallback = true;
         return;
     }
@@ -956,26 +1011,21 @@ fn scanDirWithIterate(
     dir: Dir,
     dir_idx: usize,
     dir_info: DirInfo,
-    seen: []bool,
+    seen_files: []bool,
+    seen_dirs: []bool,
     out: *WorkerOut,
 ) !void {
     var iter = dir.iterate();
     while (try iter.next(io)) |entry| {
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-        if (std.mem.eql(u8, entry.name, ".git")) {
-            if (dir_idx != 0) {
+        if (isDotGitName(entry.name)) {
+            if (dir_idx != 0 or !std.mem.eql(u8, entry.name, ".git")) {
                 out.needs_fallback = true;
                 return;
             }
             continue;
         }
-        if (dir_idx == 0 and std.mem.eql(u8, entry.name, ".metafs")) continue;
-        if (comptime builtin.os.tag == .macos) {
-            if (hasNonAscii(entry.name)) {
-                out.needs_fallback = true;
-                return;
-            }
-        }
+        if (dir_idx == 0 and isRootMetafsName(entry.name)) continue;
         const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => {
@@ -983,7 +1033,7 @@ fn scanDirWithIterate(
                 return;
             },
         };
-        try processDirEntry(allocator, io, shared, dir, dir_idx, dir_info, seen, entryMetaFromStat(entry.name, st), out);
+        try processDirEntry(allocator, io, shared, dir, dir_idx, dir_info, seen_files, seen_dirs, entryMetaFromStat(entry.name, st), out);
         if (out.needs_fallback or out.dirty.items.len > max_fast_dirty or out.untracked.items.len > max_fast_untracked) {
             out.needs_fallback = true;
             return;
@@ -1030,7 +1080,8 @@ fn scanDirDarwinBulk(
     dir: Dir,
     dir_idx: usize,
     dir_info: DirInfo,
-    seen: []bool,
+    seen_files: []bool,
+    seen_dirs: []bool,
     attr_buf: []u8,
     out: *WorkerOut,
 ) !bool {
@@ -1166,20 +1217,14 @@ fn scanDirDarwinBulk(
                 pos = rec_end;
 
                 if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-                if (std.mem.eql(u8, name, ".git")) {
-                    if (dir_idx != 0) {
+                if (isDotGitName(name)) {
+                    if (dir_idx != 0 or !std.mem.eql(u8, name, ".git")) {
                         out.needs_fallback = true;
                         return true;
                     }
                     continue;
                 }
-                if (dir_idx == 0 and std.mem.eql(u8, name, ".metafs")) continue;
-                if (comptime builtin.os.tag == .macos) {
-                    if (hasNonAscii(name)) {
-                        out.needs_fallback = true;
-                        return true;
-                    }
-                }
+                if (dir_idx == 0 and isRootMetafsName(name)) continue;
 
                 const meta: EntryMeta = if (has_objtype and obj_type == darwin.VDIR) .{
                     .name = name,
@@ -1206,7 +1251,7 @@ fn scanDirDarwinBulk(
                     break :blk entryMetaFromStat(name, st);
                 };
 
-                try processDirEntry(allocator, io, shared, dir, dir_idx, dir_info, seen, meta, out);
+                try processDirEntry(allocator, io, shared, dir, dir_idx, dir_info, seen_files, seen_dirs, meta, out);
                 if (out.needs_fallback or out.dirty.items.len > max_fast_dirty or out.untracked.items.len > max_fast_untracked) {
                     out.needs_fallback = true;
                     return true;
@@ -1246,8 +1291,16 @@ fn scanWorker(shared: *ScanShared, out: *WorkerOut) void {
                         shared.abort_flag.store(true, .monotonic);
                         return;
                     }
+                    if (comptime fs_may_normalize_unicode) {
+                        if (hasNonAscii(dir_info.rel_path)) {
+                            out.needs_fallback = true;
+                            shared.abort_flag.store(true, .monotonic);
+                            return;
+                        }
+                    }
                     for (dir_info.direct_files) |ei| {
-                        if (isMetaConfigBasename(leafName(shared.parsed.entries[ei].path))) {
+                        const leaf = leafName(shared.parsed.entries[ei].path);
+                        if (isMetaConfigBasename(leaf) or ((comptime fs_may_normalize_unicode) and hasNonAscii(leaf))) {
                             out.needs_fallback = true;
                             shared.abort_flag.store(true, .monotonic);
                             return;
@@ -1256,11 +1309,11 @@ fn scanWorker(shared: *ScanShared, out: *WorkerOut) void {
                             out.err = e;
                             return;
                         };
-                    }
-                    if (out.dirty.items.len > max_fast_dirty) {
-                        out.needs_fallback = true;
-                        shared.abort_flag.store(true, .monotonic);
-                        return;
+                        if (out.dirty.items.len > max_fast_dirty) {
+                            out.needs_fallback = true;
+                            shared.abort_flag.store(true, .monotonic);
+                            return;
+                        }
                     }
                     continue;
                 },
@@ -1277,22 +1330,32 @@ fn scanWorker(shared: *ScanShared, out: *WorkerOut) void {
             };
         defer if (dir_owned) dir.close(io);
 
-        const seen: []bool = if (dir_info.direct_files.len > 0)
+        const seen_files: []bool = if (dir_info.direct_files.len > 0)
             allocator.alloc(bool, dir_info.direct_files.len) catch |err| {
                 out.err = err;
                 return;
             }
         else
             &.{};
-        defer if (seen.len > 0) allocator.free(seen);
-        @memset(seen, false);
+        defer if (seen_files.len > 0) allocator.free(seen_files);
+        @memset(seen_files, false);
+
+        const seen_dirs: []bool = if (dir_info.child_dirs.len > 0)
+            allocator.alloc(bool, dir_info.child_dirs.len) catch |err| {
+                out.err = err;
+                return;
+            }
+        else
+            &.{};
+        defer if (seen_dirs.len > 0) allocator.free(seen_dirs);
+        @memset(seen_dirs, false);
 
         const dirty_start = out.dirty.items.len;
         const untracked_start = out.untracked.items.len;
 
         var used_bulk = false;
         if (comptime builtin.os.tag == .macos) {
-            used_bulk = scanDirDarwinBulk(allocator, io, shared, dir, dir_idx, dir_info, seen, attr_buf, out) catch |err| {
+            used_bulk = scanDirDarwinBulk(allocator, io, shared, dir, dir_idx, dir_info, seen_files, seen_dirs, attr_buf, out) catch |err| {
                 out.err = err;
                 return;
             };
@@ -1303,9 +1366,10 @@ fn scanWorker(shared: *ScanShared, out: *WorkerOut) void {
             for (out.untracked.items[untracked_start..]) |u| allocator.free(u.rel_path);
             out.untracked.shrinkRetainingCapacity(untracked_start);
             out.needs_fallback = false;
-            @memset(seen, false);
+            @memset(seen_files, false);
+            @memset(seen_dirs, false);
 
-            scanDirWithIterate(allocator, io, shared, dir, dir_idx, dir_info, seen, out) catch |err| {
+            scanDirWithIterate(allocator, io, shared, dir, dir_idx, dir_info, seen_files, seen_dirs, out) catch |err| {
                 out.err = err;
                 return;
             };
@@ -1316,9 +1380,25 @@ fn scanWorker(shared: *ScanShared, out: *WorkerOut) void {
             return;
         }
 
+        for (dir_info.child_dirs, 0..) |child_name, ci| {
+            if (!seen_dirs[ci]) {
+                if (((comptime fs_may_normalize_unicode) and hasNonAscii(child_name)) or
+                    dirHasCaseCollision(shared.parsed.entries, dir_info, child_name, null, ci))
+                {
+                    out.needs_fallback = true;
+                    shared.abort_flag.store(true, .monotonic);
+                    return;
+                }
+            }
+        }
+
         for (dir_info.direct_files, 0..) |ei, i| {
-            if (!seen[i]) {
-                if (isMetaConfigBasename(leafName(shared.parsed.entries[ei].path))) {
+            if (!seen_files[i]) {
+                const leaf = leafName(shared.parsed.entries[ei].path);
+                if (isMetaConfigBasename(leaf) or
+                    ((comptime fs_may_normalize_unicode) and hasNonAscii(leaf)) or
+                    dirHasCaseCollision(shared.parsed.entries, dir_info, leaf, ei, null))
+                {
                     out.needs_fallback = true;
                     shared.abort_flag.store(true, .monotonic);
                     return;
@@ -1327,6 +1407,11 @@ fn scanWorker(shared: *ScanShared, out: *WorkerOut) void {
                     out.err = e;
                     return;
                 };
+                if (out.dirty.items.len > max_fast_dirty) {
+                    out.needs_fallback = true;
+                    shared.abort_flag.store(true, .monotonic);
+                    return;
+                }
             }
         }
 

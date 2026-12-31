@@ -2,12 +2,28 @@
 //! FD-anchored deletions/timestamp updates and anti-stale timestamp bump
 //! (DESIGN.md §5.3, §5.4).
 
+const builtin = @import("builtin");
 const std = @import("std");
 const core = @import("core");
 const runner = @import("runner.zig");
 const seeds = @import("seeds.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
+
+const max_dir_walk_depth: usize = 128;
+
+fn ensureDirOwnerWritable(io: Io, dir: Dir) void {
+    if (comptime builtin.os.tag == .windows) return;
+    const st = dir.stat(io) catch return;
+    const mode = st.permissions.toMode();
+    if ((mode & 0o700) != 0o700) {
+        dir.setPermissions(io, .fromMode((mode & 0o7777) | 0o700)) catch {};
+    }
+}
+
+fn isEphemeralSpecialKind(kind: Io.File.Kind) bool {
+    return kind == .named_pipe or kind == .unix_domain_socket;
+}
 
 pub const RollbackOptions = struct {
     target_commit_sha: []const u8,
@@ -188,13 +204,15 @@ fn setFileMtimeNsAtRoot(io: Io, root_dir: Dir, rel_path: []const u8, mtime_ns: i
     });
 }
 
-fn removeDirRecursiveAt(allocator: std.mem.Allocator, io: Io, parent: Dir, name: []const u8) !void {
+fn removeDirRecursiveAt(allocator: std.mem.Allocator, io: Io, parent: Dir, name: []const u8, depth: usize) !void {
+    if (depth > max_dir_walk_depth) return error.UnexpectedDirectory;
     var child = openChildDirNoFollow(io, parent, name) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
     var child_open = true;
     defer if (child_open) child.close(io);
+    ensureDirOwnerWritable(io, child);
 
     const EntryItem = struct {
         name: []u8,
@@ -228,7 +246,7 @@ fn removeDirRecursiveAt(allocator: std.mem.Allocator, io: Io, parent: Dir, name:
 
     for (items.items) |it| {
         if (it.is_dir) {
-            try removeDirRecursiveAt(allocator, io, child, it.name);
+            try removeDirRecursiveAt(allocator, io, child, it.name, depth + 1);
         } else {
             child.deleteFile(io, it.name) catch |err| switch (err) {
                 error.FileNotFound => {},
@@ -268,30 +286,157 @@ fn deleteEntryAtRoot(
     };
     if (st.kind == .directory) {
         if (!allow_dir) return error.UnexpectedDirectory;
-        try removeDirRecursiveAt(allocator, io, ph.dir, ph.leaf);
+        if (ph.owned) ensureDirOwnerWritable(io, ph.dir);
+        try removeDirRecursiveAt(allocator, io, ph.dir, ph.leaf, 0);
     } else {
         ph.dir.deleteFile(io, ph.leaf) catch |err| switch (err) {
             error.FileNotFound => {},
+            error.AccessDenied => {
+                if (!ph.owned) return err;
+                ensureDirOwnerWritable(io, ph.dir);
+                ph.dir.deleteFile(io, ph.leaf) catch |retry_err| switch (retry_err) {
+                    error.FileNotFound => {},
+                    else => return retry_err,
+                };
+            },
             else => return err,
         };
     }
+}
+
+const PruneParentCtx = struct {
+    allocator: std.mem.Allocator,
+    target_map: *const std.StringHashMapUnmanaged(TargetEntry),
+    target_ancestor_inodes: *std.AutoHashMapUnmanaged(InodeType, void),
+    target_ancestors_loaded: *bool,
+    seed_rel_paths: []const []const u8,
+    ephemeral_rel_paths: []const []const u8,
+    clean_build: bool,
+};
+
+fn isDirTreeOnlyEmptyOrSpecial(
+    allocator: std.mem.Allocator,
+    io: Io,
+    parent: Dir,
+    name: []const u8,
+    dir_rel: []const u8,
+    seed_rel_paths: []const []const u8,
+    ephemeral_rel_paths: []const []const u8,
+    clean_build: bool,
+    depth: usize,
+) bool {
+    if (depth > max_dir_walk_depth) return false;
+    if (isPathOrParentOfAny(dir_rel, seed_rel_paths)) return false;
+    if (!clean_build and isPathOrParentOfAny(dir_rel, ephemeral_rel_paths)) return false;
+
+    var child = openChildDirNoFollow(io, parent, name) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => return false,
+    };
+    defer child.close(io);
+
+    var iter = child.iterate();
+    while (iter.next(io) catch return false) |entry| {
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        if (std.ascii.eqlIgnoreCase(entry.name, ".git")) return false;
+
+        const child_rel = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_rel, entry.name }) catch return false;
+        defer allocator.free(child_rel);
+
+        if (isPathOrParentOfAny(child_rel, seed_rel_paths)) return false;
+        if (!clean_build and seeds.matchesAnyPattern(child_rel, ephemeral_rel_paths)) return false;
+
+        const kind: Io.File.Kind = switch (entry.kind) {
+            .unknown => blk: {
+                const st = child.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => return false,
+                };
+                break :blk st.kind;
+            },
+            else => entry.kind,
+        };
+
+        if (kind == .directory) {
+            if (!isDirTreeOnlyEmptyOrSpecial(
+                allocator,
+                io,
+                child,
+                entry.name,
+                child_rel,
+                seed_rel_paths,
+                ephemeral_rel_paths,
+                clean_build,
+                depth + 1,
+            )) return false;
+        } else if (!isEphemeralSpecialKind(kind)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn pruneEmptyParentsAtRoot(
     io: Io,
     root_dir: Dir,
     rel_path: []const u8,
-    seed_rel_paths: []const []const u8,
-    ephemeral_rel_paths: []const []const u8,
+    ctx: *const PruneParentCtx,
 ) void {
     var current = Dir.path.dirname(rel_path);
     while (current) |dir_rel| {
         if (dir_rel.len == 0 or std.mem.eql(u8, dir_rel, ".")) break;
-        if (isPathOrParentOfAny(dir_rel, seed_rel_paths)) break;
-        if (isPathOrParentOfAny(dir_rel, ephemeral_rel_paths)) break;
+        if (isPathOrParentOfAny(dir_rel, ctx.seed_rel_paths)) break;
+        if (!ctx.clean_build and isPathOrParentOfAny(dir_rel, ctx.ephemeral_rel_paths)) break;
 
         var ph = openParentDirNoFollow(io, root_dir, dir_rel) catch break;
-        const ok = if (ph.dir.deleteDir(io, ph.leaf)) |_| true else |_| false;
+        const ok = if (ph.dir.deleteDir(io, ph.leaf)) |_|
+            true
+        else |err| blk: {
+            var last_err = err;
+            if (err == error.AccessDenied and ph.owned) {
+                ensureDirOwnerWritable(io, ph.dir);
+                if (ph.dir.deleteDir(io, ph.leaf)) |_| {
+                    break :blk true;
+                } else |retry_err| {
+                    last_err = retry_err;
+                }
+            }
+            if (last_err == error.DirNotEmpty and !ctx.target_map.contains(dir_rel)) {
+                const st = ph.dir.statFile(io, ph.leaf, .{ .follow_symlinks = false }) catch break :blk false;
+                if (st.kind != .directory) break :blk false;
+                const is_target_anc = isTargetAncestorDir(
+                    ctx.allocator,
+                    io,
+                    root_dir,
+                    ctx.target_map,
+                    ctx.target_ancestor_inodes,
+                    ctx.target_ancestors_loaded,
+                    dir_rel,
+                    st.inode,
+                ) catch break :blk false;
+                if (!is_target_anc and
+                    !anyPathMatchesInodeAtRoot(io, root_dir, ctx.seed_rel_paths, st.inode) and
+                    (ctx.clean_build or !anyPathMatchesInodeAtRoot(io, root_dir, ctx.ephemeral_rel_paths, st.inode)) and
+                    isDirTreeOnlyEmptyOrSpecial(
+                        ctx.allocator,
+                        io,
+                        ph.dir,
+                        ph.leaf,
+                        dir_rel,
+                        ctx.seed_rel_paths,
+                        ctx.ephemeral_rel_paths,
+                        ctx.clean_build,
+                        0,
+                    ))
+                {
+                    if (ph.owned) ensureDirOwnerWritable(io, ph.dir);
+                    if (pruneEmptyDirTreeAt(ctx.allocator, io, ph.dir, ph.leaf, 0)) |_| {
+                        break :blk true;
+                    } else |_| {}
+                }
+            }
+            break :blk false;
+        };
         ph.deinit(io);
         if (!ok) break;
         current = Dir.path.dirname(dir_rel);
@@ -484,13 +629,6 @@ fn isNonDirScheduledForDelete(ctx: DeletableCtx, rel_path: []const u8) bool {
 
 const InodeType = @TypeOf(@as(Io.File.Stat, undefined).inode);
 
-fn hasNonAsciiBytes(s: []const u8) bool {
-    for (s) |b| {
-        if (b >= 0x80) return true;
-    }
-    return false;
-}
-
 fn statRelAtRootNoFollow(io: Io, root_dir: Dir, rel_path: []const u8) ?Io.File.Stat {
     var ph = openParentDirNoFollow(io, root_dir, rel_path) catch return null;
     defer ph.deinit(io);
@@ -513,10 +651,11 @@ fn anyPathMatchesInodeAtRoot(
     return false;
 }
 
-/// Fallback for normalization-insensitive / normalization-preserving filesystems (macOS APFS):
-/// `readdir` yields raw on-disk NFD bytes while Git (`core.precomposeUnicode=true`) emits NFC
-/// paths in `ls-files`. Comparing FD-anchored `O_NOFOLLOW` inode identity bridges NFC<->NFD
-/// without Unicode tables while still failing closed on preserved seeds/ephemerals.
+/// Fallback for case-insensitive and/or normalization-insensitive filesystems (e.g. macOS APFS):
+/// `readdir` yields raw on-disk case/NFD bytes while Git (`core.precomposeUnicode`, `ls-tree`,
+/// `ls-files`) may carry NFC or canonical index casing (`bar` vs `BAR`, `café` NFC vs NFD).
+/// Comparing FD-anchored `O_NOFOLLOW` inode identity bridges both ASCII/Unicode case aliases and
+/// NFC<->NFD without Unicode tables while failing closed on preserved seeds/ephemerals/targets.
 fn isNonDirScheduledForDeleteByInode(
     io: Io,
     root_dir: Dir,
@@ -524,7 +663,6 @@ fn isNonDirScheduledForDeleteByInode(
     rel_path: []const u8,
     known_inode: ?InodeType,
 ) bool {
-    if (!hasNonAsciiBytes(rel_path)) return false;
     const want_inode = known_inode orelse blk: {
         const st = statRelAtRootNoFollow(io, root_dir, rel_path) orelse return false;
         break :blk st.inode;
@@ -538,7 +676,7 @@ fn isNonDirScheduledForDeleteByInode(
     var ct_it = ctx.current_tracked.iterator();
     while (ct_it.next()) |kv| {
         const k = kv.key_ptr.*;
-        if (kv.value_ptr.* or !hasNonAsciiBytes(k) or ctx.target_map.contains(k)) continue;
+        if (kv.value_ptr.* or ctx.target_map.contains(k)) continue;
         if (statRelAtRootNoFollow(io, root_dir, k)) |st| {
             if (st.inode == want_inode) return true;
         }
@@ -547,14 +685,13 @@ fn isNonDirScheduledForDeleteByInode(
     var ut_it = ctx.untracked_set.keyIterator();
     while (ut_it.next()) |k_ptr| {
         const k = k_ptr.*;
-        if (!hasNonAsciiBytes(k) or !isNonDirScheduledForDelete(ctx, k)) continue;
+        if (!isNonDirScheduledForDelete(ctx, k)) continue;
         if (statRelAtRootNoFollow(io, root_dir, k)) |st| {
             if (st.inode == want_inode) return true;
         }
     }
 
     for (ctx.deletable_ignored) |p| {
-        if (!hasNonAsciiBytes(p)) continue;
         if (statRelAtRootNoFollow(io, root_dir, p)) |st| {
             if (st.inode == want_inode) return true;
         }
@@ -641,7 +778,109 @@ fn checkParentDirSafe(
     return true;
 }
 
-fn checkLeafNotUnexpectedDir(io: Io, root_dir: Dir, rel_path: []const u8) !void {
+fn populateTargetAncestorInodes(
+    allocator: std.mem.Allocator,
+    io: Io,
+    root_dir: Dir,
+    target_map: *const std.StringHashMapUnmanaged(TargetEntry),
+    out_inodes: *std.AutoHashMapUnmanaged(InodeType, void),
+) !void {
+    var seen_anc: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_anc.deinit(allocator);
+
+    var it = target_map.iterator();
+    while (it.next()) |kv| {
+        if (kv.value_ptr.isDirLike()) {
+            if (statRelAtRootNoFollow(io, root_dir, kv.key_ptr.*)) |st| {
+                if (st.kind == .directory) try out_inodes.put(allocator, st.inode, {});
+            }
+        }
+        var anc = Dir.path.dirname(kv.key_ptr.*);
+        while (anc) |a| : (anc = Dir.path.dirname(a)) {
+            if (a.len == 0 or std.mem.eql(u8, a, ".")) break;
+            if (seen_anc.contains(a)) break;
+            try seen_anc.put(allocator, a, {});
+            if (statRelAtRootNoFollow(io, root_dir, a)) |st| {
+                if (st.kind == .directory) try out_inodes.put(allocator, st.inode, {});
+            }
+        }
+    }
+}
+
+fn isTargetAncestorDir(
+    allocator: std.mem.Allocator,
+    io: Io,
+    root_dir: Dir,
+    target_map: *const std.StringHashMapUnmanaged(TargetEntry),
+    target_ancestor_inodes: *std.AutoHashMapUnmanaged(InodeType, void),
+    target_ancestors_loaded: *bool,
+    dir_rel: []const u8,
+    dir_inode: ?InodeType,
+) !bool {
+    if (target_map.get(dir_rel)) |te| {
+        if (te.isDirLike()) return true;
+    }
+    if (hasMapDescendant(TargetEntry, target_map, dir_rel)) return true;
+
+    const inode = dir_inode orelse blk: {
+        const st = statRelAtRootNoFollow(io, root_dir, dir_rel) orelse return false;
+        if (st.kind != .directory) return false;
+        break :blk st.inode;
+    };
+    if (!target_ancestors_loaded.*) {
+        try populateTargetAncestorInodes(allocator, io, root_dir, target_map, target_ancestor_inodes);
+        target_ancestors_loaded.* = true;
+    }
+    return target_ancestor_inodes.contains(inode);
+}
+
+fn classifyOutgoingTrackedNonDirLeaf(
+    allocator: std.mem.Allocator,
+    io: Io,
+    root_dir: Dir,
+    rel_path: []const u8,
+    ctx: DeletableCtx,
+    target_map: *const std.StringHashMapUnmanaged(TargetEntry),
+    target_ancestor_inodes: *std.AutoHashMapUnmanaged(InodeType, void),
+    target_ancestors_loaded: *bool,
+) !bool {
+    var ph = openParentDirNoFollow(io, root_dir, rel_path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return err,
+    };
+    defer ph.deinit(io);
+
+    const st = ph.dir.statFile(io, ph.leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return err,
+    };
+    if (st.kind != .directory) return false;
+
+    if (try isTargetAncestorDir(
+        allocator,
+        io,
+        root_dir,
+        target_map,
+        target_ancestor_inodes,
+        target_ancestors_loaded,
+        rel_path,
+        st.inode,
+    )) {
+        return false;
+    }
+
+    var leaf_dir = try openChildDirNoFollow(io, ph.dir, ph.leaf);
+    defer leaf_dir.close(io);
+    try verifyDirTreeAllDeletable(allocator, io, root_dir, leaf_dir, rel_path, ctx, false, 0);
+    return true;
+}
+
+fn pruneOutgoingDirShellAtRoot(
+    allocator: std.mem.Allocator,
+    io: Io,
+    root_dir: Dir,
+    rel_path: []const u8,
+) !void {
     var ph = openParentDirNoFollow(io, root_dir, rel_path) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return,
         else => return err,
@@ -652,7 +891,86 @@ fn checkLeafNotUnexpectedDir(io: Io, root_dir: Dir, rel_path: []const u8) !void 
         error.FileNotFound, error.NotDir => return,
         else => return err,
     };
-    if (st.kind == .directory) return error.UnexpectedDirectory;
+    if (st.kind != .directory) return;
+    if (ph.owned) ensureDirOwnerWritable(io, ph.dir);
+    try pruneEmptyDirTreeAt(allocator, io, ph.dir, ph.leaf, 0);
+}
+
+/// Pure-Zig, zero-write verification of whether `rel_path` in `root_dir` currently matches
+/// `te` (both file mode and Git `"blob <len>\x00<bytes>"` SHA-1). Used by `opts.dry_run` so
+/// stat-dirty tracked files and recreated untracked files are classified accurately without
+/// running `git add -A` or writing loose blobs into `<git_dir>/objects/`.
+fn worktreeEntryMatchesTarget(
+    io: Io,
+    root_dir: Dir,
+    rel_path: []const u8,
+    te: TargetEntry,
+) bool {
+    const Sha1 = std.crypto.hash.Sha1;
+    var ph = openParentDirNoFollow(io, root_dir, rel_path) catch return false;
+    defer ph.deinit(io);
+
+    const st = ph.dir.statFile(io, ph.leaf, .{ .follow_symlinks = false }) catch return false;
+    if (std.mem.eql(u8, te.mode, "120000")) {
+        if (st.kind != .sym_link) return false;
+        var link_buf: [Dir.max_path_bytes]u8 = undefined;
+        const link_n = ph.dir.readLink(io, ph.leaf, &link_buf) catch return false;
+        var hdr_buf: [64]u8 = undefined;
+        const hdr = std.fmt.bufPrint(&hdr_buf, "blob {d}\x00", .{link_n}) catch return false;
+        var hasher = Sha1.init(.{});
+        hasher.update(hdr);
+        hasher.update(link_buf[0..link_n]);
+        var digest: [20]u8 = undefined;
+        hasher.final(&digest);
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        return std.mem.eql(u8, &hex, &te.sha);
+    }
+
+    const want_exec = if (std.mem.eql(u8, te.mode, "100755"))
+        true
+    else if (std.mem.eql(u8, te.mode, "100644"))
+        false
+    else
+        return false;
+
+    if (st.kind != .file) return false;
+    if (comptime builtin.os.tag != .windows) {
+        const is_exec = (st.permissions.toMode() & 0o100) != 0;
+        if (is_exec != want_exec) return false;
+    }
+
+    const file = ph.dir.openFile(io, ph.leaf, .{
+        .mode = .read_only,
+        .follow_symlinks = false,
+        .allow_directory = false,
+    }) catch return false;
+    defer file.close(io);
+
+    const fst = file.stat(io) catch return false;
+    if (fst.kind != .file) return false;
+
+    var hdr_buf: [64]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "blob {d}\x00", .{fst.size}) catch return false;
+    var hasher = Sha1.init(.{});
+    hasher.update(hdr);
+
+    var read_buf: [8192]u8 = undefined;
+    var fr = file.reader(io, &read_buf);
+    var chunk: [8192]u8 = undefined;
+    var total_read: u64 = 0;
+    while (true) {
+        const n = fr.interface.readSliceShort(&chunk) catch return false;
+        if (n == 0) break;
+        total_read += n;
+        if (total_read > fst.size) return false;
+        hasher.update(chunk[0..n]);
+    }
+    if (total_read != fst.size) return false;
+
+    var digest: [20]u8 = undefined;
+    hasher.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return std.mem.eql(u8, &hex, &te.sha);
 }
 
 fn verifyDirTreeAllDeletable(
@@ -662,30 +980,34 @@ fn verifyDirTreeAllDeletable(
     dir: Dir,
     dir_rel: []const u8,
     ctx: DeletableCtx,
+    ancestor_covered_by_deletable_ignored: bool,
+    depth: usize,
 ) !void {
+    if (depth > max_dir_walk_depth) return error.UnexpectedDirectory;
     if (isPathOrParentOfAny(dir_rel, ctx.seed_rel_paths)) return error.UnexpectedDirectory;
     if (!ctx.clean_build and isPathOrParentOfAny(dir_rel, ctx.ephemeral_rel_paths)) {
         return error.UnexpectedDirectory;
     }
-    var covered_by_deletable_ignored = isPathCoveredByAnyDirOrExact(dir_rel, ctx.deletable_ignored);
-    if (!covered_by_deletable_ignored and hasNonAsciiBytes(dir_rel)) {
-        if (statRelAtRootNoFollow(io, root_dir, dir_rel)) |dir_st| {
-            if (anyPathMatchesInodeAtRoot(io, root_dir, ctx.seed_rel_paths, dir_st.inode)) {
-                return error.UnexpectedDirectory;
-            }
-            if (!ctx.clean_build and anyPathMatchesInodeAtRoot(io, root_dir, ctx.ephemeral_rel_paths, dir_st.inode)) {
-                return error.UnexpectedDirectory;
-            }
-            if (anyPathMatchesInodeAtRoot(io, root_dir, ctx.deletable_ignored, dir_st.inode)) {
-                covered_by_deletable_ignored = true;
-            }
+    var covered_by_deletable_ignored = ancestor_covered_by_deletable_ignored or
+        isPathCoveredByAnyDirOrExact(dir_rel, ctx.deletable_ignored);
+    if (statRelAtRootNoFollow(io, root_dir, dir_rel)) |dir_st| {
+        if (anyPathMatchesInodeAtRoot(io, root_dir, ctx.seed_rel_paths, dir_st.inode)) {
+            return error.UnexpectedDirectory;
+        }
+        if (!ctx.clean_build and anyPathMatchesInodeAtRoot(io, root_dir, ctx.ephemeral_rel_paths, dir_st.inode)) {
+            return error.UnexpectedDirectory;
+        }
+        if (!covered_by_deletable_ignored and
+            anyPathMatchesInodeAtRoot(io, root_dir, ctx.deletable_ignored, dir_st.inode))
+        {
+            covered_by_deletable_ignored = true;
         }
     }
 
     var iter = dir.iterate();
     while (try iter.next(io)) |entry| {
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-        if (std.mem.eql(u8, entry.name, ".git")) return error.UnexpectedDirectory;
+        if (std.ascii.eqlIgnoreCase(entry.name, ".git")) return error.UnexpectedDirectory;
 
         const child_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_rel, entry.name });
         defer allocator.free(child_rel);
@@ -706,25 +1028,28 @@ fn verifyDirTreeAllDeletable(
         if (kind == .directory) {
             var sub = try openChildDirNoFollow(io, dir, entry.name);
             defer sub.close(io);
-            try verifyDirTreeAllDeletable(allocator, io, root_dir, sub, child_rel, ctx);
+            try verifyDirTreeAllDeletable(allocator, io, root_dir, sub, child_rel, ctx, covered_by_deletable_ignored, depth + 1);
         } else if (kind == .file or kind == .sym_link) {
             if (isPathOrParentOfAny(child_rel, ctx.seed_rel_paths)) return error.UnexpectedDirectory;
             if (!ctx.clean_build and seeds.matchesAnyPattern(child_rel, ctx.ephemeral_rel_paths)) {
                 return error.UnexpectedDirectory;
             }
             if (!covered_by_deletable_ignored and !isNonDirScheduledForDelete(ctx, child_rel)) {
-                if (hasNonAsciiBytes(child_rel)) {
-                    if (child_inode == null) {
-                        const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                            error.FileNotFound => continue,
-                            else => return err,
-                        };
-                        child_inode = st.inode;
-                    }
-                    if (isNonDirScheduledForDeleteByInode(io, root_dir, ctx, child_rel, child_inode)) {
-                        continue;
-                    }
+                if (child_inode == null) {
+                    const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                        error.FileNotFound => continue,
+                        else => return err,
+                    };
+                    child_inode = st.inode;
                 }
+                if (isNonDirScheduledForDeleteByInode(io, root_dir, ctx, child_rel, child_inode)) {
+                    continue;
+                }
+                return error.UnexpectedDirectory;
+            }
+        } else if (isEphemeralSpecialKind(kind)) {
+            if (isPathOrParentOfAny(child_rel, ctx.seed_rel_paths)) return error.UnexpectedDirectory;
+            if (!ctx.clean_build and seeds.matchesAnyPattern(child_rel, ctx.ephemeral_rel_paths)) {
                 return error.UnexpectedDirectory;
             }
         } else {
@@ -758,21 +1083,28 @@ fn checkTargetNonDirLeafSafe(
 
     var leaf_dir = try openChildDirNoFollow(io, ph.dir, ph.leaf);
     defer leaf_dir.close(io);
-    try verifyDirTreeAllDeletable(allocator, io, root_dir, leaf_dir, rel_path, ctx);
+    try verifyDirTreeAllDeletable(allocator, io, root_dir, leaf_dir, rel_path, ctx, false, 0);
 }
 
-fn pruneEmptyDirTreeAt(allocator: std.mem.Allocator, io: Io, parent: Dir, name: []const u8) !void {
+fn pruneEmptyDirTreeAt(allocator: std.mem.Allocator, io: Io, parent: Dir, name: []const u8, depth: usize) !void {
+    if (depth > max_dir_walk_depth) return error.UnexpectedDirectory;
     var child = openChildDirNoFollow(io, parent, name) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
     var child_open = true;
     defer if (child_open) child.close(io);
+    ensureDirOwnerWritable(io, child);
 
     var subdirs: std.ArrayList([]u8) = .empty;
     defer {
         for (subdirs.items) |s| allocator.free(s);
         subdirs.deinit(allocator);
+    }
+    var specials: std.ArrayList([]u8) = .empty;
+    defer {
+        for (specials.items) |s| allocator.free(s);
+        specials.deinit(allocator);
     }
 
     var iter = child.iterate();
@@ -788,16 +1120,32 @@ fn pruneEmptyDirTreeAt(allocator: std.mem.Allocator, io: Io, parent: Dir, name: 
             },
             else => entry.kind,
         };
-        if (kind != .directory) return error.UnexpectedDirectory;
-        const dup = try allocator.dupe(u8, entry.name);
-        {
-            errdefer allocator.free(dup);
-            try subdirs.append(allocator, dup);
+        if (kind == .directory) {
+            const dup = try allocator.dupe(u8, entry.name);
+            {
+                errdefer allocator.free(dup);
+                try subdirs.append(allocator, dup);
+            }
+        } else if (isEphemeralSpecialKind(kind)) {
+            const dup = try allocator.dupe(u8, entry.name);
+            {
+                errdefer allocator.free(dup);
+                try specials.append(allocator, dup);
+            }
+        } else {
+            return error.UnexpectedDirectory;
         }
     }
 
+    for (specials.items) |sp_name| {
+        child.deleteFile(io, sp_name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+
     for (subdirs.items) |sub_name| {
-        try pruneEmptyDirTreeAt(allocator, io, child, sub_name);
+        try pruneEmptyDirTreeAt(allocator, io, child, sub_name, depth + 1);
     }
 
     child.close(io);
@@ -822,13 +1170,14 @@ fn prepareTargetNonDirLeafAtRoot(
         else => return err,
     };
     defer ph.deinit(io);
+    if (ph.owned) ensureDirOwnerWritable(io, ph.dir);
 
     const st = ph.dir.statFile(io, ph.leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
     switch (st.kind) {
-        .directory => try pruneEmptyDirTreeAt(allocator, io, ph.dir, ph.leaf),
+        .directory => try pruneEmptyDirTreeAt(allocator, io, ph.dir, ph.leaf, 0),
         .sym_link => {
             ph.dir.deleteFile(io, ph.leaf) catch |err| switch (err) {
                 error.FileNotFound => {},
@@ -954,6 +1303,7 @@ pub fn rollbackWorkspace(
 
     var untracked_set = try collectNullSeparatedSet(allocator, untracked_res.stdout);
     defer freeStringSet(allocator, &untracked_set);
+    try runner.filterPhantomUntrackedSet(allocator, io, root_dir, &current_tracked_map, &untracked_set);
 
     // 4. Read ignored files/dirs (collapsed via --directory).
     var ignored_res = try runner.runExtGit(
@@ -982,6 +1332,13 @@ pub fn rollbackWorkspace(
             }
         }
     }
+
+    var target_ancestor_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
+    defer target_ancestor_inodes.deinit(allocator);
+    var target_ancestors_loaded = false;
+
+    var outgoing_dir_shells: std.ArrayList([]const u8) = .empty;
+    defer outgoing_dir_shells.deinit(allocator);
 
     // 5. Pre-validate symlink containment and unexpected file-to-dir transitions BEFORE `git add -A`
     //    or any mutation (catches tracked dir replaced by symlink to outside even before staging).
@@ -1014,7 +1371,18 @@ pub fn rollbackWorkspace(
             const is_dir_like = kv.value_ptr.*;
             const parent_is_dir = try checkParentDirSafe(allocator, io, root_dir, rel, &checked_dirs, del_ctx, false);
             if (parent_is_dir and !is_dir_like and !target_map.contains(rel) and !hasMapDescendant(TargetEntry, &target_map, rel)) {
-                try checkLeafNotUnexpectedDir(io, root_dir, rel);
+                if (try classifyOutgoingTrackedNonDirLeaf(
+                    allocator,
+                    io,
+                    root_dir,
+                    rel,
+                    del_ctx,
+                    &target_map,
+                    &target_ancestor_inodes,
+                    &target_ancestors_loaded,
+                )) {
+                    try outgoing_dir_shells.append(allocator, rel);
+                }
             }
         }
 
@@ -1053,31 +1421,40 @@ pub fn rollbackWorkspace(
     var remove_from_index_set: std.StringHashMapUnmanaged(void) = .empty;
     defer remove_from_index_set.deinit(allocator);
 
-    // 6. Stage current worktree into real index (or temp copy during dry_run) so unchanged
-    //    tracked entries retain their warm stat cache and are excluded from diff-index.
-    var temp_idx: ?runner.TempIndex = if (opts.dry_run)
-        try runner.createTempIndexCopy(allocator, io, env)
-    else
-        null;
-    defer if (temp_idx) |*ti| ti.deinit(allocator, io);
-    const stage_env = if (temp_idx) |ti| ti.env else env;
-
-    {
-        var add_res = try runner.runExtGit(allocator, io, stage_env, &.{ "add", "-A" }, false);
+    // 6-7. Compute diff against target commit with `--no-renames` (`<status>\0<path>\0`).
+    //      - `opts.dry_run == true` is strictly zero-write (zero temp index file in `nodes/<id>/`,
+    //        zero `git add -A`, zero loose blob writes into `<git_dir>/objects/`, `0o555`-safe).
+    //      - `opts.dry_run == false` stages into `env.index_file` so unchanged tracked entries
+    //        retain their warm stat cache across `diff-index` and `checkout-index`.
+    var diff_res = if (opts.dry_run) blk: {
+        var dr = try runner.runExtGit(
+            allocator,
+            io,
+            env,
+            &.{ "-c", "diff.autoRefreshIndex=false", "diff", "--name-status", "--no-renames", "-z", &target_sha, "--" },
+            true,
+        );
+        errdefer dr.deinit(allocator);
+        if (dr.exit_code != 0) return error.GitFailed;
+        break :blk dr;
+    } else blk: {
+        var add_res = try runner.runExtGit(allocator, io, env, &.{ "add", "-A" }, false);
         defer add_res.deinit(allocator);
         if (add_res.exit_code != 0) return error.GitFailed;
-    }
+        try runner.deduplicateIndexAliases(allocator, io, env);
 
-    // 7. Compute exact diff against target commit with `--no-renames` so every record is `<status>\0<path>\0`.
-    var diff_res = try runner.runExtGit(
-        allocator,
-        io,
-        stage_env,
-        &.{ "diff-index", "--cached", "--name-status", "--no-renames", "-z", &target_sha },
-        true,
-    );
+        var di = try runner.runExtGit(
+            allocator,
+            io,
+            env,
+            &.{ "diff-index", "--cached", "--name-status", "--no-renames", "-z", &target_sha },
+            true,
+        );
+        errdefer di.deinit(allocator);
+        if (di.exit_code != 0) return error.GitFailed;
+        break :blk di;
+    };
     defer diff_res.deinit(allocator);
-    if (diff_res.exit_code != 0) return error.GitFailed;
 
     var diff_pos: usize = 0;
     while (diff_pos < diff_res.stdout.len) {
@@ -1096,7 +1473,14 @@ pub fn rollbackWorkspace(
 
         switch (status_str[0]) {
             'M', 'D', 'T' => {
-                if (target_map.getKey(norm)) |key| {
+                if (target_map.getPtr(norm)) |te_ptr| {
+                    if (opts.dry_run) {
+                        const check_disk = (status_str[0] != 'D') or untracked_set.contains(norm);
+                        if (check_disk and worktreeEntryMatchesTarget(io, root_dir, norm, te_ptr.*)) {
+                            continue;
+                        }
+                    }
+                    const key = target_map.getKey(norm).?;
                     report.tracked_restored += 1;
                     try restore_paths.append(allocator, key);
                     if (status_str[0] == 'T') {
@@ -1264,22 +1648,36 @@ pub fn rollbackWorkspace(
             try deleteEntryAtRoot(allocator, io, root_dir, rel, false);
         }
 
+        const prune_ctx: PruneParentCtx = .{
+            .allocator = allocator,
+            .target_map = &target_map,
+            .target_ancestor_inodes = &target_ancestor_inodes,
+            .target_ancestors_loaded = &target_ancestors_loaded,
+            .seed_rel_paths = seed_rel_paths,
+            .ephemeral_rel_paths = ephemeral_rel_paths,
+            .clean_build = opts.clean_build,
+        };
+
         // Prune empty parent directories BEFORE checkout so dir->file transitions succeed cleanly.
         for (to_delete_tracked.items) |rel| {
-            pruneEmptyParentsAtRoot(io, root_dir, rel, seed_rel_paths, ephemeral_rel_paths);
+            pruneEmptyParentsAtRoot(io, root_dir, rel, &prune_ctx);
         }
         for (to_delete_untracked.items) |rel| {
-            pruneEmptyParentsAtRoot(io, root_dir, rel, seed_rel_paths, ephemeral_rel_paths);
+            pruneEmptyParentsAtRoot(io, root_dir, rel, &prune_ctx);
         }
         if (opts.clean_build) {
             for (to_delete_ephemeral.items) |rel| {
-                pruneEmptyParentsAtRoot(io, root_dir, rel, seed_rel_paths, ephemeral_rel_paths);
+                pruneEmptyParentsAtRoot(io, root_dir, rel, &prune_ctx);
             }
         }
         if (opts.clean_ignored) {
             for (to_delete_ignored.items) |rel| {
-                pruneEmptyParentsAtRoot(io, root_dir, rel, seed_rel_paths, ephemeral_rel_paths);
+                pruneEmptyParentsAtRoot(io, root_dir, rel, &prune_ctx);
             }
+        }
+        for (outgoing_dir_shells.items) |rel| {
+            try pruneOutgoingDirShellAtRoot(allocator, io, root_dir, rel);
+            pruneEmptyParentsAtRoot(io, root_dir, rel, &prune_ctx);
         }
 
         // Remove any remaining empty directory shells (or conflicting symlink/file leaves) at
@@ -1330,6 +1728,14 @@ pub fn rollbackWorkspace(
             );
             defer ui_res.deinit(allocator);
             if (ui_res.exit_code != 0) return error.GitFailed;
+        }
+
+        // Ensure any existing read-only ancestor directories of restored paths are owner-writable
+        // before `git checkout-index` writes/unlinks leaves inside them.
+        for (restore_paths.items) |rel| {
+            var ph = openParentDirNoFollow(io, root_dir, rel) catch continue;
+            if (ph.owned) ensureDirOwnerWritable(io, ph.dir);
+            ph.deinit(io);
         }
 
         // Check out ONLY the changed/added tracked paths (unchanged files stay CoW/untouched).

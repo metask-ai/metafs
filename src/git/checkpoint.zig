@@ -428,7 +428,7 @@ pub fn isWorkTreeCleanAgainst(
     var ls_res = try runner.runExtGit(allocator, io, env, lsOthersArgs(env.ephemeral_excludes), true);
     defer ls_res.deinit(allocator);
     if (ls_res.exit_code != 0) return error.GitFailed;
-    return !hasNonEphemeralUntracked(ls_res.stdout, env.ephemeral_excludes);
+    return !(try runner.hasNonEphemeralUntracked(allocator, io, env, ls_res.stdout));
 }
 
 const ResolveTreeCtx = struct {
@@ -452,15 +452,6 @@ fn resolveTreeThread(ctx: *ResolveTreeCtx) void {
         ctx.err = err;
         return;
     };
-}
-
-fn hasNonEphemeralUntracked(raw: []const u8, ephemeral_excludes: []const []const u8) bool {
-    var it = std.mem.splitScalar(u8, raw, 0);
-    while (it.next()) |rec| {
-        if (rec.len == 0) continue;
-        if (!runner.matchesAnyExcludePattern(rec, ephemeral_excludes)) return true;
-    }
-    return false;
 }
 
 fn parseUintPrefix(s: []const u8, expected_a: []const u8, expected_b: []const u8) ?u64 {
@@ -574,7 +565,7 @@ pub fn diffWorkspace(
         const diff_res = diff_ctx.result orelse break :blk null;
         const ls_res = ls_ctx.result orelse break :blk null;
         if (diff_res.exit_code != 0 or ls_res.exit_code != 0) break :blk null;
-        if (hasNonEphemeralUntracked(ls_res.stdout, env.ephemeral_excludes)) break :blk null;
+        if (try runner.hasNonEphemeralUntracked(allocator, io, env, ls_res.stdout)) break :blk null;
 
         if (stat_only) {
             const summary = parseDiffStatSummary(diff_res.stdout) orelse break :blk null;

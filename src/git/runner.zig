@@ -1,6 +1,7 @@
 //! External Git command runner and plumbing helpers (DESIGN.md §5.1).
 //! Pure Zig 0.16.0 with zero libc dependency so `git` cross-compiles cleanly to Linux musl.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const core = @import("core");
 const Io = std.Io;
@@ -496,6 +497,160 @@ fn execGitWithStdinMaybeRetryObjWrite(
     }
 }
 
+fn hasAsciiAlpha(s: []const u8) bool {
+    for (s) |c| {
+        if (std.ascii.isAlphabetic(c)) return true;
+    }
+    return false;
+}
+
+fn countAsciiAlpha(s: []const u8) usize {
+    var n: usize = 0;
+    for (s) |c| {
+        if (std.ascii.isAlphabetic(c)) n += 1;
+    }
+    return n;
+}
+
+fn makeCaseFlippedProbe(dst: []u8, src: []const u8, variant: u2) ?[]const u8 {
+    if (src.len == 0 or src.len > dst.len) return null;
+    var alpha_idx: usize = 0;
+    var flipped = false;
+    for (src, 0..) |c, i| {
+        if (std.ascii.isAlphabetic(c)) {
+            const do_flip = switch (variant) {
+                0 => (alpha_idx & 1) == 0,
+                1 => true,
+                2 => (alpha_idx & 1) == 1,
+                3 => alpha_idx == 0,
+            };
+            if (do_flip) {
+                dst[i] = if (std.ascii.isUpper(c)) std.ascii.toLower(c) else std.ascii.toUpper(c);
+                flipped = true;
+            } else {
+                dst[i] = c;
+            }
+            alpha_idx += 1;
+        } else {
+            dst[i] = c;
+        }
+    }
+    if (!flipped or std.mem.eql(u8, dst[0..src.len], src)) return null;
+    return dst[0..src.len];
+}
+
+fn probeDirIgnoreCase(io: Io, dir: Dir) ?bool {
+    var cand_buf: [256]u8 = undefined;
+    var cand_len: usize = 0;
+    var have_cand = false;
+    var saw_icase_sibling = false;
+    var scanned: usize = 0;
+    var probe_buf: [256]u8 = undefined;
+
+    var iter = dir.iterate();
+    while (scanned < 64) : (scanned += 1) {
+        const entry = (iter.next(io) catch break) orelse break;
+        if (entry.name.len == 0 or entry.name.len > probe_buf.len) continue;
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        if (!hasAsciiAlpha(entry.name)) continue;
+
+        const kind: File.Kind = switch (entry.kind) {
+            .unknown => blk: {
+                const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+                break :blk st.kind;
+            },
+            else => entry.kind,
+        };
+
+        // POSIX directories cannot be hardlinked: equal inodes across distinct casings is 100% decisive.
+        if (kind == .directory) {
+            const st1 = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            const probe = makeCaseFlippedProbe(&probe_buf, entry.name, 0) orelse continue;
+            const st2 = dir.statFile(io, probe, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return false,
+                else => continue,
+            };
+            return st1.inode == st2.inode;
+        }
+
+        if (!have_cand) {
+            @memcpy(cand_buf[0..entry.name.len], entry.name);
+            cand_len = entry.name.len;
+            have_cand = true;
+        } else if (std.ascii.eqlIgnoreCase(entry.name, cand_buf[0..cand_len]) and
+            !std.mem.eql(u8, entry.name, cand_buf[0..cand_len]))
+        {
+            // Two distinct case-colliding entries stored simultaneously in one directory => case-sensitive FS.
+            saw_icase_sibling = true;
+        }
+    }
+
+    if (saw_icase_sibling) return false;
+    if (!have_cand) return null;
+
+    const cand = cand_buf[0..cand_len];
+    const st1 = dir.statFile(io, cand, .{ .follow_symlinks = false }) catch return null;
+    const probe0 = makeCaseFlippedProbe(&probe_buf, cand, 0) orelse return null;
+    const st2 = dir.statFile(io, probe0, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return null,
+    };
+    if (st1.inode != st2.inode) return false;
+
+    if (countAsciiAlpha(cand) >= 2) {
+        var probe2_buf: [256]u8 = undefined;
+        if (makeCaseFlippedProbe(&probe2_buf, cand, 2)) |probe2| {
+            const st3 = dir.statFile(io, probe2, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return false,
+                else => return null,
+            };
+            return st1.inode == st3.inode;
+        }
+    }
+    return true;
+}
+
+/// Probes whether `work_tree`'s underlying filesystem resolves ASCII case-insensitively
+/// without creating or mutating any files (zero writes, zero heap allocations, zero libc).
+pub fn probeWorkTreeIgnoreCase(io: Io, work_tree: []const u8) bool {
+    if (work_tree.len > 0) {
+        if (Dir.cwd().openDir(io, work_tree, .{ .iterate = true, .follow_symlinks = false })) |wt_val| {
+            var wt_dir = wt_val;
+            defer wt_dir.close(io);
+            if (probeDirIgnoreCase(io, wt_dir)) |res| return res;
+        } else |_| {}
+
+        // Fallback for empty worktrees with no ASCII-named entries: probe ancestor directory leaves.
+        var cur_path: []const u8 = trimTrailingSlashesExceptRoot(work_tree);
+        var probe_buf: [256]u8 = undefined;
+        var depth: usize = 0;
+        while (depth < 64) : (depth += 1) {
+            const base = Dir.path.basename(cur_path);
+            const parent_raw = Dir.path.dirname(cur_path) orelse break;
+            const parent_path = if (parent_raw.len == 0) "." else parent_raw;
+            if (base.len > 0 and base.len <= probe_buf.len and hasAsciiAlpha(base)) {
+                if (Dir.cwd().openDir(io, parent_path, .{ .follow_symlinks = false })) |pdir_val| {
+                    var pdir = pdir_val;
+                    defer pdir.close(io);
+                    if (pdir.statFile(io, base, .{ .follow_symlinks = false })) |st1| {
+                        if (makeCaseFlippedProbe(&probe_buf, base, 0)) |probe| {
+                            if (pdir.statFile(io, probe, .{ .follow_symlinks = false })) |st2| {
+                                return st1.inode == st2.inode;
+                            } else |err| switch (err) {
+                                error.FileNotFound => return false,
+                                else => {},
+                            }
+                        }
+                    } else |_| {}
+                } else |_| {}
+            }
+            if (std.mem.eql(u8, parent_raw, cur_path)) break;
+            cur_path = parent_raw;
+        }
+    }
+    return comptime (builtin.os.tag == .macos or builtin.os.tag == .windows);
+}
+
 /// Runs `git` against an isolated external workspace (zero `.git` inside `env.work_tree`),
 /// feeding `stdin_data` to standard input.
 pub fn runExtGitWithStdin(
@@ -538,12 +693,15 @@ fn runExtGitWithStdinOpts(
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
 
+    const ignore_case = probeWorkTreeIgnoreCase(io, env.work_tree);
     try argv.appendSlice(allocator, &.{
         git_exe,
         "-c",
         if (env.check_stat_minimal) "core.checkStat=minimal" else "core.checkStat=default",
         "-c",
         "core.fileMode=true",
+        "-c",
+        if (ignore_case) "core.ignorecase=true" else "core.ignorecase=false",
         "-c",
         "core.quotepath=false",
         "-c",
@@ -553,6 +711,9 @@ fn runExtGitWithStdinOpts(
         "-c",
         "core.untrackedCache=true",
     });
+    if (comptime builtin.os.tag == .macos) {
+        try argv.appendSlice(allocator, &.{ "-c", "core.precomposeUnicode=true" });
+    }
     try argv.appendSlice(allocator, args);
 
     return execGitWithStdinMaybeRetryObjWrite(allocator, io, argv.items, .{ .path = env.work_tree }, &env_map, stdin_data, isRetryableObjWriteCmd(args));
@@ -610,12 +771,15 @@ fn runExtGitOpts(
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
 
+    const ignore_case = probeWorkTreeIgnoreCase(io, env.work_tree);
     try argv.appendSlice(allocator, &.{
         git_exe,
         "-c",
         if (env.check_stat_minimal) "core.checkStat=minimal" else "core.checkStat=default",
         "-c",
         "core.fileMode=true",
+        "-c",
+        if (ignore_case) "core.ignorecase=true" else "core.ignorecase=false",
         "-c",
         "core.quotepath=false",
         "-c",
@@ -625,6 +789,9 @@ fn runExtGitOpts(
         "-c",
         "core.untrackedCache=true",
     });
+    if (comptime builtin.os.tag == .macos) {
+        try argv.appendSlice(allocator, &.{ "-c", "core.precomposeUnicode=true" });
+    }
     try argv.appendSlice(allocator, args);
 
     return execGitMaybeRetryObjWrite(allocator, io, argv.items, .{ .path = env.work_tree }, &env_map, isRetryableObjWriteCmd(args));
@@ -943,11 +1110,742 @@ fn allCandidatesIgnored(
     return seen.count() == 0;
 }
 
+const Stage0IndexEntry = struct {
+    mode: u32,
+    sha_hex: [40]u8,
+    path: []const u8,
+};
+
+const AsciiIgnoreCaseContext = struct {
+    pub fn hash(_: @This(), s: []const u8) u64 {
+        var h = std.hash.Wyhash.init(0);
+        var buf: [64]u8 = undefined;
+        var i: usize = 0;
+        while (i < s.len) {
+            const n = @min(buf.len, s.len - i);
+            for (s[i .. i + n], 0..) |c, j| {
+                buf[j] = std.ascii.toLower(c);
+            }
+            h.update(buf[0..n]);
+            i += n;
+        }
+        return h.final();
+    }
+
+    pub fn eql(_: @This(), a: []const u8, b: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(a, b);
+    }
+};
+
+fn sliceHasNonAscii(s: []const u8) bool {
+    for (s) |b| {
+        if (b >= 0x80) return true;
+    }
+    return false;
+}
+
+fn formatIndexModeStr(mode: u32) []const u8 {
+    return switch (mode) {
+        0o100755 => "100755",
+        0o120000 => "120000",
+        0o160000 => "160000",
+        else => "100644",
+    };
+}
+
+fn parseIndexStage0V2V3(
+    arena: std.mem.Allocator,
+    bytes: []const u8,
+) !?[]Stage0IndexEntry {
+    if (bytes.len < 32) return null;
+    if (!std.mem.eql(u8, bytes[0..4], "DIRC")) return null;
+    const version = std.mem.readInt(u32, bytes[4..8], .big);
+    if (version != 2 and version != 3) return null;
+
+    const entry_count_u32 = std.mem.readInt(u32, bytes[8..12], .big);
+    const entry_count: usize = entry_count_u32;
+    const body_end = bytes.len - 20;
+    if (entry_count == 0) return &.{};
+    if (entry_count > (body_end - 12) / 62) return null;
+
+    const out = try arena.alloc(Stage0IndexEntry, entry_count);
+    var offset: usize = 12;
+    for (0..entry_count) |i| {
+        if (offset + 62 > body_end) return null;
+        const entry_start = offset;
+        const mode = std.mem.readInt(u32, bytes[entry_start + 24 ..][0..4], .big);
+        const sha1: [20]u8 = bytes[entry_start + 40 ..][0..20].*;
+        const flags = std.mem.readInt(u16, bytes[entry_start + 60 ..][0..2], .big);
+        if (((flags >> 12) & 0x3) != 0) return null; // unmerged stage != 0
+
+        var cursor = entry_start + 62;
+        if ((flags & 0x4000) != 0) {
+            if (version < 3 or cursor + 2 > body_end) return null;
+            cursor += 2;
+        }
+        const name_len = flags & 0x0FFF;
+        const name_end = if (name_len < 0x0FFF) blk: {
+            const cand = cursor + name_len;
+            if (cand >= body_end or bytes[cand] != 0) return null;
+            break :blk cand;
+        } else blk: {
+            const nul_rel = std.mem.indexOfScalar(u8, bytes[cursor..body_end], 0) orelse return null;
+            break :blk cursor + nul_rel;
+        };
+        const path = bytes[cursor..name_end];
+        if (path.len == 0) return null;
+        offset = entry_start + (((name_end - entry_start) + 8) & ~@as(usize, 7));
+        if (offset > body_end) return null;
+
+        out[i] = .{
+            .mode = mode,
+            .sha_hex = std.fmt.bytesToHex(sha1, .lower),
+            .path = path,
+        };
+    }
+    return out;
+}
+
+fn readIndexStage0Entries(
+    allocator: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+) !?[]Stage0IndexEntry {
+    const max_idx_bytes: usize = 256 * 1024 * 1024;
+    if (Dir.cwd().readFileAlloc(io, env.index_file, arena, .limited(max_idx_bytes))) |bytes| {
+        if (try parseIndexStage0V2V3(arena, bytes)) |entries| {
+            return entries;
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => return &.{},
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+
+    // Fallback for DIRC v4 or non-standard index extensions.
+    var ls_res = try runExtGit(allocator, io, env, &.{ "ls-files", "-s", "-z" }, true);
+    defer ls_res.deinit(allocator);
+    if (ls_res.exit_code != 0) return null;
+
+    var list: std.ArrayList(Stage0IndexEntry) = .empty;
+    var it = std.mem.splitScalar(u8, ls_res.stdout, 0);
+    while (it.next()) |rec| {
+        if (rec.len == 0) continue;
+        const tab = std.mem.indexOfScalar(u8, rec, '\t') orelse continue;
+        const meta = rec[0..tab];
+        const path = rec[tab + 1 ..];
+        if (path.len == 0) continue;
+        const sp1 = std.mem.indexOfScalar(u8, meta, ' ') orelse continue;
+        const sp2 = std.mem.indexOfScalarPos(u8, meta, sp1 + 1, ' ') orelse continue;
+        const mode_str = meta[0..sp1];
+        const sha_str = meta[sp1 + 1 .. sp2];
+        const stage_str = meta[sp2 + 1 ..];
+        if (!std.mem.eql(u8, stage_str, "0")) return null;
+        const sha_hex = parseShaHex(sha_str) orelse continue;
+        const mode = std.fmt.parseInt(u32, mode_str, 8) catch 0o100644;
+        try list.append(arena, .{
+            .mode = mode,
+            .sha_hex = sha_hex,
+            .path = try arena.dupe(u8, path),
+        });
+    }
+    return try list.toOwnedSlice(arena);
+}
+
+fn hasAsciiCaseCollisionInEntries(
+    arena: std.mem.Allocator,
+    entries: []const Stage0IndexEntry,
+) !bool {
+    const ICaseSet = std.HashMapUnmanaged([]const u8, void, AsciiIgnoreCaseContext, std.hash_map.default_max_load_percentage);
+    var seen_dirs: ICaseSet = .empty;
+    var seen_files: ICaseSet = .empty;
+    var prev_path: []const u8 = "";
+
+    for (entries) |entry| {
+        const p = entry.path;
+        var pos: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, p, pos, '/')) |sep| {
+            const dir_p = p[0..sep];
+            if (!(prev_path.len > sep and std.mem.startsWith(u8, prev_path, p[0 .. sep + 1]))) {
+                const gop = try seen_dirs.getOrPut(arena, dir_p);
+                if (gop.found_existing and !std.mem.eql(u8, gop.key_ptr.*, dir_p)) return true;
+            }
+            pos = sep + 1;
+        }
+        const gop = try seen_files.getOrPut(arena, p);
+        if (gop.found_existing and !std.mem.eql(u8, gop.key_ptr.*, p)) return true;
+        prev_path = p;
+    }
+    return false;
+}
+
+const SplitAtDepth = struct {
+    parent_prefix: []const u8,
+    comp: []const u8,
+    rest: ?[]const u8,
+};
+
+fn splitPathAtDepth(path: []const u8, depth: usize) ?SplitAtDepth {
+    var d: usize = 0;
+    var start: usize = 0;
+    while (d < depth) : (d += 1) {
+        const sep = std.mem.indexOfScalarPos(u8, path, start, '/') orelse return null;
+        start = sep + 1;
+    }
+    if (start >= path.len) return null;
+    const parent_prefix = if (depth == 0) "" else path[0 .. start - 1];
+    if (std.mem.indexOfScalarPos(u8, path, start, '/')) |next_sep| {
+        return .{
+            .parent_prefix = parent_prefix,
+            .comp = path[start..next_sep],
+            .rest = path[next_sep + 1 ..],
+        };
+    }
+    return .{
+        .parent_prefix = parent_prefix,
+        .comp = path[start..],
+        .rest = null,
+    };
+}
+
+fn openSubDirAtRootNoFollow(io: Io, root_dir: Dir, rel_dir: []const u8) ?Dir {
+    var cur = root_dir;
+    var cur_owned = false;
+    errdefer if (cur_owned) cur.close(io);
+
+    var it = std.mem.splitScalar(u8, rel_dir, '/');
+    while (it.next()) |comp| {
+        if (comp.len == 0) continue;
+        const next = cur.openDir(io, comp, .{
+            .iterate = true,
+            .follow_symlinks = false,
+        }) catch {
+            if (cur_owned) cur.close(io);
+            return null;
+        };
+        if (cur_owned) cur.close(io);
+        cur = next;
+        cur_owned = true;
+    }
+    return if (cur_owned) cur else null;
+}
+
+fn childrenMayAlias(arena: std.mem.Allocator, comps: []const []const u8) !bool {
+    if (comps.len < 2) return false;
+    for (comps) |c| {
+        if (sliceHasNonAscii(c)) return true;
+    }
+    const ICaseSet = std.HashMapUnmanaged([]const u8, void, AsciiIgnoreCaseContext, std.hash_map.default_max_load_percentage);
+    var seen: ICaseSet = .empty;
+    for (comps) |c| {
+        const gop = try seen.getOrPut(arena, c);
+        if (gop.found_existing and !std.mem.eql(u8, gop.key_ptr.*, c)) return true;
+    }
+    return false;
+}
+
+fn validateWorkTreeRelStrict(raw_path: []const u8) ?[]const u8 {
+    if (std.mem.indexOfScalar(u8, raw_path, 0) != null) return null;
+    var trimmed = normalizeRelPath(raw_path);
+    while (trimmed.len > 0 and trimmed[trimmed.len - 1] == '/') {
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    if (trimmed.len == 0 or trimmed[0] == '/') return null;
+    var it = std.mem.splitScalar(u8, trimmed, '/');
+    while (it.next()) |comp| {
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) {
+            return null;
+        }
+    }
+    return trimmed;
+}
+
+fn dirContainsExactEntryName(io: Io, dir: Dir, want: []const u8) bool {
+    var iter = dir.iterate();
+    while (iter.next(io) catch return false) |entry| {
+        if (std.mem.eql(u8, entry.name, want)) return true;
+    }
+    return false;
+}
+
+/// Returns `true` iff every path component of `rel_path` literally appears as exact raw bytes
+/// in `readdir` (`O_NOFOLLOW` from `root_dir`). Distinguishes genuine on-disk files/hardlinks
+/// from NFC strings synthesized by Git's `precompose_utf8_readdir` over NFD on-disk paths.
+pub fn pathExistsExactInReaddir(io: Io, root_dir: Dir, rel_path: []const u8) bool {
+    const trimmed = validateWorkTreeRelStrict(rel_path) orelse return false;
+    var comp_count: usize = 0;
+    var count_it = std.mem.splitScalar(u8, trimmed, '/');
+    while (count_it.next()) |_| comp_count += 1;
+
+    var cur = root_dir;
+    var cur_owned = false;
+    defer if (cur_owned) cur.close(io);
+
+    var it = std.mem.splitScalar(u8, trimmed, '/');
+    var idx: usize = 0;
+    while (it.next()) |comp| : (idx += 1) {
+        if (!dirContainsExactEntryName(io, cur, comp)) return false;
+        if (idx + 1 < comp_count) {
+            const next = cur.openDir(io, comp, .{
+                .iterate = true,
+                .follow_symlinks = false,
+            }) catch return false;
+            if (cur_owned) cur.close(io);
+            cur = next;
+            cur_owned = true;
+        }
+    }
+    return true;
+}
+
+fn statWorkTreeRelNoFollow(io: Io, root_dir: Dir, rel_path: []const u8) ?File.Stat {
+    const trimmed = validateWorkTreeRelStrict(rel_path) orelse return null;
+    var comp_count: usize = 0;
+    var count_it = std.mem.splitScalar(u8, trimmed, '/');
+    while (count_it.next()) |_| comp_count += 1;
+
+    var cur = root_dir;
+    var cur_owned = false;
+    defer if (cur_owned) cur.close(io);
+
+    var it = std.mem.splitScalar(u8, trimmed, '/');
+    var idx: usize = 0;
+    while (it.next()) |comp| : (idx += 1) {
+        if (idx + 1 < comp_count) {
+            const next = cur.openDir(io, comp, .{
+                .iterate = true,
+                .follow_symlinks = false,
+            }) catch return null;
+            if (cur_owned) cur.close(io);
+            cur = next;
+            cur_owned = true;
+        } else {
+            return cur.statFile(io, comp, .{ .follow_symlinks = false }) catch null;
+        }
+    }
+    return null;
+}
+
+/// Removes phantom `core.precomposeUnicode=true` untracked aliases from `untracked_set` when an
+/// index tracks NFD paths (e.g. authored on Linux) whose `O_NOFOLLOW` inodes match on disk while
+/// the precomposed NFC spelling is absent from raw `readdir`.
+/// Zero syscalls and zero allocations when `untracked_set` has no non-ASCII entries.
+pub fn filterPhantomUntrackedSet(
+    allocator: std.mem.Allocator,
+    io: Io,
+    root_dir: Dir,
+    current_tracked: *const std.StringHashMapUnmanaged(bool),
+    untracked_set: *std.StringHashMapUnmanaged(void),
+) !void {
+    if (current_tracked.count() == 0 or untracked_set.count() == 0) return;
+
+    var any_non_ascii_untracked = false;
+    var u_scan = untracked_set.keyIterator();
+    while (u_scan.next()) |k| {
+        if (sliceHasNonAscii(k.*)) {
+            any_non_ascii_untracked = true;
+            break;
+        }
+    }
+    if (!any_non_ascii_untracked) return;
+
+    const InodeType = @TypeOf(@as(File.Stat, undefined).inode);
+    var tracked_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
+    defer tracked_inodes.deinit(allocator);
+    var tracked_loaded = false;
+
+    var to_remove: std.ArrayList([]const u8) = .empty;
+    defer to_remove.deinit(allocator);
+
+    var u_it = untracked_set.keyIterator();
+    while (u_it.next()) |k_ptr| {
+        const u = k_ptr.*;
+        if (!sliceHasNonAscii(u)) continue;
+        if (pathExistsExactInReaddir(io, root_dir, u)) continue;
+
+        const st_u = statWorkTreeRelNoFollow(io, root_dir, u) orelse continue;
+        if (!tracked_loaded) {
+            var ct_it = current_tracked.iterator();
+            while (ct_it.next()) |kv| {
+                if (kv.value_ptr.*) continue;
+                if (statWorkTreeRelNoFollow(io, root_dir, kv.key_ptr.*)) |st_t| {
+                    try tracked_inodes.put(allocator, st_t.inode, {});
+                }
+            }
+            tracked_loaded = true;
+        }
+        if (tracked_inodes.contains(st_u.inode)) {
+            try to_remove.append(allocator, u);
+        }
+    }
+
+    for (to_remove.items) |u| {
+        if (untracked_set.fetchRemove(u)) |kv| {
+            allocator.free(kv.key);
+        }
+    }
+}
+
+/// Returns `true` iff `raw_ls_others` (`\0`-separated `git ls-files --others` output) contains at
+/// least one genuine non-ephemeral untracked entry, filtering out phantom `precomposeUnicode` NFC
+/// aliases of tracked NFD index entries.
+/// Zero syscalls and zero allocations when all non-ephemeral entries are ASCII (or none exist).
+pub fn hasNonEphemeralUntracked(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+    raw_ls_others: []const u8,
+) !bool {
+    var saw_non_ascii_cand = false;
+    var saw_dir_collapsed = false;
+    {
+        var it = std.mem.splitScalar(u8, raw_ls_others, 0);
+        while (it.next()) |rec| {
+            if (rec.len == 0) continue;
+            if (matchesAnyExcludePattern(rec, env.ephemeral_excludes)) continue;
+            if (!sliceHasNonAscii(rec)) return true;
+            saw_non_ascii_cand = true;
+            if (rec[rec.len - 1] == '/') saw_dir_collapsed = true;
+        }
+    }
+    if (!saw_non_ascii_cand) return false;
+
+    var root_dir = Dir.cwd().openDir(io, env.work_tree, .{
+        .iterate = true,
+        .follow_symlinks = false,
+    }) catch return true;
+    defer root_dir.close(io);
+
+    // If any non-ephemeral candidate literally exists under those exact bytes in raw `readdir`,
+    // it was not synthesized from an NFD tracked entry and is genuinely untracked.
+    {
+        var it = std.mem.splitScalar(u8, raw_ls_others, 0);
+        while (it.next()) |rec| {
+            if (rec.len == 0) continue;
+            if (matchesAnyExcludePattern(rec, env.ephemeral_excludes)) continue;
+            const norm = normalizeRelPath(rec);
+            if (norm.len == 0) continue;
+            if (pathExistsExactInReaddir(io, root_dir, norm)) return true;
+        }
+    }
+
+    // Expand `--directory`-collapsed NFD directory records (which could contain both tracked and
+    // genuinely untracked leaves) into leaf paths.
+    var expanded_res: ?RunResult = null;
+    defer if (expanded_res) |*r| r.deinit(allocator);
+    const leaf_raw: []const u8 = if (saw_dir_collapsed) blk: {
+        const res = try runExtGit(
+            allocator,
+            io,
+            env,
+            &.{ "ls-files", "--others", "--exclude-standard", "-z" },
+            true,
+        );
+        expanded_res = res;
+        if (res.exit_code != 0) return true;
+        break :blk res.stdout;
+    } else raw_ls_others;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const entries = (try readIndexStage0Entries(allocator, arena, io, env)) orelse return true;
+    const InodeType = @TypeOf(@as(File.Stat, undefined).inode);
+    var tracked_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
+    for (entries) |e| {
+        if ((e.mode & 0o170000) == 0o160000 or (e.mode & 0o170000) == 0o040000) continue;
+        if (statWorkTreeRelNoFollow(io, root_dir, e.path)) |st_t| {
+            try tracked_inodes.put(arena, st_t.inode, {});
+        }
+    }
+
+    var leaf_it = std.mem.splitScalar(u8, leaf_raw, 0);
+    while (leaf_it.next()) |rec| {
+        if (rec.len == 0) continue;
+        if (matchesAnyExcludePattern(rec, env.ephemeral_excludes)) continue;
+        const norm = normalizeRelPath(rec);
+        if (norm.len == 0) continue;
+        if (!sliceHasNonAscii(norm)) return true;
+        if (pathExistsExactInReaddir(io, root_dir, norm)) return true;
+        const st_u = statWorkTreeRelNoFollow(io, root_dir, norm) orelse return true;
+        if (!tracked_inodes.contains(st_u.inode)) return true;
+    }
+    return false;
+}
+
+/// Deduplicates phantom single-inode filesystem aliases in `env.index_file` (e.g. Linux-authored
+/// NFD paths + APFS `precomposeUnicode` NFC paths, or pre-existing dual-case paths resolving to
+/// one directory/file inode on a case-insensitive filesystem) while preserving real POSIX hardlinks
+/// (where both exact filenames literally appear in `readdir`).
+/// Zero syscalls and zero subprocesses when the index has no non-ASCII or case-colliding siblings.
+pub fn deduplicateIndexAliases(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const entries = (try readIndexStage0Entries(allocator, arena, io, env)) orelse return;
+    if (entries.len <= 1) return;
+
+    var has_non_ascii = false;
+    for (entries) |e| {
+        if (sliceHasNonAscii(e.path)) {
+            has_non_ascii = true;
+            break;
+        }
+    }
+    if (!has_non_ascii and !(try hasAsciiCaseCollisionInEntries(arena, entries))) {
+        return;
+    }
+
+    var root_dir = Dir.cwd().openDir(io, env.work_tree, .{
+        .iterate = true,
+        .follow_symlinks = false,
+    }) catch return;
+    defer root_dir.close(io);
+
+    const cur_paths = try arena.alloc([]const u8, entries.len);
+    const alive = try arena.alloc(bool, entries.len);
+    for (entries, 0..) |e, i| {
+        cur_paths[i] = e.path;
+        alive[i] = true;
+    }
+
+    const InodeType = @TypeOf(@as(File.Stat, undefined).inode);
+    const InodeKey = struct {
+        inode: InodeType,
+        is_dir: bool,
+    };
+
+    var any_rewritten = false;
+    var depth: usize = 0;
+    while (depth < 128) : (depth += 1) {
+        var dir_children: std.StringArrayHashMapUnmanaged(std.StringArrayHashMapUnmanaged(void)) = .empty;
+        var reached_depth = false;
+
+        for (cur_paths, 0..) |cp, i| {
+            if (!alive[i]) continue;
+            const sp = splitPathAtDepth(cp, depth) orelse continue;
+            reached_depth = true;
+            const gop = try dir_children.getOrPut(arena, sp.parent_prefix);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = .empty;
+            }
+            try gop.value_ptr.put(arena, sp.comp, {});
+        }
+        if (!reached_depth) break;
+
+        var remap_by_parent: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged([]const u8)) = .empty;
+
+        for (dir_children.keys(), dir_children.values()) |parent_prefix, *child_set| {
+            const comps = child_set.keys();
+            if (!(try childrenMayAlias(arena, comps))) continue;
+
+            var sub_owned: ?Dir = null;
+            if (parent_prefix.len > 0) {
+                sub_owned = openSubDirAtRootNoFollow(io, root_dir, parent_prefix) orelse continue;
+            }
+            defer if (sub_owned) |*d| d.close(io);
+            const dir_handle = if (sub_owned) |d| d else root_dir;
+
+            var disk_names: std.StringHashMapUnmanaged(void) = .empty;
+            var iter = dir_handle.iterate();
+            while (iter.next(io) catch null) |dent| {
+                if (std.mem.eql(u8, dent.name, ".") or std.mem.eql(u8, dent.name, "..")) continue;
+                if (!disk_names.contains(dent.name)) {
+                    try disk_names.put(arena, try arena.dupe(u8, dent.name), {});
+                }
+            }
+
+            var all_exact = true;
+            for (comps) |c| {
+                if (!disk_names.contains(c)) {
+                    all_exact = false;
+                    break;
+                }
+            }
+            if (all_exact) continue;
+
+            var by_inode: std.AutoArrayHashMapUnmanaged(InodeKey, std.ArrayList([]const u8)) = .empty;
+            for (comps) |c| {
+                const st = dir_handle.statFile(io, c, .{ .follow_symlinks = false }) catch continue;
+                const ikey: InodeKey = .{ .inode = st.inode, .is_dir = (st.kind == .directory) };
+                const gop = try by_inode.getOrPut(arena, ikey);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = .empty;
+                }
+                try gop.value_ptr.append(arena, c);
+            }
+
+            var local_remap: std.StringHashMapUnmanaged([]const u8) = .empty;
+            for (by_inode.values()) |*group| {
+                if (group.items.len < 2) continue;
+                var on_disk_winner: ?[]const u8 = null;
+                var on_disk_count: usize = 0;
+                for (group.items) |c| {
+                    if (disk_names.contains(c)) {
+                        on_disk_count += 1;
+                        if (on_disk_winner == null) on_disk_winner = c;
+                    }
+                }
+                // All distinct names physically present in `readdir` => real POSIX hardlinks.
+                if (on_disk_count == group.items.len) continue;
+
+                if (on_disk_winner) |winner| {
+                    for (group.items) |c| {
+                        if (!disk_names.contains(c)) {
+                            try local_remap.put(arena, c, winner);
+                        }
+                    }
+                } else {
+                    const Less = struct {
+                        fn lt(_: void, a: []const u8, b: []const u8) bool {
+                            return std.mem.order(u8, a, b) == .lt;
+                        }
+                    };
+                    std.mem.sortUnstable([]const u8, group.items, {}, Less.lt);
+                    const winner = group.items[0];
+                    for (group.items[1..]) |c| {
+                        try local_remap.put(arena, c, winner);
+                    }
+                }
+            }
+
+            if (local_remap.count() > 0) {
+                try remap_by_parent.put(arena, parent_prefix, local_remap);
+            }
+        }
+
+        if (remap_by_parent.count() == 0) continue;
+
+        for (cur_paths, 0..) |cp, i| {
+            if (!alive[i]) continue;
+            const sp = splitPathAtDepth(cp, depth) orelse continue;
+            const local_remap = remap_by_parent.get(sp.parent_prefix) orelse continue;
+            const winner = local_remap.get(sp.comp) orelse continue;
+
+            const new_path = if (sp.parent_prefix.len == 0) blk: {
+                break :blk if (sp.rest) |r|
+                    try std.fmt.allocPrint(arena, "{s}/{s}", .{ winner, r })
+                else
+                    winner;
+            } else blk: {
+                break :blk if (sp.rest) |r|
+                    try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ sp.parent_prefix, winner, r })
+                else
+                    try std.fmt.allocPrint(arena, "{s}/{s}", .{ sp.parent_prefix, winner });
+            };
+            cur_paths[i] = new_path;
+            any_rewritten = true;
+        }
+
+        // Deduplicate entries that collapsed onto the same rewritten path, preferring the
+        // entry whose original index path already matched (warm stat cache).
+        var seen_paths: std.StringHashMapUnmanaged(usize) = .empty;
+        for (cur_paths, 0..) |cp, i| {
+            if (!alive[i]) continue;
+            const gop = try seen_paths.getOrPut(arena, cp);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = i;
+            } else {
+                const prev_i = gop.value_ptr.*;
+                const cur_is_orig = std.mem.eql(u8, cp, entries[i].path);
+                const prev_is_orig = std.mem.eql(u8, cp, entries[prev_i].path);
+                if (cur_is_orig and !prev_is_orig) {
+                    alive[prev_i] = false;
+                    gop.value_ptr.* = i;
+                } else {
+                    alive[i] = false;
+                }
+            }
+        }
+    }
+
+    if (!any_rewritten) return;
+
+    var rm_buf: std.ArrayList(u8) = .empty;
+    var info_buf: std.ArrayList(u8) = .empty;
+    var refresh_buf: std.ArrayList(u8) = .empty;
+
+    for (entries, 0..) |e, i| {
+        const changed = !alive[i] or !std.mem.eql(u8, cur_paths[i], e.path);
+        if (changed) {
+            try rm_buf.appendSlice(arena, e.path);
+            try rm_buf.append(arena, 0);
+        }
+        if (alive[i] and !std.mem.eql(u8, cur_paths[i], e.path)) {
+            const mode_str = formatIndexModeStr(e.mode);
+            const obj_type = if ((e.mode & 0o170000) == 0o160000) "commit" else "blob";
+            try info_buf.print(arena, "{s} {s} {s}\t{s}", .{ mode_str, obj_type, &e.sha_hex, cur_paths[i] });
+            try info_buf.append(arena, 0);
+            try refresh_buf.appendSlice(arena, cur_paths[i]);
+            try refresh_buf.append(arena, 0);
+        }
+    }
+
+    if (rm_buf.items.len > 0) {
+        var rm_res = try runExtGitWithStdin(
+            allocator,
+            io,
+            env,
+            &.{ "update-index", "-z", "--force-remove", "--stdin" },
+            rm_buf.items,
+            false,
+        );
+        defer rm_res.deinit(allocator);
+        if (rm_res.exit_code != 0) return error.GitFailed;
+    }
+
+    if (info_buf.items.len > 0) {
+        var ui_res = try runExtGitWithStdin(
+            allocator,
+            io,
+            env,
+            &.{ "update-index", "-z", "--index-info" },
+            info_buf.items,
+            false,
+        );
+        defer ui_res.deinit(allocator);
+        if (ui_res.exit_code != 0) return error.GitFailed;
+
+        if (refresh_buf.items.len > 0) {
+            var rf_res = runExtGitWithStdin(
+                allocator,
+                io,
+                env,
+                &.{ "update-index", "-z", "--stdin" },
+                refresh_buf.items,
+                false,
+            ) catch null;
+            if (rf_res) |*r| r.deinit(allocator);
+        }
+    }
+}
+
 /// Stages all workspace changes via `git add -A`, applying negative Git pathspecs for
-/// any non-empty normalized pattern in `env.ephemeral_excludes`.
+/// any non-empty normalized pattern in `env.ephemeral_excludes`, and deduplicating any
+/// single-inode case/Unicode aliases left in `env.index_file`.
 /// Fast path: when all existing matching disk candidates are already `.gitignore`d (or none exist),
 /// executes a single `git add -A`.
 pub fn runGitAddAll(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+) !RunResult {
+    var res = try runGitAddAllInner(allocator, io, env);
+    errdefer res.deinit(allocator);
+    if (res.exit_code == 0) {
+        try deduplicateIndexAliases(allocator, io, env);
+    }
+    return res;
+}
+
+fn runGitAddAllInner(
     allocator: std.mem.Allocator,
     io: Io,
     env: GitEnv,
