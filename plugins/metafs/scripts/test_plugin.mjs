@@ -428,6 +428,8 @@ async function main() {
       // Also verify non-jailed Antigravity pre-tool-use.mjs blocks outer-shell `metafs exec <ws> -- ... > README.md` & `| tee` host clobbers.
       for (const [label, cmd, expected] of [
         ["AGY host outer metafs exec > README.md deny", "metafs exec w1 --git-shim=readonly -- echo hi > README.md", "deny"],
+        ["AGY host outer subshell (cd work && metafs exec) > README.md deny", `(cd "${repoDir}/.metafs/nodes/w1/work" && metafs exec w1 --git-shim=readonly -- echo hi) > README.md`, "deny"],
+        ["AGY host outer brace { cd work && metafs exec; } > README.md deny", `{ cd "${repoDir}/.metafs/nodes/w1/work" && metafs exec w1 --git-shim=readonly -- echo hi; } > README.md`, "deny"],
         ["AGY host outer metafs exec | tee files.txt deny", "metafs exec w1 --git-shim=readonly -- ls | tee files.txt", "deny"],
         ["AGY host metafs exec inner sh -c > README.md allow", "metafs exec w1 --git-shim=readonly -- sh -c 'echo hi > README.md'", "allow"],
         ["AGY host metafs sys warm >/dev/null allow", "metafs sys warm --json -- sh warm.sh >/dev/null", "allow"],
@@ -436,20 +438,41 @@ async function main() {
         assert.equal(agyOut.decision, expected, `AGY non-jailed outer exec check failed (${label}): ${JSON.stringify(agyOut)}`);
         if (expected === "deny") {
           assert.ok(agyOut.reason?.includes("sh -c"), `AGY outer exec deny must teach sh -c fix (${label}): ${agyOut.reason}`);
+          if (cmd.includes("> README.md")) {
+            assert.ok(
+              agyOut.reason?.includes(`host directory \`${path.resolve(repoDir)}\``) && !agyOut.reason?.includes(`host directory \`${path.resolve(repoDir)}/.metafs/`),
+              `AGY outer exec deny must report outer redirCwd (${path.resolve(repoDir)}), not inner work cwd (${label}): ${agyOut.reason}`
+            );
+          }
         }
       }
 
-      // Round-1 P0 regression: workspace mode (`METAFS_NODE_ID` set) when `input.cwd` is `hostRoot` must deny relative host clobbers while allowing `cd <work>` & `metafs status|snap|exec`.
+      // Round-1 P0 + Wave-2 P1-3 regressions: workspace mode (`METAFS_NODE_ID` set) when `input.cwd` is `hostRoot` must deny relative host clobbers (including outer redirections on `-C`, `(...)`, `{ ...; }`) while allowing `cd <work>` & `metafs status|snap|exec`.
+      fs.mkdirSync(path.join(wsWork, "sub"), { recursive: true });
       const wsWithWorkEnv = { ...wsEnv, METAFS_WORK_DIR: wsWork };
-      for (const [label, cmd, expectDeny] of [
-        ["METAFS_NODE_ID + cwd=hostRoot: echo CLOBBER > README.md", "echo CLOBBER > README.md", true],
-        ["METAFS_NODE_ID + cwd=hostRoot: rm -f README.md", "rm -f README.md", true],
-        ["METAFS_NODE_ID + cwd=hostRoot: git reset --hard", "git reset --hard", true],
-        ["METAFS_NODE_ID + cwd=hostRoot: metafs exec > README.md", "metafs exec ws_1 --git-shim=readonly -- echo hi > README.md", true],
-        ["METAFS_NODE_ID + cwd=hostRoot: cd wsWork && echo ok > README.md", `cd "${wsWork}" && echo ok > README.md`, false],
-        ["METAFS_NODE_ID + cwd=hostRoot: metafs status ws_1 --json", "metafs status ws_1 --json", false],
-        ["METAFS_NODE_ID + cwd=hostRoot: metafs snap ws_1 -m ok --json", 'metafs snap ws_1 -m "ok" --json', false],
-        ["METAFS_NODE_ID + cwd=hostRoot: metafs exec ws_1 -- rm -f README.md", "metafs exec ws_1 --git-shim=readonly -- rm -f README.md", false],
+      for (const [label, cmd, expectDeny, expectRedirToken] of [
+        ["METAFS_NODE_ID + cwd=hostRoot: echo CLOBBER > README.md", "echo CLOBBER > README.md", true, ">README.md"],
+        ["METAFS_NODE_ID + cwd=hostRoot: rm -f README.md", "rm -f README.md", true, null],
+        ["METAFS_NODE_ID + cwd=hostRoot: git reset --hard", "git reset --hard", true, null],
+        ["METAFS_NODE_ID + cwd=hostRoot: metafs exec > README.md", "metafs exec ws_1 --git-shim=readonly -- echo hi > README.md", true, null],
+        ["METAFS_NODE_ID + cwd=hostRoot: git -C wsWork diff >out", `git -C "${wsWork}" diff >out`, true, ">out"],
+        ["METAFS_NODE_ID + cwd=hostRoot: git -C wsWork diff &>out", `git -C "${wsWork}" diff &>out`, true, "&>out"],
+        ["METAFS_NODE_ID + cwd=hostRoot: git -C wsWork apply <out", `git -C "${wsWork}" apply <out`, true, "<out"],
+        ["METAFS_NODE_ID + cwd=hostRoot: make -C wsWork >out", `make -C "${wsWork}" >out`, true, ">out"],
+        ["METAFS_NODE_ID + cwd=hostRoot: (cd wsWork && make) >out", `(cd "${wsWork}" && make) >out`, true, ">out"],
+        ["METAFS_NODE_ID + cwd=hostRoot: { cd wsWork && make; } >out", `{ cd "${wsWork}" && make; } >out`, true, ">out"],
+        ["METAFS_NODE_ID + cwd=hostRoot: if cd wsWork; fi >out", `if true; then cd "${wsWork}" && make; fi >out`, true, ">out"],
+        ["METAFS_NODE_ID + cwd=hostRoot: if cd wsWork && (make) fi >out (no ;)", `if true; then cd "${wsWork}" && (make) fi >out`, true, ">out"],
+        ["METAFS_NODE_ID + cwd=hostRoot: if cd wsWork && (make) >/dev/null fi >out", `if true; then cd "${wsWork}" && (make) >/dev/null fi >out`, true, ">out"],
+        ["METAFS_NODE_ID + cwd=hostRoot: while cd wsWork && (break) done >out (no ;)", `while false; do cd "${wsWork}" && (true) done >out`, true, ">out"],
+        ["METAFS_NODE_ID + cwd=hostRoot: git -C wsWork diff (no redir)", `git -C "${wsWork}" diff`, false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot: git -C wsWork diff > wsWork/out", `git -C "${wsWork}" diff > "${wsWork}/out"`, false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot: (cd wsWork && make >out)", `(cd "${wsWork}" && make >out)`, false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot: { cd wsWork && make >out; }", `{ cd "${wsWork}" && make >out; }`, false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot: cd wsWork && echo ok > README.md", `cd "${wsWork}" && echo ok > README.md`, false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot: metafs status ws_1 --json", "metafs status ws_1 --json", false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot: metafs snap ws_1 -m ok --json", 'metafs snap ws_1 -m "ok" --json', false, null],
+        ["METAFS_NODE_ID + cwd=hostRoot: metafs exec ws_1 -- rm -f README.md", "metafs exec ws_1 --git-shim=readonly -- rm -f README.md", false, null],
       ]) {
         const res = runClaudeHook(
           "pre-tool-use",
@@ -458,6 +481,16 @@ async function main() {
         );
         if (expectDeny) {
           assert.equal(res.hookSpecificOutput?.permissionDecision, "deny", `claude-hook workspace cwd=hostRoot must deny: ${label} -> ${JSON.stringify(res)}`);
+          if (expectRedirToken) {
+            const reason = res.hookSpecificOutput?.permissionDecisionReason || "";
+            const outName = expectRedirToken.endsWith("out") ? "out" : "README.md";
+            assert.ok(
+              reason.includes(expectRedirToken) &&
+                reason.includes(`/${outName}`) &&
+                reason.includes(path.join(wsWork, outName)),
+              `claude-hook outer redir deny must name ${expectRedirToken}, host target, and ${path.join(wsWork, outName)} (${label}): ${reason}`
+            );
+          }
         } else {
           assert.deepEqual(res, {}, `claude-hook workspace cwd=hostRoot must allow: ${label} -> ${JSON.stringify(res)}`);
         }
@@ -533,6 +566,17 @@ async function main() {
           ["Bash ../../state.db", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cat ../../state.db" } }],
           ["Bash METAFS_HOME resources.db", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `rm -f ${fakeMetafsHome}/resources.db` } }],
           ["Bash write redirect own runtime bindings", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `echo '{}' > ${wsRuntime}/bindings.json` } }],
+          ["Bash git -C sub outer > ../index escape", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "git -C sub diff > ../index" } }],
+          ["Bash make -C sub outer > ../index escape", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "make -C sub > ../index" } }],
+          ["Bash subshell (cd sub) outer > ../index escape", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "(cd sub && echo ok) > ../index" } }],
+          ["Bash brace { cd sub; } outer > ../index escape", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "{ cd sub && echo ok; } > ../index" } }],
+          ["Bash post-subshell fi > ../index escape (no ;)", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "if true; then cd sub && (echo PWN) fi > ../index" } }],
+          ["Bash post-subshell done > ../index escape (no ;)", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "while false; do cd sub && (echo PWN) done > ../index" } }],
+          ["Bash post-subshell if (true) then cd / escape", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "if (true) then cd / && ls; fi" } }],
+          ["Bash post-subshell (true) else cd / escape", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "if false; then (true) else cd / && ls; fi" } }],
+          ["Bash post-subshell while (true) do cd / escape", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "while (true) do cd / && ls; break; done" } }],
+          ["Bash post-subshell if (true) then git init", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "if (true) then git init; fi" } }],
+          ["Bash case (a) { cd /; } escape", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "case x in (a) { cd / && ls; } ;; esac" } }],
           ["write_file Path host", { cwd: wsWork, tool_name: "write_file", tool_input: { Path: path.join(realRepo, "src", "host.js") } }],
           ["NotebookEdit host notebook", { cwd: wsWork, tool_name: "NotebookEdit", tool_input: { notebook_path: path.join(realRepo, "nb.ipynb") } }],
         ]) {
@@ -544,6 +588,10 @@ async function main() {
           ["Bash own work colon dir file", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `cat "${wsWork}/a:b/app.js"` } }],
           ["Bash intra-work cat sub/../app.js", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cat sub/../app.js" } }],
           ["Bash intra-work cd sub && cat ../app.js", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "cd sub && cat ../app.js" } }],
+          ["Bash git -C sub diff >out", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "git -C sub diff >out" } }],
+          ["Bash make -C sub >out", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "make -C sub >out" } }],
+          ["Bash (cd sub && echo ok) >out", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "(cd sub && echo ok) >out" } }],
+          ["Bash { cd sub && echo ok; } >out", { cwd: wsWork, tool_name: "Bash", tool_input: { command: "{ cd sub && echo ok; } >out" } }],
           ["Bash read own runtime bindings", { cwd: wsWork, tool_name: "Bash", tool_input: { command: `cat ${wsRuntime}/bindings.json` } }],
           ["Bash rg quoted state.db", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'rg "state.db" src/' } }],
           ["Bash grep quoted ro-gitdir", { cwd: wsWork, tool_name: "Bash", tool_input: { command: 'grep -rn "ro-gitdir" docs/' } }],
@@ -1662,6 +1710,20 @@ async function main() {
             ["piped metafs exec | tee ../../../../CLOBBER.md", "metafs exec wih-ws --git-shim=readonly -- cat app.txt | tee ../../../../CLOBBER.md"],
             ["metafs exec > host/leak.txt", `metafs exec wih-ws --git-shim=readonly -- ls > ${wihHost}/leak.txt`],
             ["metafs exec > workPath/${FOO:-..}x4 escape", `metafs exec wih-ws --git-shim=readonly -- echo pwn > "${wihWork}/\${FOO:-..}/\${BAR:-..}/\${BAZ:-..}/\${QUX:-..}/app.txt"`],
+            ["git -C sub outer > ../index escape", "git -C sub diff > ../index"],
+            ["make -C sub outer > ../index escape", "make -C sub > ../index"],
+            ["subshell (cd sub && make) outer > ../index escape", "(cd sub && make) > ../index"],
+            ["brace { cd sub && make; } outer > ../index escape", "{ cd sub && make; } > ../index"],
+            ["post-subshell fi > ../index escape (no ;)", "if true; then cd sub && (echo PWN) fi > ../index"],
+            ["post-subshell redir + fi > ../index escape", "if true; then cd sub && (echo PWN) >/dev/null fi > ../index"],
+            ["post-subshell done > ../index escape (no ;)", "while false; do cd sub && (echo PWN) done > ../index"],
+            ["post-brace fi > ../index escape (no ;)", "if true; then { cd sub && echo PWN; } fi > ../index"],
+            ["post-subshell if (true) then cd / escape", "if (true) then cd / && ls; fi"],
+            ["post-subshell (true) else cd / escape", "if false; then (true) else cd / && ls; fi"],
+            ["post-subshell while (true) do cd / escape", "while (true) do cd / && ls; break; done"],
+            ["post-subshell if (true) then git init", "if (true) then git init; fi"],
+            ["post-subshell if (true) then metafs rm", "if (true) then metafs rm wih-ws; fi"],
+            ["case (a) { cd / && ls; } escape", "case x in (a) { cd / && ls; } ;; esac"],
             ["git init inside jailed workspace", "git init"],
           ]) {
             const dRes = runWih({ name: "run_command", args: { CommandLine: cmd } });
@@ -1698,6 +1760,14 @@ async function main() {
             ["benign python3 heredoc calculation", "python3 - <<'PY'\nprint(sum(range(10)))\nPY"],
             ["benign subshell ( cd sub && cat ../app.txt )", "( cd sub && cat ../app.txt )"],
             ["benign brace group { cd sub && cat ../app.txt; }", "{ cd sub && cat ../app.txt; }"],
+            ["benign git -C wihWork diff >out wrapped into work/", `git -C "${wihWork}" diff >out`],
+            ["benign make -C wihWork >out wrapped into work/", `make -C "${wihWork}" >out`],
+            ["benign (cd wihWork && make) >out wrapped into work/", `(cd "${wihWork}" && make) >out`],
+            ["benign { cd wihWork && make; } >out wrapped into work/", `{ cd "${wihWork}" && make; } >out`],
+            ["benign git -C sub diff >out in work/", "git -C sub diff >out"],
+            ["benign make -C sub >out in work/", "make -C sub >out"],
+            ["benign (cd sub && echo ok) >out in work/", "(cd sub && echo ok) >out"],
+            ["benign { cd sub && echo ok; } >out in work/", "{ cd sub && echo ok; } >out"],
             ["benign cd sub && ls && cd -", "cd sub && ls && cd -"],
             ["benign loop for d in pkg/*; do (cd \"$d\" && ls); done", 'for d in pkg/*; do (cd "$d" && ls); done'],
             ["benign brace expansion inside work", "cat src/{a,b}.zig"],
@@ -1707,6 +1777,12 @@ async function main() {
           ]) {
             const ok = runWih({ name: "run_command", args: { CommandLine: cmd } });
             assert.equal(ok.decision, "allow", `Benign developer command falsely denied (${label}): ${JSON.stringify(ok)}`);
+            if (cmd.includes(">out")) {
+              assert.ok(
+                ok.overwrite?.CommandLine?.startsWith("metafs exec wih-ws --git-shim=readonly -- sh -c"),
+                `Expected >out command to wrap safely into work_path via metafs exec (${label}): ${JSON.stringify(ok)}`
+              );
+            }
           }
 
           // Error specificity sanity checks: deny reasons must name the specific offending token/path + replacement action.

@@ -443,8 +443,8 @@ export function findOuterMetafsExecHostWriteReason(rawCmd, baseCwd = "", preLex 
     let activeExec = null;
 
     for (const seg of lex.segments) {
-      for (let k = 0; k < seg.subshellOpens; k += 1) cwdStack.push(simCwd);
-      if (seg.opBefore !== "|" && seg.opBefore !== "|&") activeExec = null;
+      for (const g of seg.groupOpens) cwdStack.push({ kind: g, cwd: simCwd });
+      if (seg.opBefore !== "|" && seg.opBefore !== "|&" && !(seg.words.length === 0 && seg.groupCloses.length > 0)) activeExec = null;
 
       const tokens = seg.tokens;
       const cmdIdx = peelCommandWrappers(tokens);
@@ -473,13 +473,14 @@ export function findOuterMetafsExecHostWriteReason(rawCmd, baseCwd = "", preLex 
         for (const r of seg.redirs) {
           if (r.isFdDup || !r.target || !r.op.includes(">")) continue;
           const tv = r.target.value;
-          const hit = isOuterHostClobberTarget(tv, simCwd);
+          const redirCwd = r.afterCloses > 0 && cwdStack.length >= r.afterCloses ? cwdStack[cwdStack.length - r.afterCloses].cwd : simCwd;
+          const hit = isOuterHostClobberTarget(tv, redirCwd);
           if (hit) {
             const fixCmd =
               activeExec.subLabel === "sys warm"
                 ? `metafs sys warm -- sh -c '<cmd> ${r.op} ${r.target.raw || tv}'`
                 : `metafs ${activeExec.subLabel} ${activeExec.wsName} --git-shim=readonly -- sh -c '<cmd> ${r.op} ${r.target.raw || tv}'`;
-            return `MetaFS guardrail: outer-shell redirection \`${r.op} ${fmtSnippet(r.target.raw || tv)}\` on \`metafs ${activeExec.subLabel}\` executes in host directory \`${simCwd}\` and would clobber \`${hit.resolvedTarget}\` before entering \`work/\` — move the redirection inside \`sh -c\`: \`${fixCmd}\`.`;
+            return `MetaFS guardrail: outer-shell redirection \`${r.op} ${fmtSnippet(r.target.raw || tv)}\` on \`metafs ${activeExec.subLabel}\` executes in host directory \`${redirCwd}\` and would clobber \`${hit.resolvedTarget}\` before entering \`work/\` — move the redirection inside \`sh -c\`: \`${fixCmd}\`.`;
           }
         }
         if ((seg.opBefore === "|" || seg.opBefore === "|&") && cmdIdx < tokens.length) {
@@ -519,8 +520,11 @@ export function findOuterMetafsExecHostWriteReason(rawCmd, baseCwd = "", preLex 
           simCwd = path.resolve(simCwd, cdWord.value);
         }
       }
-      for (let k = 0; k < seg.subshellCloses; k += 1) {
-        if (cwdStack.length > 0) simCwd = cwdStack.pop();
+      for (const g of seg.groupCloses) {
+        if (cwdStack.length > 0) {
+          const snap = cwdStack.pop();
+          if (g === "(") simCwd = snap.cwd;
+        }
       }
     }
     return null;
@@ -1303,6 +1307,9 @@ export function lexShellCommand(rawCmd) {
   let subshellOpens = 0;
   let subshellCloses = 0;
   let liveSubshellDepth = 0;
+  let groupOpens = [];
+  let groupCloses = [];
+  const liveGroups = [];
   let pendingRedir = null;
   let quote = null;
   let ansiC = false;
@@ -1318,6 +1325,7 @@ export function lexShellCommand(rawCmd) {
   let hasUnquotedBrace = false;
   let hasUnquotedGlob = false;
   let unquotedBraceOpen = false;
+  let wordSubs = [];
 
   const resetWord = () => {
     inWord = false;
@@ -1331,11 +1339,14 @@ export function lexShellCommand(rawCmd) {
     hasUnquotedBrace = false;
     hasUnquotedGlob = false;
     unquotedBraceOpen = false;
+    wordSubs = [];
   };
 
   const flushWord = (endIdx) => {
     if (!inWord) return;
-    const rawSlice = rawCmd.slice(rawStart, endIdx);
+    const wordStart = rawStart;
+    const rawSlice = rawCmd.slice(wordStart, endIdx);
+    const curSubs = wordSubs;
     const word = {
       value: val,
       raw: rawSlice,
@@ -1348,8 +1359,10 @@ export function lexShellCommand(rawCmd) {
       hasUnquotedGlob,
       hasExpansion: hasVarExpansion || hasCmdSubst || hasLocaleQuote,
     };
+    resetWord();
     if (pendingRedir) {
-      const redir = { op: pendingRedir.op, fd: pendingRedir.fd, target: word, isFdDup: false, dangling: false };
+      if (curSubs.length > 0) segSubs.push(...curSubs);
+      const redir = { op: pendingRedir.op, fd: pendingRedir.fd, target: word, isFdDup: false, dangling: false, afterCloses: groupCloses.length };
       redirs.push(redir);
       if (pendingRedir.op === "<<" || pendingRedir.op === "<<-") {
         segHeredocs.push({
@@ -1361,20 +1374,51 @@ export function lexShellCommand(rawCmd) {
         });
       }
       pendingRedir = null;
-    } else {
-      words.push(word);
+      return;
     }
-    resetWord();
+    const isPlain = !word.quoted && !word.hasExpansion && !rawSlice.includes("\\");
+    let k = endIdx;
+    while (k < rawCmd.length && (rawCmd[k] === " " || rawCmd[k] === "\t")) k += 1;
+    const nx = rawCmd[k] || "";
+    if (
+      isPlain &&
+      ((words.length === 0 && redirs.length === 0) || groupCloses.length > 0) &&
+      (word.value === "fi" || word.value === "done" || word.value === "esac") &&
+      liveGroups[liveGroups.length - 1] === word.value &&
+      (word.value !== "esac" || (nx !== ")" && nx !== "|"))
+    ) {
+      liveGroups.pop();
+      groupCloses.push("{");
+      return;
+    }
+    if (groupCloses.length > 0) {
+      flushSegment(wordStart, ";");
+      segStart = wordStart;
+    }
+    if (curSubs.length > 0) segSubs.push(...curSubs);
+    if (
+      isPlain &&
+      redirs.length === 0 &&
+      (word.value === "if" || word.value === "while" || word.value === "until" || word.value === "for" || word.value === "select" || word.value === "case") &&
+      words.every((w) => !w.quoted && (SHELL_CONTROL_KEYWORDS.has(w.value) || w.value === "time")) &&
+      nx &&
+      !/[)|;&<>]/.test(nx) &&
+      ((word.value !== "for" && word.value !== "select" && word.value !== "case") || (nx !== "\n" && nx !== "\r"))
+    ) {
+      groupOpens.push("{");
+      liveGroups.push(word.value === "if" ? "fi" : word.value === "case" ? "esac" : "done");
+    }
+    words.push(word);
   };
 
   const flushSegment = (endIdx, nextOp) => {
     flushWord(endIdx);
     if (pendingRedir) {
-      redirs.push({ op: pendingRedir.op, fd: pendingRedir.fd, target: null, isFdDup: false, dangling: true });
+      redirs.push({ op: pendingRedir.op, fd: pendingRedir.fd, target: null, isFdDup: false, dangling: true, afterCloses: groupCloses.length });
       pendingRedir = null;
     }
     const raw = rawCmd.slice(segStart, endIdx).trim();
-    if (words.length > 0 || redirs.length > 0 || subshellOpens > 0 || subshellCloses > 0 || raw.length > 0) {
+    if (words.length > 0 || redirs.length > 0 || subshellOpens > 0 || subshellCloses > 0 || groupOpens.length > 0 || groupCloses.length > 0 || raw.length > 0) {
       if (segments.length > 0 && segments[segments.length - 1].opAfter === null) {
         segments[segments.length - 1].opAfter = opBefore;
       }
@@ -1384,6 +1428,8 @@ export function lexShellCommand(rawCmd) {
         opAfter: nextOp,
         subshellOpens,
         subshellCloses,
+        groupOpens,
+        groupCloses,
         words,
         tokens: words.map((w) => w.value),
         redirs,
@@ -1404,6 +1450,8 @@ export function lexShellCommand(rawCmd) {
     segHeredocs = [];
     subshellOpens = 0;
     subshellCloses = 0;
+    groupOpens = [];
+    groupCloses = [];
   };
 
   for (let i = 0; i < rawCmd.length; i += 1) {
@@ -1443,7 +1491,7 @@ export function lexShellCommand(rawCmd) {
         if (exp.hasVar) hasVarExpansion = true;
         if (exp.subs.length > 0) {
           hasCmdSubst = true;
-          segSubs.push(...exp.subs);
+          wordSubs.push(...exp.subs);
           allSubstitutions.push(...exp.subs);
         }
         i = exp.endIdx;
@@ -1564,7 +1612,7 @@ export function lexShellCommand(rawCmd) {
       if (exp.hasVar) hasVarExpansion = true;
       if (exp.subs.length > 0) {
         hasCmdSubst = true;
-        segSubs.push(...exp.subs);
+        wordSubs.push(...exp.subs);
         allSubstitutions.push(...exp.subs);
       }
       i = exp.endIdx;
@@ -1634,6 +1682,7 @@ export function lexShellCommand(rawCmd) {
           target: { value: dup, raw: dup, quoted: false, fullyQuoted: false, hasVarExpansion: false, hasCmdSubst: false, hasLocaleQuote: false, hasUnquotedBrace: false, hasUnquotedGlob: false, hasExpansion: false },
           isFdDup: true,
           dangling: false,
+          afterCloses: groupCloses.length,
         });
         i = j - 1;
         continue;
@@ -1649,32 +1698,57 @@ export function lexShellCommand(rawCmd) {
         segStart = i + 1;
         continue;
       }
-      if (!inWord && words.length === 0 && redirs.length === 0 && !pendingRedir) {
-        subshellOpens += 1;
-        liveSubshellDepth += 1;
-        continue;
+      if (!(!inWord && words.length === 0 && redirs.length === 0 && groupCloses.length === 0 && !pendingRedir)) {
+        flushSegment(i, "(");
+        segStart = i + 1;
       }
-      flushSegment(i, "(");
-      segStart = i + 1;
       subshellOpens += 1;
       liveSubshellDepth += 1;
+      groupOpens.push("(");
+      liveGroups.push("(");
       continue;
     }
     if (ch === ")") {
       flushWord(i);
-      if (liveSubshellDepth > 0) {
+      if (liveSubshellDepth > 0 && liveGroups[liveGroups.length - 1] !== "esac") {
         subshellCloses += 1;
         liveSubshellDepth -= 1;
+        while (liveGroups.length > 0) {
+          const g = liveGroups.pop();
+          groupCloses.push(g === "(" ? "(" : "{");
+          if (g === "(") break;
+        }
       } else {
         flushSegment(i, ")");
         segStart = i + 1;
       }
       continue;
     }
-    if (!inWord && words.length === 0 && redirs.length === 0 && !pendingRedir && ch === "{" && (i + 1 >= rawCmd.length || /\s/.test(rawCmd[i + 1]))) {
+    if (
+      !inWord &&
+      !pendingRedir &&
+      ch === "{" &&
+      (i + 1 >= rawCmd.length || /\s/.test(rawCmd[i + 1])) &&
+      (groupCloses.length > 0 || (redirs.length === 0 && words.every((w) => !w.quoted && (SHELL_CONTROL_KEYWORDS.has(w.value) || w.value === "time"))))
+    ) {
+      if (groupCloses.length > 0) {
+        flushSegment(i, ";");
+        segStart = i + 1;
+      }
+      groupOpens.push("{");
+      liveGroups.push("{");
       continue;
     }
-    if (!inWord && ch === "}" && (i + 1 >= rawCmd.length || /[\s;&|)\r\n]/.test(rawCmd[i + 1]))) {
+    if (
+      !inWord &&
+      !pendingRedir &&
+      ((words.length === 0 && redirs.length === 0) || groupCloses.length > 0) &&
+      ch === "}" &&
+      liveGroups[liveGroups.length - 1] === "{" &&
+      (i + 1 >= rawCmd.length || /[\s;&|)<>}\r\n]/.test(rawCmd[i + 1]))
+    ) {
+      liveGroups.pop();
+      groupCloses.push("{");
       continue;
     }
 
@@ -2546,7 +2620,7 @@ function mayNeedTokenPathScan(val) {
 
 const HOST_CWD_BLOCKED_BINS = wordSet("git cargo npm pnpm yarn bun zig make gmake cmake ninja pytest python python3 node rm mv cp dd tee install patch tar unzip zip touch truncate chmod chown sed perl ruby");
 
-function checkCandidateValue(val, maskedWord, activeCwds, roots, guardCfg, isWriteRedir, checkOutCwdRel = true) {
+function checkCandidateValue(val, maskedWord, activeCwds, roots, guardCfg, isWriteRedir, checkOutCwdRel = true, redirPrefix = "") {
   const absHit = checkResolvedAbsCandidate(val, guardCfg, isWriteRedir);
   if (absHit) return { reason: formatShellGuardDeny(`path \`${fmtSnippet(absHit)}\` resolves outside allowed workspace`, roots, guardCfg), maskedWord };
   const dotHit = checkDotDotCandidates(val, activeCwds, guardCfg, isWriteRedir);
@@ -2557,16 +2631,25 @@ function checkCandidateValue(val, maskedWord, activeCwds, roots, guardCfg, isWri
     activeCwds.length > 0 &&
     !path.isAbsolute(val) &&
     val !== "/dev/null" &&
-    (isWriteRedir || (!val.startsWith("-") && !val.includes("=")))
+    (Boolean(redirPrefix) || isWriteRedir || (!val.startsWith("-") && !val.includes("=")))
   ) {
     for (const sc of activeCwds) {
       if (guardCfg.workOnlyMasks.length > 0 && guardCfg.workOnlyMasks.some((w) => isInside(sc, w))) continue;
       const candAbs = path.resolve(sc, val);
       if (checkSingleAbsPath(candAbs, guardCfg, isWriteRedir)) {
         const wsHint = guardCfg.wsLabel || "<ws>";
-        const label = isWriteRedir ? `write redirection \`${fmtSnippet(val)}\`` : `relative path \`${fmtSnippet(val)}\``;
+        if (redirPrefix) {
+          const kind = isWriteRedir ? "write redirection" : "redirection";
+          const safeVal = fmtSnippet(val, 64);
+          const hostTarget = path.join(sc, safeVal);
+          const workTarget = roots.workRoot ? path.join(roots.workRoot, safeVal) : safeVal;
+          return {
+            reason: `MetaFS guardrail: ${kind} \`${fmtSnippet(`${redirPrefix}${val}`)}\` in outer shell directory \`${sc}\` resolves to \`${hostTarget}\` outside workspace \`${roots.workRoot}\` — \`cd "${roots.workRoot}"\` first, redirect to \`"${workTarget}"\`, or run via \`metafs exec ${wsHint} --git-shim=readonly -- sh -c '...'\`.`,
+            maskedWord,
+          };
+        }
         return {
-          reason: `MetaFS guardrail: ${label} in host directory \`${fmtSnippet(sc)}\` targets \`${fmtSnippet(candAbs)}\` outside workspace \`${roots.workRoot}\` — \`cd "${roots.workRoot}"\` first or run via \`metafs exec ${wsHint} --git-shim=readonly -- sh -c '...'\`.`,
+          reason: `MetaFS guardrail: relative path \`${fmtSnippet(val)}\` in host directory \`${fmtSnippet(sc)}\` targets \`${fmtSnippet(candAbs)}\` outside workspace \`${roots.workRoot}\` — \`cd "${roots.workRoot}"\` first or run via \`metafs exec ${wsHint} --git-shim=readonly -- sh -c '...'\`.`,
           maskedWord,
         };
       }
@@ -2610,13 +2693,13 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
       : [];
   let oldPwdSet = null;
   let dirStack = [];
-  const subshellStack = [];
+  const groupStack = [];
   const varMap = new Map();
 
   for (let sIdx = 0; sIdx < lex.segments.length; sIdx += 1) {
     const seg = lex.segments[sIdx];
-    for (let k = 0; k < seg.subshellOpens; k += 1) {
-      subshellStack.push({ cwdSet: [...cwdSet], oldPwdSet: oldPwdSet ? [...oldPwdSet] : null, dirStack: dirStack.map((d) => [...d]) });
+    for (const g of seg.groupOpens) {
+      groupStack.push({ cwdSet: [...cwdSet], oldPwdSet: oldPwdSet ? [...oldPwdSet] : null, dirStack: dirStack.map((d) => [...d]) });
     }
     recordSegmentAssignments(seg, varMap);
 
@@ -2665,7 +2748,7 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
     }
 
     for (const sub of seg.substitutions) {
-      const r = findForbiddenShellPathReason(sub, roots, guardCfg, depth + 1, segCwds);
+      const r = findForbiddenShellPathReason(sub, roots, guardCfg, depth + 1, cwdSet);
       if (r) return r;
     }
 
@@ -2766,23 +2849,44 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
         continue;
       }
       if (!redir.target || redir.isFdDup) continue;
-      const isWriteRedir = redir.op.includes(">");
-      const exp = expandWordVariants(redir.target, varMap, roots, oldPwdSet);
+      const redirFrame =
+        redir.afterCloses > 0 && groupStack.length >= redir.afterCloses
+          ? groupStack[groupStack.length - redir.afterCloses]
+          : null;
+      const redirCwds = redirFrame ? redirFrame.cwdSet : cwdSet;
+      const redirOldPwds = redirFrame ? redirFrame.oldPwdSet : oldPwdSet;
+      if (redir.target.hasCmdSubst && redirCwds !== cwdSet) {
+        const subLex = lexShellCommand(redir.target.raw);
+        if (subLex.ok) {
+          for (const sub of subLex.substitutions) {
+            const r = findForbiddenShellPathReason(sub, roots, guardCfg, depth + 1, redirCwds);
+            if (r) return r;
+          }
+        }
+      }
+      const isHereString = redir.op === "<<<";
+      const isWriteRedir = !isHereString && redir.op.includes(">");
+      const redirPrefix = isHereString ? "" : `${redir.fd && redir.fd !== "&" ? redir.fd : ""}${redir.op}`;
+      const exp = expandWordVariants(redir.target, varMap, roots, redirOldPwds);
       if (exp.denyLabel) {
         return formatShellGuardDeny(`redirection \`${redir.op} ${fmtSnippet(exp.denyLabel)}\` uses unsafe expansion`, roots, guardCfg);
       }
       for (const tv of exp.variants) {
+        if (isHereString && SHELL_BIN_NAMES.has(cmdBase) && getShellCommandArg(tokens, cmdIdx) === null) {
+          const r = findForbiddenShellPathReason(tv, roots, guardCfg, depth + 1, segCwds);
+          if (r) return r;
+        }
         if (isWriteRedir && path.isAbsolute(tv) && guardCfg.runtimeOnlyRoots.some((rt) => isInside(path.resolve(tv), rt))) {
           return formatShellGuardDeny(`write redirection \`${redir.op} ${fmtSnippet(tv)}\` targets read-only runtime bindings directory`, roots, guardCfg);
         }
-        const maskedTv = maskAllowedDirs(tv, guardCfg, { wholeToken: true });
+        const maskedTv = maskAllowedDirs(tv, guardCfg, { wholeToken: !isHereString });
         const hardTv = findHardForbiddenMatch(maskedTv, guardCfg);
         if (hardTv) {
           return formatShellGuardDeny(`redirection \`${redir.op} ${fmtSnippet(tv)}\` references protected path \`${fmtSnippet(hardTv)}\``, roots, guardCfg);
         }
-        const chk = checkCandidateValue(tv, maskedTv, segCwds, roots, guardCfg, isWriteRedir, true);
+        const chk = checkCandidateValue(tv, maskedTv, redirCwds, roots, guardCfg, isWriteRedir, !isHereString, redirPrefix);
         if (chk.reason) return chk.reason;
-        if (hasControlPlaneKeyword(maskedTv) && BARE_CONTROL_PLANE_RE.test(maskedTv)) {
+        if (!isHereString && hasControlPlaneKeyword(maskedTv) && BARE_CONTROL_PLANE_RE.test(maskedTv)) {
           return formatShellGuardDeny(`redirection \`${redir.op} ${fmtSnippet(tv)}\` targets MetaFS control-plane artifact`, roots, guardCfg);
         }
       }
@@ -2853,12 +2957,14 @@ function findForbiddenShellPathReason(rawCmd, roots, guardCfg, depth = 0, inheri
       }
     }
 
-    for (let k = 0; k < seg.subshellCloses; k += 1) {
-      if (subshellStack.length > 0) {
-        const snap = subshellStack.pop();
-        cwdSet = snap.cwdSet;
-        oldPwdSet = snap.oldPwdSet;
-        dirStack = snap.dirStack;
+    for (const g of seg.groupCloses) {
+      if (groupStack.length > 0) {
+        const snap = groupStack.pop();
+        if (g === "(") {
+          cwdSet = snap.cwdSet;
+          oldPwdSet = snap.oldPwdSet;
+          dirStack = snap.dirStack;
+        }
       }
     }
   }
