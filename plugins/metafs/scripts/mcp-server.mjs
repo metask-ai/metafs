@@ -651,7 +651,8 @@ function buildStudioActionArgs(args) {
   switch (action) {
     case "snap": {
       const ws = validateSafeArg(args.ws, "ws");
-      const message = validateSafeArg(args.message, "message");
+      const message = validateBriefText(args.message, "message");
+      if (message.startsWith("-")) throw new Error("`message` must not start with '-'");
       cliArgs.push("snap", ws, "-m", message);
       break;
     }
@@ -672,7 +673,8 @@ function buildStudioActionArgs(args) {
           ? validateSafeArg(args.ws, "ws")
           : validateSafeArg(args.target, "ws");
       const branch = validateSafeArg(args.branch, "branch");
-      const message = validateSafeArg(args.message, "message");
+      const message = validateBriefText(args.message, "message");
+      if (message.startsWith("-")) throw new Error("`message` must not start with '-'");
       cliArgs.push("export", exportTarget, "--branch", branch, "-m", message);
       if (args.onto !== undefined && args.onto !== null && args.onto !== "") {
         if (typeof args.onto !== "string" || !ALLOWED_EXPORT_ONTO.has(args.onto)) {

@@ -1,8 +1,11 @@
 import fs from "node:fs";
+import path from "node:path";
 import {
   detectWorktreeIntercept,
   evaluateJailToolCall,
+  findOuterMetafsExecHostWriteReason,
   isMetaFsRepoSync,
+  lexShellCommand,
   resolveConversationJail,
 } from "./metafs-lib.mjs";
 
@@ -68,44 +71,64 @@ function main() {
     return;
   }
 
-  const intercept = detectWorktreeIntercept(toolName, args);
-  if (!intercept) {
-    appendDebugLog({
-      ts: Date.now(),
-      conv: input.conversationId || "",
-      tool: toolName,
-      matched: null,
-      decision: "allow",
-    });
-    emit({ decision: "allow" });
-    return;
-  }
-
   const workspacePaths = Array.isArray(input.workspacePaths) ? input.workspacePaths : [];
   const targetDir = input.cwd || workspacePaths[0];
-  const probe = isMetaFsRepoSync(targetDir, { fast: true });
+  const isShellTool =
+    toolName === "run_command" || toolName === "execute_command" || toolName === "bash" || toolName === "shell";
+  const rawCmd = isShellTool ? String(args.CommandLine ?? args.command ?? args.cmd ?? "") : "";
+  const preLex = rawCmd ? lexShellCommand(rawCmd) : null;
 
-  if (probe.initialized) {
-    appendDebugLog({
-      ts: Date.now(),
-      conv: input.conversationId || "",
-      tool: toolName,
-      matched: intercept.kind,
-      initialized: true,
-      decision: "deny",
-    });
-    emit({
-      decision: "deny",
-      reason: intercept.reason,
-    });
-    return;
+  const intercept = detectWorktreeIntercept(toolName, args, targetDir || "", preLex);
+  if (intercept) {
+    const candidateDirs = [
+      targetDir,
+      ...(Array.isArray(intercept.targetDirs)
+        ? intercept.targetDirs.map((d) => (targetDir ? path.resolve(targetDir, d) : path.resolve(d)))
+        : []),
+    ].filter(Boolean);
+    const initialized = candidateDirs.some((d) => isMetaFsRepoSync(d, { fast: true }).initialized);
+
+    if (initialized) {
+      appendDebugLog({
+        ts: Date.now(),
+        conv: input.conversationId || "",
+        tool: toolName,
+        matched: intercept.kind,
+        initialized: true,
+        decision: "deny",
+      });
+      emit({
+        decision: "deny",
+        reason: intercept.reason,
+      });
+      return;
+    }
+  }
+
+  if (rawCmd) {
+    const outerWriteDeny = findOuterMetafsExecHostWriteReason(rawCmd, targetDir || process.cwd(), preLex);
+    if (outerWriteDeny) {
+      appendDebugLog({
+        ts: Date.now(),
+        conv: input.conversationId || "",
+        tool: toolName,
+        matched: "outer_metafs_exec_host_write",
+        initialized: true,
+        decision: "deny",
+      });
+      emit({
+        decision: "deny",
+        reason: outerWriteDeny,
+      });
+      return;
+    }
   }
 
   appendDebugLog({
     ts: Date.now(),
     conv: input.conversationId || "",
     tool: toolName,
-    matched: intercept.kind,
+    matched: intercept ? intercept.kind : null,
     initialized: false,
     decision: "allow",
   });

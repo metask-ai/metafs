@@ -2,14 +2,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  containsForbiddenWorkspaceShellPath,
   detectWorktreeIntercept,
+  findForbiddenWorkspaceShellPathReason,
+  findGitInitMatch,
   findGitRoot,
   findHostRepoRootFromWorkspace,
+  findOuterMetafsExecHostWriteReason,
   isMetaFsRepoSync,
+  lexShellCommand,
   resolveRealPathFollowingDangling,
   runMetafsJsonSync,
-  stripQuotedSegments,
 } from "./metafs-lib.mjs";
 
 const SHELL_TOOLS = new Set(["Bash", "shell", "exec_command", "local_shell", "run_command"]);
@@ -75,9 +77,7 @@ function handleSessionStart(input) {
     return;
   }
 
-  const workspaces = Array.isArray(probe.lsRes?.json?.data?.workspaces)
-    ? probe.lsRes.json.data.workspaces
-    : [];
+  const workspaces = Array.isArray(probe.lsRes?.json?.data?.workspaces) ? probe.lsRes.json.data.workspaces : [];
   const leasesRes = runMetafsJsonSync(["leases"], probe.gitRoot, 1500);
   const opsRes = runMetafsJsonSync(["ops"], probe.gitRoot, 1500);
 
@@ -91,10 +91,8 @@ function handleSessionStart(input) {
   const wsSummary =
     workspaces.length === 0
       ? "none"
-      : workspaces
-          .slice(0, 8)
-          .map((w) => `${w.name}(slot=${w.slot ?? "-"},state=${w.state})`)
-          .join(", ") + (workspaces.length > 8 ? ` (+${workspaces.length - 8} more)` : "");
+      : workspaces.slice(0, 8).map((w) => `${w.name}(slot=${w.slot ?? "-"},state=${w.state})`).join(", ") +
+        (workspaces.length > 8 ? ` (+${workspaces.length - 8} more)` : "");
 
   const lines = [
     `[metafs] Repo initialized (${probe.gitRoot}): workspaces=${workspaces.length} [${wsSummary}], active_leases=${activeLeases.length}, active_locks=${activeLocks.length}, blocking_ops=${blockingOps.length}`,
@@ -168,9 +166,7 @@ function denyPreToolUse(reason) {
 function extractShellCommand(toolInput) {
   if (!toolInput || typeof toolInput !== "object") return "";
   for (const key of ["command", "cmd", "CommandLine", "script"]) {
-    if (typeof toolInput[key] === "string" && toolInput[key].trim()) {
-      return toolInput[key];
-    }
+    if (typeof toolInput[key] === "string" && toolInput[key].trim()) return toolInput[key];
   }
   return "";
 }
@@ -186,18 +182,14 @@ function isProtectedHomeDbPath(lexicalAbs, absReal) {
   const metafsHomeReal = metafsHomeRes.ok ? metafsHomeRes.real : metafsHome;
   if (isInsideOrEqual(lexicalAbs, metafsHome) || isInsideOrEqual(absReal, metafsHomeReal)) {
     const base = path.basename(absReal);
-    return (
-      base === "state.db" ||
-      base.startsWith("state.db-") ||
-      base === "resources.db" ||
-      base.startsWith("resources.db-")
-    );
+    return base === "state.db" || base.startsWith("state.db-") || base === "resources.db" || base.startsWith("resources.db-");
   }
   return false;
 }
 
-function isInsideAnyWorkspaceWork(relToMetafs) {
+function isHostWritableMetafsRel(relToMetafs) {
   if (!relToMetafs || relToMetafs.startsWith("..") || path.isAbsolute(relToMetafs)) return false;
+  if (relToMetafs === "config.json") return true;
   const parts = relToMetafs.split(path.sep).filter(Boolean);
   return parts.length >= 3 && parts[0] === "nodes" && parts[1] !== "." && parts[1] !== ".." && parts[2] === "work";
 }
@@ -206,8 +198,7 @@ function inferWorkspaceFromCwd(cwd) {
   if (!cwd) return null;
   const res = resolveRealPathFollowingDangling(path.resolve(cwd));
   if (!res.ok) return null;
-  let cur = res.real;
-  while (cur) {
+  for (let cur = res.real; cur; ) {
     if (path.basename(cur) === "work") {
       const nodeDir = path.dirname(cur);
       const nodeId = path.basename(nodeDir);
@@ -216,8 +207,7 @@ function inferWorkspaceFromCwd(cwd) {
         const metafsDir = path.dirname(nodesDir);
         if (path.basename(metafsDir) === ".metafs") {
           const hostRoot = path.dirname(metafsDir);
-          const dbPath = path.join(metafsDir, "state.db");
-          if (fs.existsSync(dbPath)) {
+          if (fs.existsSync(path.join(metafsDir, "state.db"))) {
             return {
               hostRoot,
               nodeId,
@@ -235,33 +225,38 @@ function inferWorkspaceFromCwd(cwd) {
   return null;
 }
 
-function extractWriteTargetPath(toolInput) {
-  if (!toolInput || typeof toolInput !== "object") return "";
-  for (const key of ["file_path", "path", "Path", "notebook_path"]) {
-    if (typeof toolInput[key] === "string" && toolInput[key].trim()) {
-      return toolInput[key];
+function extractWriteTargetPaths(toolInput) {
+  if (!toolInput || typeof toolInput !== "object") return [];
+  const targets = [];
+  for (const key of ["file_path", "path", "Path", "TargetFile", "notebook_path", "NotebookPath"]) {
+    if (typeof toolInput[key] === "string" && toolInput[key].trim()) targets.push(toolInput[key].trim());
+  }
+  if (Array.isArray(toolInput.edits)) {
+    for (const edit of toolInput.edits) {
+      if (edit && typeof edit === "object") {
+        for (const key of ["file_path", "path", "Path"]) {
+          if (typeof edit[key] === "string" && edit[key].trim()) targets.push(edit[key].trim());
+        }
+      }
     }
   }
-  return "";
+  return [...new Set(targets)];
 }
 
 function findLexicalHostRepoRoot(startDir, bindingsFile = process.env.METAFS_BINDINGS_FILE || "") {
   const candidates = [];
   if (typeof bindingsFile === "string" && bindingsFile.trim()) {
     const bfLex = path.resolve(bindingsFile.trim());
-    const nodeDir = path.dirname(bfLex);
-    const runtimeDir = path.dirname(nodeDir);
+    const runtimeDir = path.dirname(path.dirname(bfLex));
     const metafsDir = path.dirname(runtimeDir);
     if (path.basename(runtimeDir) === "runtime" && path.basename(metafsDir) === ".metafs") {
       candidates.push(path.dirname(metafsDir));
     }
   }
   if (startDir) {
-    let walk = path.resolve(startDir);
-    while (true) {
+    for (let walk = path.resolve(startDir); ; ) {
       if (path.basename(walk) === "work") {
-        const nodeDir = path.dirname(walk);
-        const nodesDir = path.dirname(nodeDir);
+        const nodesDir = path.dirname(path.dirname(walk));
         const metafsDir = path.dirname(nodesDir);
         if (path.basename(nodesDir) === "nodes" && path.basename(metafsDir) === ".metafs") {
           candidates.push(path.dirname(metafsDir));
@@ -283,8 +278,7 @@ function resolveWorkspaceGuardRoots(baseDir, nodeId, inferredWs = null) {
   if (!hostRoot) return null;
   const hostRealRes = resolveRealPathFollowingDangling(hostRoot);
   const hostReal = hostRealRes.ok ? hostRealRes.real : path.resolve(hostRoot);
-  const lexicalHosts = findLexicalHostRepoRoot(baseDir);
-  const extraHostRoots = [...new Set([hostRoot, hostReal, ...lexicalHosts].map((p) => path.resolve(p)))];
+  const extraHostRoots = [...new Set([hostRoot, hostReal, ...findLexicalHostRepoRoot(baseDir)].map((p) => path.resolve(p)))];
 
   const hostGitLex = path.join(hostRoot, ".git");
   const hostGitReal = path.join(hostReal, ".git");
@@ -297,19 +291,13 @@ function resolveWorkspaceGuardRoots(baseDir, nodeId, inferredWs = null) {
   const ownWorkLex = envWorkLex || inferredWs?.ownWorkLex || (nodeId ? path.join(hostMetafsLex, "nodes", nodeId, "work") : null);
   const ownWorkReal = envWorkReal || inferredWs?.ownWorkReal || (nodeId ? path.join(hostMetafsReal, "nodes", nodeId, "work") : null);
 
-  const extraWorkRoots = [];
-  if (ownWorkLex) extraWorkRoots.push(ownWorkLex);
-  if (ownWorkReal) extraWorkRoots.push(ownWorkReal);
+  const extraWorkRoots = [ownWorkLex, ownWorkReal].filter(Boolean);
   if (!envWorkLex && nodeId) {
-    for (const h of extraHostRoots) {
-      extraWorkRoots.push(path.join(h, ".metafs", "nodes", nodeId, "work"));
-    }
+    for (const h of extraHostRoots) extraWorkRoots.push(path.join(h, ".metafs", "nodes", nodeId, "work"));
   }
   const extraRuntimeRoots = [];
   if (nodeId) {
-    for (const h of extraHostRoots) {
-      extraRuntimeRoots.push(path.join(h, ".metafs", "runtime", nodeId));
-    }
+    for (const h of extraHostRoots) extraRuntimeRoots.push(path.join(h, ".metafs", "runtime", nodeId));
   }
   if (process.env.METAFS_BINDINGS_FILE && process.env.METAFS_BINDINGS_FILE.trim()) {
     const bfDir = path.dirname(path.resolve(process.env.METAFS_BINDINGS_FILE.trim()));
@@ -333,155 +321,197 @@ function resolveWorkspaceGuardRoots(baseDir, nodeId, inferredWs = null) {
   };
 }
 
-function handleWorkspacePreToolUse(toolName, toolInput, cwd, inferredWs = null) {
+function handleWorkspacePreToolUse(toolName, toolInput, cwd, inferredWs = null, preLex = null) {
   const nodeId = process.env.METAFS_NODE_ID || inferredWs?.nodeId || "";
   const baseDir = cwd || process.cwd();
+  const wsRoots = resolveWorkspaceGuardRoots(baseDir, nodeId, inferredWs);
+  const workDisplay = wsRoots?.ownWorkLex || wsRoots?.ownWorkReal || baseDir;
+
   if (SHELL_TOOLS.has(toolName)) {
     const cmd = extractShellCommand(toolInput);
     if (!cmd) return false;
-    const strippedCmd = stripQuotedSegments(cmd);
-    if (/(?:^|[;&|(\r\n])\s*(?:(?:env|command)\s+(?:-[A-Za-z0-9]+\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)?(?:\/[^\s;&|]*\/)?git(?:\s+(?:-C\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+|-c\s+\S+))*\s+init\b/.test(strippedCmd)) {
+    const lex = preLex || lexShellCommand(cmd);
+    const gitInitMatch = findGitInitMatch(cmd, { preLex: lex });
+    if (gitInitMatch) {
       denyPreToolUse(
-        "MetaFS workspace `work/` intentionally has no `.git` directory; never run `git init` inside a MetaFS workspace."
+        `MetaFS workspace guardrail: blocked \`git init\` (\`${gitInitMatch.slice(0, 80)}\`) inside \`${workDisplay}\` — MetaFS \`work/\` intentionally has no \`.git\` directory; run read-only git commands via \`metafs exec <ws> --no-slot --git-shim=readonly -- git status\` and checkpoint with \`metafs snap <ws> -m "<msg>" --json\`.`
       );
       return true;
     }
-    const wsRoots = resolveWorkspaceGuardRoots(baseDir, nodeId, inferredWs);
-    if (
-      wsRoots &&
-      containsForbiddenWorkspaceShellPath(cmd, {
+    const outerWriteDeny = findOuterMetafsExecHostWriteReason(cmd, baseDir, lex);
+    if (outerWriteDeny) {
+      denyPreToolUse(outerWriteDeny);
+      return true;
+    }
+    if (wsRoots) {
+      const pathDeny = findForbiddenWorkspaceShellPathReason(cmd, {
         hostRoot: wsRoots.hostRoot,
-        workRoot: wsRoots.ownWorkLex || wsRoots.ownWorkReal || "",
+        workRoot: workDisplay,
         initialCwd: baseDir,
         node: nodeId,
         extraHostRoots: wsRoots.extraHostRoots,
         extraWorkRoots: wsRoots.extraWorkRoots,
         extraRuntimeRoots: wsRoots.extraRuntimeRoots,
-      })
-    ) {
-      denyPreToolUse(
-        `MetaFS workspace guardrail: shell command references host repository or protected MetaFS control-plane path outside your own \`work/\` (${nodeId || "workspace"}).`
-      );
-      return true;
+        preLex: lex,
+      });
+      if (pathDeny) {
+        denyPreToolUse(pathDeny);
+        return true;
+      }
     }
     return false;
   }
 
   if (FILE_WRITE_TOOLS.has(toolName)) {
-    const rawPath = extractWriteTargetPath(toolInput);
-    if (!rawPath) return false;
-    const lexicalAbs = path.resolve(baseDir, rawPath.trim());
-    const absRes = resolveRealPathFollowingDangling(lexicalAbs);
-    if (!absRes.ok) {
-      denyPreToolUse(absRes.deny || "MetaFS workspace guardrail: invalid target path (fail-closed).");
-      return true;
-    }
-    const absReal = absRes.real;
+    const rawPaths = extractWriteTargetPaths(toolInput);
+    if (rawPaths.length === 0) return false;
 
-    if (isProtectedHomeDbPath(lexicalAbs, absReal)) {
-      denyPreToolUse("MetaFS workspace guardrail: writing directly into MetaFS state/resources DB is blocked.");
-      return true;
-    }
+    for (const rawPath of rawPaths) {
+      const lexicalAbs = path.resolve(baseDir, rawPath);
+      const absRes = resolveRealPathFollowingDangling(lexicalAbs);
+      if (!absRes.ok) {
+        denyPreToolUse(absRes.deny || `MetaFS workspace guardrail: invalid target path \`${rawPath}\` (fail-closed) — write inside \`${workDisplay}/\`.`);
+        return true;
+      }
+      const absReal = absRes.real;
 
-    const wsRoots = resolveWorkspaceGuardRoots(baseDir, nodeId, inferredWs);
-    if (!wsRoots) return false;
-    const {
-      hostRoot,
-      hostReal,
-      hostGitLex,
-      hostGitReal,
-      hostMetafsLex,
-      hostMetafsReal,
-      ownWorkLex,
-      ownWorkReal,
-      extraHostRoots,
-      extraWorkRoots,
-    } = wsRoots;
+      if (isProtectedHomeDbPath(lexicalAbs, absReal)) {
+        denyPreToolUse(
+          `MetaFS workspace guardrail: blocked \`${toolName}\` on MetaFS database \`${rawPath}\` — query workspace state via \`metafs status <ws> --json\` instead.`
+        );
+        return true;
+      }
+      if (!wsRoots) continue;
 
-    if (
-      isInsideOrEqual(lexicalAbs, hostGitLex) ||
-      isInsideOrEqual(absReal, hostGitReal) ||
-      extraHostRoots.some((h) => isInsideOrEqual(lexicalAbs, path.join(h, ".git")))
-    ) {
-      denyPreToolUse("MetaFS workspace guardrail: writing directly into host `.git` is blocked.");
-      return true;
-    }
-    const inLexHostMetafs =
-      isInsideOrEqual(lexicalAbs, hostMetafsLex) ||
-      extraHostRoots.some((h) => isInsideOrEqual(lexicalAbs, path.join(h, ".metafs")));
-    const inAnyHostMetafs = inLexHostMetafs || isInsideOrEqual(absReal, hostMetafsReal);
-    const inOwnWorkReal = Boolean(ownWorkReal && isInsideOrEqual(absReal, ownWorkReal));
-    const inOwnWorkLex = Boolean(
-      (ownWorkLex && isInsideOrEqual(lexicalAbs, ownWorkLex)) ||
-        extraWorkRoots.some((w) => isInsideOrEqual(lexicalAbs, w))
-    );
-    const inOwnWork = inOwnWorkReal && (!inLexHostMetafs || inOwnWorkLex);
-    if (inAnyHostMetafs && !inOwnWork) {
-      denyPreToolUse("MetaFS workspace guardrail: writing into `<repo>/.metafs/` internals outside your own `work/` is blocked.");
-      return true;
-    }
-    const inHostRepo =
-      isInsideOrEqual(lexicalAbs, hostRoot) ||
-      isInsideOrEqual(absReal, hostReal) ||
-      extraHostRoots.some((h) => isInsideOrEqual(lexicalAbs, h));
-    if (inHostRepo && !inOwnWork) {
-      denyPreToolUse(
-        `MetaFS workspace guardrail: writing to host repository outside your own \`work/\` (${nodeId || "workspace"}) is blocked.`
-      );
-      return true;
+      const { hostRoot, hostReal, hostGitLex, hostGitReal, hostMetafsLex, hostMetafsReal, ownWorkLex, ownWorkReal, extraHostRoots, extraWorkRoots } = wsRoots;
+
+      if (
+        isInsideOrEqual(lexicalAbs, hostGitLex) ||
+        isInsideOrEqual(absReal, hostGitReal) ||
+        extraHostRoots.some((h) => isInsideOrEqual(lexicalAbs, path.join(h, ".git")))
+      ) {
+        denyPreToolUse(
+          `MetaFS workspace guardrail: blocked \`${toolName}\` on host \`.git\` path \`${rawPath}\` — never modify \`.git\`; checkpoint workspace edits via \`metafs snap <ws> -m "<msg>" --json\`.`
+        );
+        return true;
+      }
+      const inOwnWorkReal = Boolean(ownWorkReal && isInsideOrEqual(absReal, ownWorkReal));
+      const inOwnWorkLex = Boolean((ownWorkLex && isInsideOrEqual(lexicalAbs, ownWorkLex)) || extraWorkRoots.some((w) => isInsideOrEqual(lexicalAbs, w)));
+      if (inOwnWorkLex && !inOwnWorkReal) {
+        denyPreToolUse(
+          `MetaFS workspace guardrail: blocked \`${toolName}\` on symlink \`${rawPath}\` (resolves to \`${absReal}\` outside \`${workDisplay}\`) — edit files directly inside \`${workDisplay}/\`.`
+        );
+        return true;
+      }
+      const inLexHostMetafs = isInsideOrEqual(lexicalAbs, hostMetafsLex) || extraHostRoots.some((h) => isInsideOrEqual(lexicalAbs, path.join(h, ".metafs")));
+      const inAnyHostMetafs = inLexHostMetafs || isInsideOrEqual(absReal, hostMetafsReal);
+      const inOwnWork = inOwnWorkReal && (!inLexHostMetafs || inOwnWorkLex);
+      if (inAnyHostMetafs && !inOwnWork) {
+        denyPreToolUse(
+          `MetaFS workspace guardrail: blocked \`${toolName}\` on MetaFS internal path \`${rawPath}\` — edit project files under \`${workDisplay}/\` instead (inspect state via \`metafs status <ws> --json\`).`
+        );
+        return true;
+      }
+      const matchedHost = [hostRoot, hostReal, ...extraHostRoots].find((h) => h && isInsideOrEqual(lexicalAbs, h)) || (isInsideOrEqual(absReal, hostReal) ? hostReal : null);
+      if (matchedHost && !inOwnWork) {
+        const rel = path.relative(matchedHost, isInsideOrEqual(lexicalAbs, matchedHost) ? lexicalAbs : absReal);
+        const suggestedPath = path.join(workDisplay, rel);
+        denyPreToolUse(
+          `MetaFS workspace guardrail: blocked \`${toolName}\` on host path \`${rawPath}\` outside your assigned workspace (${nodeId || "workspace"}) — edit \`${suggestedPath}\` instead.`
+        );
+        return true;
+      }
     }
   }
   return false;
 }
 
-function handleHostGuardrailPreToolUse(toolName, toolInput, cwd, gitRoot) {
+function findEnclosingMetafsDir(targetPath) {
+  for (let cur = path.resolve(targetPath); ; ) {
+    if (path.basename(cur) === ".metafs" && fs.existsSync(path.join(cur, "state.db"))) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+function handleHostGuardrailPreToolUse(toolName, toolInput, cwd, gitRoot = null, preLex = null) {
+  const hostRoots = [];
+  if (gitRoot) {
+    hostRoots.push(gitRoot);
+    const hostRealRes = resolveRealPathFollowingDangling(gitRoot);
+    if (hostRealRes.ok) hostRoots.push(hostRealRes.real);
+  }
+
   if (SHELL_TOOLS.has(toolName)) {
     const cmd = extractShellCommand(toolInput);
-    const targetsWorkGitInit =
-      /(?:^|[;&|(\n])\s*git\s+-C\s+["']?[^\s"']*\.metafs\/nodes\/[^/\s"']+\/work(?:\/[^\s"']*)?["']?\s+init\b/.test(cmd) ||
-      /(?:^|[;&|(\n])\s*(?:cd|pushd)\s+["']?[^\s"']*\.metafs\/nodes\/[^/\s"']+\/work(?:\/[^\s"']*)?["']?\s*(?:&&|;)\s*git(?:\s+-C\s+\S+)?\s+init\b/.test(
-        cmd
-      );
-    if (targetsWorkGitInit) {
+    if (!cmd) return false;
+    const lex = preLex || lexShellCommand(cmd);
+    const gitInitMatch = findGitInitMatch(cmd, { hostOnlyWorkTargets: true, baseDir: cwd || gitRoot || process.cwd(), hostRoots, preLex: lex });
+    if (gitInitMatch) {
       denyPreToolUse(
-        "MetaFS workspace `work/` intentionally has no `.git` directory; never run `git init` inside a MetaFS workspace."
+        `MetaFS guardrail: blocked \`git init\` (\`${gitInitMatch.slice(0, 80)}\`) targeting a MetaFS workspace \`work/\` directory — \`work/\` intentionally has no \`.git\`; run commands via \`metafs exec <ws> --git-shim=readonly -- <cmd>\` instead.`
       );
+      return true;
+    }
+    const outerWriteDeny = findOuterMetafsExecHostWriteReason(cmd, cwd || gitRoot || process.cwd(), lex);
+    if (outerWriteDeny) {
+      denyPreToolUse(outerWriteDeny);
       return true;
     }
     return false;
   }
 
   if (FILE_WRITE_TOOLS.has(toolName)) {
-    const rawPath = extractWriteTargetPath(toolInput);
-    if (!rawPath) return false;
+    const rawPaths = extractWriteTargetPaths(toolInput);
+    if (rawPaths.length === 0) return false;
     const baseDir = cwd || process.cwd();
-    const lexicalAbs = path.resolve(baseDir, rawPath.trim());
-    const absRes = resolveRealPathFollowingDangling(lexicalAbs);
-    if (!absRes.ok) {
-      denyPreToolUse(absRes.deny || "MetaFS guardrail: invalid target path (fail-closed).");
-      return true;
-    }
-    const absReal = absRes.real;
 
-    if (isProtectedHomeDbPath(lexicalAbs, absReal)) {
-      denyPreToolUse("MetaFS guardrail: writing directly into MetaFS state/resources DB is blocked.");
-      return true;
-    }
-
-    const hostRealRes = resolveRealPathFollowingDangling(gitRoot);
-    const hostReal = hostRealRes.ok ? hostRealRes.real : path.resolve(gitRoot);
-    const hostMetafsLex = path.join(gitRoot, ".metafs");
-    const hostMetafsReal = path.join(hostReal, ".metafs");
-    const inLex = isInsideOrEqual(lexicalAbs, hostMetafsLex);
-    const inReal = isInsideOrEqual(absReal, hostMetafsReal);
-    if (inLex || inReal) {
-      const okLex = !inLex || isInsideAnyWorkspaceWork(path.relative(hostMetafsLex, lexicalAbs));
-      const okReal = !inReal || isInsideAnyWorkspaceWork(path.relative(hostMetafsReal, absReal));
-      if (!okLex || !okReal) {
-        denyPreToolUse("MetaFS guardrail: writing into `<repo>/.metafs/` internals outside `nodes/<id>/work/` is blocked.");
+    for (const rawPath of rawPaths) {
+      const lexicalAbs = path.resolve(baseDir, rawPath);
+      const absRes = resolveRealPathFollowingDangling(lexicalAbs);
+      if (!absRes.ok) {
+        denyPreToolUse(absRes.deny || `MetaFS guardrail: invalid target path \`${rawPath}\` (fail-closed).`);
         return true;
       }
+      const absReal = absRes.real;
+
+      if (isProtectedHomeDbPath(lexicalAbs, absReal)) {
+        denyPreToolUse(
+          `MetaFS guardrail: blocked \`${toolName}\` on MetaFS database \`${rawPath}\` — never modify \`state.db\`/\`resources.db\` directly; use \`metafs\` CLI subcommands (\`metafs ls\`, \`metafs sys doctor --repair\`).`
+        );
+        return true;
+      }
+
+      const metafsLexDir = findEnclosingMetafsDir(lexicalAbs) || (gitRoot ? path.join(gitRoot, ".metafs") : null);
+      const metafsRealDir =
+        findEnclosingMetafsDir(absReal) ||
+        (hostRoots[1] ? path.join(hostRoots[1], ".metafs") : metafsLexDir ? resolveRealPathFollowingDangling(metafsLexDir).real : null);
+
+      const inLex = Boolean(metafsLexDir && isInsideOrEqual(lexicalAbs, metafsLexDir) && fs.existsSync(path.join(metafsLexDir, "state.db")));
+      const inReal = Boolean(metafsRealDir && isInsideOrEqual(absReal, metafsRealDir) && fs.existsSync(path.join(metafsRealDir, "state.db")));
+      if (inLex || inReal) {
+        const okLex = !inLex || isHostWritableMetafsRel(path.relative(metafsLexDir, lexicalAbs));
+        const okReal = !inReal || isHostWritableMetafsRel(path.relative(metafsRealDir, absReal));
+        if (!okLex || !okReal) {
+          const cfgHint = path.join(metafsLexDir || metafsRealDir, "config.json");
+          denyPreToolUse(
+            `MetaFS guardrail: blocked \`${toolName}\` on internal control-plane path \`${rawPath}\` — only \`${cfgHint}\` or workspace \`nodes/<id>/work/...\` files may be edited directly; use \`metafs\` CLI subcommands to manage state.`
+          );
+          return true;
+        }
+      }
     }
+  }
+  return false;
+}
+
+function isTargetOrCwdMetaFsRepo(cwd, targetDirs = []) {
+  if (isMetaFsRepoSync(cwd, { fast: true }).initialized) return true;
+  for (const dir of targetDirs) {
+    if (dir && isMetaFsRepoSync(path.resolve(cwd, dir), { fast: true }).initialized) return true;
   }
   return false;
 }
@@ -496,7 +526,7 @@ function handlePreToolUse(input) {
   if (toolName === "EnterWorktree") {
     if (inWorkspaceMode || isMetaFsRepoSync(cwd, { fast: true }).initialized) {
       denyPreToolUse(
-        "MetaFS is initialized in this repository: do not use `EnterWorktree` (cold `git worktree`). Call MCP tool `metafs_prepare_worker` or run `metafs create <name> --from host` instead."
+        "MetaFS is initialized in this repository: blocked `EnterWorktree` (cold `git worktree`). Call MCP tool `metafs_prepare_worker` or run `metafs create <name> --from host --json` instead."
       );
       return;
     }
@@ -504,10 +534,10 @@ function handlePreToolUse(input) {
     return;
   }
 
-  if (toolName === "Agent" && String(toolInput.isolation || "").toLowerCase() === "worktree") {
+  if ((toolName === "Agent" || toolName === "Task") && String(toolInput.isolation || "").toLowerCase() === "worktree") {
     if (inWorkspaceMode || isMetaFsRepoSync(cwd, { fast: true }).initialized) {
       denyPreToolUse(
-        "MetaFS is initialized in this repository: do not spawn `Agent` with `isolation: \"worktree\"`. Provision a CoW workspace via `metafs_prepare_worker` (or `metafs create <name> --from host`) and point the subagent at its `work_path`."
+        `MetaFS is initialized in this repository: blocked \`${toolName}(isolation: "worktree")\`. Provision a CoW workspace via \`metafs_prepare_worker\` (or \`metafs create <name> --from host --json\`) and point the subagent at its \`work_path\`.`
       );
       return;
     }
@@ -515,32 +545,32 @@ function handlePreToolUse(input) {
     return;
   }
 
+  let shellLex = null;
   if (SHELL_TOOLS.has(toolName)) {
     const cmd = extractShellCommand(toolInput);
-    const intercept = detectWorktreeIntercept("run_command", { CommandLine: cmd });
-    if (intercept && (inWorkspaceMode || isMetaFsRepoSync(cwd, { fast: true }).initialized)) {
+    shellLex = cmd ? lexShellCommand(cmd) : null;
+    const intercept = detectWorktreeIntercept("run_command", { CommandLine: cmd }, cwd, shellLex);
+    if (intercept && (inWorkspaceMode || isTargetOrCwdMetaFsRepo(cwd, intercept.targetDirs))) {
       denyPreToolUse(intercept.reason);
       return;
     }
   }
 
   if (process.env.METAFS_NODE_ID) {
-    if (handleWorkspacePreToolUse(toolName, toolInput, cwd)) return;
+    if (handleWorkspacePreToolUse(toolName, toolInput, cwd, null, shellLex)) return;
     emit({});
     return;
   }
 
   if (inferredWs) {
-    if (handleWorkspacePreToolUse(toolName, toolInput, cwd, inferredWs)) return;
+    if (handleWorkspacePreToolUse(toolName, toolInput, cwd, inferredWs, shellLex)) return;
     emit({});
     return;
   }
 
   if (SHELL_TOOLS.has(toolName) || FILE_WRITE_TOOLS.has(toolName)) {
     const probe = isMetaFsRepoSync(cwd, { fast: true });
-    if (probe.initialized && probe.gitRoot) {
-      if (handleHostGuardrailPreToolUse(toolName, toolInput, cwd, probe.gitRoot)) return;
-    }
+    if (handleHostGuardrailPreToolUse(toolName, toolInput, cwd, probe.initialized ? probe.gitRoot : null, shellLex)) return;
   }
 
   emit({});

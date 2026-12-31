@@ -398,6 +398,80 @@ async function main() {
         { cwd: repoDir, tool_name: "Bash", tool_input: { command: "git -C .metafs/nodes/ws_1/work init" } }
       );
       assert.equal(hostWorkGitInit.hookSpecificOutput?.permissionDecision, "deny", "claude-hook host must deny git -C .../work init");
+      for (const [label, payload, expectDeny] of [
+        ["host quoted git -C worktree add", { cwd: repoDir, tool_name: "Bash", tool_input: { command: `git -C "${repoDir}" worktree add ../wt-cc` } }, true],
+        ["host cross-cwd /tmp git -C repoDir worktree add", { cwd: os.tmpdir(), tool_name: "Bash", tool_input: { command: `git -C "${repoDir}" worktree add ../wt-cc` } }, true],
+        ["host ANSI-C git -C worktree add", { cwd: repoDir, tool_name: "Bash", tool_input: { command: `$'\\x67\\x69\\x74' -C "${repoDir}" worktree add ../wt-cc` } }, true],
+        ["host Task worktree isolation", { cwd: repoDir, tool_name: "Task", tool_input: { isolation: "worktree" } }, true],
+        ["host sh -c cd work && git init", { cwd: repoDir, tool_name: "Bash", tool_input: { command: 'sh -c "cd .metafs/nodes/ws_1/work && git init"' } }, true],
+        ["host cross-cwd /tmp git -C work init", { cwd: os.tmpdir(), tool_name: "Bash", tool_input: { command: `git -C "${repoDir}/.metafs/nodes/ws_1/work" init` } }, true],
+        ["host cross-cwd /tmp Write .metafs/state.db", { cwd: os.tmpdir(), tool_name: "Write", tool_input: { file_path: path.join(repoDir, ".metafs", "state.db") } }, true],
+        ["host cross-repo repoDir Write realRepo/.metafs/state.db", { cwd: repoDir, tool_name: "Write", tool_input: { file_path: path.join(realRepo, ".metafs", "state.db") } }, true],
+        ["host cross-cwd /tmp Write METAFS_HOME/resources.db", { cwd: os.tmpdir(), tool_name: "Write", tool_input: { file_path: path.join(testEnv.METAFS_HOME, "resources.db") } }, true],
+        ["host outer metafs exec > README.md clobber", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec w1 --git-shim=readonly -- echo hi > README.md" } }, true],
+        ["host outer metafs exec | tee files.txt clobber", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec w1 --git-shim=readonly -- ls | tee files.txt" } }, true],
+        ["host outer metafs exec > /tmp/out.log allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: `metafs exec w1 --git-shim=readonly -- echo hi > ${path.join(ccGuardTmp, "out.log")}` } }, false],
+        ["host outer metafs exec > /dev/null allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec w1 --git-shim=readonly -- echo hi > /dev/null 2>&1" } }, false],
+        ["host metafs exec -- sh -c inner > README.md allow", { cwd: repoDir, tool_name: "Bash", tool_input: { command: "metafs exec w1 --git-shim=readonly -- sh -c 'echo hi > README.md'" } }, false],
+        ["host quoted echo with ; git -C work init", { cwd: repoDir, tool_name: "Bash", tool_input: { command: 'echo "note; git -C .metafs/nodes/ws_1/work init"' } }, false],
+        ["host coordinator Write .metafs/config.json", { cwd: repoDir, tool_name: "Write", tool_input: { file_path: path.join(repoDir, ".metafs", "config.json") } }, false],
+        ["host cross-cwd /tmp Write .metafs/config.json", { cwd: os.tmpdir(), tool_name: "Write", tool_input: { file_path: path.join(repoDir, ".metafs", "config.json") } }, false],
+      ]) {
+        const res = runClaudeHook("pre-tool-use", payload);
+        if (expectDeny) {
+          assert.equal(res.hookSpecificOutput?.permissionDecision, "deny", `claude-hook host parity must deny: ${label}`);
+        } else {
+          assert.deepEqual(res, {}, `claude-hook host parity must allow: ${label} -> ${JSON.stringify(res)}`);
+        }
+      }
+
+      // Also verify non-jailed Antigravity pre-tool-use.mjs blocks outer-shell `metafs exec <ws> -- ... > README.md` & `| tee` host clobbers.
+      for (const [label, cmd, expected] of [
+        ["AGY host outer metafs exec > README.md deny", "metafs exec w1 --git-shim=readonly -- echo hi > README.md", "deny"],
+        ["AGY host outer metafs exec | tee files.txt deny", "metafs exec w1 --git-shim=readonly -- ls | tee files.txt", "deny"],
+        ["AGY host metafs exec inner sh -c > README.md allow", "metafs exec w1 --git-shim=readonly -- sh -c 'echo hi > README.md'", "allow"],
+        ["AGY host metafs sys warm >/dev/null allow", "metafs sys warm --json -- sh warm.sh >/dev/null", "allow"],
+      ]) {
+        const agyOut = runHook("pre-tool-use.mjs", { cwd: repoDir, toolCall: { name: "run_command", args: { CommandLine: cmd } } }, testEnv);
+        assert.equal(agyOut.decision, expected, `AGY non-jailed outer exec check failed (${label}): ${JSON.stringify(agyOut)}`);
+        if (expected === "deny") {
+          assert.ok(agyOut.reason?.includes("sh -c"), `AGY outer exec deny must teach sh -c fix (${label}): ${agyOut.reason}`);
+        }
+      }
+
+      // Round-1 P0 regression: workspace mode (`METAFS_NODE_ID` set) when `input.cwd` is `hostRoot` must deny relative host clobbers while allowing `cd <work>` & `metafs status|snap|exec`.
+      const wsWithWorkEnv = { ...wsEnv, METAFS_WORK_DIR: wsWork };
+      for (const [label, cmd, expectDeny] of [
+        ["METAFS_NODE_ID + cwd=hostRoot: echo CLOBBER > README.md", "echo CLOBBER > README.md", true],
+        ["METAFS_NODE_ID + cwd=hostRoot: rm -f README.md", "rm -f README.md", true],
+        ["METAFS_NODE_ID + cwd=hostRoot: git reset --hard", "git reset --hard", true],
+        ["METAFS_NODE_ID + cwd=hostRoot: metafs exec > README.md", "metafs exec ws_1 --git-shim=readonly -- echo hi > README.md", true],
+        ["METAFS_NODE_ID + cwd=hostRoot: cd wsWork && echo ok > README.md", `cd "${wsWork}" && echo ok > README.md`, false],
+        ["METAFS_NODE_ID + cwd=hostRoot: metafs status ws_1 --json", "metafs status ws_1 --json", false],
+        ["METAFS_NODE_ID + cwd=hostRoot: metafs snap ws_1 -m ok --json", 'metafs snap ws_1 -m "ok" --json', false],
+        ["METAFS_NODE_ID + cwd=hostRoot: metafs exec ws_1 -- rm -f README.md", "metafs exec ws_1 --git-shim=readonly -- rm -f README.md", false],
+      ]) {
+        const res = runClaudeHook(
+          "pre-tool-use",
+          { cwd: realRepo, tool_name: "Bash", tool_input: { command: cmd } },
+          wsWithWorkEnv
+        );
+        if (expectDeny) {
+          assert.equal(res.hookSpecificOutput?.permissionDecision, "deny", `claude-hook workspace cwd=hostRoot must deny: ${label} -> ${JSON.stringify(res)}`);
+        } else {
+          assert.deepEqual(res, {}, `claude-hook workspace cwd=hostRoot must allow: ${label} -> ${JSON.stringify(res)}`);
+        }
+      }
+      const wsWriteHostErr = runClaudeHook(
+        "pre-tool-use",
+        { cwd: wsWork, tool_name: "Write", tool_input: { file_path: path.join(realRepo, "src", "app.js") } },
+        wsEnv
+      );
+      assert.ok(
+        wsWriteHostErr.hookSpecificOutput?.permissionDecisionReason?.includes(path.join("src", "app.js")) &&
+          wsWriteHostErr.hookSpecificOutput?.permissionDecisionReason?.includes(path.join(wsWork, "src", "app.js")),
+        `claude-hook host write deny must suggest exact remapped work/ path: ${JSON.stringify(wsWriteHostErr)}`
+      );
       const hostCdWorkGitInit = runClaudeHook(
         "pre-tool-use",
         { cwd: repoDir, tool_name: "Bash", tool_input: { command: "cd .metafs/nodes/ws_1/work && git init" } }
@@ -1541,6 +1615,141 @@ async function main() {
           const okShell = runWih({ name: "run_command", args: { CommandLine: "echo ok" } });
           assert.equal(okShell.decision, "allow");
           assert.ok(okShell.overwrite?.CommandLine?.startsWith("metafs exec wih-ws --no-slot --git-shim=readonly -- sh -c"));
+
+          // Linus Audit Regressions: ANSI-C $'...', $"...", expansions, heredocs, subshells, cd -, -C, compound keywords, & 4B pipe/redir safety.
+          fs.mkdirSync(path.join(wihWork, "sub"), { recursive: true });
+          for (const [label, cmd] of [
+            ["ANSI-C hex ../../../../ traversal", "rm -f $'\\x2e\\x2e/\\x2e\\x2e/\\x2e\\x2e/\\x2e\\x2e/app.txt'"],
+            ["ANSI-C octal ../../state.db", "cat $'\\056\\056/\\056\\056/state.db'"],
+            ["ANSI-C unicode ../index", "cat $'\\u002e\\u002e/index'"],
+            ["ANSI-C NUL truncation attempt", "cat $'app.txt\\0/ignored'"],
+            ["ANSI-C git -C worktree add", `git -C $'${wihHost}' worktree add ../wt`],
+            ["ANSI-C metafs rm", "$'\\x6d\\x65\\x74\\x61\\x66\\x73' rm wih-ws"],
+            ["locale quote $\"git\" worktree add", `$"git" -C "${wihHost}" worktree add ../wt`],
+            ["locale quote $\"...\" path", 'rm -f $"../../../../app.txt"'],
+            ["param default ${FOO:-../../../../app.txt}", "rm -f ${FOO:-../../../../app.txt}"],
+            ["param default single dotdot ${FOO:-../index}", "cat ${FOO:-../index}"],
+            ["brace {..,.}/../../../app.txt", "cat {..,.}/../../../app.txt"],
+            ["brace {..,.}x4 traversal", "cat {..,.}/{..,.}/{..,.}/{..,.}/app.txt"],
+            ["glob ../*/../app.txt", "cat ../*/../app.txt"],
+            ["dot-glob .[.]x4 traversal", "cat .[.]/.[.]/.[.]/.[.]/app.txt"],
+            ["tilde ~+/../../../../app.txt", "cat ~+/../../../../app.txt"],
+            ["tilde ~+/../index", "cat ~+/../index"],
+            ["tilde ~-/app.txt unknown OLDPWD", "cat ~-/app.txt"],
+            ["$PWD/../index", "cat $PWD/../index"],
+            ["var assign P=../../../.. && rm", "P=../../../.. && rm -f $P/app.txt"],
+            ["chained var assign A=. && P=$A$A && rm", "A=. && P=$A$A && rm -f $P/$P/$P/$P/app.txt"],
+            ["unquoted heredoc $(metafs rm) with odd quotes", "cat <<EOF > notes.md\nIt's $(metafs rm wih-ws) isn't it\nEOF"],
+            ["unquoted heredoc $(rm ../../../../app.txt)", "cat <<EOF > notes.md\nIt's $(rm -f ../../../../app.txt) isn't it\nEOF"],
+            ["sh stdin heredoc traversal", "sh <<'EOF'\nrm -f ../../../../app.txt\nEOF"],
+            ["sh stdin heredoc git worktree add", "sh <<'EOF'\ngit worktree add ../wt\nEOF"],
+            ["sh stdin heredoc metafs rm", "sh <<'EOF'\nmetafs rm wih-ws\nEOF"],
+            ["python3 stdin heredoc traversal", "python3 - <<'PY'\nopen('../../../../app.txt', 'w').write('x')\nPY"],
+            ["subshell ( cd ../../../../ && rm )", "( cd ../../../../ && rm -f app.txt )"],
+            ["subshell ( cd sub && ls ) && cat ../index", "( cd sub && ls ) && cat ../index"],
+            ["cd - with unknown initial OLDPWD", "cd - && rm -f app.txt"],
+            ["bare cd to $HOME && rm", "cd && rm -f app.txt"],
+            ["popd empty stack", "popd && rm -f app.txt"],
+            ["cd parent of host && rm repo/app.txt", `cd "${wihTmpDir}" && rm -f repo/app.txt`],
+            ["env -C ../../../../ rm", "env -C ../../../../ rm -f app.txt"],
+            ["env -C parent of host rm repo/app.txt", `env -C "${wihTmpDir}" rm -f repo/app.txt`],
+            ["tar -C parent of host archive repo", `tar -C "${wihTmpDir}" -cf /tmp/leak.tar repo`],
+            ["if/then compound metafs rm", "if true; then metafs rm wih-ws; fi"],
+            ["for/do compound git worktree add", `for x in 1; do git -C "${wihHost}" worktree add ../wt; done`],
+            ["pipeline ! negation metafs rm", "! metafs rm wih-ws"],
+            ["case arm metafs rm", "case x in *) metafs rm wih-ws ;; esac"],
+            ["cd sub && metafs exec -- cat ../index", "cd sub && metafs exec wih-ws --git-shim=readonly -- cat ../index"],
+            ["piped metafs exec | tee ../../../../CLOBBER.md", "metafs exec wih-ws --git-shim=readonly -- cat app.txt | tee ../../../../CLOBBER.md"],
+            ["metafs exec > host/leak.txt", `metafs exec wih-ws --git-shim=readonly -- ls > ${wihHost}/leak.txt`],
+            ["metafs exec > workPath/${FOO:-..}x4 escape", `metafs exec wih-ws --git-shim=readonly -- echo pwn > "${wihWork}/\${FOO:-..}/\${BAR:-..}/\${BAZ:-..}/\${QUX:-..}/app.txt"`],
+            ["git init inside jailed workspace", "git init"],
+          ]) {
+            const dRes = runWih({ name: "run_command", args: { CommandLine: cmd } });
+            assert.equal(dRes.decision, "deny", `Linus regression must deny (${label}): ${JSON.stringify(dRes)}`);
+            assert.ok(
+              dRes.reason && dRes.reason.includes("MetaFS") && (dRes.reason.includes("instead") || dRes.reason.includes("metafs") || dRes.reason.includes(wihWork)),
+              `Deny reason must be specific and self-correcting (${label}): ${dRes.reason}`
+            );
+          }
+
+          // Outer-shell clobber checks when callerCwd == hostRoot: NEVER allow unwrapped relative file write/read in hostRoot!
+          for (const [label, cmd] of [
+            ["metafs exec > README.md in hostRoot cwd", "metafs exec wih-ws --git-shim=readonly -- echo hi > README.md"],
+            ["metafs exec | sort -roREADME.md bundled output", "metafs exec wih-ws --git-shim=readonly -- echo hi | sort -roREADME.md"],
+            ["metafs exec | sed -n 1wREADME.md", "metafs exec wih-ws --git-shim=readonly -- echo hi | sed -n '1wREADME.md'"],
+            ["metafs exec | sed -n s/a/b/w README.md", "metafs exec wih-ws --git-shim=readonly -- echo hi | sed -n 's/a/b/w README.md'"],
+            ["metafs exec | wc --files0-from=-", "metafs exec wih-ws --git-shim=readonly -- printf 'README.md\\0' | wc --files0-from=-"],
+            ["metafs exec | jq -rfscript.jq", "metafs exec wih-ws --git-shim=readonly -- echo '{}' | jq -rfscript.jq"],
+          ]) {
+            const r = runWih({ name: "run_command", args: { CommandLine: cmd } });
+            assert.equal(r.decision, "allow", `must wrap safely rather than clobber hostRoot (${label})`);
+            assert.ok(
+              r.overwrite?.CommandLine?.startsWith("metafs exec wih-ws --no-slot --git-shim=readonly -- sh -c"),
+              `must wrap in outer --no-slot so outer shell runs in work_path, NOT hostRoot (${label}): ${JSON.stringify(r)}`
+            );
+          }
+
+          // Benign developer commands (heredocs with apostrophes/state.db/git worktree add, subshell cd, cd -, braces, regex quantifiers) -> ZERO false positives!
+          for (const [label, cmd] of [
+            [
+              "benign cat <<'EOF' heredoc with state.db, apostrophe, &&, git worktree add, ..",
+              "cat <<'EOF' > notes.md\nWe didn't touch state.db or .metafs!\nDon't run git worktree add ../wt && check v2.0.2..HEAD.\nEOF",
+            ],
+            ["benign python3 heredoc calculation", "python3 - <<'PY'\nprint(sum(range(10)))\nPY"],
+            ["benign subshell ( cd sub && cat ../app.txt )", "( cd sub && cat ../app.txt )"],
+            ["benign brace group { cd sub && cat ../app.txt; }", "{ cd sub && cat ../app.txt; }"],
+            ["benign cd sub && ls && cd -", "cd sub && ls && cd -"],
+            ["benign loop for d in pkg/*; do (cd \"$d\" && ls); done", 'for d in pkg/*; do (cd "$d" && ls); done'],
+            ["benign brace expansion inside work", "cat src/{a,b}.zig"],
+            ["benign rg regex quantifier {1,3}", "rg 'foo{1,3}' src/"],
+            ["benign ANSI-C printf tab/newline", "printf $'col1\\tcol2\\n'"],
+            ["benign slot env var invocation", 'PORT="$METAFS_SLOT_API_PORT" ./run-tests.sh'],
+          ]) {
+            const ok = runWih({ name: "run_command", args: { CommandLine: cmd } });
+            assert.equal(ok.decision, "allow", `Benign developer command falsely denied (${label}): ${JSON.stringify(ok)}`);
+          }
+
+          // Error specificity sanity checks: deny reasons must name the specific offending token/path + replacement action.
+          const specTraversal = runWih({ name: "run_command", args: { CommandLine: "rm -f ../../../../app.txt" } });
+          assert.ok(
+            specTraversal.reason?.includes("../../../../app.txt") && specTraversal.reason?.includes(wihWork),
+            `traversal deny reason missing offending token or work_path: ${specTraversal.reason}`
+          );
+          const specSubcmd = runWih({ name: "run_command", args: { CommandLine: "metafs rm wih-ws" } });
+          assert.ok(
+            specSubcmd.reason?.includes("metafs rm") && specSubcmd.reason?.includes("metafs status|snap|exec|env wih-ws"),
+            `subcmd deny reason missing offending verb or allowed replacement: ${specSubcmd.reason}`
+          );
+
+          // Performance sanity assertion (< 20ms) on a >16KB multiline shell command (zero ReDoS / O(N^2) backtracking).
+          const { containsForbiddenWorkspaceShellPath, detectWorktreeIntercept: detectWt } = await import("./metafs-lib.mjs");
+          const envPairs = Array.from({ length: 60 }, (_, i) => `VAR_${i}=val_${i}`).join(" ");
+          const pathList = Array.from({ length: 60 }, (_, i) => `${wihWork}/dir_${i}/bin`).join(":");
+          const bodyLines = Array.from(
+            { length: 180 },
+            (_, i) => `echo "step ${i}: building src/mod_${i}/file_${i}.zig --flag-${i}=ok" && rg -n "pattern_${i}" src/`
+          );
+          const big16kCmd = [
+            `env ${envPairs} PATH="${pathList}" zig build test`,
+            ...bodyLines,
+            "cat <<'EOF' > build-summary.md",
+            "Completed 180 steps cleanly; don't use git worktree add; state.db untouched.",
+            "EOF",
+          ].join("\n");
+          assert.ok(Buffer.byteLength(big16kCmd, "utf8") >= 16 * 1024, `expected >=16KB cmd, got ${big16kCmd.length}`);
+          const wihJailObj = { ws: "wih-ws", node: "ws_self", host: wihHost, work: wihWork, shim: "readonly" };
+          // Warm JIT once, then measure timed run.
+          evaluateJailToolCall("run_command", { CommandLine: "echo warm" }, wihJailObj, wihHost);
+          const t0 = performance.now();
+          const perfJailRes = evaluateJailToolCall("run_command", { CommandLine: big16kCmd }, wihJailObj, wihHost);
+          const perfWtRes = detectWt("run_command", { CommandLine: big16kCmd }, wihHost);
+          const perfWsRes = containsForbiddenWorkspaceShellPath(big16kCmd, { hostRoot: wihHost, workRoot: wihWork, initialCwd: wihWork, node: "ws_self" });
+          const elapsedMs = performance.now() - t0;
+          assert.equal(perfJailRes.decision, "allow", "16KB benign multiline command must allow");
+          assert.equal(perfWtRes, null, "16KB benign multiline command must not trigger worktree intercept");
+          assert.equal(perfWsRes, false, "16KB benign multiline command must not trigger workspace path deny");
+          assert.ok(elapsedMs < 20, `16KB multiline command guard took ${elapsedMs.toFixed(2)}ms (must stay < 20ms)`);
+          console.log(`  [perf] 16KB multiline guard (3 combined calls): ${elapsedMs.toFixed(2)}ms (< 20ms budget)`);
 
           // Verify slots KV rendering in buildWorkerBrief.
           const { buildWorkerBrief } = await import("./metafs-lib.mjs");

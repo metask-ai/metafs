@@ -142,7 +142,7 @@ Both hooks time out after `5s` and stay non-intrusive on non-MetaFS repositories
 
 ### `PreToolUse` (`metafs-no-worktree`)
 
-Matches `run_command|execute_command|bash|shell|read_file|edit_file|write_file|delete_file|view_file|view_file_outline|view_code_item|write_to_file|replace_file_content|multi_replace_file_content|list_dir|find_by_name|grep_search|.*swarm.*|.*subagent.*|run_workflow|.*agy-fast.*|.*metafs.*|call_mcp_tool`.
+Matches `run_command|execute_command|bash|shell|read_file|edit_file|write_file|delete_file|NotebookEdit|notebook_edit|view_file|view_file_outline|view_code_item|write_to_file|replace_file_content|multi_replace_file_content|list_dir|find_by_name|grep_search|.*swarm.*|.*subagent.*|run_workflow|.*agy-fast.*|.*metafs.*|call_mcp_tool`.
 
 - **Jailed subagent conversations** (line-level `[metafs-jail v1 ...]` delivered in a `SYSTEM` / `SYSTEM_MESSAGE` `[Message]` step before the first `USER`/`MODEL` turn): runs `evaluateJailToolCall` (inside a fail-closed `try/catch`) to enforce the TLA+-verified invariants in [`specs/tla/MetaFSPreToolJail.tla`](../../specs/tla/MetaFSPreToolJail.tla): fail-closed on malformed markers or deleted `work_path`, strict write-root + symlink/dangling-symlink checks, blocking `invoke_subagent` / `define_subagent` / `run_workflow` / `swarm` / `*metafs*` MCP / `call_mcp_tool` (for `metafs`/`agy-fast`) / `agy-fast` `run_checks` / `apply_edits` `verify`, peeling command wrappers (`env`/`command`/`exec`/`nohup`/`time`/`nice`/`timeout`/`stdbuf`/`ionice`/`caffeinate`) and inspecting nested `metafs exec` and `sh -c`/`bash -lc` commands, denying `--git-shim=off` downgrades and `~`/`$HOME`/`$METAFS_HOME`/plugin-dir references, and wrapping allowed shell commands in `metafs exec`.
 - **Non-jailed / Coordinator conversations**: only denies when the target repository is initialized with MetaFS (otherwise returns `{"decision":"allow"}`):
@@ -154,7 +154,7 @@ Set `METAFS_PLUGIN_HOOK_LOG` to a file path to append JSONL hook decisions for d
 
 ## Verification
 
-Run the 8/8 end-to-end plugin test suite (strips inherited `METAFS_*` vars for host-mode hook tests, validates bundle schema, rule/skill parity, both `SessionStart` modes, 10 non-jailed `PreToolUse` cases, MCP capabilities, `tools/list` for 3 model + 3 app-only tools, `resources/list` & `resources/read` for `ui://metafs/studio.html`, Phase 1 `metafs_overview` / `metafs_prepare_worker` jail marker + `recommended_subagent_call` + multiline brief, Phase 2 `metafs_studio` / `app_studio_state` / `app_studio_diff` / `app_studio_action` dry-run & real paths, deleted audit rows, 0 leaked `refs/metafs`, Studio UI CLI v2 regression assertions, and the full `PreToolUse` Path-Jail E2E suite in an isolated temp repo):
+Run the 9/9 end-to-end plugin test suite (strips inherited `METAFS_*` vars for host-mode hook tests, validates bundle schema, rule/skill parity, both `SessionStart` modes, non-jailed `PreToolUse` cases, MCP capabilities, `tools/list` for 3 model + 3 app-only tools, `resources/list` & `resources/read` for `ui://metafs/studio.html`, Phase 1 `metafs_overview` / `metafs_prepare_worker` jail marker + `recommended_subagent_call` + multiline brief, Phase 2 `metafs_studio` / `app_studio_state` / `app_studio_diff` / `app_studio_action` dry-run & real paths, deleted audit rows, 0 leaked `refs/metafs`, Studio UI CLI v2 regression assertions, the full `PreToolUse` Path-Jail & 16KB lexer latency E2E suite, and the `install.sh` contract test in an isolated temp repo):
 
 ```sh
 node plugins/metafs/scripts/test_plugin.mjs
