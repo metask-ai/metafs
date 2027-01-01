@@ -1524,7 +1524,7 @@ test "E2E Lifecycle 5: repo mv relocates URI-prefixed template slots, ls --json,
     // 3. `exec` child reading `$METAFS_BINDINGS_FILE` (mode 0444) and `$METAFS_SLOT_SOCK` sees relocated URI paths and intact sibling path.
     {
         var er = try hmod.runMetafsSubproc(gpa, h.io, test_bin, repo_moved, &h.env_map, &.{
-            "exec", "mv-ws", "--no-slot", "--git-shim=readonly", "--", "sh", "-c",
+            "exec",                                                                                                                                              "mv-ws", "--no-slot", "--git-shim=readonly", "--", "sh", "-c",
             "git status -sb >/dev/null && cat \"$METAFS_BINDINGS_FILE\" && printf '\\n===ENV===\\n%s|%s|%s' \"$METAFS_SLOT_SOCK\" \"$APP_SOCK\" \"$APP_FLAGS\"",
         });
         defer er.deinit(gpa);
@@ -1624,4 +1624,3 @@ test "E2E Lifecycle 5: repo mv relocates URI-prefixed template slots, ls --json,
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
     }
 }
-

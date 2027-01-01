@@ -132,7 +132,7 @@ test "E2E Git Shim & Barrier: two-layer barrier, ro-gitdir, readonly happy path,
         defer gd_env.deinit();
         try gd_env.put("GIT_DIR", repo_git);
         var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &gd_env, &.{
-            "exec", "shim-ws", "--no-slot", "--git-shim=off", "--", "sh", "-c",
+            "exec",                                                                                                                 "shim-ws", "--no-slot", "--git-shim=off", "--", "sh", "-c",
             "printf 'GD=%s\\nCEIL=%s\\n' \"${GIT_DIR-UNSET}\" \"${GIT_CEILING_DIRECTORIES-UNSET}\"; git rev-parse --show-toplevel",
         });
         defer r.deinit(gpa);
@@ -225,22 +225,18 @@ test "E2E Git Shim & Barrier: two-layer barrier, ro-gitdir, readonly happy path,
     defer gpa.free(diff_out_path);
 
     const static_blocked = [_][]const u8{
-        "git commit -m evil", "git add src.txt", "git checkout -- src.txt", "git switch main",
-        "git reset --hard", "git clean -fdx", "git push origin main", "git pull",
-        "git merge HEAD", "git rebase HEAD", "git stash", "git branch evil-branch",
-        "git branch -D main", "git tag v999", "git gc", "git worktree list",
-        "git config --local user.name evil", "git remote add x y", "git -c user.name=x commit -m evil",
-        "git -c core.hooksPath=/tmp status", "git --no-pager reset --hard",
-        "git diff --ext-diff", "git diff --textconv", "git log --textconv -n 1",
-        "git show --textconv HEAD", "git diff-tree --textconv HEAD", "git blame --textconv src.txt",
-        "git diff --no-index src.txt src.txt",
-        "git grep -O sh a", "git grep -nOsh a", "git grep -iOsh a", "git grep -e adv -nOsh",
-        "git grep --op=sh adv", "git grep --open-files=sh adv", "git grep --no-ind adv",
-        "git grep --textconv adv", "git grep --textc adv",
-        "git cat-file --textconv HEAD:src.txt", "git cat-file --text HEAD:src.txt",
-        "git cat-file --t HEAD:src.txt", "git cat-file --filters HEAD:src.txt",
-        "git status -v", "git status -vv", "git status -sv", "git status --verbose",
-        "git status --help", "git diff --help", "git log --help",
+        "git commit -m evil",                  "git add src.txt",                      "git checkout -- src.txt",           "git switch main",
+        "git reset --hard",                    "git clean -fdx",                       "git push origin main",              "git pull",
+        "git merge HEAD",                      "git rebase HEAD",                      "git stash",                         "git branch evil-branch",
+        "git branch -D main",                  "git tag v999",                         "git gc",                            "git worktree list",
+        "git config --local user.name evil",   "git remote add x y",                   "git -c user.name=x commit -m evil", "git -c core.hooksPath=/tmp status",
+        "git --no-pager reset --hard",         "git diff --ext-diff",                  "git diff --textconv",               "git log --textconv -n 1",
+        "git show --textconv HEAD",            "git diff-tree --textconv HEAD",        "git blame --textconv src.txt",      "git diff --no-index src.txt src.txt",
+        "git grep -O sh a",                    "git grep -nOsh a",                     "git grep -iOsh a",                  "git grep -e adv -nOsh",
+        "git grep --op=sh adv",                "git grep --open-files=sh adv",         "git grep --no-ind adv",             "git grep --textconv adv",
+        "git grep --textc adv",                "git cat-file --textconv HEAD:src.txt", "git cat-file --text HEAD:src.txt",  "git cat-file --t HEAD:src.txt",
+        "git cat-file --filters HEAD:src.txt", "git status -v",                        "git status -vv",                    "git status -sv",
+        "git status --verbose",                "git status --help",                    "git diff --help",                   "git log --help",
     };
     for (static_blocked) |cmd_str| {
         var r = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "exec", "shim-ws", "--git-shim=readonly", "--", "sh", "-c", cmd_str });

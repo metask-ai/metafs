@@ -262,7 +262,7 @@ test "E2E Bindings & Slots 1: bindings lifecycle, key:value slot pools, port pro
     }
     {
         var er = try runMetafsSubproc(gpa, io, test_bin, h.repo_root, &h.env_map, &.{
-            "exec", "b-0", "--", "sh", "-c",
+            "exec",                                                                                                                                        "b-0", "--", "sh", "-c",
             "printf '%s|%s|%s|%s|%s' \"$METAFS_LEASE_MODE\" \"$METAFS_LEASE_ID\" \"$METAFS_SLOT_REGION\" \"$METAFS_SLOT_SERVER_IP\" \"$METAFS_SLOT_GPU\"",
         });
         defer er.deinit(gpa);
@@ -1229,9 +1229,7 @@ test "E2E Bindings & Slots 4: concurrent v2.0.2 slot_key migration (P1-1), proje
     //    `slots: { "dbg": { "kind": "port", "scope": "project" }, "ports": { "kind": "port" } }`.
     //    Verify `create a`, `create b --dry-run`, and `create b` produce 6 distinct ports across both workspaces
     //    with zero collision between `bindings.ports`, `scope: "project"` `dbg`, and user slot `"ports"`.
-    try h.writeFile(
-        h.repo_root,
-        ".metafs/config.json",
+    try h.writeFile(h.repo_root, ".metafs/config.json",
         \\{
         \\  "version": 2,
         \\  "bindings": {
@@ -1302,9 +1300,7 @@ test "E2E Bindings & Slots 4: concurrent v2.0.2 slot_key migration (P1-1), proje
     }
 
     // Also test project-scoped user slot named `"ports"` alongside `bindings.ports`.
-    try h.writeFile(
-        h.repo_root,
-        ".metafs/config.json",
+    try h.writeFile(h.repo_root, ".metafs/config.json",
         \\{
         \\  "version": 2,
         \\  "bindings": {
@@ -1338,9 +1334,7 @@ test "E2E Bindings & Slots 4: concurrent v2.0.2 slot_key migration (P1-1), proje
     //    Downgrade BOTH `state.db` and `resources.db` to `v2.0.2` (no `slot_key`, no `resource_locks`) and spawn
     //    6 concurrent `create` threads using `stride: 1`, `bindings.ports: ["http"]`, `dbg` (`scope: "project"`),
     //    and `ports` (`scope: "host"`). Verify 0 upgrade races and 18 distinct ports across all 6 workspaces!
-    try h.writeFile(
-        h.repo_root,
-        ".metafs/config.json",
+    try h.writeFile(h.repo_root, ".metafs/config.json",
         \\{
         \\  "version": 2,
         \\  "bindings": {

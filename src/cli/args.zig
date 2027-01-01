@@ -132,7 +132,7 @@ pub const ExecArgs = struct {
     cmd: []const [:0]const u8,
 };
 
-// B. Read-only (7)
+// B. Read-only (8)
 
 pub const LsArgs = struct {
     deleted: bool = false,
@@ -164,6 +164,11 @@ pub const EnvArgs = struct {
     format: core.EnvFormat = .dotenv,
     jobs: ?u32 = null,
     git_shim: ?core.GitShimMode = null,
+};
+
+pub const LogArgs = struct {
+    ws: []const u8,
+    limit: u32 = 20,
 };
 
 // C. Sugar (3)
@@ -282,7 +287,7 @@ pub const Command = union(enum) {
     pin: PinArgs,
     unpin: UnpinArgs,
     exec: ExecArgs,
-    // Read-only (7)
+    // Read-only (8)
     ls: LsArgs,
     show: ShowArgs,
     diff: DiffArgs,
@@ -290,6 +295,7 @@ pub const Command = union(enum) {
     leases: LeasesArgs,
     ops: OpsArgs,
     env: EnvArgs,
+    log: LogArgs,
     // Sugar (3)
     fork: ForkArgs,
     @"try": TryArgs,
@@ -325,6 +331,7 @@ pub fn commandName(cmd: Command) []const u8 {
         .leases => "leases",
         .ops => "ops",
         .env => "env",
+        .log => "log",
         .fork => "fork",
         .@"try" => "try",
         .status => "status",
@@ -393,6 +400,7 @@ pub const usage = struct {
     pub const leases = "usage: metafs leases [--json]";
     pub const ops = "usage: metafs ops [--all] [--node <ws>] [--json]";
     pub const env = "usage: metafs env <ws> [--format dotenv|sh|json] [--jobs N] [--git-shim=readonly|off] [--json]";
+    pub const log = "usage: metafs log <ws> [--limit <N>] [--json]";
     pub const fork = "usage: metafs fork <src> <new> [--seeds <tree|none>] [--no-snap-source] [--require-clean] [--copy-build-cache] [--config <path>] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]";
     pub const try_cmd = "usage: metafs try <ws> [-m <msg>] [--jobs N] [--no-slot] [--lock <name>[:count]] [--slot-wait-timeout S] [--lock-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>";
     pub const status = "usage: metafs status <ws> [--json]";
@@ -486,7 +494,7 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     if (std.mem.eql(u8, cmd_name, "unpin")) return parseUnpin(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "exec")) return parseExec(rest, json, dry_run);
 
-    // Read-only (7)
+    // Read-only (8)
     if (std.mem.eql(u8, cmd_name, "ls")) return parseLs(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "show")) return parseShow(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "diff")) return parseDiff(rest, json, dry_run);
@@ -494,6 +502,7 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     if (std.mem.eql(u8, cmd_name, "leases")) return parseLeases(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "ops")) return parseOps(rest, json, dry_run);
     if (std.mem.eql(u8, cmd_name, "env")) return parseEnv(rest, json, dry_run);
+    if (std.mem.eql(u8, cmd_name, "log")) return parseLog(rest, json, dry_run);
 
     // Sugar (3)
     if (std.mem.eql(u8, cmd_name, "fork")) return parseFork(rest, json, dry_run);
@@ -537,6 +546,7 @@ fn subcommandUsage(cmd_name: []const u8, rest: []const []const u8) ?HelpArgs {
     if (std.mem.eql(u8, cmd_name, "leases")) return if (rest.len == 0) .{ .topic = "leases", .usage = usage.leases } else null;
     if (std.mem.eql(u8, cmd_name, "ops")) return if (rest.len == 0) .{ .topic = "ops", .usage = usage.ops } else null;
     if (std.mem.eql(u8, cmd_name, "env")) return if (rest.len == 0) .{ .topic = "env", .usage = usage.env } else null;
+    if (std.mem.eql(u8, cmd_name, "log")) return if (rest.len == 0) .{ .topic = "log", .usage = usage.log } else null;
     if (std.mem.eql(u8, cmd_name, "fork")) return if (rest.len == 0) .{ .topic = "fork", .usage = usage.fork } else null;
     if (std.mem.eql(u8, cmd_name, "try")) return if (rest.len == 0) .{ .topic = "try", .usage = usage.try_cmd } else null;
     if (std.mem.eql(u8, cmd_name, "status")) return if (rest.len == 0) .{ .topic = "status", .usage = usage.status } else null;
@@ -1513,6 +1523,48 @@ fn parseStatus(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseRes
     return .{ .ok = .{ .command = .{ .status = .{ .ws = target } }, .json = json, .dry_run = dry_run } };
 }
 
+fn parseLog(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
+    const u = usage.log;
+    var json = json_in;
+    var dry_run = dry_in;
+    var ws: ?[]const u8 = null;
+    var limit: u32 = 20;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const a = rest[i];
+        if (isHelpFlag(a)) {
+            return helpResult("log", u, json, rest[i + 1 ..], dry_run);
+        } else if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, a, "--dry-run")) {
+            dry_run = true;
+        } else if (isForceFlag(a)) {
+            return failForceRemoved("log", "use --overwrite-ref (export/pin) or --discard-unexported (rm)");
+        } else if (std.mem.startsWith(u8, a, "--limit=")) {
+            const raw = a["--limit=".len..];
+            const parsed_lim = parsePositiveU32(raw) orelse return fail("log", raw, "--limit must be an integer between 1 and 500");
+            if (parsed_lim > 500) return fail("log", raw, "--limit must be an integer between 1 and 500");
+            limit = parsed_lim;
+        } else if (std.mem.eql(u8, a, "--limit")) {
+            if (i + 1 >= rest.len or !isValidOptionValue(rest[i + 1])) {
+                return fail("log", "missing value for --limit", "pass --limit <1..500>");
+            }
+            i += 1;
+            const parsed_lim = parsePositiveU32(rest[i]) orelse return fail("log", rest[i], "--limit must be an integer between 1 and 500");
+            if (parsed_lim > 500) return fail("log", rest[i], "--limit must be an integer between 1 and 500");
+            limit = parsed_lim;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return fail("log", a, u);
+        } else if (ws == null) {
+            ws = a;
+        } else {
+            return fail("log", a, "unexpected extra positional argument");
+        }
+    }
+    const target = ws orelse return fail("log", "missing <ws> argument", u);
+    return .{ .ok = .{ .command = .{ .log = .{ .ws = target, .limit = limit } }, .json = json, .dry_run = dry_run } };
+}
+
 fn parseSys(rest: []const [:0]const u8, json_in: bool, dry_in: bool) ParseResult {
     const u = usage.sys;
     var json = json_in;
@@ -1563,21 +1615,13 @@ fn parseSysResources(rest: []const [:0]const u8, json_in: bool, dry_in: bool) Pa
             return fail("sys resources", a, u);
         } else if (std.mem.eql(u8, a, "ls")) {
             for (rest[i + 1 ..], 0..) |b, j| {
-                if (isHelpFlag(b)) return helpResult("sys resources ls", usage.sys_resources_ls, json, rest[i + 1 + j + 1 ..], dry_run)
-                else if (std.mem.eql(u8, b, "--json")) json = true
-                else if (std.mem.eql(u8, b, "--dry-run")) dry_run = true
-                else return fail("sys resources ls", b, usage.sys_resources_ls);
+                if (isHelpFlag(b)) return helpResult("sys resources ls", usage.sys_resources_ls, json, rest[i + 1 + j + 1 ..], dry_run) else if (std.mem.eql(u8, b, "--json")) json = true else if (std.mem.eql(u8, b, "--dry-run")) dry_run = true else return fail("sys resources ls", b, usage.sys_resources_ls);
             }
             return .{ .ok = .{ .command = .sys_resources_ls, .json = json, .dry_run = dry_run } };
         } else if (std.mem.eql(u8, a, "release")) {
             var token: ?[]const u8 = null;
             for (rest[i + 1 ..], 0..) |b, j| {
-                if (isHelpFlag(b)) return helpResult("sys resources release", usage.sys_resources_release, json, rest[i + 1 + j + 1 ..], dry_run)
-                else if (std.mem.eql(u8, b, "--json")) json = true
-                else if (std.mem.eql(u8, b, "--dry-run")) dry_run = true
-                else if (std.mem.startsWith(u8, b, "-")) return fail("sys resources release", b, usage.sys_resources_release)
-                else if (token == null) token = b
-                else return fail("sys resources release", b, "unexpected extra positional argument");
+                if (isHelpFlag(b)) return helpResult("sys resources release", usage.sys_resources_release, json, rest[i + 1 + j + 1 ..], dry_run) else if (std.mem.eql(u8, b, "--json")) json = true else if (std.mem.eql(u8, b, "--dry-run")) dry_run = true else if (std.mem.startsWith(u8, b, "-")) return fail("sys resources release", b, usage.sys_resources_release) else if (token == null) token = b else return fail("sys resources release", b, "unexpected extra positional argument");
             }
             const tok = token orelse return fail("sys resources release", "missing <owner_token>", usage.sys_resources_release);
             return .{ .ok = .{ .command = .{ .sys_resources_release = .{ .owner_token = tok } }, .json = json, .dry_run = dry_run } };
@@ -2033,9 +2077,9 @@ test "all 26 canonical CLI v2 commands parse accurately" {
         try std.testing.expect(r.ok.command.create.seeds == null);
 
         const r2 = parse(&.{
-            "metafs", "--json", "create", "w2", "--from", "pin:good", "--seeds", "host",
-            "--no-snap-source", "--require-clean", "--copy-build-cache",
-            "--config", "/tmp/c.json", "--exclude", "*.log", "--allow-cross-fs-copy", "--dry-run",
+            "metafs",           "--json",          "create",             "w2",       "--from",      "pin:good",  "--seeds", "host",
+            "--no-snap-source", "--require-clean", "--copy-build-cache", "--config", "/tmp/c.json", "--exclude", "*.log",   "--allow-cross-fs-copy",
+            "--dry-run",
         });
         try std.testing.expect(r2 == .ok);
         try std.testing.expect(r2.ok.json);
@@ -2573,5 +2617,27 @@ test "update command parses flags, validates --version, and supports help" {
         const r = parse(&.{ "metafs", "help", "config", "bogus" });
         try std.testing.expect(r == .err);
         try std.testing.expectEqualStrings("INVALID_ARGUMENT", r.err.error_code);
+    }
+    {
+        const r0 = parse(&.{ "metafs", "log", "ws-a" });
+        try std.testing.expect(r0 == .ok and r0.ok.command == .log);
+        try std.testing.expectEqualStrings("log", commandName(r0.ok.command));
+        try std.testing.expectEqualStrings("ws-a", r0.ok.command.log.ws);
+        try std.testing.expectEqual(@as(u32, 20), r0.ok.command.log.limit);
+
+        const r1 = parse(&.{ "metafs", "log", "ws-a", "--limit", "50", "--json" });
+        try std.testing.expect(r1 == .ok and r1.ok.command == .log and r1.ok.json);
+        try std.testing.expectEqual(@as(u32, 50), r1.ok.command.log.limit);
+
+        const r2 = parse(&.{ "metafs", "log", "ws-a", "--limit=500" });
+        try std.testing.expect(r2 == .ok and r2.ok.command == .log);
+        try std.testing.expectEqual(@as(u32, 500), r2.ok.command.log.limit);
+
+        try std.testing.expect(parse(&.{ "metafs", "log", "ws-a", "--limit", "0" }) == .err);
+        try std.testing.expect(parse(&.{ "metafs", "log", "ws-a", "--limit", "501" }) == .err);
+
+        const rh = parse(&.{ "metafs", "log", "--help", "--json" });
+        try std.testing.expect(rh == .ok and rh.ok.command == .help and rh.ok.json);
+        try std.testing.expectEqualStrings("log", rh.ok.command.help.topic.?);
     }
 }

@@ -328,6 +328,7 @@ fn isProjectDbReadOnlyCmd(cmd: []const u8) bool {
     return std.mem.eql(u8, cmd, "ls") or
         std.mem.eql(u8, cmd, "show") or
         std.mem.eql(u8, cmd, "status") or
+        std.mem.eql(u8, cmd, "log") or
         std.mem.eql(u8, cmd, "diff") or
         std.mem.eql(u8, cmd, "refs") or
         std.mem.eql(u8, cmd, "ops") or

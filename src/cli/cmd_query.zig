@@ -15,6 +15,7 @@ const Io = std.Io;
 const Dir = Io.Dir;
 const cmd_ctx = @import("cmd_ctx.zig");
 const cmd_export_rm = @import("cmd_export_rm.zig");
+const cmd_step_log = @import("cmd_step_log.zig");
 
 const ExecEnv = cmd_ctx.ExecEnv;
 const NodeEphemeralExcludes = cmd_ctx.NodeEphemeralExcludes;
@@ -544,6 +545,10 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
     defer store.freeRecords(store.SeedEntryRecord, a, seeds);
     const snaps = store.listSnapshotCache(a, &ctx.db, ws.node_id) catch return .general_error;
     defer store.freeRecords(store.SnapshotCacheRecord, a, snaps);
+    var step_view = cmd_step_log.buildStatusStepView(a, env.io, &ctx.db, &ws, g_env, snaps) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to compute workspace state digest", false, "");
+    };
+    defer step_view.deinit(a);
     const node_dir = Dir.path.dirname(ws.work_path) orelse ctx.repo.ws_root_path;
     const ro_gitdir = Dir.path.join(a, &.{ node_dir, "ro-gitdir" }) catch return .general_error;
     defer a.free(ro_gitdir);
@@ -615,11 +620,15 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
             .files_changed = diff_res.summary.files_changed,
             .additions = diff_res.summary.additions,
             .deletions = diff_res.summary.deletions,
+            .snapshots = step_view.snapshots,
+            .here = step_view.hereJson(),
+            .trail = step_view.trail,
         }, warnings);
     }
     env.stdout.print("{s} [{s}] changed={d} (+{d}/-{d}) export_fresh={} seeds={d}\n", .{
         ws.name, ws.state.asString(), diff_res.summary.files_changed, diff_res.summary.additions, diff_res.summary.deletions, export_fresh, seeds.len,
     }) catch return .general_error;
+    cmd_step_log.printHumanStatusExtras(env.stdout, &step_view) catch return .general_error;
     for (warnings) |w| {
         env.stderr.print("warning: {s}\n", .{w}) catch {};
     }

@@ -63,6 +63,8 @@ pub const BarrierSpawnResult = struct {
     /// Non-null when `metafs` caught and forwarded `SIGINT`/`SIGTERM` to `-child_pgid`,
     /// even if the direct child trapped the signal and exited normally (`WIFEXITED`).
     forwarded_signal: ?c_int = null,
+    cpu_ms: ?i64 = null,
+    max_proc_rss_mb: ?i64 = null,
 };
 
 pub const BarrierSpawnError = error{
@@ -157,15 +159,47 @@ fn writeExecErrno(fd: std.c.fd_t, err_code: c_int) void {
     }
 }
 
-fn waitpidRetry(pid: std.c.pid_t) ?c_int {
+extern "c" fn wait4(pid: std.c.pid_t, status: *c_int, options: c_int, ru: *std.c.rusage) std.c.pid_t;
+
+const Wait4Outcome = struct {
+    status: c_int,
+    cpu_ms: i64,
+    max_proc_rss_mb: i64,
+};
+
+fn tvToMicros(tv: anytype) i64 {
+    const sec: i64 = @intCast(if (@hasField(@TypeOf(tv), "sec")) tv.sec else tv.tv_sec);
+    const usec: i64 = @intCast(if (@hasField(@TypeOf(tv), "usec")) tv.usec else tv.tv_usec);
+    return sec *| 1_000_000 +| usec;
+}
+
+fn extractRusageTelemetry(ru: std.c.rusage) struct { cpu_ms: i64, max_proc_rss_mb: i64 } {
+    const ut = if (@hasField(std.c.rusage, "utime")) ru.utime else ru.ru_utime;
+    const st = if (@hasField(std.c.rusage, "stime")) ru.stime else ru.ru_stime;
+    const raw_rss: i64 = @intCast(if (@hasField(std.c.rusage, "maxrss")) ru.maxrss else ru.ru_maxrss);
+    const total_us = tvToMicros(ut) +| tvToMicros(st);
+    const cpu_ms: i64 = @max(@as(i64, 0), @divTrunc(total_us, 1000));
+    // Platform unit guardrail: macOS ru_maxrss is Bytes; Linux/POSIX ru_maxrss is KiB.
+    const rss_div: i64 = if (builtin.os.tag == .macos) 1024 * 1024 else 1024;
+    const max_rss_mb: i64 = if (raw_rss > 0) @divTrunc(raw_rss, rss_div) else 0;
+    return .{ .cpu_ms = cpu_ms, .max_proc_rss_mb = max_rss_mb };
+}
+
+fn wait4Retry(pid: std.c.pid_t) ?Wait4Outcome {
     var status: c_int = 0;
+    var ru: std.c.rusage = std.mem.zeroes(std.c.rusage);
     while (true) {
-        const w = std.c.waitpid(pid, &status, 0);
+        const w = wait4(pid, &status, 0, &ru);
         if (w < 0) {
             if (std.c.errno(w) == .INTR) continue;
             return null;
         }
-        return status;
+        const tel = extractRusageTelemetry(ru);
+        return .{
+            .status = status,
+            .cpu_ms = tel.cpu_ms,
+            .max_proc_rss_mb = tel.max_proc_rss_mb,
+        };
     }
 }
 
@@ -307,7 +341,7 @@ pub fn spawnWithLaunchBarrier(
         if (std.c.kill(-pid, std.posix.SIG.KILL) != 0) {
             _ = std.c.kill(pid, std.posix.SIG.KILL);
         }
-        _ = waitpidRetry(pid);
+        _ = wait4Retry(pid);
         return error.SetpgidFailed;
     }
 
@@ -321,7 +355,7 @@ pub fn spawnWithLaunchBarrier(
             if (std.c.kill(-pid, std.posix.SIG.KILL) != 0) {
                 _ = std.c.kill(pid, std.posix.SIG.KILL);
             }
-            _ = waitpidRetry(pid);
+            _ = wait4Retry(pid);
             return error.SlotBindFailed;
         };
     }
@@ -362,7 +396,7 @@ pub fn spawnWithLaunchBarrier(
     if (!go_ok) {
         if (opts.diag_errno) |p| p.* = -1;
         closeFd(&exec_err_pipe[0]);
-        _ = waitpidRetry(pid);
+        _ = wait4Retry(pid);
         return error.ExecFailed;
     }
 
@@ -381,20 +415,29 @@ pub fn spawnWithLaunchBarrier(
     closeFd(&exec_err_pipe[0]);
     if (err_read > 0) {
         if (opts.diag_errno) |p| p.* = exec_errno;
-        _ = waitpidRetry(pid);
+        _ = wait4Retry(pid);
         return error.ExecFailed;
     }
 
-    const status = waitpidRetry(pid) orelse return error.WaitFailed;
+    const w4 = wait4Retry(pid) orelse return error.WaitFailed;
     const fwd_raw: c_int = if (opts.install_signals) active_forwarded_sig.swap(0, .acq_rel) else 0;
-    const dec = decodeWaitStatus(status);
+    const dec = decodeWaitStatus(w4.status);
     return .{
         .exit_code = dec.code,
         .child_pgid = pgid,
         .term_signal = dec.sig,
         .forwarded_signal = if (fwd_raw != 0) fwd_raw else null,
+        .cpu_ms = w4.cpu_ms,
+        .max_proc_rss_mb = w4.max_proc_rss_mb,
     };
 }
+
+pub const ExecStepBeginCtx = struct {
+    repo_db: *store.Db,
+    input: store.BeginExecStepInput,
+    step_begun: *bool,
+    run_t0_ms: *i64,
+};
 
 pub const SlotBindCtx = struct {
     io: Io,
@@ -403,6 +446,7 @@ pub const SlotBindCtx = struct {
     slot_id: ?i64,
     lock_ids: []const i64,
     out_child_pgid: *i64,
+    exec_step_begin: ?*ExecStepBeginCtx = null,
 };
 
 pub fn bindSlotCb(raw_ctx: ?*anyopaque, pgid: i64, pgid_start_ms: i64) anyerror!void {
@@ -414,6 +458,15 @@ pub fn bindSlotCb(raw_ctx: ?*anyopaque, pgid: i64, pgid_start_ms: i64) anyerror!
         try store.bindChildPgidToLocks(bctx.io, bctx.db, bctx.locks_dir, bctx.lock_ids, pgid, pgid_start_ms);
     }
     bctx.out_child_pgid.* = pgid;
+    if (bctx.exec_step_begin) |esb| {
+        const t_now = commands.nowMs(bctx.io);
+        esb.run_t0_ms.* = t_now;
+        var in = esb.input;
+        in.started_at_ms = t_now;
+        if (store.beginExecStep(esb.repo_db, in)) |_| {
+            esb.step_begun.* = true;
+        } else |_| {}
+    }
 }
 
 pub fn freeStringList(allocator: std.mem.Allocator, list: [][]u8) void {
@@ -992,6 +1045,10 @@ pub fn emitSlotTimeoutError(
     defer seen.deinit(allocator);
     var pooled_count: usize = 0;
     var used_pooled_jobs: u64 = 0;
+    var oldest_acq_ms: ?i64 = null;
+    var oldest_owner_tok: ?[]u8 = null;
+    defer if (oldest_owner_tok) |t| allocator.free(t);
+
     if (store.listActiveBuildSlotsReadOnly(allocator, ctx.resDb())) |rows| {
         defer store.freeRecords(store.BuildSlotLeaseRecord, allocator, rows);
         for (rows) |s| {
@@ -1000,6 +1057,11 @@ pub fn emitSlotTimeoutError(
             {
                 pooled_count += 1;
                 used_pooled_jobs += s.jobs_granted;
+                if (oldest_acq_ms == null or s.acquired_at_ms < oldest_acq_ms.?) {
+                    oldest_acq_ms = s.acquired_at_ms;
+                    if (oldest_owner_tok) |t| allocator.free(t);
+                    oldest_owner_tok = if (s.owner_token) |ot| (allocator.dupe(u8, ot) catch null) else null;
+                }
                 if (s.pid_start_time_ms > 0) {
                     seen.append(allocator, .{ .pid = s.holder_pid, .start_ms = s.pid_start_time_ms }) catch {};
                 }
@@ -1027,22 +1089,64 @@ pub fn emitSlotTimeoutError(
                 if (!dup) {
                     pooled_count += 1;
                     used_pooled_jobs += s.jobs_granted;
+                    if (oldest_acq_ms == null or s.acquired_at_ms < oldest_acq_ms.?) {
+                        oldest_acq_ms = s.acquired_at_ms;
+                        if (oldest_owner_tok) |t| allocator.free(t);
+                        oldest_owner_tok = if (s.owner_token) |ot| (allocator.dupe(u8, ot) catch null) else null;
+                    }
                 }
             }
         } else |_| {}
     }
 
+    const host_env = store.probeHostEnvelope();
+    const env_src = @tagName(host_env.source);
     const hint = "run 'metafs leases --json' to inspect active/hung holders, retry with '--jobs <N>' to share slots, or use '--no-slot' only for lightweight non-build commands";
     if (pooled_count > 0) {
+        const now_ms = commands.nowMs(env.io);
+        const acq_ms = oldest_acq_ms orelse now_ms;
+        const age_ms: i64 = if (acq_ms > 0 and now_ms > acq_ms) now_ms - acq_ms else 0;
+        var is_same_repo = false;
+        if (oldest_owner_tok) |tok| {
+            if (store.listWorkspaces(allocator, &ctx.db, ctx.repo.repo_id) catch null) |wss| {
+                defer store.freeRecords(store.WorkspaceRecord, allocator, wss);
+                for (wss) |w| {
+                    if (std.mem.eql(u8, tok, w.node_id) or
+                        (w.host_alloc_token != null and std.mem.eql(u8, tok, w.host_alloc_token.?)))
+                    {
+                        is_same_repo = true;
+                        break;
+                    }
+                }
+            }
+        }
+        const scope_str: []const u8 = if (is_same_repo) "same_repo" else "foreign";
         const msg = std.fmt.allocPrint(
             allocator,
-            "timed out waiting for global build slot ({d}/{d} jobs held across {d} active pooled lease(s))",
-            .{ used_pooled_jobs, global_max, pooled_count },
+            "timed out waiting for global build slot ({d}/{d} jobs held across {d} active pooled lease(s)); envelope={s}(cpus={d},avail_mb={d}/{d},low_mem_throttled={}) oldest_holder=(age_ms={d},scope={s})",
+            .{
+                used_pooled_jobs,
+                global_max,
+                pooled_count,
+                env_src,
+                host_env.effective_cpus,
+                host_env.avail_ram_mb,
+                host_env.max_ram_mb,
+                host_env.low_mem_throttled,
+                age_ms,
+                scope_str,
+            },
         ) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "SLOT_TIMEOUT", "timed out waiting for global build slot", true, hint);
         defer allocator.free(msg);
         return json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "SLOT_TIMEOUT", msg, true, hint);
     }
-    return json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "SLOT_TIMEOUT", "timed out waiting for global build slot", true, hint);
+    const bare_msg = std.fmt.allocPrint(
+        allocator,
+        "timed out waiting for global build slot; envelope={s}(cpus={d},avail_mb={d}/{d},low_mem_throttled={})",
+        .{ env_src, host_env.effective_cpus, host_env.avail_ram_mb, host_env.max_ram_mb, host_env.low_mem_throttled },
+    ) catch return json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "SLOT_TIMEOUT", "timed out waiting for global build slot", true, hint);
+    defer allocator.free(bare_msg);
+    return json_mod.emitError(env.stdout, env.stderr, env.json, .slot_timeout, t_cmd, "SLOT_TIMEOUT", bare_msg, true, hint);
 }
 
 fn refreshRoGitDirForReadonlyShim(
@@ -1304,10 +1408,12 @@ fn runExecCore(
     dry_run_only: bool,
     skip_auto_harvest: bool,
     redirect_stdout_to_stderr: bool,
+    record_step: bool,
 ) RunExecCoreResult {
     const a = env.allocator;
 
     const lease_mode: store.LeaseMode = if (no_slot) .unpooled else .pooled;
+    const track_step = !dry_run_only and lease_mode == .pooled and record_step;
     if (lease_mode == .pooled) {
         if (env.environ_map.get("METAFS_LEASE_MODE")) |parent_mode| {
             if (std.mem.eql(u8, parent_mode, "pooled")) {
@@ -1408,7 +1514,9 @@ fn runExecCore(
         ar.deinit(a);
     };
 
+    var slot_wait_ms: i64 = 0;
     if (!dry_run_only) {
+        const wait_t0: i64 = if (track_step) commands.nowMs(env.io) else 0;
         const timeout_ms = std.math.mul(u64, slot_wait_timeout_s, 1000) catch std.math.maxInt(u64);
         const lock_timeout_ms = std.math.mul(u64, lock_wait_timeout_s, 1000) catch std.math.maxInt(u64);
         const acq = store.acquireBuildSlotAndLocks(a, env.io, ctx.resDb(), ctx.res_locks_dir, .{
@@ -1446,6 +1554,7 @@ fn runExecCore(
                 return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", "failed to acquire build slot lease or resource lock", true, "run `metafs sys doctor --repair`")) };
             },
         };
+        if (track_step) slot_wait_ms = @max(@as(i64, 0), commands.nowMs(env.io) - wait_t0);
         acquired_res_opt = acq;
         if (acq.slot) |slot| granted_jobs = slot.jobs_granted;
     }
@@ -1604,14 +1713,86 @@ fn runExecCore(
 
     const warm_enabled = !dry_run_only and lease_mode == .pooled and eff.cfg.warm_dirs.len > 0;
     const cow_backend = cow.nativeBackend();
+    var warm_seed_rep: warm_cache.WarmSeedReport = .{};
+    defer warm_seed_rep.deinit(a);
     if (warm_enabled) {
-        warm_cache.lazySeedWarmDirs(a, env.io, ctx.repo_store, ws.work_path, eff.cfg.warm_dirs, cow_backend);
+        if (track_step) {
+            warm_seed_rep = warm_cache.lazySeedWarmDirsWithReport(a, env.io, ctx.repo_store, ws.work_path, eff.cfg.warm_dirs, cow_backend);
+        } else {
+            warm_cache.lazySeedWarmDirs(a, env.io, ctx.repo_store, ws.work_path, eff.cfg.warm_dirs, cow_backend);
+        }
     }
     const pre_warm_fps: []warm_cache.WarmDirFingerprint = if (warm_enabled and !skip_auto_harvest)
         (warm_cache.captureWarmDirFingerprints(a, env.io, ws.work_path, eff.cfg.warm_dirs) catch &.{})
     else
         &.{};
     defer if (pre_warm_fps.len > 0) a.free(pre_warm_fps);
+
+    var step_eph_opt: ?commands.NodeEphemeralExcludes = if (track_step)
+        (commands.loadNodeEphemeralExcludes(a, &ctx.db, ws.node_id) catch null)
+    else
+        null;
+    defer if (step_eph_opt) |*se| se.deinit(a);
+    const step_g_env: git.GitEnv = if (track_step)
+        commands.makeGitEnv(
+            ctx.repo.git_dir_path,
+            ws.work_path,
+            ws.index_path,
+            env.environ_map,
+            if (step_eph_opt) |se| se.patterns else &.{},
+        )
+    else
+        undefined;
+    const before_fd_opt: ?git.FastStateDigest = if (track_step)
+        (git.computeFastStateDigest(a, env.io, step_g_env, ws.cursor_commit_sha) catch null)
+    else
+        null;
+    const oom_before: ?u64 = if (track_step) store.probeContainerOomKills() else null;
+    const step_id_opt: ?[]u8 = if (track_step) (store.generateId(a, "step", env.io) catch null) else null;
+    defer if (step_id_opt) |sid| a.free(sid);
+    const raw_user_argv: ?[][]const u8 = if (track_step) blk_raw: {
+        const buf = a.alloc([]const u8, cmd.len) catch break :blk_raw null;
+        for (cmd, 0..) |c, idx| buf[idx] = c;
+        break :blk_raw buf;
+    } else null;
+    defer if (raw_user_argv) |ra| a.free(ra);
+    const step_cmd_preview: ?[]u8 = if (raw_user_argv) |ra|
+        (store.sanitizeCommandPreview(a, ra) catch null)
+    else
+        null;
+    defer if (step_cmd_preview) |sp| a.free(sp);
+    const step_cmd_id: [16]u8 = if (raw_user_argv) |ra| store.computeCommandId(ra) else undefined;
+    var step_begun = false;
+    var run_t0_ms: i64 = commands.nowMs(env.io);
+    var step_begin_ctx: ExecStepBeginCtx = undefined;
+    if (track_step) {
+        if (step_id_opt) |sid| {
+            const my_pid = commands.currentPid();
+            const my_pstart = store.getProcessStartTimeMs(my_pid) orelse 0;
+            step_begin_ctx = .{
+                .repo_db = &ctx.db,
+                .input = .{
+                    .step_id = sid,
+                    .repo_id = ctx.repo.repo_id,
+                    .node_id = ws.node_id,
+                    .act = .exec,
+                    .holder_pid = my_pid,
+                    .pid_start_time_ms = my_pstart,
+                    .before_digest = if (before_fd_opt) |*bfd| bfd.state_digest[0..] else null,
+                    .cmd_preview = step_cmd_preview orelse cmd_preview,
+                    .cmd_id = if (raw_user_argv != null) step_cmd_id[0..] else null,
+                    .jobs_granted = @intCast(granted_jobs),
+                    .wait_ms = slot_wait_ms,
+                    .seed_ms = warm_seed_rep.seed_ms,
+                    .seed_json = warm_seed_rep.seed_json,
+                    .started_at_ms = run_t0_ms,
+                },
+                .step_begun = &step_begun,
+                .run_t0_ms = &run_t0_ms,
+            };
+            if (bind_cb != null) bind_ctx.exec_step_begin = &step_begin_ctx;
+        }
+    }
 
     var diag_errno: c_int = 0;
     const res = spawnWithLaunchBarrier(a, env.io, .{
@@ -1624,6 +1805,15 @@ fn runExecCore(
         .bind_cb = bind_cb,
         .diag_errno = &diag_errno,
     }) catch |err| {
+        if (step_begun) {
+            if (step_id_opt) |sid| {
+                store.finishExecStep(&ctx.db, .{
+                    .step_id = sid,
+                    .status = .lost,
+                    .ended_at_ms = commands.nowMs(env.io),
+                }) catch {};
+            }
+        }
         const msg = if (diag_errno != 0)
             std.fmt.allocPrint(a, "failed to spawn '{s}': {s} (errno={d})", .{ built_argv.argv[0], @errorName(err), diag_errno }) catch "failed to spawn child command"
         else
@@ -1631,6 +1821,8 @@ fn runExecCore(
         defer if (!std.mem.eql(u8, msg, "failed to spawn child command")) a.free(msg);
         return .{ .err_exit = @intFromEnum(json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_ERROR", msg, false, "check that command exists in PATH")) };
     };
+    const ended_ms: i64 = if (track_step) commands.nowMs(env.io) else 0;
+    const oom_after: ?u64 = if (track_step) store.probeContainerOomKills() else null;
     child_pgid = res.child_pgid;
     var lease_retained = false;
     const sweep_sig = res.term_signal orelse res.forwarded_signal;
@@ -1639,6 +1831,27 @@ fn runExecCore(
         lease_retained = finalizeResources(env.io, env.stderr, ctx.resDb(), ctx.res_locks_dir, sid, ar.lock_ids, child_pgid, sweep_sig);
         ar.deinit(a);
         acquired_res_opt = null;
+    }
+    if (track_step and step_begun) {
+        if (step_id_opt) |sid| {
+            const after_fd_opt: ?git.FastStateDigest = git.computeFastStateDigest(a, env.io, step_g_env, ws.cursor_commit_sha) catch null;
+            const oom_kills_during: ?i64 = if (oom_before != null and oom_after != null)
+                @as(i64, @intCast(oom_after.? -| oom_before.?))
+            else
+                null;
+            store.finishExecStep(&ctx.db, .{
+                .step_id = sid,
+                .status = .done,
+                .after_digest = if (after_fd_opt) |*afd| afd.state_digest[0..] else null,
+                .exit_code = if (res.term_signal != null) null else @as(i64, res.exit_code),
+                .term_signal = if (res.term_signal) |sig| @as(i64, sig) else null,
+                .run_ms = @max(@as(i64, 0), ended_ms - run_t0_ms),
+                .cpu_ms = res.cpu_ms,
+                .max_proc_rss_mb = res.max_proc_rss_mb,
+                .oom_kills_during = oom_kills_during,
+                .ended_at_ms = ended_ms,
+            }) catch {};
+        }
     }
     if (warm_enabled and !skip_auto_harvest and res.exit_code == 0 and res.term_signal == null and res.forwarded_signal == null and !lease_retained) {
         warm_cache.autoHarvestWarmDirs(
@@ -1697,6 +1910,7 @@ pub fn runCommandInWorkspace(
         false,
         true,
         opts.redirect_stdout_to_stderr,
+        false,
     )) {
         .ok => |o| o,
         .err_exit => |code| .{ .exit_code = code },
@@ -1929,6 +2143,7 @@ pub fn cmdExec(env: commands.ExecEnv, args: args_mod.ExecArgs) u8 {
         env.dry_run,
         false,
         false,
+        true,
     )) {
         .ok => |o| o,
         .err_exit => |code| return code,
@@ -2062,6 +2277,7 @@ pub fn cmdTry(env: commands.ExecEnv, args: args_mod.TryArgs) u8 {
         false,
         false,
         false,
+        true,
     )) {
         .ok => |o| o,
         .err_exit => |code| return code,
@@ -2180,8 +2396,19 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
     const a = env.allocator;
     const t_cmd = "leases";
 
+    const EnvelopeJson = struct {
+        source: []const u8,
+        effective_cpus: u32,
+        max_ram_mb: u64,
+        avail_ram_mb: u64,
+        low_mem_throttled: bool,
+        cpu_pressure_avg10: ?f32,
+        mem_pressure_avg10: ?f32,
+        oom_kill_count: ?u64,
+    };
     const LeaseJson = struct {
         slot_id: i64,
+        domain_id: []const u8,
         owner_token: ?[]const u8,
         workspace_name: ?[]const u8,
         holder_pid: i64,
@@ -2194,6 +2421,7 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
     };
     const ResourceLockJson = struct {
         lock_id: i64,
+        domain_id: []const u8,
         resource_name: []const u8,
         count_granted: u32,
         capacity_hint: u32,
@@ -2207,7 +2435,23 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
     };
 
     const force_local = std.mem.eql(u8, env.environ_map.get("METAFS_HOST_RESOURCES") orelse "", "local");
-    const global_max_jobs = store.computeGlobalMaxJobs(store.probeHostResources(), (core.BuildConfig{}).mem_per_job_mb);
+    const domain_id = store.currentKernelDomainId();
+    const host_env = store.probeHostEnvelope();
+    const envelope_json: EnvelopeJson = .{
+        .source = @tagName(host_env.source),
+        .effective_cpus = host_env.effective_cpus,
+        .max_ram_mb = host_env.max_ram_mb,
+        .avail_ram_mb = host_env.avail_ram_mb,
+        .low_mem_throttled = host_env.low_mem_throttled,
+        .cpu_pressure_avg10 = host_env.cpu_pressure_avg10,
+        .mem_pressure_avg10 = host_env.mem_pressure_avg10,
+        .oom_kill_count = host_env.oom_kill_count,
+    };
+    const global_max_jobs = store.computeGlobalMaxJobs(.{
+        .total_cpus = host_env.effective_cpus,
+        .total_ram_mb = host_env.max_ram_mb,
+        .avail_ram_mb = host_env.avail_ram_mb,
+    }, (core.BuildConfig{}).mem_per_job_mb);
 
     var local_db_opt: ?store.Db = null;
     defer if (local_db_opt) |*ldb| ldb.close();
@@ -2314,6 +2558,8 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         if (env.json) {
             return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
                 .ledger_scope = "global",
+                .domain_id = domain_id,
+                .envelope = envelope_json,
                 .global_max_jobs = global_max_jobs,
                 .used_pooled_jobs = @as(u64, 0),
                 .leases = &[_]LeaseJson{},
@@ -2390,6 +2636,7 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         const local_ws_name: ?[]const u8 = if (s.owner_token) |tok| local_token_to_name.get(tok) else null;
         items.append(a, .{
             .slot_id = s.slot_id,
+            .domain_id = s.domain_id,
             .owner_token = s.owner_token,
             .workspace_name = local_ws_name,
             .holder_pid = s.holder_pid,
@@ -2418,6 +2665,7 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         const local_ws_name: ?[]const u8 = if (s.owner_token) |tok| local_token_to_name.get(tok) else null;
         items.append(a, .{
             .slot_id = s.slot_id,
+            .domain_id = s.domain_id,
             .owner_token = s.owner_token,
             .workspace_name = local_ws_name,
             .holder_pid = s.holder_pid,
@@ -2444,6 +2692,7 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         const local_ws_name: ?[]const u8 = if (lr.owner_token) |tok| local_token_to_name.get(tok) else null;
         lock_items.append(a, .{
             .lock_id = lr.lock_id,
+            .domain_id = lr.domain_id,
             .resource_name = lr.resource_name,
             .count_granted = lr.count_granted,
             .capacity_hint = lr.capacity_hint,
@@ -2471,6 +2720,7 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
         const local_ws_name: ?[]const u8 = if (lr.owner_token) |tok| local_token_to_name.get(tok) else null;
         lock_items.append(a, .{
             .lock_id = lr.lock_id,
+            .domain_id = lr.domain_id,
             .resource_name = lr.resource_name,
             .count_granted = lr.count_granted,
             .capacity_hint = lr.capacity_hint,
@@ -2487,6 +2737,8 @@ pub fn cmdLeases(env: commands.ExecEnv, args: args_mod.LeasesArgs) core.ExitCode
     if (env.json) {
         return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
             .ledger_scope = ledger_scope,
+            .domain_id = domain_id,
+            .envelope = envelope_json,
             .global_max_jobs = global_max_jobs,
             .used_pooled_jobs = used_pooled_jobs,
             .leases = items.items,
@@ -2647,6 +2899,8 @@ test "spawnWithLaunchBarrier succeeding bind_cb runs in cwd with env, exits 42, 
     try std.testing.expect(octx.captured_pgid > 0);
     try std.testing.expectEqual(octx.captured_pgid, res.child_pgid);
     try std.testing.expectEqual(@as(u8, 42), res.exit_code);
+    try std.testing.expect(res.cpu_ms != null and res.cpu_ms.? >= 0);
+    try std.testing.expect(res.max_proc_rss_mb != null and res.max_proc_rss_mb.? >= 0);
     try std.testing.expectEqual(@as(usize, 2), octx.barrier_fd_count);
     try std.testing.expect(octx.all_barrier_fds_cloexec);
 
@@ -3023,4 +3277,3 @@ test "spawnWithLaunchBarrier honors WIFEXITED code after caught SIGINT and repor
         try std.testing.expectEqual(@as(u8, 128 + @as(u8, @intCast(@intFromEnum(std.posix.SIG.TERM)))), res.exit_code);
     }
 }
-

@@ -162,13 +162,14 @@ const FILE_PATH_ARRAY_KEYS = ["SearchPaths", "Paths", "paths"];
 const SHELL_TOOLS = wordSet("run_command execute_command bash shell");
 const SHELL_CMD_KEYS = ["CommandLine", "command", "cmd"];
 const ALLOWED_METAFS_GLOBAL_SUBCMDS = wordSet("diff show ls refs leases ops");
-const ALLOWED_METAFS_WS_SUBCMDS = wordSet("exec snap status env");
+const ALLOWED_METAFS_WS_SUBCMDS = wordSet("exec snap status env log");
 const ALLOWED_METAFS_INFO_FLAGS = wordSet("--version -V --help -h version help");
 const FORBIDDEN_METAFS_SUBCMDS = wordSet("rm export restore sys create pin unpin fork try update");
 const METAFS_EXEC_VALUE_FLAGS = wordSet("--git-shim --jobs --slot-wait-timeout --lock --lock-wait-timeout");
 const METAFS_EXEC_BOOL_FLAGS = wordSet("--no-slot --json --dry-run");
 const METAFS_ENV_VALUE_FLAGS = wordSet("--format --jobs --git-shim");
 const METAFS_SNAP_VALUE_FLAGS = wordSet("-m --message");
+const METAFS_LOG_VALUE_FLAGS = wordSet("--limit");
 const METAFS_COMMON_BOOL_FLAGS = wordSet("--json --dry-run");
 const SHELL_BIN_NAMES = wordSet("sh bash zsh");
 const SHELL_CONTROL_KEYWORDS = wordSet("then else elif do if while until ! coproc");
@@ -1290,7 +1291,9 @@ export const containsForbiddenWorkspaceShellPath = (rawCmd, opts = {}) => Boolea
 function parseWsSubcmdArgs(subcmd, args, wsName) {
   const [valueFlags, boolFlags] = subcmd === "exec" ? [METAFS_EXEC_VALUE_FLAGS, METAFS_EXEC_BOOL_FLAGS]
     : subcmd === "env" ? [METAFS_ENV_VALUE_FLAGS, METAFS_COMMON_BOOL_FLAGS]
-    : subcmd === "snap" ? [METAFS_SNAP_VALUE_FLAGS, METAFS_COMMON_BOOL_FLAGS] : [new Set(), METAFS_COMMON_BOOL_FLAGS];
+    : subcmd === "snap" ? [METAFS_SNAP_VALUE_FLAGS, METAFS_COMMON_BOOL_FLAGS]
+    : subcmd === "log" ? [METAFS_LOG_VALUE_FLAGS, METAFS_COMMON_BOOL_FLAGS]
+    : [new Set(), METAFS_COMMON_BOOL_FLAGS];
   let targetWs = null, gitShim = null, sepIdx = -1;
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i];
@@ -1298,7 +1301,14 @@ function parseWsSubcmdArgs(subcmd, args, wsName) {
     if (tok.startsWith("-")) {
       const eq = tok.indexOf("="), flag = eq >= 0 ? tok.slice(0, eq) : tok;
       if (boolFlags.has(flag)) continue;
-      if (valueFlags.has(flag)) { const val = eq >= 0 ? tok.slice(eq + 1) : args[++i]; if (flag === "--git-shim") gitShim = val ?? ""; continue; }
+      if (valueFlags.has(flag)) {
+        const val = eq >= 0 ? tok.slice(eq + 1) : args[++i];
+        if (flag === "--git-shim") gitShim = val ?? "";
+        if (flag === "--limit" && (!val || !/^[1-9]\d*$/.test(val) || Number(val) < 1 || Number(val) > 500)) {
+          return { error: `MetaFS jail: invalid \`--limit\` value \`${val ?? "<missing>"}\` on \`metafs log\` — pass an integer between 1 and 500.` };
+        }
+        continue;
+      }
       return { error: `MetaFS jail: unsupported flag \`${flag}\` on \`metafs ${subcmd}\` — run \`metafs help ${subcmd}\` or \`metafs ${subcmd} ${wsName}\` with supported CLI v2 flags.` };
     }
     if (targetWs === null) targetWs = tok;
@@ -1322,8 +1332,8 @@ function inspectTokens(tokens, jail, depth = 0) {
   if (subIdx >= tokens.length) return jailDeny(`blocked bare \`metafs\` invocation — run \`metafs status ${jail.ws} --json\` or \`metafs snap ${jail.ws} -m "<msg>" --json\`.`);
   const subcmd = tokens[subIdx];
   if (ALLOWED_METAFS_INFO_FLAGS.has(subcmd) || ALLOWED_METAFS_GLOBAL_SUBCMDS.has(subcmd)) return { allow: true };
-  if (FORBIDDEN_METAFS_SUBCMDS.has(subcmd)) return jailDeny(`blocked \`metafs ${subcmd}\` (\`${fmtSnippet(tokens.slice(idx).join(" "))}\`) inside jailed workspace \`${jail.ws}\` — workers may only run \`metafs status|snap|exec|env ${jail.ws}\` or read-only \`metafs ls|show|diff|refs|leases|ops\` (leave \`export\`/\`rm\`/\`restore\` to the coordinator).`);
-  if (!ALLOWED_METAFS_WS_SUBCMDS.has(subcmd)) return jailDeny(`unknown or disallowed subcommand \`metafs ${subcmd}\` — allowed worker commands are \`metafs status|snap|exec|env ${jail.ws}\` and \`metafs ls|show|diff|refs|leases|ops\`.`);
+  if (FORBIDDEN_METAFS_SUBCMDS.has(subcmd)) return jailDeny(`blocked \`metafs ${subcmd}\` (\`${fmtSnippet(tokens.slice(idx).join(" "))}\`) inside jailed workspace \`${jail.ws}\` — workers may only run \`metafs status|snap|exec|env ${jail.ws}\` (or \`metafs log ${jail.ws}\`) or read-only \`metafs ls|show|diff|refs|leases|ops\` (leave \`export\`/\`rm\`/\`restore\` to the coordinator).`);
+  if (!ALLOWED_METAFS_WS_SUBCMDS.has(subcmd)) return jailDeny(`unknown or disallowed subcommand \`metafs ${subcmd}\` — allowed worker commands are \`metafs status|snap|exec|env ${jail.ws}\`, \`metafs log ${jail.ws}\`, and \`metafs ls|show|diff|refs|leases|ops\`.`);
   const subArgs = tokens.slice(subIdx + 1), parsed = parseWsSubcmdArgs(subcmd, subArgs, jail.ws);
   if (parsed.error) return { deny: parsed.error };
   if (parsed.targetWs !== jail.ws) return jailDeny(`\`metafs ${subcmd}\` targeted \`${parsed.targetWs || "<missing>"}\`, but this worker is restricted to \`${jail.ws}\` — run \`metafs ${subcmd} ${jail.ws} ...\` instead.`);

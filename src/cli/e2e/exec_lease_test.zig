@@ -108,7 +108,7 @@ test "E2E Exec & Lease 1: subprocess pooled/--no-slot leases, SIGKILL PGID survi
         var err_w: Io.Writer.Allocating = .init(gpa);
         defer err_w.deinit();
         const code = cli.runWithEnvCode(gpa, h.io, &h.env_map, h.repo_root, &.{
-            "metafs", "exec", "exec-ws", "--jobs", "2", "--", "sh", "-c",
+            "metafs",                                                                                                                    "exec", "exec-ws", "--jobs", "2", "--", "sh", "-c",
             "printf '%s|%s|%s|%s' \"$METAFS_NODE_ID\" \"$METAFS_BUILD_JOBS\" \"$METAFS_LEASE_MODE\" \"$METAFS_LEASE_ID\" > env_out.txt",
         }, &out_w.writer, &err_w.writer);
         try std.testing.expectEqual(@as(u8, 0), code);
@@ -125,7 +125,7 @@ test "E2E Exec & Lease 1: subprocess pooled/--no-slot leases, SIGKILL PGID survi
         var err_w: Io.Writer.Allocating = .init(gpa);
         defer err_w.deinit();
         const code = cli.runWithEnvCode(gpa, h.io, &h.env_map, h.repo_root, &.{
-            "metafs", "exec", "exec-ws", "--no-slot", "--", "sh", "-c",
+            "metafs",                                                                              "exec", "exec-ws", "--no-slot", "--", "sh", "-c",
             "printf '%s|%s' \"$METAFS_LEASE_MODE\" \"$METAFS_LEASE_ID\" > env_unp.txt && exit 42",
         }, &out_w.writer, &err_w.writer);
         try std.testing.expectEqual(@as(u8, 42), code);
@@ -341,8 +341,13 @@ test "E2E Exec & Lease 1: subprocess pooled/--no-slot leases, SIGKILL PGID survi
         try std.testing.expectEqual(@as(u8, 0), r_no_zig.exit_code);
     }
     const live_slot = try store.acquireBuildSlot(gpa, h.io, &rdb, rlocks_dir, .{
-        .owner_token = ws_tok, .repo_db = &db, .repo_node_id = ws_id, .repo_locks_dir = locks_dir,
-        .requested_jobs = 1, .global_max_jobs_override = 4, .lease_mode = .pooled,
+        .owner_token = ws_tok,
+        .repo_db = &db,
+        .repo_node_id = ws_id,
+        .repo_locks_dir = locks_dir,
+        .requested_jobs = 1,
+        .global_max_jobs_override = 4,
+        .lease_mode = .pooled,
     });
     try rdb.exec("INSERT INTO build_slot_leases (holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode) VALUES (999999999, 1000, 0, 0, NULL, 2, 1800, 5, 5, 'pooled');");
     const dead_slot_id = rdb.lastInsertRowId();

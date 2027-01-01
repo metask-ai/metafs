@@ -35,6 +35,7 @@ pub const root_usage =
     "Observe & Repair:\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.ls) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.status) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.log) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.show) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.diff) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.refs) ++ "\n" ++
@@ -194,7 +195,12 @@ const help_diff =
     "Pass `--stat` for a compact file summary.\n";
 
 const help_status =
-    "Shows workspace state, base/cursor SHAs, dirty summary, assigned ports/slots, and active warnings.\n";
+    "Shows workspace state, base/cursor SHAs, dirty summary, restorable/verified state digest, assigned ports/slots, and active warnings.\n";
+
+const help_log =
+    "Shows reverse-chronological causal Step history for `<ws>` (active or deleted before GC), walking parent workspace\n" ++
+    "`origin_step_id` lineage across forks with per-step state digests, warm-seed outcomes, and wait/run/CPU/RSS cost telemetry.\n" ++
+    "Pass `--limit <1..500>` (default: 20) and `--json` for structured step receipts.\n";
 
 const help_ls =
     "Lists active MetaFS workspaces and their `work_path`, slot, and export freshness (`--deleted` adds audit rows).\n";
@@ -271,6 +277,7 @@ pub fn detailsForTopic(topic: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, topic, "unpin")) return help_unpin;
     if (std.mem.eql(u8, topic, "diff")) return help_diff;
     if (std.mem.eql(u8, topic, "status")) return help_status;
+    if (std.mem.eql(u8, topic, "log")) return help_log;
     if (std.mem.eql(u8, topic, "ls")) return help_ls;
     if (std.mem.eql(u8, topic, "show")) return help_show;
     if (std.mem.eql(u8, topic, "refs")) return help_refs;

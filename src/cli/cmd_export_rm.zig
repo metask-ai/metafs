@@ -13,6 +13,7 @@ const Io = std.Io;
 const cmd_ctx = @import("cmd_ctx.zig");
 const cmd_fs = @import("cmd_fs.zig");
 const cmd_create = @import("cmd_create.zig");
+const cmd_step_log = @import("cmd_step_log.zig");
 
 const ExecEnv = cmd_ctx.ExecEnv;
 const RepoCtx = cmd_ctx.RepoCtx;
@@ -154,8 +155,7 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
                     .ok => |sha| sha,
                     .fork_forbidden => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "FORK_ONTO_BASE_FORBIDDEN", "forked snapshots must flatten onto public_base_sha; --onto base is forbidden", false, "pass --onto head"),
                     .missing => null,
-                } else
-                    meta.public_base_sha;
+                } else meta.public_base_sha;
                 const base_cand = base_cand_opt orelse {
                     return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "MISSING_BASE", "cannot determine base commit for snapshot export", false, "use --onto head or export from live workspace");
                 };
@@ -402,6 +402,11 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
             };
             store.finishOp(&ctx.db, op_id, .committed, null, now) catch {};
             op_done = true;
+            cmd_step_log.recordLifecycleStepBestEffort(a, env.io, &ctx.db, ctx.repo.repo_id, ws.node_id, .@"export", .{
+                .before_digest = &res.tree_sha,
+                .after_digest = &res.tree_sha,
+                .snapshot_sha = &res.commit_sha,
+            });
             core.rv.hit(.export_workspace);
 
             effects.addRefWritten(a, .{

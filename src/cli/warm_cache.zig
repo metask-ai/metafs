@@ -769,6 +769,179 @@ pub fn probeAndSeedWarmDirs(
     return out;
 }
 
+pub const WarmSeedOutcome = struct {
+    path: []const u8,
+    status: []const u8,
+    reason: []const u8,
+};
+
+pub const WarmSeedReport = struct {
+    items: []WarmDirSeedStatus = &.{},
+    seed_ms: i64 = 0,
+    seed_json: ?[]u8 = null,
+
+    pub fn deinit(self: *WarmSeedReport, allocator: std.mem.Allocator) void {
+        if (self.items.len > 0) allocator.free(self.items);
+        if (self.seed_json) |sj| allocator.free(sj);
+        self.* = .{};
+    }
+};
+
+pub fn encodeWarmSeedJson(
+    allocator: std.mem.Allocator,
+    items: []const WarmDirSeedStatus,
+) !?[]u8 {
+    if (items.len == 0) return null;
+    const outcomes = try allocator.alloc(WarmSeedOutcome, items.len);
+    defer allocator.free(outcomes);
+    for (items, 0..) |it, idx| {
+        outcomes[idx] = .{
+            .path = it.path,
+            .status = it.status,
+            .reason = it.reason,
+        };
+    }
+    return try std.json.Stringify.valueAlloc(allocator, outcomes, .{});
+}
+
+pub fn probeAndSeedWarmDirsWithReport(
+    allocator: std.mem.Allocator,
+    io: Io,
+    repo_store: []const u8,
+    work_path: []const u8,
+    warm_dirs: []const core.WarmDirConfig,
+    backend: cow.CowBackend,
+    dry_run: bool,
+    copied_build_dirs: []const []const u8,
+    dry_run_copy_src: ?[]const u8,
+    owned_strs: *std.ArrayList([]u8),
+) !WarmSeedReport {
+    const t0 = cmd_ctx.nowMs(io);
+    const items = try probeAndSeedWarmDirs(
+        allocator,
+        io,
+        repo_store,
+        work_path,
+        warm_dirs,
+        backend,
+        dry_run,
+        copied_build_dirs,
+        dry_run_copy_src,
+        owned_strs,
+    );
+    errdefer if (items.len > 0) allocator.free(items);
+    const seed_ms: i64 = @max(@as(i64, 0), cmd_ctx.nowMs(io) - t0);
+    const seed_json = encodeWarmSeedJson(allocator, items) catch null;
+    return .{
+        .items = items,
+        .seed_ms = seed_ms,
+        .seed_json = seed_json,
+    };
+}
+
+/// Atomically lazy-seeds any absent `warm_dirs` target before pooled `exec` and returns
+/// structured seed provenance (`path`, `status`, `reason`), `seed_ms`, and compact `seed_json`.
+pub fn lazySeedWarmDirsWithReport(
+    allocator: std.mem.Allocator,
+    io: Io,
+    repo_store: []const u8,
+    work_path: []const u8,
+    warm_dirs: []const core.WarmDirConfig,
+    backend: cow.CowBackend,
+) WarmSeedReport {
+    if (warm_dirs.len == 0) return .{};
+    const t0 = cmd_ctx.nowMs(io);
+    const out = allocator.alloc(WarmDirSeedStatus, warm_dirs.len) catch return .{};
+    const warm_root = warmDirsRootPath(allocator, repo_store) catch {
+        for (warm_dirs, 0..) |wd, i| {
+            out[i] = .{ .path = core.normalizeConfigRelPath(wd.path), .status = "error", .reason = "warm_root_failed" };
+        }
+        return .{
+            .items = out,
+            .seed_ms = @max(@as(i64, 0), cmd_ctx.nowMs(io) - t0),
+            .seed_json = encodeWarmSeedJson(allocator, out) catch null,
+        };
+    };
+    defer allocator.free(warm_root);
+    const now_ms: i64 = cmd_ctx.nowMs(io);
+
+    for (warm_dirs, 0..) |wd, i| {
+        const norm = core.normalizeConfigRelPath(wd.path);
+        var check_opt: ?ContainedWorkTarget = resolveContainedWorkTarget(allocator, io, work_path, norm, false) catch |err| switch (err) {
+            error.SymlinkEscape => {
+                out[i] = .{ .path = norm, .status = "error", .reason = "symlink_escape" };
+                continue;
+            },
+            error.FileNotFound => null,
+            else => {
+                out[i] = .{ .path = norm, .status = "error", .reason = "stat_failed" };
+                continue;
+            },
+        };
+        defer if (check_opt) |*ct| ct.deinit(allocator);
+        if (check_opt) |ct| {
+            if (Dir.cwd().statFile(io, ct.full_path, .{ .follow_symlinks = false })) |_| {
+                out[i] = .{ .path = norm, .status = "skipped", .reason = "already_present" };
+                continue;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => {
+                    out[i] = .{ .path = norm, .status = "error", .reason = "stat_failed" };
+                    continue;
+                },
+            }
+        }
+
+        const slug = warmDirSlug(allocator, norm) catch {
+            out[i] = .{ .path = norm, .status = "error", .reason = "slug_failed" };
+            continue;
+        };
+        defer allocator.free(slug);
+        const bucket_dir = Dir.path.join(allocator, &.{ warm_root, slug }) catch {
+            out[i] = .{ .path = norm, .status = "error", .reason = "slug_failed" };
+            continue;
+        };
+        defer allocator.free(bucket_dir);
+        var man = readValidManifest(allocator, io, bucket_dir, norm) orelse {
+            out[i] = .{ .path = norm, .status = "miss", .reason = "no_warm_cache" };
+            continue;
+        };
+        const age_ms: u64 = if (now_ms > man.updated_at_ms) @intCast(now_ms - man.updated_at_ms) else 0;
+        const size_bytes = man.size_bytes;
+        freeManifest(allocator, &man);
+
+        const src_data = Dir.path.join(allocator, &.{ bucket_dir, "data" }) catch {
+            out[i] = .{ .path = norm, .status = "error", .reason = "clone_failed" };
+            continue;
+        };
+        defer allocator.free(src_data);
+        const placed = cloneWarmDataAtomically(allocator, io, backend, src_data, work_path, norm) catch |err| switch (err) {
+            error.SymlinkEscape => {
+                out[i] = .{ .path = norm, .status = "error", .reason = "symlink_escape" };
+                continue;
+            },
+            else => {
+                out[i] = .{ .path = norm, .status = "error", .reason = "clone_failed" };
+                continue;
+            },
+        };
+        out[i] = .{
+            .path = norm,
+            .status = if (placed) "hit" else "skipped",
+            .reason = if (placed) "seeded_from_warm" else "already_present",
+            .size_bytes = size_bytes,
+            .age_ms = age_ms,
+        };
+    }
+
+    const seed_ms: i64 = @max(@as(i64, 0), cmd_ctx.nowMs(io) - t0);
+    return .{
+        .items = out,
+        .seed_ms = seed_ms,
+        .seed_json = encodeWarmSeedJson(allocator, out) catch null,
+    };
+}
+
 /// Atomically lazy-seeds any absent `warm_dirs` target before pooled `exec`.
 pub fn lazySeedWarmDirs(
     allocator: std.mem.Allocator,
@@ -778,37 +951,8 @@ pub fn lazySeedWarmDirs(
     warm_dirs: []const core.WarmDirConfig,
     backend: cow.CowBackend,
 ) void {
-    if (warm_dirs.len == 0) return;
-    const warm_root = warmDirsRootPath(allocator, repo_store) catch return;
-    defer allocator.free(warm_root);
-
-    for (warm_dirs) |wd| {
-        const norm = core.normalizeConfigRelPath(wd.path);
-        var check_opt: ?ContainedWorkTarget = resolveContainedWorkTarget(allocator, io, work_path, norm, false) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => continue,
-        };
-        defer if (check_opt) |*ct| ct.deinit(allocator);
-        if (check_opt) |ct| {
-            if (Dir.cwd().statFile(io, ct.full_path, .{ .follow_symlinks = false })) |_| {
-                continue;
-            } else |err| switch (err) {
-                error.FileNotFound => {},
-                else => continue,
-            }
-        }
-
-        const slug = warmDirSlug(allocator, norm) catch continue;
-        defer allocator.free(slug);
-        const bucket_dir = Dir.path.join(allocator, &.{ warm_root, slug }) catch continue;
-        defer allocator.free(bucket_dir);
-        var man = readValidManifest(allocator, io, bucket_dir, norm) orelse continue;
-        freeManifest(allocator, &man);
-
-        const src_data = Dir.path.join(allocator, &.{ bucket_dir, "data" }) catch continue;
-        defer allocator.free(src_data);
-        _ = cloneWarmDataAtomically(allocator, io, backend, src_data, work_path, norm) catch {};
-    }
+    var rep = lazySeedWarmDirsWithReport(allocator, io, repo_store, work_path, warm_dirs, backend);
+    rep.deinit(allocator);
 }
 
 pub fn captureWarmDirFingerprints(

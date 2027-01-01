@@ -1932,6 +1932,33 @@ async function main() {
             `subcmd deny reason missing offending verb or allowed replacement: ${specSubcmd.reason}`
           );
 
+          // Read-only `metafs log <own-ws> [--limit <1..500>] [--json]` allowlist & flag/target validation.
+          for (const [label, cmd] of [
+            ["metafs log own-ws", "metafs log wih-ws"],
+            ["metafs log own-ws --json", "metafs log wih-ws --json"],
+            ["metafs log own-ws --limit 25 --json", "metafs log wih-ws --limit 25 --json"],
+            ["metafs log own-ws --limit=500 --json", "metafs log wih-ws --limit=500 --json"],
+          ]) {
+            assert.equal(
+              runWih({ name: "run_command", args: { CommandLine: cmd } }).decision,
+              "allow",
+              `expected allow for ${label}`
+            );
+          }
+          for (const [label, cmd] of [
+            ["metafs log other-ws denied", "metafs log other-ws --json"],
+            ["metafs log --limit 0 denied", "metafs log wih-ws --limit 0"],
+            ["metafs log --limit 501 denied", "metafs log wih-ws --limit=501"],
+            ["metafs log missing --limit value denied", "metafs log wih-ws --limit"],
+            ["metafs log unknown flag denied", "metafs log wih-ws --bogus"],
+          ]) {
+            assert.equal(
+              runWih({ name: "run_command", args: { CommandLine: cmd } }).decision,
+              "deny",
+              `expected deny for ${label}`
+            );
+          }
+
           // Performance sanity assertion (< 10ms) on a >16KB multiline shell command (zero ReDoS / O(N^2) backtracking).
           const { containsForbiddenWorkspaceShellPath, detectWorktreeIntercept: detectWt } = await import("./metafs-lib.mjs");
           const envPairs = Array.from({ length: 60 }, (_, i) => `VAR_${i}=val_${i}`).join(" ");

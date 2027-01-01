@@ -1388,17 +1388,28 @@ fn writeBlocked(stderr: *Io.Writer, reason: []const u8) u8 {
 
 const pinned_readonly_args: []const []const u8 = &.{
     "--no-pager",
-    "-c", "core.pager=cat",
-    "-c", "core.checkStat=minimal",
-    "-c", "core.fileMode=true",
-    "-c", "core.quotepath=false",
-    "-c", "core.fsmonitor=false",
-    "-c", "core.splitIndex=false",
-    "-c", "core.hooksPath=/dev/null",
-    "-c", "gc.auto=0",
-    "-c", "maintenance.auto=false",
-    "-c", "core.writeCommitGraph=false",
-    "-c", "diff.autoRefreshIndex=false",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "core.checkStat=minimal",
+    "-c",
+    "core.fileMode=true",
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.splitIndex=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "core.writeCommitGraph=false",
+    "-c",
+    "diff.autoRefreshIndex=false",
 };
 
 fn isScrubbedExternalExecEnv(key: []const u8) bool {
@@ -1764,7 +1775,7 @@ test "validateArgs enforces strict fail-closed allowlist" {
     try expectAllow(&.{ "-C", "/tmp/work", "status" });
     try expectAllow(&.{ "-C/tmp/work", "status" });
     try expectAllow(&.{ "-C", "sub", "-C", "..", "diff" });
-    try expectReject(&.{ "-C" });
+    try expectReject(&.{"-C"});
     try expectReject(&.{ "-C", "", "status" });
     try expectReject(&.{ "-C", "/tmp/work", "commit", "-m", "evil" });
     try expectReject(&.{ "-C", "/tmp/work", "diff", "--ext-diff" });
@@ -1987,15 +1998,15 @@ test "validateArgs enforces strict fail-closed allowlist" {
 
     // All mutating / unsafe / unknown subcommands rejected.
     const blocked = [_][]const u8{
-        "commit",       "checkout",     "switch",     "reset",      "clean",
-        "push",         "pull",         "fetch",      "merge",      "rebase",
-        "cherry-pick",  "revert",       "stash",      "add",        "rm",
-        "mv",           "restore",      "tag",        "gc",         "prune",
-        "repack",       "pack-refs",    "worktree",   "config",     "remote",
-        "submodule",    "init",         "clone",      "update-ref", "update-index",
-        "write-tree",   "commit-tree",  "hash-object", "mktree",    "symbolic-ref",
-        "notes",        "replace",      "bisect",     "am",         "apply",
-        "format-patch", "maintenance",  "fsck",       "reflog",     "my-alias",
+        "commit",       "checkout",    "switch",      "reset",      "clean",
+        "push",         "pull",        "fetch",       "merge",      "rebase",
+        "cherry-pick",  "revert",      "stash",       "add",        "rm",
+        "mv",           "restore",     "tag",         "gc",         "prune",
+        "repack",       "pack-refs",   "worktree",    "config",     "remote",
+        "submodule",    "init",        "clone",       "update-ref", "update-index",
+        "write-tree",   "commit-tree", "hash-object", "mktree",     "symbolic-ref",
+        "notes",        "replace",     "bisect",      "am",         "apply",
+        "format-patch", "maintenance", "fsck",        "reflog",     "my-alias",
     };
     for (blocked) |cmd| {
         try expectReject(&.{cmd});
@@ -2374,7 +2385,7 @@ test "resolveAndValidateCPaths enforces canonical containment across chained -C 
         }
     }.call;
 
-    try expectCAllow(gpa, io, &.{ "status" }, wt, wt);
+    try expectCAllow(gpa, io, &.{"status"}, wt, wt);
     try expectCAllow(gpa, io, &.{ "-C", wt, "ls-files" }, wt, wt);
     try expectCAllow(gpa, io, &.{ "-C", "a", "-C", "b", "-C", "../..", "status" }, wt, wt);
     try expectCAllow(gpa, io, &.{ "-Ca", "-Cb", "diff" }, wt, wt);
@@ -2385,7 +2396,7 @@ test "resolveAndValidateCPaths enforces canonical containment across chained -C 
     try expectCReject(gpa, io, &.{ "-C", sym_out, "status" }, wt, wt);
     try expectCReject(gpa, io, &.{ "-C", "nonexistent", "status" }, wt, wt);
     try expectCReject(gpa, io, &.{ "-C", "", "status" }, wt, wt);
-    try expectCReject(gpa, io, &.{ "-C" }, wt, wt);
+    try expectCReject(gpa, io, &.{"-C"}, wt, wt);
 }
 
 test "ensureRoGitDir rejects symlinked ro-gitdir as unavailable" {

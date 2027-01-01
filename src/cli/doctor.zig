@@ -540,25 +540,22 @@ pub fn cmdDoctor(env: commands.ExecEnv, args: args_mod.DoctorArgs) core.ExitCode
                                 }
                             } else {
                                 // Revert non-ready or mismatched head ref.
-                                const rev_ok = if (git.isZeroSha(expected_old))
-                                    blk: {
-                                        git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, head_ref, hsha, env.environ_map) catch break :blk false;
-                                        effects.addRefDeleted(a, .{
-                                            .ref = commands.ownStr(a, &owned_strs, head_ref) catch "",
-                                            .old_sha = commands.ownStr(a, &owned_strs, &hsha) catch "",
-                                        }) catch {};
-                                        break :blk true;
-                                    }
-                                else
-                                    blk: {
-                                        git.updateRefCas(a, env.io, ctx.repo.git_dir_path, head_ref, expected_old, hsha, env.environ_map) catch break :blk false;
-                                        effects.addRefWritten(a, .{
-                                            .ref = commands.ownStr(a, &owned_strs, head_ref) catch "",
-                                            .old_sha = commands.ownStr(a, &owned_strs, &hsha) catch null,
-                                            .new_sha = commands.ownStr(a, &owned_strs, &expected_old) catch "",
-                                        }) catch {};
-                                        break :blk true;
-                                    };
+                                const rev_ok = if (git.isZeroSha(expected_old)) blk: {
+                                    git.deleteRefCas(a, env.io, ctx.repo.git_dir_path, head_ref, hsha, env.environ_map) catch break :blk false;
+                                    effects.addRefDeleted(a, .{
+                                        .ref = commands.ownStr(a, &owned_strs, head_ref) catch "",
+                                        .old_sha = commands.ownStr(a, &owned_strs, &hsha) catch "",
+                                    }) catch {};
+                                    break :blk true;
+                                } else blk: {
+                                    git.updateRefCas(a, env.io, ctx.repo.git_dir_path, head_ref, expected_old, hsha, env.environ_map) catch break :blk false;
+                                    effects.addRefWritten(a, .{
+                                        .ref = commands.ownStr(a, &owned_strs, head_ref) catch "",
+                                        .old_sha = commands.ownStr(a, &owned_strs, &hsha) catch null,
+                                        .new_sha = commands.ownStr(a, &owned_strs, &expected_old) catch "",
+                                    }) catch {};
+                                    break :blk true;
+                                };
                                 if (rev_ok) {
                                     core.rv.hit(.doctor_repair_snap_revert);
                                     if (pl.pin_ref) |pr| {

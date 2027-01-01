@@ -19,6 +19,7 @@ const Dir = Io.Dir;
 const cmd_ctx = @import("cmd_ctx.zig");
 const cmd_fs = @import("cmd_fs.zig");
 const cmd_snap_restore = @import("cmd_snap_restore.zig");
+const cmd_step_log = @import("cmd_step_log.zig");
 
 const ExecEnv = cmd_ctx.ExecEnv;
 const RepoCtx = cmd_ctx.RepoCtx;
@@ -2295,6 +2296,12 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
 
     const port_range: store.PortRangeConfig = if (host_res_cfg_opt) |hc| hc.value.port_range else .{};
 
+    const origin_step_id: ?[]u8 = if (!env.dry_run and origin_kind_internal == .ws_tree)
+        (store.latestStepIdForNode(a, &ctx.db, src_ws_opt.?.node_id) catch null)
+    else
+        null;
+    defer if (origin_step_id) |oid| a.free(oid);
+
     // Dry-run path: validate pool/port capacity read-only, allocate predicted slot/bindings, emit isomorphic Effects, zero writes!
     if (env.dry_run) {
         return emitCreateDryRun(
@@ -2753,7 +2760,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
     }
 
     // Declarative `warm_dirs` CoW seeding (language-agnostic).
-    const warm_cache_live = warm_cache.probeAndSeedWarmDirs(
+    var warm_rep = warm_cache.probeAndSeedWarmDirsWithReport(
         a,
         env.io,
         ctx.repo_store,
@@ -2764,8 +2771,9 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         copied_build_dirs.items,
         null,
         &owned_strs,
-    ) catch &.{};
-    defer if (warm_cache_live.len > 0) a.free(warm_cache_live);
+    ) catch warm_cache.WarmSeedReport{};
+    defer warm_rep.deinit(a);
+    const warm_cache_live = warm_rep.items;
     var any_warm_seeded = false;
     for (warm_cache_live) |wsi| {
         if (std.mem.eql(u8, wsi.status, "hit")) {
@@ -2927,6 +2935,16 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
         store.ledger_trace.emitRepoPlaneEvent(a, .CreateStep3_Ready, ctx.repo.repo_id, new_node_id, host_alloc_token, &ctx.db, ctx.resDb());
     }
     finalized = true;
+    {
+        const base_tree_opt: ?[40]u8 = git.resolveTreeSha(a, env.io, ctx.repo.git_dir_path, base_commit_sha, env.environ_map) catch null;
+        cmd_step_log.recordLifecycleStepBestEffort(a, env.io, &ctx.db, ctx.repo.repo_id, new_node_id, .create, .{
+            .origin_step_id = origin_step_id,
+            .after_digest = if (base_tree_opt) |*bt| bt[0..] else null,
+            .snapshot_sha = &base_commit_sha,
+            .seed_ms = warm_rep.seed_ms,
+            .seed_json = warm_rep.seed_json,
+        });
+    }
     if (born_dirty) core.rv.hit(.create_born_dirty);
     switch (db_origin_kind) {
         .host => core.rv.hit(.create_from_host),

@@ -14,6 +14,7 @@ const Io = std.Io;
 const Dir = Io.Dir;
 const cmd_ctx = @import("cmd_ctx.zig");
 const cmd_fs = @import("cmd_fs.zig");
+const cmd_step_log = @import("cmd_step_log.zig");
 
 const ExecEnv = cmd_ctx.ExecEnv;
 const RepoCtx = cmd_ctx.RepoCtx;
@@ -178,6 +179,7 @@ pub fn snapWorkspaceLocked(
     defer eph.deinit(allocator);
 
     const g_env = makeGitEnv(ctx.repo.git_dir_path, ws.work_path, ws.index_path, env.environ_map, eph.patterns);
+    const before_fd_opt: ?git.FastStateDigest = git.computeFastStateDigest(allocator, env.io, g_env, ws.cursor_commit_sha) catch null;
     var res = git.createCheckpointAtRef(allocator, env.io, g_env, ws.node_id, .{
         .git_ref = head_ref,
         .expected_old_sha = expected_old_sha,
@@ -280,6 +282,11 @@ pub fn snapWorkspaceLocked(
     };
     committed = true;
     op_done = true;
+    cmd_step_log.recordLifecycleStepBestEffort(allocator, env.io, &ctx.db, ctx.repo.repo_id, ws.node_id, .snap, .{
+        .before_digest = if (before_fd_opt) |*bfd| bfd.state_digest[0..] else null,
+        .after_digest = &res.tree_sha,
+        .snapshot_sha = &res.commit_sha,
+    });
     if (branch_ref_owned != null) {
         core.rv.hit(.snap_divergent_branch_ref);
     } else {
@@ -967,6 +974,10 @@ fn restoreWorkspaceWithSelector(
     }
 
     // Step 2: rollbackWorkspace checkout (never pass ephemeral_excludes; rollback classifies directly).
+    const before_fd_opt: ?git.FastStateDigest = if (!dry_run) blk: {
+        const g_env_dig = makeGitEnv(ctx.repo.git_dir_path, ws.work_path, ws.index_path, env.environ_map, eph_list.items);
+        break :blk git.computeFastStateDigest(allocator, env.io, g_env_dig, ws.cursor_commit_sha) catch null;
+    } else null;
     const target_sel: []const u8 = if (target_arg) |ta| (if (ta.len > 0) ta else target_sha[0..12]) else target_sha[0..12];
     var conflict_path: ?[]u8 = null;
     defer if (conflict_path) |p| allocator.free(p);
@@ -1331,6 +1342,14 @@ fn restoreWorkspaceWithSelector(
         // Step 6: finishOp committed.
         store.finishOp(&ctx.db, op_id_owned.?, .committed, null, nowMs(env.io)) catch {};
         op_done = true;
+        {
+            const target_tree_opt: ?[40]u8 = git.resolveTreeSha(allocator, env.io, ctx.repo.git_dir_path, target_sha, env.environ_map) catch null;
+            cmd_step_log.recordLifecycleStepBestEffort(allocator, env.io, &ctx.db, ctx.repo.repo_id, ws.node_id, .restore, .{
+                .before_digest = if (before_fd_opt) |*bfd| bfd.state_digest[0..] else null,
+                .after_digest = if (target_tree_opt) |*tt| tt[0..] else null,
+                .snapshot_sha = &target_sha,
+            });
+        }
         if (!external_snapshot) {
             core.rv.hit(.restore_internal);
         } else if (pinned_direct) {

@@ -10,6 +10,7 @@ pub const cmd_snap_restore = @import("cmd_snap_restore.zig");
 pub const cmd_create = @import("cmd_create.zig");
 pub const cmd_export_rm = @import("cmd_export_rm.zig");
 pub const cmd_query = @import("cmd_query.zig");
+pub const cmd_step_log = @import("cmd_step_log.zig");
 
 pub const TestFailpoint = cmd_ctx.TestFailpoint;
 /// Test-only one-shot crash points for real production failpoint recovery testing.
@@ -83,6 +84,7 @@ pub const cmdUnpin = cmd_export_rm.cmdUnpin;
 pub const cmdLs = cmd_query.cmdLs;
 pub const cmdShow = cmd_query.cmdShow;
 pub const cmdStatus = cmd_query.cmdStatus;
+pub const cmdLog = cmd_step_log.cmdLog;
 pub const cmdDiff = cmd_query.cmdDiff;
 pub const cmdRefs = cmd_query.cmdRefs;
 pub const cmdOps = cmd_query.cmdOps;

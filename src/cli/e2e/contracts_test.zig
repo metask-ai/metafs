@@ -152,7 +152,10 @@ test "E2E Contracts: frozen JSON_SCHEMA_V2 envelopes, --dry-run effects parity, 
     defer rdb.close();
     try rdb.initHostResourcesSchema();
     const slot = try store.acquireBuildSlot(gpa, h.io, &rdb, rlocks_dir, .{
-        .owner_token = null, .requested_jobs = 1, .global_max_jobs_override = 4, .lease_mode = .pooled,
+        .owner_token = null,
+        .requested_jobs = 1,
+        .global_max_jobs_override = 4,
+        .lease_mode = .pooled,
     });
     defer store.releaseBuildSlot(h.io, &rdb, rlocks_dir, slot.slot_id) catch {};
     var slot_buf: [32]u8 = undefined;
@@ -689,9 +692,7 @@ test "E2E Dry-Run WAL Purity (P0-2): uncheckpointed state.db-wal and resources.d
     var h = try Harness.init(gpa);
     defer h.deinit();
 
-    try h.writeFile(
-        h.repo_root,
-        ".metafs.json",
+    try h.writeFile(h.repo_root, ".metafs.json",
         \\{
         \\  "version": 2,
         \\  "bindings": {

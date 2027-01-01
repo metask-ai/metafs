@@ -59,10 +59,18 @@ test "E2E Doctor 1: NodeState x CLI matrix, OpType/two-DB/cursor-next/barrier cr
         const ip = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, s.id, "index" });
         defer gpa.free(ip);
         try store.insertWorkspace(&db, .{
-            .node_id = s.id, .repo_id = repo_rec.repo_id, .name = s.name, .state = s.state,
-            .backend_used = .apfs_clonefile, .work_path = wp, .index_path = ip,
-            .base_commit_sha = &head_sha, .cursor_commit_sha = &head_sha,
-            .origin_kind = .host, .created_at_ms = 1, .updated_at_ms = 1,
+            .node_id = s.id,
+            .repo_id = repo_rec.repo_id,
+            .name = s.name,
+            .state = s.state,
+            .backend_used = .apfs_clonefile,
+            .work_path = wp,
+            .index_path = ip,
+            .base_commit_sha = &head_sha,
+            .cursor_commit_sha = &head_sha,
+            .origin_kind = .host,
+            .created_at_ms = 1,
+            .updated_at_ms = 1,
         });
     }
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "snap", "host", "-m", "x", "--json" }, .usage_or_config, "INVALID_NAME");
@@ -109,10 +117,18 @@ test "E2E Doctor 1: NodeState x CLI matrix, OpType/two-DB/cursor-next/barrier cr
         const idx_p = try Dir.path.join(gpa, &.{ repo_rec.ws_root_path, nid, "index" });
         defer gpa.free(idx_p);
         try store.insertWorkspace(&db, .{
-            .node_id = nid, .repo_id = repo_rec.repo_id, .name = "stuck-ref-lock",
-            .state = .corrupted, .backend_used = .apfs_clonefile, .work_path = work_p,
-            .index_path = idx_p, .base_commit_sha = &head_sha, .cursor_commit_sha = &head_sha,
-            .origin_kind = .host, .created_at_ms = 2, .updated_at_ms = 2,
+            .node_id = nid,
+            .repo_id = repo_rec.repo_id,
+            .name = "stuck-ref-lock",
+            .state = .corrupted,
+            .backend_used = .apfs_clonefile,
+            .work_path = work_p,
+            .index_path = idx_p,
+            .base_commit_sha = &head_sha,
+            .cursor_commit_sha = &head_sha,
+            .origin_kind = .host,
+            .created_at_ms = 2,
+            .updated_at_ms = 2,
         });
         const base_ref = try git.formatBaseRef(gpa, nid);
         defer gpa.free(base_ref);
@@ -225,10 +241,18 @@ test "E2E Doctor 1: NodeState x CLI matrix, OpType/two-DB/cursor-next/barrier cr
     // 4d. OpType matrix: .snap non-ready orphan head ref, .restore & .export dead ops, live-PID creating node.
     const sn_n = "ws_doc_snap_nr01";
     try store.insertWorkspace(&db, .{
-        .node_id = sn_n, .repo_id = repo_rec.repo_id, .name = "doc-snap-nr",
-        .state = .corrupted, .backend_used = .apfs_clonefile, .work_path = "/tmp/nonexistent",
-        .index_path = "/tmp/nonexistent-index", .base_commit_sha = &head_sha, .cursor_commit_sha = &head_sha,
-        .origin_kind = .host, .created_at_ms = 1, .updated_at_ms = 1,
+        .node_id = sn_n,
+        .repo_id = repo_rec.repo_id,
+        .name = "doc-snap-nr",
+        .state = .corrupted,
+        .backend_used = .apfs_clonefile,
+        .work_path = "/tmp/nonexistent",
+        .index_path = "/tmp/nonexistent-index",
+        .base_commit_sha = &head_sha,
+        .cursor_commit_sha = &head_sha,
+        .origin_kind = .host,
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
     });
     const bad_head_ref = try git.formatHeadRef(gpa, sn_n);
     defer gpa.free(bad_head_ref);
@@ -241,10 +265,18 @@ test "E2E Doctor 1: NodeState x CLI matrix, OpType/two-DB/cursor-next/barrier cr
     try store.beginOp(&db, "op_doc_rs0000001", repo_rec.repo_id, null, .restore, .checkout, "{}", 999_999_999, 6);
     try store.beginOp(&db, "op_doc_ex0000001", repo_rec.repo_id, null, .@"export", .export_branch, "{}", 999_999_999, 7);
     try store.insertWorkspace(&db, .{
-        .node_id = "ws_live_create01", .repo_id = repo_rec.repo_id, .name = "live-creating",
-        .state = .creating, .backend_used = .apfs_clonefile, .work_path = "/tmp/live",
-        .index_path = "/tmp/live-index", .base_commit_sha = &head_sha, .cursor_commit_sha = &head_sha,
-        .origin_kind = .host, .created_at_ms = 1, .updated_at_ms = 1,
+        .node_id = "ws_live_create01",
+        .repo_id = repo_rec.repo_id,
+        .name = "live-creating",
+        .state = .creating,
+        .backend_used = .apfs_clonefile,
+        .work_path = "/tmp/live",
+        .index_path = "/tmp/live-index",
+        .base_commit_sha = &head_sha,
+        .cursor_commit_sha = &head_sha,
+        .origin_kind = .host,
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
     });
     try store.beginOp(&db, "op_live_create01", repo_rec.repo_id, "ws_live_create01", .create, .clone_tree, "{}", store.currentPid(), 8);
 

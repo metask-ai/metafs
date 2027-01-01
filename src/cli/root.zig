@@ -20,6 +20,7 @@ pub const git_shim = @import("git_shim.zig");
 pub const zig_shim = @import("zig_shim.zig");
 pub const bindings = @import("bindings.zig");
 pub const cmd_update = @import("cmd_update.zig");
+pub const cmd_step_log = @import("cmd_step_log.zig");
 
 pub const VersionData = struct {
     version: []const u8,
@@ -173,7 +174,7 @@ pub fn runWithEnvCode(
                 .pin => |a| @intFromEnum(commands.cmdPin(env, a)),
                 .unpin => |a| @intFromEnum(commands.cmdUnpin(env, a)),
                 .exec => |a| exec_env.cmdExec(env, a),
-                // Read-only (7)
+                // Read-only (8)
                 .ls => |a| @intFromEnum(commands.cmdLs(env, a)),
                 .show => |a| @intFromEnum(commands.cmdShow(env, a)),
                 .diff => |a| @intFromEnum(commands.cmdDiff(env, a)),
@@ -181,6 +182,7 @@ pub fn runWithEnvCode(
                 .leases => |a| @intFromEnum(exec_env.cmdLeases(env, a)),
                 .ops => |a| @intFromEnum(commands.cmdOps(env, a)),
                 .env => |a| @intFromEnum(exec_env.cmdEnv(env, a)),
+                .log => |a| @intFromEnum(commands.cmdLog(env, a)),
                 // Sugar (3)
                 .fork => |a| @intFromEnum(commands.cmdFork(env, a)),
                 .@"try" => |a| exec_env.cmdTry(env, a),
@@ -420,6 +422,7 @@ test {
     _ = bindings;
     _ = commands.cmd_create;
     _ = cmd_update;
+    _ = cmd_step_log;
     _ = doctor;
     _ = warm_cache;
 }

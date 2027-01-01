@@ -734,6 +734,7 @@ pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
         const now = nowMs(env.io);
         store.beginOp(&ctx.db, oid, ctx.repo.repo_id, null, .gc, .hygiene, "{}", currentPid(), now) catch {};
         old_ops_pruned = store.purgeOldFinishedOps(&ctx.db, cutoff_ms) catch 0;
+        _ = store.purgeOrphanSteps(&ctx.db, cutoff_ms) catch 0;
         store.finishOp(&ctx.db, oid, .committed, null, nowMs(env.io)) catch {};
     }
 
