@@ -375,48 +375,81 @@ pub fn startTimeMatches(actual_ms: i64, expected_ms: i64) bool {
     return abs_diff <= start_time_tolerance_ms;
 }
 
+/// Pure single-holder (`holder_pid` or `holder_pgid`) liveness decision function.
+/// `start_matches == null` models transient start-time probe failure (`indeterminate`);
+/// `proc_has_live == null` models Linux `/proc` scan failure (`indeterminate`), while
+/// `proc_has_live == false` models Linux zombie PID / empty non-zombie PGID (`dead`).
+pub fn evalSingleHolderLiveness(
+    kill_status: LeaseAliveStatus,
+    has_expected_start: bool,
+    start_matches: ?bool,
+    is_pid: bool,
+    proc_has_live: ?bool,
+) LeaseAliveStatus {
+    if (kill_status != .alive) return kill_status;
+    var start_probe_failed = false;
+    if (has_expected_start) {
+        if (start_matches) |matched| {
+            if (!matched) return .dead;
+        } else if (is_pid) {
+            return .indeterminate;
+        } else {
+            start_probe_failed = true;
+        }
+    }
+    const live_ok = proc_has_live orelse return .indeterminate;
+    if (!live_ok) return .dead;
+    return if (start_probe_failed) .indeterminate else .alive;
+}
+
+/// Pure dual-holder (`holder_pid` OR bound `holder_pgid`) lease liveness combiner.
+pub fn evalLeaseLiveness(
+    pid_status: LeaseAliveStatus,
+    has_pgid: bool,
+    pgid_status: LeaseAliveStatus,
+) LeaseAliveStatus {
+    if (pid_status == .alive) return .alive;
+    if (has_pgid) {
+        if (pgid_status == .alive) return .alive;
+        if (pid_status == .indeterminate or pgid_status == .indeterminate) return .indeterminate;
+        return .dead;
+    }
+    return pid_status;
+}
+
 fn classifyPidLiveness(holder_pid: i64, expected_start_ms: i64) LeaseAliveStatus {
     if (holder_pid <= 0 or holder_pid > std.math.maxInt(std.c.pid_t)) return .dead;
     const target: std.c.pid_t = @intCast(holder_pid);
-    switch (std.c.errno(std.c.kill(target, @enumFromInt(0)))) {
-        .SUCCESS, .PERM => {},
-        .SRCH => return .dead,
-        else => return .indeterminate,
-    }
-    if (expected_start_ms > 0) {
-        if (getProcessStartTimeMs(holder_pid)) |actual_ms| {
-            if (!startTimeMatches(actual_ms, expected_start_ms)) return .dead;
-        } else {
-            return .indeterminate;
-        }
-    }
-    if (builtin.os.tag == .linux) {
-        if (linux.isPidZombie(holder_pid)) return .dead;
-    }
-    return .alive;
+    const kill_st: LeaseAliveStatus = switch (std.c.errno(std.c.kill(target, @enumFromInt(0)))) {
+        .SUCCESS, .PERM => .alive,
+        .SRCH => .dead,
+        else => .indeterminate,
+    };
+    if (kill_st != .alive) return kill_st;
+    const start_matches: ?bool = if (expected_start_ms > 0)
+        if (getProcessStartTimeMs(holder_pid)) |actual_ms| startTimeMatches(actual_ms, expected_start_ms) else null
+    else
+        true;
+    const proc_has_live: ?bool = if (builtin.os.tag == .linux) !linux.isPidZombie(holder_pid) else true;
+    return evalSingleHolderLiveness(kill_st, expected_start_ms > 0, start_matches, true, proc_has_live);
 }
 
 fn classifyPgidLiveness(holder_pgid: i64, pgid_start_ms: i64) LeaseAliveStatus {
     if (holder_pgid <= 0 or holder_pgid > std.math.maxInt(std.c.pid_t)) return .dead;
     const target: std.c.pid_t = -@as(std.c.pid_t, @intCast(holder_pgid));
-    switch (std.c.errno(std.c.kill(target, @enumFromInt(0)))) {
-        .SUCCESS, .PERM => {},
-        .SRCH => return .dead,
-        else => return .indeterminate,
-    }
-    var start_probe_failed = false;
-    if (pgid_start_ms > 0 and isPidAlive(holder_pgid)) {
-        if (getProcessStartTimeMs(holder_pgid)) |actual_ms| {
-            if (!startTimeMatches(actual_ms, pgid_start_ms)) return .dead;
-        } else {
-            start_probe_failed = true;
-        }
-    }
-    if (builtin.os.tag == .linux) {
-        const scan = linux.hasLiveNonZombieInPgid(holder_pgid) orelse return .indeterminate;
-        if (!scan) return .dead;
-    }
-    return if (start_probe_failed) .indeterminate else .alive;
+    const kill_st: LeaseAliveStatus = switch (std.c.errno(std.c.kill(target, @enumFromInt(0)))) {
+        .SUCCESS, .PERM => .alive,
+        .SRCH => .dead,
+        else => .indeterminate,
+    };
+    if (kill_st != .alive) return kill_st;
+    const check_start = pgid_start_ms > 0 and isPidAlive(holder_pgid);
+    const start_matches: ?bool = if (check_start)
+        if (getProcessStartTimeMs(holder_pgid)) |actual_ms| startTimeMatches(actual_ms, pgid_start_ms) else null
+    else
+        true;
+    const proc_has_live: ?bool = if (builtin.os.tag == .linux) linux.hasLiveNonZombieInPgid(holder_pgid) else true;
+    return evalSingleHolderLiveness(kill_st, check_start, start_matches, false, proc_has_live);
 }
 
 /// Checks whether a single process is still alive (or indeterminate on transient probe failure)
@@ -440,13 +473,8 @@ pub fn classifyLeaseLiveness(
 ) LeaseAliveStatus {
     const pid_status = classifyPidLiveness(holder_pid, expected_start_ms);
     if (pid_status == .alive) return .alive;
-    if (holder_pgid > 0) {
-        const pgid_status = classifyPgidLiveness(holder_pgid, pgid_start_ms);
-        if (pgid_status == .alive) return .alive;
-        if (pid_status == .indeterminate or pgid_status == .indeterminate) return .indeterminate;
-        return .dead;
-    }
-    return pid_status;
+    const pgid_status: LeaseAliveStatus = if (holder_pgid > 0) classifyPgidLiveness(holder_pgid, pgid_start_ms) else .dead;
+    return evalLeaseLiveness(pid_status, holder_pgid > 0, pgid_status);
 }
 
 /// Checks whether a `build_slot_leases` row is still live, returning `true` while
@@ -469,4 +497,22 @@ pub fn isLeaseHolderAlive(pid: i64, expected_start_time_ms: i64) bool {
 /// Checks whether an `op_journal` holder process is still alive (or indeterminate).
 pub fn isOpHolderAlive(pid: i64, pid_start_time_ms: i64) bool {
     return isProcessAlive(pid, pid_start_time_ms);
+}
+
+test "OS PGID liveness smoke check with spawn and immediate kill" {
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const pgid: i64 = @intCast(child.id orelse return error.TestUnexpectedResult);
+    const pgid_start = getProcessStartTimeMs(pgid) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(isLeaseRecordAlive(999_999_999, 1000, pgid, pgid_start));
+    try std.testing.expect(!isLeaseRecordAlive(999_999_999, 1000, pgid, pgid_start + 60_000));
+    child.kill(io);
+    try std.testing.expect(!isProcessGroupAlive(pgid));
+    try std.testing.expect(!isLeaseRecordAlive(999_999_999, 1000, pgid, pgid_start));
 }

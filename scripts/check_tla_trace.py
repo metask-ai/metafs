@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Normalizes ground-truth NDJSON ledger traces and replays them through TLC
-against `specs/tla/MetaFSResourceLedgerTrace.tla`.
+against `specs/tla/MetaFSResourcePlaneTrace.tla`.
 
-Also supports `--require-full-coverage` (asserts all 12 MetaFSResourceLedger
-actions fired at least once from the real trace) and `--self-test-mutations`
-(3 automated Red-Phase checks proving TLC catches leaks, step skips, and
-cross-repo host collisions).
+Supports `--require-full-coverage` (asserts all 12 real-trace actions fired at
+least once) and `--self-test-mutations` (4 automated Red-Phase checks asserting
+BOTH the exact violated TLA+ invariant / step guard AND the exact failing
+`traceIdx`, eliminating vacuous generic-deadlock passes).
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -37,6 +36,20 @@ ALL_ACTIONS = [
     "DoctorRepairRm",
 ]
 
+ALL_INVARIANTS = [
+    "TypeOK",
+    "LockHierarchyDeadlockFree",
+    "HostLedgerContainsZeroProjectInfo",
+    "ForeignDomainNeverReclaimedOrCounted",
+    "PooledBudgetNeverExceededPerDomain",
+    "ResourceLockCapacityNeverExceeded",
+    "NoCrossRepoResourceCollision",
+    "NoProjectPoolCollision",
+    "NoLeakedHostResourceWhenQuiescent",
+    "NoMutOrReleaseDuringLiveBuild",
+    "GcNeverDeletesLiveWarmStaging",
+]
+
 LEASE_ONLY_EVENTS = {"ExecAcquireLease", "ExecReleaseLease"}
 ROOT_DIR = Path(__file__).resolve().parent.parent
 TLA_DIR = ROOT_DIR / "specs" / "tla"
@@ -49,10 +62,7 @@ def parse_ndjson(path: Path) -> list[dict[str, Any]]:
         line = raw.strip()
         if not line:
             continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"invalid JSON on line {lineno}: {exc}") from exc
+        obj = json.loads(line)
         if not isinstance(obj, dict) or "event" not in obj:
             raise ValueError(f"line {lineno} missing 'event' field: {obj}")
         records.append(obj)
@@ -67,7 +77,7 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     active_token_by_repo: dict[str, str] = {}
     item_map: dict[str, str] = {}
     last_item_by_repo: dict[str, str] = {}
-
+    domain_map: dict[str, str] = {}
     normalized: list[dict[str, Any]] = []
 
     def alloc_repo(raw_repo: str) -> str:
@@ -75,7 +85,7 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return repo_map[raw_repo]
         idx = len(repo_map) + 1
         if idx > 2:
-            raise ValueError(f"MetaFSResourceLedger models 2 repos, got {idx}: {raw_repo}")
+            raise ValueError(f"MetaFSResourcePlane models 2 repos, got {idx}: {raw_repo}")
         sym = f"r{idx}"
         repo_map[raw_repo] = sym
         return sym
@@ -85,9 +95,21 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return item_map[raw_item]
         idx = len(item_map) + 1
         if idx > 2:
-            raise ValueError(f"MetaFSResourceLedger models 2 host items, got {idx}: {raw_item}")
+            raise ValueError(f"MetaFSResourcePlane models 2 host items, got {idx}: {raw_item}")
         sym = f"p{idx}"
         item_map[raw_item] = sym
+        return sym
+
+    def alloc_domain(raw_dom: str | None) -> str:
+        if not raw_dom:
+            return "d1"
+        if raw_dom in domain_map:
+            return domain_map[raw_dom]
+        idx = len(domain_map) + 1
+        if idx > 2:
+            raise ValueError(f"MetaFSResourcePlane models 2 domains, got {idx}: {raw_dom}")
+        sym = f"d{idx}"
+        domain_map[raw_dom] = sym
         return sym
 
     def check_token_privacy(tok: str, raw_repo_id: str | None = None) -> None:
@@ -115,11 +137,15 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 raise ValueError(f"record {idx}: lease event references unknown owner_token '{tok}'")
             repo_sym = token_to_repo[tok]
             lease_count = int(rec["lease_count"])
+            lock_count = int(rec.get("resource_lock_count", 0))
+            dom_sym = alloc_domain(rec.get("domain_id"))
             normalized.append(
                 {
                     "event": ev,
+                    "raw_inject": False,
                     "repo": repo_sym,
                     "item": last_item_by_repo.get(repo_sym, "p1"),
+                    "domain": dom_sym,
                     "ws_state": "ready",
                     "op_state": "none",
                     "proj_owner": "t1" if repo_sym == "r1" else "t2",
@@ -127,6 +153,9 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "host_item": last_item_by_repo.get(repo_sym, "p1"),
                     "host_item_owners": 1,
                     "lease_jobs": 1 if lease_count > 0 else 0,
+                    "lock_held": lock_count > 0,
+                    "foreign_held": False,
+                    "foreign_active": False,
                 }
             )
             continue
@@ -140,9 +169,7 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             check_token_privacy(raw_tok, raw_repo)
             cur_active = active_token_by_repo.get(repo_sym)
             if cur_active is not None and cur_active != raw_tok:
-                raise ValueError(
-                    f"record {idx}: concurrent active tokens in repo {raw_repo}: '{cur_active}' vs '{raw_tok}'"
-                )
+                raise ValueError(f"record {idx}: concurrent active tokens in repo {raw_repo}")
             prev_repo = token_to_repo.get(raw_tok)
             if prev_repo is not None and prev_repo != repo_sym:
                 raise ValueError(f"record {idx}: owner_token '{raw_tok}' reused across repos")
@@ -160,11 +187,10 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         proj_alloc_count = int(rec["proj_alloc_count"])
         host_item_owners = int(rec["host_item_owners"])
         lease_jobs = 1 if int(rec["lease_count"]) > 0 else 0
+        lock_held = int(rec.get("resource_lock_count", 0)) > 0
 
         raw_ws = rec["ws_state"]
-        if raw_ws == "absent":
-            ws_abs = "absent"
-        elif raw_ws == "corrupted":
+        if raw_ws in ("absent", "corrupted"):
             ws_abs = "absent"
         elif raw_ws == "creating":
             ws_abs = "creating_s2" if host_alloc_count > 0 else "creating_s1"
@@ -190,89 +216,93 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         else:
             raise ValueError(f"record {idx}: unexpected (op_type, op_status)=({raw_op_type}, {raw_op_status})")
 
-        proj_owner = tok_sym if proj_alloc_count > 0 else "none"
-
         normalized.append(
             {
                 "event": ev,
+                "raw_inject": False,
                 "repo": repo_sym,
                 "item": step_item_sym,
+                "domain": "d1",
                 "ws_state": ws_abs,
                 "op_state": op_abs,
-                "proj_owner": proj_owner,
+                "proj_owner": tok_sym if proj_alloc_count > 0 else "none",
                 "host_alloc_count": host_alloc_count,
                 "host_item": host_item_sym,
                 "host_item_owners": host_item_owners,
                 "lease_jobs": lease_jobs,
+                "lock_held": lock_held,
+                "foreign_held": False,
+                "foreign_active": False,
             }
         )
 
-        # Clear active repo token after terminal cleanup so sequential workspaces in the same repo bind cleanly.
         if ev in ("RmStep3_Commit", "DoctorRepairRm", "DoctorRepairCreate") and ws_abs == "absent" and op_abs == "none":
             active_token_by_repo.pop(repo_sym, None)
 
     return normalized
 
 
+def tla_bool(v: bool) -> str:
+    return "TRUE" if v else "FALSE"
+
+
 def tla_record(e: dict[str, Any]) -> str:
     return (
-        "[event |-> \"{event}\", repo |-> \"{repo}\", item |-> \"{item}\", "
-        "ws_state |-> \"{ws_state}\", op_state |-> \"{op_state}\", "
-        "proj_owner |-> \"{proj_owner}\", host_alloc_count |-> {host_alloc_count}, "
-        "host_item |-> \"{host_item}\", host_item_owners |-> {host_item_owners}, "
-        "lease_jobs |-> {lease_jobs}]"
-    ).format(**e)
+        "[event |-> \"{event}\", raw_inject |-> {raw_inject}, repo |-> \"{repo}\", "
+        "item |-> \"{item}\", domain |-> \"{domain}\", ws_state |-> \"{ws_state}\", "
+        "op_state |-> \"{op_state}\", proj_owner |-> \"{proj_owner}\", "
+        "host_alloc_count |-> {host_alloc_count}, host_item |-> \"{host_item}\", "
+        "host_item_owners |-> {host_item_owners}, lease_jobs |-> {lease_jobs}, "
+        "lock_held |-> {lock_held}, foreign_held |-> {foreign_held}, "
+        "foreign_active |-> {foreign_active}]"
+    ).format(
+        event=e["event"],
+        raw_inject=tla_bool(bool(e["raw_inject"])),
+        repo=e["repo"],
+        item=e["item"],
+        domain=e["domain"],
+        ws_state=e["ws_state"],
+        op_state=e["op_state"],
+        proj_owner=e["proj_owner"],
+        host_alloc_count=e["host_alloc_count"],
+        host_item=e["host_item"],
+        host_item_owners=e["host_item_owners"],
+        lease_jobs=e["lease_jobs"],
+        lock_held=tla_bool(bool(e["lock_held"])),
+        foreign_held=tla_bool(bool(e["foreign_held"])),
+        foreign_active=tla_bool(bool(e["foreign_active"])),
+    )
 
 
 def write_data_module(path: Path, events: list[dict[str, Any]]) -> None:
     lines = [
-        "-------------------- MODULE MetaFSResourceLedgerTraceData --------------------",
+        "------------------- MODULE MetaFSResourcePlaneTraceData -------------------",
         "Trace ==",
         "    <<",
     ]
     for i, ev in enumerate(events):
         suffix = "," if i + 1 < len(events) else ""
         lines.append(f"        {tla_record(ev)}{suffix}")
-    lines.extend(
-        [
-            "    >>",
-            "=============================================================================",
-            "",
-        ]
-    )
+    lines.extend(["    >>", "=============================================================================", ""])
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def write_cfg(path: Path) -> None:
-    path.write_text(
-        "\n".join(
-            [
-                "SPECIFICATION TraceSpec",
-                "",
-                "CONSTANTS",
-                '    Repos = {"r1", "r2"}',
-                '    Tokens = {"t1", "t2"}',
-                '    HostItems = {"p1", "p2"}',
-                '    ProjItems = {"ip1"}',
-                "    MaxJobs = 2",
-                "    OpJournalBeforeHostClaim = TRUE",
-                "    DoctorReleasesHostOnDeadOp = TRUE",
-                "    HostMutualExclusionCheck = TRUE",
-                "    CheckBuildLeaseBeforeRmRelease = TRUE",
-                "",
-                "INVARIANTS",
-                "    TypeOK",
-                "    LockHierarchyDeadlockFree",
-                "    NoCrossRepoResourceCollision",
-                "    NoProjectPoolCollision",
-                "    NoLeakedHostResourceWhenQuiescent",
-                "    NoMutOrReleaseDuringLiveBuild",
-                "    HostLedgerContainsZeroProjectInfo",
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
+    lines = [
+        "SPECIFICATION TraceSpec",
+        "",
+        "CONSTANTS",
+        '    Repos = {"r1", "r2"}',
+        '    Tokens = {"t1", "t2"}',
+        '    Domains = {"d1", "d2"}',
+        '    HostItems = {"p1", "p2"}',
+        '    ProjItems = {"ip1"}',
+        "    MaxJobs = 2",
+        "    LockCap = 1",
+        "",
+        "INVARIANTS",
+    ] + [f"    {inv}" for inv in ALL_INVARIANTS] + [""]
+    path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def parse_action_coverage(tlc_output: str) -> dict[str, int]:
@@ -281,30 +311,31 @@ def parse_action_coverage(tlc_output: str) -> dict[str, int]:
         return {}
     counts: dict[str, int] = {a: 0 for a in ALL_ACTIONS}
     action_re = re.compile(
-        r"^<Trace_([A-Za-z0-9_]+)\s+line\s+\d+,\s*col\s+\d+\s+to\s+line\s+\d+,\s*col\s+\d+\s+of\s+module\s+MetaFSResourceLedgerTrace>:\s*(\d+)(?::(\d+))?"
+        r"^<Trace_([A-Za-z0-9_]+)\s+line\s+\d+,\s*col\s+\d+\s+to\s+line\s+\d+,\s*col\s+\d+\s+of\s+module\s+MetaFSResourcePlaneTrace>:\s*(\d+)(?::(\d+))?"
     )
     for line in tlc_output[idx:].splitlines():
         m = action_re.match(line.strip())
-        if not m:
-            continue
-        name = m.group(1)
-        total = int(m.group(3)) if m.group(3) is not None else int(m.group(2))
-        if name in counts:
-            counts[name] = total
+        if m and m.group(1) in counts:
+            counts[m.group(1)] = int(m.group(3)) if m.group(3) is not None else int(m.group(2))
     return counts
+
+
+def parse_last_trace_idx(tlc_output: str) -> int | None:
+    matches = re.findall(r"/\\\s*traceIdx\s*=\s*(\d+)", tlc_output)
+    return int(matches[-1]) if matches else None
 
 
 def run_tlc_on_events(events: list[dict[str, Any]]) -> tuple[int, str, dict[str, int]]:
     if not TLC_JAR.exists():
         raise FileNotFoundError(f"missing TLC jar at {TLC_JAR}; run ./scripts/check_tla.sh first")
-    with tempfile.TemporaryDirectory(prefix="metafs-ledger-trace-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="metafs-plane-trace-") as tmp:
         tmp_dir = Path(tmp)
         meta_dir = tmp_dir / "meta"
         meta_dir.mkdir()
-        shutil.copy2(TLA_DIR / "MetaFSResourceLedger.tla", tmp_dir / "MetaFSResourceLedger.tla")
-        shutil.copy2(TLA_DIR / "MetaFSResourceLedgerTrace.tla", tmp_dir / "MetaFSResourceLedgerTrace.tla")
-        write_data_module(tmp_dir / "MetaFSResourceLedgerTraceData.tla", events)
-        write_cfg(tmp_dir / "MetaFSResourceLedgerTrace.cfg")
+        shutil.copy2(TLA_DIR / "MetaFSResourcePlane.tla", tmp_dir / "MetaFSResourcePlane.tla")
+        shutil.copy2(TLA_DIR / "MetaFSResourcePlaneTrace.tla", tmp_dir / "MetaFSResourcePlaneTrace.tla")
+        write_data_module(tmp_dir / "MetaFSResourcePlaneTraceData.tla", events)
+        write_cfg(tmp_dir / "MetaFSResourcePlaneTrace.cfg")
 
         cmd = [
             "java",
@@ -321,8 +352,8 @@ def run_tlc_on_events(events: list[dict[str, Any]]) -> tuple[int, str, dict[str,
             "-metadir",
             str(meta_dir),
             "-config",
-            "MetaFSResourceLedgerTrace.cfg",
-            "MetaFSResourceLedgerTrace.tla",
+            "MetaFSResourcePlaneTrace.cfg",
+            "MetaFSResourcePlaneTrace.tla",
         ]
         proc = subprocess.run(cmd, cwd=tmp_dir, capture_output=True, text=True, check=False)
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -330,55 +361,68 @@ def run_tlc_on_events(events: list[dict[str, Any]]) -> tuple[int, str, dict[str,
 
 
 def run_mutation_self_tests(base_events: list[dict[str, Any]]) -> None:
-    mutations: list[tuple[str, list[dict[str, Any]]]] = []
+    # (name, mutated_events, expected_error_substring, expected_trace_idx)
+    mutations: list[tuple[str, list[dict[str, Any]], str, int]] = []
 
-    # 1. Leaked host resource on DoctorRepairCreate (Bug #3 replay).
+    # 1. Leaked host resource on DoctorRepairCreate -> violates NoLeakedHostResourceWhenQuiescent at exact step.
     m1 = copy.deepcopy(base_events)
-    found_doc_create = False
-    for ev in m1:
-        if ev["event"] == "DoctorRepairCreate":
-            ev["host_alloc_count"] = 1
-            ev["host_item"] = "p1"
-            ev["host_item_owners"] = 1
-            found_doc_create = True
-            break
-    if not found_doc_create:
+    idx1 = next((i for i, e in enumerate(m1) if e["event"] == "DoctorRepairCreate"), None)
+    if idx1 is None:
         raise RuntimeError("mutation 1 requires DoctorRepairCreate in base trace")
-    mutations.append(("leaked_host_on_doctor_repair_create", m1))
+    m1[idx1]["raw_inject"] = True
+    m1[idx1]["host_alloc_count"] = 1
+    m1[idx1]["host_item"] = "p1"
+    m1[idx1]["host_item_owners"] = 1
+    mutations.append(("leaked_host_on_doctor_repair_create", m1, "Invariant NoLeakedHostResourceWhenQuiescent is violated.", idx1 + 1))
 
-    # 2. Protocol step skip (drop first CreateStep1_Begin before CreateStep2_ClaimHost).
+    # 2. Protocol step skip (drop r2's CreateStep1_Begin -> non-zero traceIdx deadlock right before r2 CreateStep2_ClaimHost).
     m2 = copy.deepcopy(base_events)
-    drop_idx = next((i for i, e in enumerate(m2) if e["event"] == "CreateStep1_Begin"), None)
-    if drop_idx is None:
-        raise RuntimeError("mutation 2 requires CreateStep1_Begin in base trace")
-    del m2[drop_idx]
-    mutations.append(("skipped_create_step1_begin", m2))
+    idx2 = next((i for i, e in enumerate(m2) if e["event"] == "CreateStep1_Begin" and e["repo"] == "r2"), None)
+    if idx2 is None or idx2 == 0:
+        raise RuntimeError("mutation 2 requires CreateStep1_Begin(r2) at idx > 0 in base trace")
+    del m2[idx2]
+    mutations.append(("skipped_create_step1_begin_r2", m2, "Error: Deadlock reached.", idx2))
 
-    # 3. Cross-repo host item collision (r2 claims p1 while r1 holds p1).
+    # 3. Cross-repo host item collision -> violates NoCrossRepoResourceCollision at exact step.
     m3 = copy.deepcopy(base_events)
-    found_r2_claim = False
-    for ev in m3:
-        if ev["event"] == "CreateStep2_ClaimHost" and ev["repo"] == "r2":
-            ev["item"] = "p1"
-            ev["host_item"] = "p1"
-            ev["host_item_owners"] = 2
-            found_r2_claim = True
-            break
-    if not found_r2_claim:
+    idx3 = next((i for i, e in enumerate(m3) if e["event"] == "CreateStep2_ClaimHost" and e["repo"] == "r2"), None)
+    if idx3 is None:
         raise RuntimeError("mutation 3 requires CreateStep2_ClaimHost(r2) in base trace")
-    mutations.append(("cross_repo_host_item_collision", m3))
+    m3[idx3]["raw_inject"] = True
+    m3[idx3]["item"] = "p1"
+    m3[idx3]["host_item"] = "p1"
+    m3[idx3]["host_item_owners"] = 2
+    mutations.append(("cross_repo_host_item_collision", m3, "Invariant NoCrossRepoResourceCollision is violated.", idx3 + 1))
 
-    for name, mutated in mutations:
+    # 4. Foreign container domain lease falsely reclaimed by local domain -> violates ForeignDomainNeverReclaimedOrCounted at exact step.
+    m4 = copy.deepcopy(base_events)
+    idx4 = next((i for i, e in enumerate(m4) if e["event"] == "ExecAcquireLease"), None)
+    if idx4 is None:
+        raise RuntimeError("mutation 4 requires ExecAcquireLease in base trace")
+    m4[idx4]["raw_inject"] = True
+    m4[idx4]["foreign_held"] = True
+    m4[idx4]["foreign_active"] = False
+    mutations.append(("foreign_domain_reclaimed_by_local", m4, "Invariant ForeignDomainNeverReclaimedOrCounted is violated.", idx4 + 1))
+
+    for name, mutated, expected_err, expected_idx in mutations:
         rc, out, _ = run_tlc_on_events(mutated)
-        if rc == 0 and "Model checking completed. No error has been found." in out:
+        if rc == 0 or "Model checking completed. No error has been found." in out:
             print(f"ERROR: mutation '{name}' unexpectedly PASSED TLC!", file=sys.stderr)
             sys.exit(1)
-        reason = "invariant/deadlock violation"
-        for line in out.splitlines():
-            if "Error:" in line:
-                reason = line.strip()
-                break
-        print(f"Red-Phase mutation REJECTED as expected [{name}] (rc={rc}): {reason}")
+        if expected_err not in out:
+            print(
+                f"ERROR: mutation '{name}' failed with wrong reason (expected '{expected_err}'):\n{out}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        actual_idx = parse_last_trace_idx(out)
+        if actual_idx != expected_idx:
+            print(
+                f"ERROR: mutation '{name}' failed at traceIdx={actual_idx}, expected traceIdx={expected_idx}!\n{out}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(f"Red-Phase mutation REJECTED at exact traceIdx={actual_idx} [{name}]: {expected_err}")
 
 
 def main() -> int:
@@ -390,7 +434,7 @@ def main() -> int:
 
     records = parse_ndjson(args.trace)
     events = normalize_trace(records)
-    print(f"Normalized {len(records)} real trace records -> {len(events)} abstract MetaFSResourceLedger events")
+    print(f"Normalized {len(records)} real trace records -> {len(events)} abstract MetaFSResourcePlane events")
 
     rc, out, cov = run_tlc_on_events(events)
     if rc != 0 or "Model checking completed. No error has been found." not in out:
@@ -400,7 +444,10 @@ def main() -> int:
 
     fired = [a for a in ALL_ACTIONS if cov.get(a, 0) > 0]
     missed = [a for a in ALL_ACTIONS if cov.get(a, 0) == 0]
-    print(f"Trace validation PASSED (0 errors, 7/7 invariants, {len(fired)}/{len(ALL_ACTIONS)} actions fired):")
+    print(
+        f"Trace validation PASSED (0 errors, {len(ALL_INVARIANTS)}/{len(ALL_INVARIANTS)} invariants, "
+        f"{len(fired)}/{len(ALL_ACTIONS)} actions fired):"
+    )
     for act in ALL_ACTIONS:
         print(f"  {act}: {cov.get(act, 0)}")
 

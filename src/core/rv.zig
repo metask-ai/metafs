@@ -76,6 +76,11 @@ pub const Probe = enum {
     slot_acquire_pooled,
     slot_acquire_unpooled,
     slot_reclaim_dead_lease,
+    step_snap_verified_bridge,
+    step_lineage_cross_fork,
+    step_prune_preserves_green_and_origin,
+    slot_foreign_domain_isolated,
+    resource_lock_contended_or_reclaimed,
 };
 
 pub const probe_count: usize = std.meta.fields(Probe).len;

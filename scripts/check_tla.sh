@@ -53,7 +53,7 @@ run_spec() {
   echo "=== Running TLC on ${spec_name} ==="
   set +e
   java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC \
-    -workers auto \
+    -workers "${METAFS_BUILD_JOBS:-auto}" \
     -coverage 1 \
     -cleanup \
     -noGenerateSpecTE \
@@ -121,12 +121,9 @@ if [[ "$#" -gt 0 ]]; then
   done
 else
   SPECS=(
-    "MetaFSBuildSlots"
-    "MetaFSGitWorktree"
-    "MetaFSNodeLifecycleV2"
-    "MetaFSGitStorage"
-    "MetaFSPreToolJail"
-    "MetaFSResourceLedger"
+    "MetaFSResourcePlane"
+    "MetaFSGitSubstrate"
+    "MetaFSWorkspaceTrajectory"
   )
 fi
 

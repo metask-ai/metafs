@@ -18,10 +18,10 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' RETURN
 TRACE_FILE="$TMP_DIR/ledger_trace.jsonl"
 
-echo "=== Capturing real two-repo ledger trace via Zig E2E ==="
+echo "=== Capturing real two-repo resource-plane trace via Zig E2E ==="
 METAFS_LEDGER_TRACE="$TRACE_FILE" zig build test-ledger-trace --summary all
 
-echo "=== Validating trace against MetaFSResourceLedgerTrace.tla ==="
+echo "=== Validating trace against MetaFSResourcePlaneTrace.tla ==="
 python3 "$ROOT_DIR/scripts/check_tla_trace.py" \
   --trace "$TRACE_FILE" \
   --require-full-coverage \

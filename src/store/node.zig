@@ -920,3 +920,48 @@ pub fn listSeedEntries(
     }
     return try out.toOwnedSlice(allocator);
 }
+
+test "hydrateWorkspacePaths relocates in-store paths while keeping external --ws-root paths intact" {
+    const gpa = std.testing.allocator;
+    var ws_in: types.WorkspaceRecord = .{
+        .node_id = try gpa.dupe(u8, "ws_inner01"),
+        .repo_id = try gpa.dupe(u8, "repo_1"),
+        .name = try gpa.dupe(u8, "w1"),
+        .state = .ready,
+        .backend_used = .apfs_clonefile,
+        .work_path = try gpa.dupe(u8, "/old/repo/.metafs/nodes/ws_inner01/work"),
+        .ephemeral_root_path = try gpa.dupe(u8, "/old/repo/.metafs/ephemeral/ws_inner01"),
+        .index_path = try gpa.dupe(u8, "/old/repo/.metafs/nodes/ws_inner01/index"),
+        .base_commit_sha = try gpa.dupe(u8, ""),
+        .cursor_commit_sha = try gpa.dupe(u8, ""),
+        .public_base_sha = null,
+        .next_seq = 1,
+        .origin_commit_sha = null,
+        .origin_kind = .host,
+        .origin_source_node_id = null,
+        .origin_source_name = null,
+        .born_dirty = false,
+        .host_dirty_state = .clean,
+        .last_export_ref = null,
+        .last_export_sha = null,
+        .last_export_tree_sha = null,
+        .build_generation = 0,
+        .slot = 0,
+        .host_alloc_token = null,
+        .slot_values_json = try gpa.dupe(u8, "{}"),
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+        .metadata_json = try gpa.dupe(u8, "{}"),
+    };
+    defer ws_in.deinit(gpa);
+    try hydrateWorkspacePaths(gpa, "/new/repo/.metafs", &ws_in);
+    try std.testing.expectEqualStrings("/new/repo/.metafs/nodes/ws_inner01/work", ws_in.work_path);
+    try std.testing.expectEqualStrings("/new/repo/.metafs/nodes/ws_inner01/index", ws_in.index_path);
+    try std.testing.expectEqualStrings("/new/repo/.metafs/ephemeral/ws_inner01", ws_in.ephemeral_root_path.?);
+
+    const ext_nested = "/outer/.metafs/nodes/ws_outer99/work/.zig-cache/tmp/ext_ws/ws_inner01/work";
+    gpa.free(ws_in.work_path);
+    ws_in.work_path = try gpa.dupe(u8, ext_nested);
+    try hydrateWorkspacePaths(gpa, "/new/repo/.metafs", &ws_in);
+    try std.testing.expectEqualStrings(ext_nested, ws_in.work_path);
+}

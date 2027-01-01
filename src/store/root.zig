@@ -6,6 +6,7 @@ const std = @import("std");
 const core = @import("core");
 
 pub const sqlite = @import("sqlite.zig");
+pub const ro_wal_vfs = @import("ro_wal_vfs.zig");
 pub const types = @import("types.zig");
 pub const layout = @import("layout.zig");
 pub const repo = @import("repo.zig");
@@ -76,23 +77,6 @@ pub const generateId = layout.generateId;
 pub const resolveHomeFromEnv = layout.resolveHomeFromEnv;
 pub const resolveMetafsHome = layout.resolveMetafsHome;
 pub const stateDbPath = layout.stateDbPath;
-pub const locksDir = layout.locksDir;
-pub const storeLockPath = layout.storeLockPath;
-pub const buildSlotsLockPath = layout.buildSlotsLockPath;
-pub const nodeLocksDir = layout.nodeLocksDir;
-pub const nodeLockPath = layout.nodeLockPath;
-pub const repoDir = layout.repoDir;
-pub const nodeDir = layout.nodeDir;
-pub const nodeIndexPath = layout.nodeIndexPath;
-pub const nodeWorkPath = layout.nodeWorkPath;
-pub const nodeRoGitDirPath = layout.nodeRoGitDirPath;
-pub const nodeRoGitHeadPath = layout.nodeRoGitHeadPath;
-pub const nodeRoGitCommonDirPath = layout.nodeRoGitCommonDirPath;
-pub const nodeEphemeralPath = layout.nodeEphemeralPath;
-pub const repoRuntimeRoot = layout.repoRuntimeRoot;
-pub const nodeRuntimeDir = layout.nodeRuntimeDir;
-pub const nodeBindingsJsonPath = layout.nodeBindingsJsonPath;
-pub const nodeBindingsEnvPath = layout.nodeBindingsEnvPath;
 pub const projectStoreDir = layout.projectStoreDir;
 pub const projectStateDbPath = layout.projectStateDbPath;
 pub const projectLocksDir = layout.projectLocksDir;
@@ -158,6 +142,8 @@ pub const replaceSnapshotCacheForNode = checkpoint.replaceSnapshotCacheForNode;
 pub const NodeLock = lock.NodeLock;
 pub const NodeOpStatus = lock.NodeOpStatus;
 pub const LeaseAliveStatus = liveness.LeaseAliveStatus;
+pub const evalSingleHolderLiveness = liveness.evalSingleHolderLiveness;
+pub const evalLeaseLiveness = liveness.evalLeaseLiveness;
 pub const isPidAlive = liveness.isPidAlive;
 pub const isProcessGroupAlive = liveness.isProcessGroupAlive;
 pub const classifyLeaseLiveness = liveness.classifyLeaseLiveness;
@@ -195,6 +181,7 @@ pub const beginExecStep = steps.beginExecStep;
 pub const finishExecStep = steps.finishExecStep;
 pub const pruneWorkspaceExecSteps = steps.pruneWorkspaceExecSteps;
 pub const latestStepIdForNode = steps.latestStepIdForNode;
+pub const findOriginStepIdForSnapshot = steps.findOriginStepIdForSnapshot;
 pub const listRecentSteps = steps.listRecentSteps;
 pub const listRepoSteps = steps.listRepoSteps;
 pub const listObservedStepsForDigest = steps.listObservedStepsForDigest;
@@ -248,6 +235,10 @@ pub const listActiveBuildSlotsReadOnly = slots.listActiveBuildSlotsReadOnly;
 pub const listActiveResourceLocks = slots.listActiveResourceLocks;
 pub const listActiveResourceLocksReadOnly = slots.listActiveResourceLocksReadOnly;
 pub const hasActiveResourceLocks = slots.hasActiveResourceLocks;
+pub const LedgerOrigin = slots.LedgerOrigin;
+pub const CompositeLeaseEntry = slots.CompositeLeaseEntry;
+pub const CompositeLockEntry = slots.CompositeLockEntry;
+pub const CompositeLeaseView = slots.CompositeLeaseView;
 
 // Pure host-global resource ledger & project-scoped slot allocations
 pub const PortRangeConfig = resources.PortRangeConfig;
@@ -273,6 +264,11 @@ pub const releaseProjectAllocationsForNode = resources.releaseProjectAllocations
 pub const listProjectAllocationsForNode = resources.listProjectAllocationsForNode;
 
 test {
+    _ = sqlite;
+    _ = ro_wal_vfs;
+    _ = node;
+    _ = lock;
+    _ = resources;
     _ = liveness;
     _ = slots;
     _ = steps;
@@ -471,19 +467,19 @@ test "layout ID generators and ro-gitdir path helpers" {
     try std.testing.expectEqualStrings("/Users/alice/.metafs", h_default);
     try std.testing.expectError(error.InvalidInput, resolveHomeFromEnv(gpa, null, null));
 
-    const ro_dir = try nodeRoGitDirPath(gpa, h_override, &r1, "ws_abc");
+    const ro_dir = try projectNodeRoGitDirPath(gpa, "/repo/.metafs/nodes", "ws_abc");
     defer gpa.free(ro_dir);
-    const ro_head = try nodeRoGitHeadPath(gpa, h_override, &r1, "ws_abc");
-    defer gpa.free(ro_head);
-    const ro_common = try nodeRoGitCommonDirPath(gpa, h_override, &r1, "ws_abc");
-    defer gpa.free(ro_common);
+    const bind_json = try projectNodeBindingsJsonPath(gpa, "/repo/.metafs", "ws_abc");
+    defer gpa.free(bind_json);
+    const bind_env = try projectNodeBindingsEnvPath(gpa, "/repo/.metafs", "ws_abc");
+    defer gpa.free(bind_env);
     try std.testing.expect(std.mem.endsWith(u8, ro_dir, "/nodes/ws_abc/ro-gitdir"));
-    try std.testing.expect(std.mem.endsWith(u8, ro_head, "/nodes/ws_abc/ro-gitdir/HEAD"));
-    try std.testing.expect(std.mem.endsWith(u8, ro_common, "/nodes/ws_abc/ro-gitdir/commondir"));
+    try std.testing.expect(std.mem.endsWith(u8, bind_json, "/runtime/ws_abc/bindings.json"));
+    try std.testing.expect(std.mem.endsWith(u8, bind_env, "/runtime/ws_abc/bindings.env"));
 
-    try std.testing.expectError(error.InvalidInput, nodeRoGitDirPath(gpa, h_override, &r1, "../escape"));
-    try std.testing.expectError(error.InvalidInput, nodeRoGitHeadPath(gpa, h_override, "a/b", "ws_abc"));
-    try std.testing.expectError(error.InvalidInput, nodeRoGitCommonDirPath(gpa, h_override, &r1, "x\\y"));
+    try std.testing.expectError(error.InvalidInput, projectNodeRoGitDirPath(gpa, "/repo/.metafs/nodes", "../escape"));
+    try std.testing.expectError(error.InvalidInput, projectNodeDir(gpa, "/repo/.metafs/nodes", "a/b"));
+    try std.testing.expectError(error.InvalidInput, projectNodeBindingsJsonPath(gpa, "/repo/.metafs", "x\\y"));
 }
 
 test "repo CRUD round-trip and parameterized lookups" {

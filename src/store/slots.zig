@@ -660,13 +660,18 @@ pub fn computeGrantedJobs(
 // ---------------------------------------------------------------------------
 
 fn reclaimDeadDomainRows(allocator: std.mem.Allocator, db: *Db, select_sql: [:0]const u8, delete_sql: [:0]const u8) Error!u64 {
+    const cur_dom = currentKernelDomainId();
     var dead_ids: std.ArrayList(i64) = .empty;
     defer dead_ids.deinit(allocator);
     {
         var stmt = try db.prepare(select_sql);
         defer stmt.deinit();
-        try stmt.bindText(1, currentKernelDomainId());
         while (try stmt.step()) {
+            const row_dom = stmt.columnText(5);
+            if (row_dom.len > 0 and !std.mem.eql(u8, row_dom, cur_dom)) {
+                core.rv.hit(.slot_foreign_domain_isolated);
+                continue;
+            }
             if (!isLeaseRecordAlive(stmt.columnInt64(1), stmt.columnInt64(2), stmt.columnInt64(3), stmt.columnInt64(4))) {
                 try dead_ids.append(allocator, stmt.columnInt64(0));
             }
@@ -692,7 +697,7 @@ pub fn reclaimDeadBuildSlots(allocator: std.mem.Allocator, db: *Db) Error!u64 {
     const reclaimed = try reclaimDeadDomainRows(
         allocator,
         db,
-        "SELECT slot_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms FROM build_slot_leases WHERE (domain_id = '' OR domain_id = ?);",
+        "SELECT slot_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, domain_id FROM build_slot_leases;",
         "DELETE FROM build_slot_leases WHERE slot_id = ?;",
     );
     if (reclaimed > 0) core.rv.hit(.slot_reclaim_dead_lease);
@@ -807,12 +812,14 @@ fn insertResourceLockRow(
 /// Deletes all `resource_locks` rows in the current kernel domain whose holder PID/PGID is dead or recycled.
 pub fn reclaimDeadResourceLocks(allocator: std.mem.Allocator, db: *Db) Error!u64 {
     if (!try db.hasTable("resource_locks")) return 0;
-    return reclaimDeadDomainRows(
+    const reclaimed = try reclaimDeadDomainRows(
         allocator,
         db,
-        "SELECT lock_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms FROM resource_locks WHERE (domain_id = '' OR domain_id = ?);",
+        "SELECT lock_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, domain_id FROM resource_locks;",
         "DELETE FROM resource_locks WHERE lock_id = ?;",
     );
+    if (reclaimed > 0) core.rv.hit(.resource_lock_contended_or_reclaimed);
+    return reclaimed;
 }
 
 pub fn reclaimDeadResourceLocksLocked(
@@ -840,6 +847,8 @@ pub fn acquireBuildSlotAndLocks(
     locks_dir: []const u8,
     req: SlotRequest,
 ) Error!AcquiredResources {
+    const domain_id = currentKernelDomainId();
+    try core.rv.require(domain_id.len > 0, "lease_requires_domain_id");
     if (req.owner_token) |tok| {
         try core.rv.require(
             std.mem.indexOfScalar(u8, tok, '/') == null and
@@ -1062,6 +1071,7 @@ pub fn acquireBuildSlotAndLocks(
                     if (used_lock + @as(i64, spec.count) > @as(i64, spec.capacity)) {
                         locks_fit = false;
                         lock_blocked = true;
+                        core.rv.hit(.resource_lock_contended_or_reclaimed);
                         break;
                     }
                 }
@@ -1493,9 +1503,292 @@ pub fn listActiveBuildSlotsReadOnly(
     return try out.toOwnedSlice(allocator);
 }
 
+pub const LedgerOrigin = enum {
+    global,
+    repo_local,
+
+    pub fn asString(self: LedgerOrigin) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const CompositeLeaseEntry = struct {
+    record: BuildSlotLeaseRecord,
+    alive_status: LeaseAliveStatus,
+    ledger: LedgerOrigin,
+
+    pub fn deinit(self: *CompositeLeaseEntry, allocator: std.mem.Allocator) void {
+        self.record.deinit(allocator);
+    }
+};
+
+pub const CompositeLockEntry = struct {
+    record: ResourceLockRecord,
+    alive_status: LeaseAliveStatus,
+    ledger: LedgerOrigin,
+
+    pub fn deinit(self: *CompositeLockEntry, allocator: std.mem.Allocator) void {
+        self.record.deinit(allocator);
+    }
+};
+
+/// Unified read-only composite projection merging host-global (`resources.db`) and
+/// project-local fallback (`state.db`) build slot leases & resource locks in the current
+/// kernel domain, deduplicating `(holder_pid, pid_start_time_ms)` across handles.
+pub const CompositeLeaseView = struct {
+    ledger_scope: []const u8,
+    used_pooled_jobs: u64,
+    live_used_pooled_jobs: u64,
+    leases: []CompositeLeaseEntry,
+    resource_locks: []CompositeLockEntry,
+
+    pub fn deinit(self: *CompositeLeaseView, allocator: std.mem.Allocator) void {
+        for (self.leases) |*e| e.deinit(allocator);
+        allocator.free(self.leases);
+        for (self.resource_locks) |*e| e.deinit(allocator);
+        allocator.free(self.resource_locks);
+        self.* = undefined;
+    }
+
+    pub fn queryReadOnly(
+        allocator: std.mem.Allocator,
+        host_db_opt: ?*Db,
+        local_db_opt: ?*Db,
+        force_local: bool,
+    ) Error!CompositeLeaseView {
+        const distinct_local: ?*Db = if (local_db_opt) |ldb|
+            (if (host_db_opt != null and host_db_opt.? == ldb) null else ldb)
+        else
+            null;
+
+        var host_rows: []BuildSlotLeaseRecord = &.{};
+        var host_rows_owned = false;
+        defer if (host_rows_owned) allocator.free(host_rows);
+        if (host_db_opt) |hdb| {
+            host_rows = try listActiveBuildSlotsReadOnly(allocator, hdb);
+            host_rows_owned = true;
+        }
+        errdefer if (host_rows_owned) for (host_rows) |*r| r.deinit(allocator);
+
+        var local_rows: []BuildSlotLeaseRecord = &.{};
+        var local_rows_owned = false;
+        defer if (local_rows_owned) allocator.free(local_rows);
+        if (distinct_local) |ldb| {
+            if (listActiveBuildSlotsReadOnly(allocator, ldb)) |lr| {
+                local_rows = lr;
+                local_rows_owned = true;
+            } else |err| {
+                if (host_db_opt == null) return err;
+            }
+        }
+        errdefer if (local_rows_owned) for (local_rows) |*r| r.deinit(allocator);
+
+        var host_locks: []ResourceLockRecord = &.{};
+        var host_locks_owned = false;
+        defer if (host_locks_owned) allocator.free(host_locks);
+        if (host_db_opt) |hdb| {
+            if (listActiveResourceLocksReadOnly(allocator, hdb) catch null) |hl| {
+                host_locks = hl;
+                host_locks_owned = true;
+            }
+        }
+        errdefer if (host_locks_owned) for (host_locks) |*r| r.deinit(allocator);
+
+        var local_locks: []ResourceLockRecord = &.{};
+        var local_locks_owned = false;
+        defer if (local_locks_owned) allocator.free(local_locks);
+        if (distinct_local) |ldb| {
+            if (listActiveResourceLocksReadOnly(allocator, ldb) catch null) |ll| {
+                local_locks = ll;
+                local_locks_owned = true;
+            }
+        }
+        errdefer if (local_locks_owned) for (local_locks) |*r| r.deinit(allocator);
+
+        const ledger_scope: []const u8 = if (force_local or (host_db_opt == null and local_db_opt != null))
+            "repo_fallback"
+        else if (host_db_opt != null and (local_rows.len > 0 or local_locks.len > 0))
+            "composite"
+        else
+            "global";
+
+        var leases_out: std.ArrayList(CompositeLeaseEntry) = .empty;
+        errdefer {
+            for (leases_out.items) |*e| e.deinit(allocator);
+            leases_out.deinit(allocator);
+        }
+        var locks_out: std.ArrayList(CompositeLockEntry) = .empty;
+        errdefer {
+            for (locks_out.items) |*e| e.deinit(allocator);
+            locks_out.deinit(allocator);
+        }
+
+        var used_pooled: u64 = 0;
+        var live_used_pooled: u64 = 0;
+
+        for (host_rows, 0..) |*s, idx| {
+            const st = classifyLeaseLiveness(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms);
+            if (s.lease_mode == .pooled) {
+                used_pooled += s.jobs_granted;
+                if (st != .dead) live_used_pooled += s.jobs_granted;
+            }
+            leases_out.append(allocator, .{ .record = s.*, .alive_status = st, .ledger = .global }) catch |err| {
+                for (host_rows[idx..]) |*rem| rem.deinit(allocator);
+                host_rows_owned = false;
+                allocator.free(host_rows);
+                return err;
+            };
+        }
+        if (host_rows_owned) {
+            allocator.free(host_rows);
+            host_rows_owned = false;
+        }
+
+        const host_lease_count = leases_out.items.len;
+        for (local_rows, 0..) |*s, idx| {
+            var dup = false;
+            if (host_db_opt != null and s.pid_start_time_ms > 0) {
+                for (leases_out.items[0..host_lease_count]) |he| {
+                    if (he.record.holder_pid == s.holder_pid and he.record.pid_start_time_ms == s.pid_start_time_ms) {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
+            if (dup) {
+                s.deinit(allocator);
+                continue;
+            }
+            const st = classifyLeaseLiveness(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms);
+            if (s.lease_mode == .pooled) {
+                used_pooled += s.jobs_granted;
+                if (st != .dead) live_used_pooled += s.jobs_granted;
+            }
+            leases_out.append(allocator, .{ .record = s.*, .alive_status = st, .ledger = .repo_local }) catch |err| {
+                for (local_rows[idx..]) |*rem| rem.deinit(allocator);
+                local_rows_owned = false;
+                allocator.free(local_rows);
+                return err;
+            };
+        }
+        if (local_rows_owned) {
+            allocator.free(local_rows);
+            local_rows_owned = false;
+        }
+
+        for (host_locks, 0..) |*lr, idx| {
+            const st = classifyLeaseLiveness(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms);
+            locks_out.append(allocator, .{ .record = lr.*, .alive_status = st, .ledger = .global }) catch |err| {
+                for (host_locks[idx..]) |*rem| rem.deinit(allocator);
+                host_locks_owned = false;
+                allocator.free(host_locks);
+                return err;
+            };
+        }
+        if (host_locks_owned) {
+            allocator.free(host_locks);
+            host_locks_owned = false;
+        }
+
+        const host_lock_count = locks_out.items.len;
+        for (local_locks, 0..) |*lr, idx| {
+            var dup = false;
+            if (host_db_opt != null and lr.pid_start_time_ms > 0) {
+                for (locks_out.items[0..host_lock_count]) |he| {
+                    if (he.record.holder_pid == lr.holder_pid and
+                        he.record.pid_start_time_ms == lr.pid_start_time_ms and
+                        std.mem.eql(u8, he.record.resource_name, lr.resource_name))
+                    {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
+            if (dup) {
+                lr.deinit(allocator);
+                continue;
+            }
+            const st = classifyLeaseLiveness(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms);
+            locks_out.append(allocator, .{ .record = lr.*, .alive_status = st, .ledger = .repo_local }) catch |err| {
+                for (local_locks[idx..]) |*rem| rem.deinit(allocator);
+                local_locks_owned = false;
+                allocator.free(local_locks);
+                return err;
+            };
+        }
+        if (local_locks_owned) {
+            allocator.free(local_locks);
+            local_locks_owned = false;
+        }
+
+        const final_leases = try leases_out.toOwnedSlice(allocator);
+        errdefer {
+            for (final_leases) |*e| e.deinit(allocator);
+            allocator.free(final_leases);
+        }
+        const final_locks = try locks_out.toOwnedSlice(allocator);
+
+        return .{
+            .ledger_scope = ledger_scope,
+            .used_pooled_jobs = used_pooled,
+            .live_used_pooled_jobs = live_used_pooled,
+            .leases = final_leases,
+            .resource_locks = final_locks,
+        };
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Unit & concurrency tests (0 leaks under std.testing.allocator)
 // ---------------------------------------------------------------------------
+
+test "cgroup v2 pure string parsers and CompositeLeaseView dedup/scope merging" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expectEqualStrings("kubepods.slice/pod123/ctr_abc", parseCgroupSelfRelPath("1:name=systemd:/\n0::/kubepods.slice/pod123/ctr_abc\n").?);
+    try std.testing.expectEqualStrings("", parseCgroupSelfRelPath("0::/\r\n").?);
+    try std.testing.expect(parseCgroupSelfRelPath("1:cpu:/docker/abc\n") == null);
+    try std.testing.expect(parseCgroupSelfRelPath("0::/kubepods/../escape\n") == null);
+    try std.testing.expect(parseCgroupCpuMax("max 100000\n") == null);
+    try std.testing.expectEqual(@as(?u32, 3), parseCgroupCpuMax("250000 100000\n"));
+    try std.testing.expectEqual(@as(?u64, 4_294_967_296), parseCgroupMemoryMax("4294967296\n"));
+    try std.testing.expect(parseCgroupMemoryMax("9223372036854771712\n") == null);
+    try std.testing.expectEqual(@as(?u64, 419_430_400), parseCgroupInactiveFileBytes("anon 1\ninactive_file 419430400\n"));
+    try std.testing.expectEqual(@as(?u64, 7), parseCgroupOomKills("oom 12\noom_kill 7\n"));
+    try std.testing.expectApproxEqAbs(@as(f32, 14.25), parsePsiSomeAvg10("some avg10=14.25 avg60=3.10\n").?, 0.001);
+
+    var hdb = try Db.openMemory();
+    defer hdb.close();
+    try hdb.initHostResourcesSchema();
+    var ldb = try Db.openMemory();
+    defer ldb.close();
+    try ldb.initSchemaV2();
+
+    const my_pid = currentPid();
+    const my_start = getProcessStartTimeMs(my_pid) orelse 1;
+    var ins_h = try hdb.prepare("INSERT INTO build_slot_leases (owner_token, holder_pid, pid_start_time_ms, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode) VALUES ('tok_g', ?, ?, 3, 2700, 1, 1, 'pooled');");
+    defer ins_h.deinit();
+    try ins_h.bindInt64(1, my_pid);
+    try ins_h.bindInt64(2, my_start);
+    try ins_h.execDone();
+
+    // Duplicate (my_pid, my_start) in local DB is deduped, while distinct dead local lease + unpooled local lease are merged.
+    var ins_l = try ldb.prepare("INSERT INTO build_slot_leases (owner_token, holder_pid, pid_start_time_ms, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode) VALUES ('tok_dup', ?, ?, 3, 2700, 1, 1, 'pooled'), ('tok_dead_l', 999999991, 1000, 2, 1800, 2, 2, 'pooled'), ('tok_unp_l', ?, 0, 9, 8100, 3, 3, 'unpooled');");
+    defer ins_l.deinit();
+    try ins_l.bindInt64(1, my_pid);
+    try ins_l.bindInt64(2, my_start);
+    try ins_l.bindInt64(3, my_pid);
+    try ins_l.execDone();
+
+    var view = try CompositeLeaseView.queryReadOnly(gpa, &hdb, &ldb, false);
+    defer view.deinit(gpa);
+    try std.testing.expectEqualStrings("composite", view.ledger_scope);
+    try std.testing.expectEqual(@as(usize, 3), view.leases.len);
+    try std.testing.expectEqual(@as(u64, 5), view.used_pooled_jobs);
+    try std.testing.expectEqual(@as(u64, 3), view.live_used_pooled_jobs);
+    try std.testing.expectEqual(LedgerOrigin.global, view.leases[0].ledger);
+    try std.testing.expectEqual(LedgerOrigin.repo_local, view.leases[1].ledger);
+}
 
 test "probeHostResources and computeGlobalMaxJobs bounds" {
     const res = probeHostResources();

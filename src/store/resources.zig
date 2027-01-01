@@ -434,29 +434,35 @@ fn claimHostPortsWithOptions(
     return try claimed.toOwnedSlice(allocator);
 }
 
-/// Claims a single exclusive item from `items` in `host_resource_allocations` for `(owner_token, slot_key)`.
-/// Idempotent if `(owner_token, slot_key)` already owns an entry in `pool_name`. Call inside a `BEGIN IMMEDIATE` tx.
-pub fn claimHostPoolItem(
+const PoolClaimScope = enum { host, project };
+
+fn claimScopedPoolItem(
+    comptime scope: PoolClaimScope,
     allocator: std.mem.Allocator,
-    res_db: *Db,
+    db: *Db,
     pool_name: []const u8,
     slot_key: []const u8,
     items: []const core.SlotPoolItem,
-    owner_token: []const u8,
+    owner_id: []const u8,
     now_ms: i64,
 ) Error!core.SlotPoolItem {
-    if (pool_name.len == 0 or slot_key.len == 0 or owner_token.len == 0 or items.len == 0) return error.InvalidInput;
-    try validateOpaqueOwnerToken(owner_token);
-    try validateOpaqueSlotKey(slot_key);
+    if (pool_name.len == 0 or slot_key.len == 0 or owner_id.len == 0 or items.len == 0) return error.InvalidInput;
+    if (comptime scope == .host) {
+        try validateOpaqueOwnerToken(owner_id);
+        try validateOpaqueSlotKey(slot_key);
+    }
 
-    // Idempotent retry check scoped by (pool_name, owner_token, slot_key).
+    const table = if (scope == .host) "host_resource_allocations" else "project_slot_allocations";
+    const owner_col = if (scope == .host) "owner_token" else "node_id";
+
+    // Idempotent retry check scoped by (pool_name, owner_id, slot_key).
     {
-        var sel = try res_db.prepare(
-            "SELECT value_json FROM host_resource_allocations WHERE pool_name = ? AND owner_token = ? AND slot_key = ? LIMIT 1;",
+        var sel = try db.prepare(
+            "SELECT value_json FROM " ++ table ++ " WHERE pool_name = ? AND " ++ owner_col ++ " = ? AND slot_key = ? LIMIT 1;",
         );
         defer sel.deinit();
         try sel.bindText(1, pool_name);
-        try sel.bindText(2, owner_token);
+        try sel.bindText(2, owner_id);
         try sel.bindText(3, slot_key);
         if (try sel.step()) {
             return parseStoredPoolItem(allocator, sel.columnText(0)) catch return error.InvalidInput;
@@ -476,9 +482,7 @@ pub fn claimHostPoolItem(
         used_vals.deinit();
     }
     {
-        var stmt = try res_db.prepare(
-            "SELECT item_key, value_json FROM host_resource_allocations WHERE pool_name = ?;",
-        );
+        var stmt = try db.prepare("SELECT item_key, value_json FROM " ++ table ++ " WHERE pool_name = ?;");
         defer stmt.deinit();
         try stmt.bindText(1, pool_name);
         while (try stmt.step()) {
@@ -502,15 +506,14 @@ pub fn claimHostPoolItem(
         const item_key = computePoolItemKey(val_json, &sha_buf);
         if (used_keys.contains(item_key) or used_vals.contains(val_json)) continue;
 
-        var ins = try res_db.prepare(
-            \\INSERT INTO host_resource_allocations (pool_name, item_key, value_json, owner_token, slot_key, allocated_at_ms)
-            \\VALUES (?, ?, ?, ?, ?, ?);
+        var ins = try db.prepare(
+            "INSERT INTO " ++ table ++ " (pool_name, item_key, value_json, " ++ owner_col ++ ", slot_key, allocated_at_ms) VALUES (?, ?, ?, ?, ?, ?);",
         );
         defer ins.deinit();
         try ins.bindText(1, pool_name);
         try ins.bindText(2, item_key);
         try ins.bindText(3, val_json);
-        try ins.bindText(4, owner_token);
+        try ins.bindText(4, owner_id);
         try ins.bindText(5, slot_key);
         try ins.bindInt64(6, now_ms);
         try ins.execDone();
@@ -519,6 +522,20 @@ pub fn claimHostPoolItem(
     }
 
     return error.SlotResourceExhausted;
+}
+
+/// Claims a single exclusive item from `items` in `host_resource_allocations` for `(owner_token, slot_key)`.
+/// Idempotent if `(owner_token, slot_key)` already owns an entry in `pool_name`. Call inside a `BEGIN IMMEDIATE` tx.
+pub fn claimHostPoolItem(
+    allocator: std.mem.Allocator,
+    res_db: *Db,
+    pool_name: []const u8,
+    slot_key: []const u8,
+    items: []const core.SlotPoolItem,
+    owner_token: []const u8,
+    now_ms: i64,
+) Error!core.SlotPoolItem {
+    return claimScopedPoolItem(.host, allocator, res_db, pool_name, slot_key, items, owner_token, now_ms);
 }
 
 /// Idempotently releases every host resource allocation owned by `owner_token`.
@@ -657,78 +674,7 @@ pub fn claimProjectPoolItem(
     node_id: []const u8,
     now_ms: i64,
 ) Error!core.SlotPoolItem {
-    if (pool_name.len == 0 or slot_key.len == 0 or node_id.len == 0 or items.len == 0) return error.InvalidInput;
-
-    // Idempotent retry check scoped by (pool_name, node_id, slot_key).
-    {
-        var sel = try db.prepare(
-            "SELECT value_json FROM project_slot_allocations WHERE pool_name = ? AND node_id = ? AND slot_key = ? LIMIT 1;",
-        );
-        defer sel.deinit();
-        try sel.bindText(1, pool_name);
-        try sel.bindText(2, node_id);
-        try sel.bindText(3, slot_key);
-        if (try sel.step()) {
-            return parseStoredPoolItem(allocator, sel.columnText(0)) catch return error.InvalidInput;
-        }
-    }
-
-    var used_keys = std.StringHashMap(void).init(allocator);
-    defer {
-        var it = used_keys.keyIterator();
-        while (it.next()) |k| allocator.free(k.*);
-        used_keys.deinit();
-    }
-    var used_vals = std.StringHashMap(void).init(allocator);
-    defer {
-        var it = used_vals.keyIterator();
-        while (it.next()) |v| allocator.free(v.*);
-        used_vals.deinit();
-    }
-    {
-        var stmt = try db.prepare(
-            "SELECT item_key, value_json FROM project_slot_allocations WHERE pool_name = ?;",
-        );
-        defer stmt.deinit();
-        try stmt.bindText(1, pool_name);
-        while (try stmt.step()) {
-            if (!used_keys.contains(stmt.columnText(0))) {
-                const k = try stmt.columnTextDupe(allocator, 0);
-                errdefer allocator.free(k);
-                try used_keys.put(k, {});
-            }
-            if (!used_vals.contains(stmt.columnText(1))) {
-                const v = try stmt.columnTextDupe(allocator, 1);
-                errdefer allocator.free(v);
-                try used_vals.put(v, {});
-            }
-        }
-    }
-
-    for (items) |item| {
-        const val_json = serializePoolItem(allocator, item) catch return error.OutOfMemory;
-        defer allocator.free(val_json);
-        var sha_buf: [71]u8 = undefined;
-        const item_key = computePoolItemKey(val_json, &sha_buf);
-        if (used_keys.contains(item_key) or used_vals.contains(val_json)) continue;
-
-        var ins = try db.prepare(
-            \\INSERT INTO project_slot_allocations (pool_name, item_key, value_json, node_id, slot_key, allocated_at_ms)
-            \\VALUES (?, ?, ?, ?, ?, ?);
-        );
-        defer ins.deinit();
-        try ins.bindText(1, pool_name);
-        try ins.bindText(2, item_key);
-        try ins.bindText(3, val_json);
-        try ins.bindText(4, node_id);
-        try ins.bindText(5, slot_key);
-        try ins.bindInt64(6, now_ms);
-        try ins.execDone();
-
-        return parseStoredPoolItem(allocator, val_json) catch return error.InvalidInput;
-    }
-
-    return error.SlotResourceExhausted;
+    return claimScopedPoolItem(.project, allocator, db, pool_name, slot_key, items, node_id, now_ms);
 }
 
 pub fn releaseProjectAllocationsForNode(db: *Db, node_id: []const u8) Error!u64 {
@@ -794,4 +740,37 @@ test "bindings_ports_slot_key and claimHostPortsUnprobedExcluding isolate bindin
     const user_ports_slot = try claimHostPortsUnprobedExcluding(gpa, &rdb, "tok_a", "__ports__", "ports", 1, 20000, 20010, 10, &.{20000});
     defer gpa.free(user_ports_slot);
     try std.testing.expectEqual(@as(u16, 20002), user_ports_slot[0]);
+}
+
+test "IPv6 [::1] IPV6_V6ONLY listener is detected by isLoopbackPortFree and skipped by claimHostPorts" {
+    const gpa = std.testing.allocator;
+    const posix = std.posix;
+    const v6_rc = posix.system.socket(posix.AF.INET6, posix.SOCK.STREAM, 0);
+    if (posix.errno(v6_rc) != .SUCCESS) return;
+    const v6_fd: posix.fd_t = @intCast(v6_rc);
+    defer _ = posix.system.close(v6_fd);
+    const opt_v6only: ?u32 = if (builtin.os.tag.isDarwin()) 27 else if (builtin.os.tag == .linux) 26 else null;
+    if (opt_v6only) |opt| {
+        const one: c_int = 1;
+        _ = posix.system.setsockopt(v6_fd, posix.IPPROTO.IPV6, opt, @ptrCast(&one), @sizeOf(c_int));
+    }
+    var in6 = [_]u8{0} ** 16;
+    in6[15] = 1;
+    var bind_addr: posix.sockaddr.in6 = .{ .port = 0, .flowinfo = 0, .addr = in6, .scope_id = 0 };
+    if (posix.errno(posix.system.bind(v6_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in6))) == .SUCCESS and
+        posix.errno(posix.system.listen(v6_fd, 1)) == .SUCCESS)
+    {
+        var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
+        try std.testing.expectEqual(posix.E.SUCCESS, posix.errno(posix.system.getsockname(v6_fd, @ptrCast(&bind_addr), &addr_len)));
+        const v6_port = std.mem.bigToNative(u16, bind_addr.port);
+        if (v6_port >= 1024 and v6_port < 65530) {
+            try std.testing.expect(!isLoopbackPortFree(v6_port));
+            var rdb = try Db.openMemory();
+            defer rdb.close();
+            try rdb.initHostResourcesSchema();
+            const claimed = try claimHostPorts(gpa, &rdb, "tok_v6", "__ports__", "api", 1, v6_port, v6_port + 4, 10);
+            defer gpa.free(claimed);
+            try std.testing.expect(claimed[0] != v6_port);
+        }
+    }
 }

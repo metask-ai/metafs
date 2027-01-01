@@ -587,3 +587,28 @@ pub fn inspectRecoverableOpForNode(db: *Db, node_id: []const u8) Error!NodeOpSta
 pub fn hasRecoverableOpForNode(db: *Db, node_id: []const u8) Error!bool {
     return (try inspectRecoverableOpForNode(db, node_id)) != .clear;
 }
+
+test "NodeLock read-only probes never create directories or lock files and detect contention" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const ghost_locks = try std.Io.Dir.path.join(gpa, &.{ root, "ghost_locks" });
+    defer gpa.free(ghost_locks);
+    try std.testing.expect(!NodeLock.isLockedByAnotherReadOnly(io, ghost_locks, "ws_absent"));
+    try std.testing.expect((try NodeLock.tryAcquireExisting(io, ghost_locks, "ws_absent")) == .missing_unlocked);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, ghost_locks, .{}));
+
+    const real_locks = try std.Io.Dir.path.join(gpa, &.{ root, "real_locks" });
+    defer gpa.free(real_locks);
+    {
+        var held = try NodeLock.acquire(io, real_locks, "ws_busy");
+        defer held.release();
+        try std.testing.expect(NodeLock.isLockedByAnotherReadOnly(io, real_locks, "ws_busy"));
+        try std.testing.expect((try NodeLock.tryAcquireExisting(io, real_locks, "ws_busy")) == .contended);
+    }
+    try std.testing.expect(!NodeLock.isLockedByAnotherReadOnly(io, real_locks, "ws_busy"));
+}

@@ -14,19 +14,7 @@ permissions:
   contents: write
 
 jobs:
-  tla-lifecycle-v2:
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.sync_static_only }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache@v6
-        with:
-          path: .cache/tla
-          key: tla2tools-v1.8.0-660e7b331afb
-      - name: Run MetaFSNodeLifecycleV2 TLC check and verify 100% action coverage
-        run: ./scripts/check_tla.sh MetaFSNodeLifecycleV2
-
-  tla-core-and-trace:
+  tla:
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.sync_static_only }}
     runs-on: ubuntu-latest
     steps:
@@ -39,9 +27,9 @@ jobs:
         with:
           path: .cache/tla
           key: tla2tools-v1.8.0-660e7b331afb
-      - name: Run fast TLC specs and verify 100% action coverage
-        run: ./scripts/check_tla.sh MetaFSBuildSlots MetaFSGitWorktree MetaFSGitStorage MetaFSPreToolJail MetaFSResourceLedger
-      - name: Run Layer 3 ledger delta trace validation
+      - name: Run all TLC specs and verify 100% action coverage
+        run: ./scripts/check_tla.sh
+      - name: Run Layer 3 resource-plane delta trace validation
         run: ./scripts/check_tla_trace.sh
 
   test-linux:
@@ -134,7 +122,7 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: [tla-lifecycle-v2, tla-core-and-trace, test-linux, linux-reflink-smoke, build-macos]
+    needs: [tla, test-linux, linux-reflink-smoke, build-macos]
     if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30

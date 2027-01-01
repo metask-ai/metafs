@@ -1,320 +1,51 @@
-# MetaFS TLA+ Verification & State-Branch Coverage Matrix
+# MetaFS TLA+ & Runtime Verification Coverage Matrix
 
-This document maps MetaFS's six active formal TLA+ specifications (`specs/tla/*.tla`, plus `MetaFSResourceLedgerTrace.tla` for Layer 3 delta trace validation) to concrete Zig unit/end-to-end tests and Node.js plugin adversarial tests so that every protocol invariant, state transition, crash-recovery path, concurrency guard, Git/`git worktree`/storage-substrate edge case, Antigravity `PreToolUse` path-remapping guardrail, and two-plane `<repo>/.metafs/` ↔ `~/.metafs/resources.db` resource ledger protocol is verified both **at the model level (TLC)** and **against the real implementation**.
+Authoritative traceability mapping MetaFS's three orthogonal TLA+ specifications (`specs/tla/*.tla`), Layer 3 post-commit delta trace validator (`MetaFSResourcePlaneTrace.tla`), and Layer 1/Layer 2 Runtime Verification (`src/core/rv.zig`) to concrete Zig and Node.js tests.
 
-> **Authoritative vs. Companion Specs (`v1.1+`)**:
-> - **Authoritative node lifecycle model**: [`MetaFSNodeLifecycleV2.tla`](MetaFSNodeLifecycleV2.tla) (tombstone-free 4-state `workspaces` + `deleted_workspaces` + `cursor`/`cursor-next`; `state.db` `PRAGMA user_version = 5`; §4 below).
-> - **Companion Git storage-substrate model**: [`MetaFSGitStorage.tla`](MetaFSGitStorage.tla) (two-layer `files` ref backend under `git pack-refs --all` + `.git/objects/<xx>/` fanout dir under `git gc`; §5 below).
-> - **Companion Antigravity plugin `PreToolUse` path-remapping guardrail model**: [`MetaFSPreToolJail.tla`](MetaFSPreToolJail.tla) (harness-layer guardrail activation, monotonic cache, fail-closed deletion, write-root & symlink checks, `mcp_agy-fast`/shell/wrapper/control-plane blocking, and `<host>/.metafs/**` isolation; §6 below).
-> - **Companion two-plane resource ledger model**: [`MetaFSResourceLedger.tla`](MetaFSResourceLedger.tla) (project-local `<repo>/.metafs/state.db` + pure host-global `~/.metafs/resources.db` keyed by opaque `owner_token`, crash-safe `create`/`rm`/`exec`/`doctor`; §7 below, plus Layer 3 delta trace validation in [`MetaFSResourceLedgerTrace.tla`](MetaFSResourceLedgerTrace.tla)).
-> - **Companion `v0.3.0` models still enforced in `v1.1+`**: [`MetaFSBuildSlots.tla`](MetaFSBuildSlots.tla) (§3.2; build-slot lease lock hierarchy & liveness) and [`MetaFSGitWorktree.tla`](MetaFSGitWorktree.tla) (§3.3; linked `git worktree` & export branch protection).
->
-> **Scope & Honesty Boundary**: TLA+ / TLC exhaustively verifies protocol logic, crash interleavings, lock ordering, and state-machine invariants inside a finite model. It does **not** prove OS kernel syscall behavior (for example, macOS `clonefileat` flag support, Linux `btrfs` `FICLONE`, or Darwin `setpgid` fork races). Those remain covered by native macOS and Linux CI jobs (`test-macos`, `test-linux`, and `linux-reflink-smoke`, gated in both `ci.yml` and `release.yml`).
+> **Verification Boundary (CCF vs. MongoDB Lesson)**:
+> - **Layer 3 (TLA+ & Delta Trace)**: Exhaustively verifies protocol concurrency, lock hierarchies, non-atomic crash/GC windows, two-plane resource isolation, `domain_id` container partitioning, and the Markov `Step` causal ledger.
+> - **Layers 1 & 2 (`src/core/rv.zig` + Dirty-World Chains)**: Compiled-in `OpStep`/`OpStatus` DFAs, required per-step payloads, `rv.require` / `rv.requireImplies` paired invariants, `rv.Probe` (`sometimes`) coverage assertions, in-process declarative hook guardrail tables (`plugins/metafs/scripts/test_plugin.mjs`), and native macOS/Linux CoW filesystem suites (`test-macos`, `test-linux`, `linux-reflink-smoke`).
 
 ---
 
-## 1. TLC Model Checking Summary
+## 1. Consolidated TLC Model Checking Suite (`./scripts/check_tla.sh`)
 
-Reproduce locally or in CI with `./scripts/check_tla.sh` (pinned `tla2tools.jar v1.8.0`, SHA-256 verified, deadlock checking enabled, `-coverage 1` enforcing zero unfired top-level actions).
+Reproduce via `./scripts/check_tla.sh` (honors `-workers "${METAFS_BUILD_JOBS:-auto}"`, deadlock checking enabled, `-coverage 1` enforcing 100% top-level action coverage with zero unfired actions).
 
-### 1.1 Active `v1.0+` / `v1.1+` Specifications
-
-| Specification | Role | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
-| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
-| **`MetaFSNodeLifecycleV2.tla`** | **Authoritative node lifecycle (`user_version = 5`)** | **5,577,299** | **825,702** | **71/71 (6 revisit-only)** | **38** | **0 errors, deadlock-free** | **48s** |
-| **`MetaFSGitStorage.tla`** | **Companion Git storage substrate** | **6,162** | **3,201** | **45/45 (1 revisit-only)** | **32** | **0 errors, deadlock-free** | **00s** |
-| **`MetaFSPreToolJail.tla`** | **Companion plugin `PreToolUse` guardrail** | **17,301** | **540** | **34/34 (5 revisit-only)** | **14** | **0 errors, deadlock-free** | **01s** |
-| **`MetaFSResourceLedger.tla`** | **Companion two-plane resource ledger (+ Layer 3 trace)** | **689** | **217** | **20/20 (4 revisit-only)** | **13** | **0 errors, deadlock-free** | **00s** |
-
-### 1.2 Legacy & Companion `v0.3.0` Specifications
-
-| Specification | Role | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
-| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
-| `MetaFSBuildSlots.tla` | Companion `v0.3.0` *(still enforced)* | 387,081 | 58,284 | 48/48 (6 revisit-only) | 30 | 0 errors, deadlock-free | ~3s |
-| `MetaFSGitWorktree.tla` | Companion `v0.3.0` *(still enforced)* | 5,182,501 | 831,396 | 46/46 (0 revisit-only) | 29 | 0 errors, deadlock-free | ~32s |
-
-*(Note: in §1.2, the ~3s/~32s figures are the original baseline CI runtimes; §4.1 and §5.1 record the exact 2026-12-27 sequential macOS run; the legacy `v0.3.0` `MetaFSNodeLifecycle.tla` tombstone spec was removed prior to `v1.0` hardening.)*
-
-Note on `revisit-only`: in TLC `-coverage 1`, `<distinct>:<total>` counts new distinct states vs total firings; actions such as clean aborts (`RollbackAbort`, `CommitAbort`, etc.), resets (`OpComplete`, `DoctorReclaimDeadOp`, `DoctorRevokeIndeterminateLease`, `WarmReleaseSlot`, `GcPurgeWarmExecute`, `ResetPrunedNode`), and shared-post-state paths (`CheckpointBegin`/`CheckpointBeginDivergent` matching `ForkLiveAutoCkptBegin`, `DoctorRepairCheckpointAdopt` matching `CheckpointCommit*`, `DoctorRepairGcFinishRewind` matching `GcCommitRewindRef`, `DoctorRepairCheckpointAbortAndDropOrphanPin` matching `CheckpointAbortClean`) legitimately return to previously visited states (`distinct = 0, total > 0`). `scripts/check_tla.sh` fails if any top-level action has `total = 0`.
+| Specification | Scope & Role | Generated / Distinct States | Safety Invariants | Actions | TLC Runtime |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **`MetaFSResourcePlane.tla`** | Two-plane `<repo>/.metafs/state.db` + `~/.metafs/resources.db` opaque `owner_token`, `domain_id` container isolation, `pooled`/`unpooled` PGID leases, `resource_locks`, `warm` vs `gc`, `doctor` dead-op host release | 666,049 / 82,818 | 11/11 | 39/39 (100%) | **3s (0 errors)** |
+| **`MetaFSGitSubstrate.tla`** | Two-layer `files` ref backend (`looseRef` + `packedRef`) seqlock `for-each-ref` + `update-ref` CAS + `.git/objects/<xx>/` fanout retry under concurrent `git pack-refs --all --prune` & `git gc` `rmdir` | 6,162 / 3,201 | 8/8 | 43/43 (100%) | **<1s (0 errors)** |
+| **`MetaFSWorkspaceTrajectory.tla`** | 4-state Workspace (`creating \| ready \| deleting \| corrupted` + `absent`), Git Survival Roots (`base`, `head`, `branch/*`, `cursor`, `cursor-next`, `pins/*`), adversarial `git gc`, and **Markov `Step` Causal Ledger** | 224,163 / 79,203 | 19/19 | 60/60 (100%) | **8s (0 errors)** |
 
 ---
 
-## 2. Historical `v0.3.0` Bugs Found & Fixed Before/During Formalization
+## 2. Specification-to-Code & Test Traceability
 
-*(Entries below use the `v0.3.0` command/function names at the time each bug was caught; in `v1.0.0` `cmdCheckpoint`/`cmdCommit`/`cmdFork` were replaced by `CLI v2` `snap`/`export`/`create`.)*
+### 2.1 `MetaFSWorkspaceTrajectory.tla` (Lifecycle, Git Roots & Markov `Step` Ledger)
 
-| # | Bug Found | Fix Location *(historical `v0.3.0` names)* | Regression Test |
-| --- | --- | --- | --- |
-| 1 | `cmdCheckpoint` reloaded `fresh` under `NodeLock` without re-checking `state == .ready && node_kind != .host_root` | `src/cli/commands.zig` *(v2: `snap` handler)* | `E2E 26` (state rejection matrix) |
-| 2 | `cmdFork` live auto-checkpoint wrote hidden `ckpt-N` refs without a `pending` `.checkpoint` row in `op_journal` or checking `hasRecoverableOpForNode(parent)` | `src/store/lock.zig`, `src/cli/commands.zig` *(v2: `create` / `fork`)* | `E2E 27` (busy parent reject + committed auto-ckpt op) |
-| 3 | `cmdFork --at` did not reject `pending`/`needs_doctor` ops on `parent` or verify `tgt.git_ref` still existed in Git (race with crashed GC) | `src/store/lock.zig`, `src/cli/commands.zig` *(v2: `create --from <ws>@<sel>`)* | `E2E 27` (`NODE_BUSY` and `SNAPSHOT_NOT_FOUND` / legacy `CHECKPOINT_REF_MISSING`) |
-| 4 | `doctor --repair` computed `healthy` without checking `ops_reconciled == dead_ops_found`, counted live-PID creating nodes in `stuck.len`, and failed to idempotently commit `.gc` when the checkpoint row was already deleted | `src/cli/doctor.zig` | `E2E 27` (live-PID skip + unrepairable `.gc` + already-deleted `.gc`) |
-| 5 | `exportBranch` missed branches actively mid-rebase (`rebase-merge/head-name`, `rebase-apply/head-name`) or mid-bisect (`BISECT_START`) under detached `HEAD` in host or linked `git worktree` (including relative `gitdir:`) | `src/git/export_branch.zig` | `src/git/tests.zig` (`exportBranch blocks rebasing/bisecting branches...`), `E2E 28` |
-| 6 | `exportBranch` had a TOCTOU window between worktree/HEAD checks and `update-ref --no-deref`; `cmdCommit` lacked explicit `CasMismatch` -> `REF_CAS_CONFLICT` mapping | `src/git/export_branch.zig`, `src/cli/commands.zig` *(v2: `export`)* | `MetaFSGitWorktree.tla` (`MetafsExportAbortOnRace`), `src/git/tests.zig` |
-| 7 | `MetaFSGitWorktree.tla` initially omitted `merging`/`cherry_picking` from `BranchProtectedByAnyWt` (caught by TLC `WorktreeBranchDisjoint` violation at depth 4) | `specs/tla/MetaFSGitWorktree.tla` | TLC `MetaFSGitWorktree` (`0` violations) |
-| 8 | `detectHostMergeRebaseState` ignored `CHERRY_PICK_HEAD`/`REVERT_HEAD`; `freezeBaseWithOptions` wrote base refs without CAS `zero_sha` | `src/git/base.zig` | `src/git/tests.zig` (`detectHostMergeRebaseState treats CHERRY_PICK_HEAD/REVERT_HEAD...`), `E2E 28` |
-
----
-
-## 3. Legacy & Companion `v0.3.0` Specification-to-Test Traceability
-
-### 3.2 `MetaFSBuildSlots.tla` *(Companion `v0.3.0` Model — Still Enforced in `v1.0.0`)*
-
-**Invariants (8)**: `TypeOK`, `LockHierarchyInvariant`, `PooledBudgetNeverExceeded`, `NoMutDuringLiveBuild`, `GcNeverDeletesLiveWarmStaging`, `DeadLeaseReclaimable`, `PidReusedOpReclaimable`, `SlotTracksNonPrunedNode`.
-
-**v0.3.0 Safety Boundary Note (`--revoke-lease --ack-unsafe`)**: `DoctorRevokeIndeterminateLease(w)` models `metafs doctor --revoke-lease <slot_id> --ack-unsafe` strictly when the wrapper is dead, `childAlive` is `FALSE`, and `/proc` returned `indeterminate`. Running `--revoke-lease --ack-unsafe` on a *truly live* build (`WrapperAlive` or `childAlive = TRUE`) intentionally breaks `NoMutDuringLiveBuild` by explicit operator choice and lies outside the safety invariant.
-
-| State / Action / Guard | Code Location | Zig Test Coverage |
+| Invariant / Mechanism | Production Implementation | Test & RV Coverage |
 | --- | --- | --- |
-| `NodeLock -> BuildSlotsLock -> BEGIN IMMEDIATE` & pooled cap | `src/store/slots.zig` | `src/store/slots.zig` (`acquireBuildSlot saturation...`, `8-thread contention test...`) |
-| `unpooled` (`--no-slot`) bypasses pool budget yet blocks `rm`/`rollback` | `src/store/slots.zig`, `src/cli/exec_env.zig` | `src/store/slots.zig` (`unpooled lease bypasses...`), `E2E 16` |
-| `validate_node_ready` across all 5 `NodeState`s × 4 `OpStatus`es | `src/store/slots.zig` | `src/store/slots.zig`, `src/store/state_matrix_tests.zig` (`hasRecoverableOpForNode and acquireBuildSlot...`) |
-| Launch barrier (`fork -> setpgid -> bind_cb -> go_pipe -> execve`) | `src/cli/exec_env.zig` | `src/cli/exec_env.zig` (`spawnWithLaunchBarrier failing bind_cb...`, `succeeding bind_cb...`) |
-| Unified `ProcAlive(alive, startOk)` across `WrapperAlive`, `ChildAlive`, `OpHolderAlive` (v0.3.0) | `src/store/liveness.zig`, `src/store/slots.zig`, `src/store/lock.zig` | `src/store/state_matrix_tests.zig` (`isLeaseRecordAlive`, v0.3.0 `classifyLeaseLiveness` / `isOpHolderAlive`) |
-| `nodeOp` pending op lifecycle (`OpStart`, `OpComplete`, `OpCrash`, `OpPidReuse`, `DoctorReclaimDeadOp`), `nodeOp.status = "none"` gate on `ExecBeginTxAndAcquire`/`WarmBeginTxAndAcquire`/`MutBeginTxCheckLeases`, `PidReusedOpReclaimable` (v0.3.0) | `src/store/lock.zig` (`op_journal.pid_start_time_ms`, `inspectRecoverableOpForNode`), `src/cli/doctor.zig` | `src/store/state_matrix_tests.zig` (v0.3.0 `inspectRecoverableOpForNode` & v2->v3 `pid_start_time_ms` migration) |
-| `DoctorRevokeIndeterminateLease(w)` — indeterminate-only `doctor --revoke-lease <slot_id> --ack-unsafe` (v0.3.0) | `src/store/slots.zig` (`revokeBuildSlotLocked`), `src/cli/doctor.zig` | `src/store/state_matrix_tests.zig` (v0.3.0 `revokeBuildSlotLocked`) |
-| Orthogonal `nodeSlotAllocated` (`MutFinish("pruned")`, `ResetPrunedNode`, `SlotTracksNonPrunedNode`) independent of `build_slot_leases` | `src/store/sqlite.zig` (`workspaces.slot`; replaces legacy `v0.3.0` `clone_nodes.slot`), `src/store/node.zig` (`allocateSmallestFreeSlot`) | `src/store/state_matrix_tests.zig` (`v2->v3` legacy migration + `v4` `workspaces.slot` uniqueness & reuse) |
-| `isLeaseRecordAlive` full `holder_pid` × `holder_pgid` truth table (alive/dead/mismatched/start0) | `src/store/slots.zig` | `src/store/state_matrix_tests.zig` (`isLeaseRecordAlive full holder_pid x holder_pgid truth table`), `E2E 16`, `E2E 18` |
-| Linux `/proc` tri-state indeterminate fail-closed scan | `src/store/slots.zig` | `src/store/slots.zig` (`parseProcStatStateAndPgrp...`, `aggregateProcScan...`) |
-| `warm` acquires slot before `.tmp-*`, holds wrapper PID through rename/`.old-*`, concurrent `gc --purge-warm-cache` skips live staging | `src/cli/exec_env.zig`, `src/cli/commands.zig` | `E2E 15`, `E2E 20`, `E2E 24` |
+| `ValidNodeTransitions`, `NoActiveNameCollision`, `NoOpOnAbsentNode` (4 live states + `deleted_workspaces`) | `src/store/sqlite.zig` (`user_version = 5`), `src/store/node.zig` (`completeWorkspaceDeletion`) | `src/store/state_matrix_tests.zig` (`4x4` CAS matrix, O(1) deletion), `rv.Probe.rm_complete_o1` |
+| `SinglePendingOpPerNode`, `LockHierarchyDeadlockFree` (`0` locks `pin`/`unpin`, `1` lock single-node, `src -> new` 2-lock fork) | `src/store/lock.zig` (`NodeLock`, `op_journal` DFA), `src/cli/cmd_create.zig` | `src/store/state_matrix_tests.zig`, `src/cli/e2e/suite_core.zig`, `src/cli/e2e/suite_synthesis.zig` |
+| `LiveWorkspaceBaseReachable`, `LiveWorkspaceCursorReachable`, `AllRootsPointToLiveCommits`, `ReachableDagClosed`, `DivergentHeadOnlyAfterBranch`, `NoLeakedRefsOnAbsentNode` | `src/git/refs.zig` (`base`, `head`, `branch/<seq>`, `cursor`, `cursor-next`, `pins/<name>`), `src/cli/cmd_snap_restore.zig` | `src/cli/e2e/lifecycle_test.zig`, `src/cli/e2e/doctor_test.zig`, `rv.Probe.snap_divergent_branch_ref`, `rv.Probe.restore_external_cursor_next_promote` |
+| `SnapCacheSubsetOfOwnedReachable`, `DoctorRebuildMatchesOwnedGitCommits` | `src/cli/doctor.zig` (`--rebuild-cache`), `src/store/checkpoint.zig` | `src/cli/e2e/doctor_test.zig`, `rv.Probe.doctor_rebuild_cache_from_git` |
+| `MarkovSnapPreservesVerified`, `MutatingOrFailedExecNeverVerifies`, `RestorableIffCleanAtCursor` | `src/store/steps.zig` (`listObservedStepsForDigest` content-addressed across repo `snap` bridge), `src/git/checkpoint.zig` (`computeFastStateDigest`) | `src/store/state_matrix_tests.zig`, `src/cli/e2e/step_transparency_test.zig`, `rv.Probe.step_snap_verified_bridge` |
+| `PrunePreservesVerifiedAndForkLineage`, `CausalLineageIntactAcrossFork` | `src/store/steps.zig` (`pruneWorkspaceExecSteps` protecting `origin_step_id` + green digests, `findOriginStepIdForSnapshot`, `traceLineageSteps`), `src/store/gc.zig` (`purgeOrphanSteps`) | `src/store/state_matrix_tests.zig` (500-row fork-safe prune, snapshot/pin origin lookup, live-lineage orphan GC), `rv.Probe.step_lineage_cross_fork`, `rv.Probe.step_prune_preserves_green_and_origin` |
 
-### 3.3 `MetaFSGitWorktree.tla` *(Companion `v0.3.0` Model — Still Enforced in `v1.0.0`)*
+### 2.2 `MetaFSResourcePlane.tla` & `MetaFSResourcePlaneTrace.tla` (Two-Plane Ledger & Containers)
 
-**Invariants**: `TypeOK`, `NeverOverwriteProtectedBranch`, `HostWorktreeUntouchedByMetafs`, `MethodBOnlyWhenSafe`, `ActiveWorkspaceBaseSurvivesGitGc`, `ExportOntoPolicySound`, `WorktreeBranchDisjoint`.
-
-| State / Action / Guard | Code Location | Zig Test Coverage |
+| Invariant / Mechanism | Production Implementation | Test & RV Coverage |
 | --- | --- | --- |
-| Main repo + linked `git worktree` (`.git` file, absolute & relative `gitdir:`) | `src/git/base.zig`, `src/git/export_branch.zig` | `E2E 28` (simultaneous main & linked worktree usage, `.git` excluded) |
-| `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge`, `rebase-apply` detection & Method B -> Method A fallback | `src/git/base.zig` | `src/git/tests.zig` (`detectHostMergeRebaseState treats CHERRY_PICK_HEAD/REVERT_HEAD...`, `Method A vs Method B...`), `E2E 28` |
-| Unsafe index extensions (`splitIndex`, `sparseIndex`, `FSMN`, `assume-unchanged`, `skip-worktree`, `unmerged`, `gitlink`) | `src/git/base.zig` | `src/git/tests.zig` (`Method B guard rejects...`, `Method B copy-then-validate...`) |
-| CAS base ref creation (`zero_sha`) preventing ref overwrite | `src/git/base.zig` | `src/git/tests.zig` (`detectHostMergeRebaseState treats CHERRY_PICK_HEAD/REVERT_HEAD...`) |
-| Export protection against host/linked checked-out, symbolic, rebasing (`rebase-merge`/`rebase-apply`), and bisecting (`BISECT_START`) branches + pre-CAS re-check | `src/git/export_branch.zig`, `src/cli/commands.zig` | `src/git/tests.zig` (`exportBranch rejects symbolic ref...`, `exportBranch blocks rebasing/bisecting branches...`), `E2E 7`, `E2E 28` |
-| Hidden `refs/metafs/nodes/*` keep workspace commits alive across `git pack-refs --all && git gc --prune=now` | `src/git/base.zig`, `src/git/checkpoint.zig` | `E2E 28` |
-| Dirty-host `--onto` requirement & `depth >= 2` fork flattening (`--onto base` rejected) | `src/git/export_branch.zig`, `src/cli/commands.zig` | `E2E 3`, `E2E 7` |
-| Nested `.git` dir / `.git` file / linked worktree guard | `src/git/base.zig`, `src/cli/commands.zig` | `E2E 8`, `E2E 14`, `E2E 28` |
+| `HostLedgerContainsZeroProjectInfo`, `NoCrossRepoResourceCollision`, `NoProjectPoolCollision` | `src/store/resources.zig` (`validateOpaqueOwnerToken`, `claimScopedPoolItem`, `claimHostPorts*`) | `src/store/state_matrix_tests.zig`, `src/cli/e2e/bindings_slots_test.zig` |
+| `ForeignDomainNeverReclaimedOrCounted`, `PooledBudgetNeverExceededPerDomain`, `ResourceLockCapacityNeverExceeded` | `src/store/slots.zig` (`currentKernelDomainId`, `acquireBuildSlotAndLocks`, `reclaimDeadDomainRows`, `CompositeLeaseView`) | `src/store/slots.zig`, `src/store/state_matrix_tests.zig`, `rv.Probe.slot_foreign_domain_isolated`, `rv.Probe.resource_lock_contended_or_reclaimed` |
+| `NoLeakedHostResourceWhenQuiescent`, `NoMutOrReleaseDuringLiveBuild`, `GcNeverDeletesLiveWarmStaging` | `src/store/liveness.zig` (`evalSingleHolderLiveness`, `evalLeaseLiveness`), `src/cli/exec_env.zig`, `src/cli/doctor.zig` | `src/store/state_matrix_tests.zig` (108-state pure truth table), `src/cli/e2e/exec_lease_test.zig`, `./scripts/check_tla_trace.sh` |
 
-### 3.4 Historical `v0.3.0` CLI Command × `NodeState` Rejection Matrix
+- **Layer 3 Ground-Truth Delta Trace (`./scripts/check_tla_trace.sh`)**: Captures real post-commit SQLite snapshots (`src/store/ledger_trace.zig`) from a two-repo Zig E2E scenario (`zig build test-ledger-trace`), verifies all 12 trace actions and 11 `MetaFSResourcePlane` invariants in TLC, and runs 4 Red-Phase mutation self-tests (`scripts/check_tla_trace.py`) asserting both the **exact violated safety invariant** (`NoLeakedHostResourceWhenQuiescent`, `NoCrossRepoResourceCollision`, `ForeignDomainNeverReclaimedOrCounted`) and the **exact failing `traceIdx`**.
 
-*(Superseded in `v1.0.0+` by the 4-state `workspaces` rejection matrix in `src/cli/e2e/doctor_test.zig` / `suite_safety.zig`; retained below for historical traceability to `v0.3.0`.)*
+### 2.3 `MetaFSGitSubstrate.tla` (Git `files` Ref Backend & Loose Object Fanout)
 
-| Command | `host_root` | `creating` | `ready` | `pruning` | `pruned` | `corrupted` |
-| --- | --- | --- | --- | --- | --- | --- |
-| `checkpoint` | `INVALID_STATE` | `INVALID_STATE` | Allowed | `INVALID_STATE` | `INVALID_STATE` | `INVALID_STATE` |
-| `rollback` | `INVALID_STATE` | `INVALID_STATE` | Allowed | `INVALID_STATE` | `INVALID_STATE` | `INVALID_STATE` |
-| `commit` | `INVALID_STATE` | `INVALID_STATE` | Allowed | `INVALID_STATE` | `INVALID_STATE` | `INVALID_STATE` |
-| `exec` | `INVALID_STATE` | `INVALID_STATE` | Allowed | `INVALID_STATE` | `INVALID_STATE` | `INVALID_STATE` |
-| `warm` | `INVALID_STATE` | `INVALID_STATE` | Allowed | `INVALID_STATE` | `INVALID_STATE` | `INVALID_STATE` |
-| `fork` (live) | `INVALID_PARENT` | `INVALID_STATE` | Allowed | `INVALID_STATE` | `INVALID_STATE` | `INVALID_STATE` |
-| `fork --at` | `INVALID_PARENT` | `INVALID_STATE` | Allowed | `INVALID_STATE` | Allowed (if ref exists) | `INVALID_STATE` |
-| `rm` | `CANNOT_REMOVE_HOST_ROOT` | `INVALID_STATE` | Allowed | `INVALID_STATE` | `ALREADY_PRUNED` | Allowed (`-> pruning -> pruned`) |
-| `rm --force` | `CANNOT_REMOVE_HOST_ROOT` | Allowed (2-step) | Allowed | Allowed (resume) | `ALREADY_PRUNED` | Allowed |
-
----
-
-## 4. Authoritative Node Lifecycle Model (`MetaFSNodeLifecycleV2.tla` — `PRAGMA user_version = 5`)
-
-Authoritative formal verification of the tombstone-free orthogonal v2 domain model specified in [`docs/RFC_V2_DOMAIN_MODEL.md`](../../docs/RFC_V2_DOMAIN_MODEL.md). Verified via `./scripts/check_tla.sh` alongside the 2 companion `v0.3.0` specs and companion `v1.0.0` specs (`MetaFSGitStorage.tla`, `MetaFSPreToolJail.tla`, `MetaFSResourceLedger.tla`; all 6 active specs pass with `0` errors, deadlock-free, and 100% top-level action coverage; total sequential runtime `1m8s`).
-
-### 4.1 TLC Model Checking Stats (Exact `./scripts/check_tla.sh` Run)
-
-| Specification | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
-| --- | ---: | ---: | ---: | ---: | --- | ---: |
-| `MetaFSBuildSlots.tla` *(v0.3.0)* | 387,081 | 58,284 | 48/48 (6 revisit-only) | 30 | 0 errors, deadlock-free | 01s |
-| `MetaFSGitWorktree.tla` *(v0.3.0)* | 5,182,501 | 831,396 | 46/46 (0 revisit-only) | 29 | 0 errors, deadlock-free | 10s |
-| **`MetaFSNodeLifecycleV2.tla` *(v2)*** | **5,577,299** | **825,702** | **71/71 (6 revisit-only)** | **38** | **0 errors, deadlock-free** | **48s** |
-| **`MetaFSGitStorage.tla` *(v1.0.0 substrate)*** | **6,162** | **3,201** | **45/45 (1 revisit-only)** | **32** | **0 errors, deadlock-free** | **00s** |
-
-*(The 6 legitimate revisit-only actions in `MetaFSNodeLifecycleV2.tla` are `CreateFromWsAbortSrc` (`0:32,664`), `RestoreInternalAbort` (`0:191,684`), `DoctorRebuildCacheFromGit` (`0:115,930`), `DoctorRepairSnapAbort` (`0:9,527`), `DoctorRepairSnapAdopt` (`0:10,930`), and `DoctorRepairRestoreAbort` (`0:175,949`), each restoring or matching a previously visited state. Note: the 3 `v0.3.0` rows in §1 retain their original baseline CI runtimes; the table above records the exact sequential macOS run from `./scripts/check_tla.sh` on 2026-12-27.)*
-
-### 4.2 Real Concurrency Bugs Caught by TLC During V2 Formalization
-
-| # | Invariant Violated | Counterexample Depth | Root Cause | Fix Verified in `MetaFSNodeLifecycleV2.tla` |
-| --- | --- | ---: | --- | --- |
-| 1 | `ReachableDagClosed` | 15 | `RestoreExternalBegin` checked `target \in ReachableFromAllRoots` before writing `cursorRef`, allowing concurrent `Rm(n1)` + `GitGcPruneUnreachable` to prune `target`'s parent while only `target` was held live by `LiveInFlightTarget` (TOCTOU race) | Removed `restore` / `restore_ext` from `LiveInFlightTarget`; re-verify `target \in ReachableFromAllRoots` atomically inside `RestoreExternalWriteCursorRef` when publishing `cursor` / `cursor-next` |
-| 2 | `LiveWorkspaceCursorReachable` | 17 | Overwriting single `cursorRef[n]` (`3 -> 1`) while `nodeCursor[n] = 3` dropped Git survival protection for `3` before commit when concurrent `Rm(n1)` deleted `n1`'s refs | Added transient staging ref `cursorNextRef[n]` (`refs/metafs/nodes/<node_id>/cursor-next`) whenever replacing an existing `cursorRef[n] # NoSnap`; `cursor` keeps `A` rooted until commit promotes `cursor -> B` and clears `cursor-next`; `doctor --repair` / abort clears orphan `cursor-next` |
-
-### 4.3 Safety Invariants (14/14 Verified, Zero `STATE_CONSTRAINT`)
-
-1. `TypeOK`
-2. `ValidNodeTransitions` (4 live states `creating | ready | deleting | corrupted` + `absent`; zero `pruned`; monotonic `hasDeletedAudit` + `deleting -> absent => hasDeletedAudit'[n]`)
-3. `NoActiveNameCollision`
-4. `SinglePendingOpPerNode`
-5. `LockHierarchyDeadlockFree` (0 locks `pin`/`unpin`, `<= 1` lock single-node ops, strict `src -> new` 2 locks on live-source `CreateFromWs`/`CreateFromSnapWs`, zero `child -> parent`)
-6. `LiveWorkspaceBaseReachable` (incl. `nodeOriginSha` reachability for `ready` nodes)
-7. `LiveWorkspaceCursorReachable` (global reachability always; covered by own core refs or `cursorRef[n]` when quiescent `ready`)
-8. `AllRootsPointToLiveCommits` (`base`, `head`, `branch/*`, `cursor`, `cursor-next`, `pins/*`)
-9. `ReachableDagClosed` (all ancestors of any reachable commit are live, reachable, and acyclic)
-10. `DivergentHeadOnlyAfterBranch` (divergent `head` advances only after `branch/<seq>` exists; quiescent `head \notin branchRefs`)
-11. `NoLeakedRefsOnAbsentNode` (`base`, `head`, `branch`, `cursor`, `cursor-next` all empty; `userPins` intentionally independent)
-12. `SnapCacheSubsetOfOwnedReachable` (for `absent`/`creating`/`ready`, every `snapCache` entry is live, owned by `n`, and reachable from `n`'s core roots)
-13. `DoctorRebuildMatchesOwnedGitCommits` (`RebuildCacheFromGit` walking from core roots stopping at `baseRef[n]` inclusive matches live `n`-owned reachable commits, and equals `snapCache[n]` whenever `nodeCacheIntact[n]` on `creating`/`ready`)
-14. `NoOpOnAbsentNode` (no op, name, origin, cursor, cache, or lock on `absent` nodes; `hasDeletedAudit` consistency checked inside `ValidNodeTransitions`)
-
-### 4.4 Model Configuration & Finite-Model Abstractions
-
-- **Constants (`MetaFSNodeLifecycleV2.cfg`)**: pairwise-disjoint model values `Nodes = {n1, n2}`, `Names = {nm1, nm2}`, `Snaps = {s1, s2, s3}`, `Pins = {p1}`, `Workers = {w1, w2}` with exact 48-element product symmetry group `Symmetry == { pW @@ pN @@ pS @@ pNm : ... }` (zero `CHOOSE` operators anywhere in the spec).
-- **Host root sentinel**: `NoSnap` (`"none"`) models the immutable host commit anchor / ref-absent sentinel outside `Snaps`. `CreateHost*` allocates a base commit `c \in Snaps` with `gitCommitParent[c] = NoSnap` so `GitGcPruneUnreachable` genuinely exercises base-root survival; clean `CreateFromWs` / `CreateFromSnap` reuse `origin` directly (foreign `MetaFS-Node` excluded from `snapCache`).
-- **`VIEW StateView`**: excludes only the write-only `hasDeletedAudit` history bit from TLC fingerprinting; `hasDeletedAudit` is still updated by `RmComplete`/`DoctorRepairRmFinish` and asserted inside `CheckTransitions` on every state transition.
-- **Global dead-op bound (`<= 1`)**: `CrashWorker` and `RmFailToCorrupted` require `\A m \in Nodes : ~DeadOp(m)` (still testing every crash boundary against every concurrent live op, keeping `RmFailToCorrupted` explicitly modeled). No-op crash on pre-mutation `ws_src_locked` (where only an OS lock was held) is omitted.
-- **`MetaFS-Seq` abstracted out**: `RebuildCacheFromGit(n)` verifies `MetaFS-Node == n` plus the `baseRef[n]` inclusive stopping condition; monotonic single-node `MetaFS-Seq` (`next_seq += 1`) is orthogonal to cross-node reachability and omitted from state.
-- **`RestoreExternal` commit granularity**: `RestoreExternalWriteCursorRef` (Step 1: atomic reachability check + write `cursor` or `cursor-next`) and `RestoreExternalCommit` (combining Steps 2–6: checkout + SQLite `nodeCursor` + CAS-promote `cursor` + CAS-delete `cursor-next` + commit op) model the pre-SQLite crash boundary; post-SQLite crash recovery (idempotently finishing Steps 4–5) is specified in `docs/RFC_V2_DOMAIN_MODEL.md` and deferred to Stage 2 E2E tests.
-- **`DoctorMarkCorruptedAbortOp` guard**: narrowed to `nodeState[n] = "corrupted"` (1:1 RFC match: crashed `deleting` ops are idempotently completed to `absent` by `DoctorRepairRmFinish`, while I/O-failed `RmFailToCorrupted` leaves `corrupted` + `needs_doctor` which `DoctorMarkCorruptedAbortOp` clears for retry).
-
-### 4.5 V2 Protocol Traceability (`v1.0.0` Implementation)
-
-| V2 Protocol Element | TLA+ Actions / Invariants | `v1.0.0` Implementation Target |
+| Invariant / Mechanism | Production Implementation | Test & RV Coverage |
 | --- | --- | --- |
-| 4 live states (`creating \| ready \| deleting \| corrupted`) + `absent`, zero `pruned` | `LegalNodeStep`, `ValidNodeTransitions`, `NoOpOnAbsentNode` | `src/store/sqlite.zig` (`workspaces`, `deleted_workspaces`, `user_version = 5`, zero `clone_nodes` object), `src/store/node.zig` |
-| Git SoT & `refs/metafs/` roots (`base`, `head`, `branch/<seq>`, `cursor`, `cursor-next`, `pins/<name>`) | `baseRef`, `headRef`, `branchRefs`, `cursorRef`, `cursorNextRef`, `userPins`, `AllRootsPointToLiveCommits`, `ReachableDagClosed`, `NoLeakedRefsOnAbsentNode` | `src/git/refs.zig` (`formatBranchRef`, `formatCursorRef`, `formatCursorNextRef`, `formatUserPinRef`) |
-| `CreateHost*` (1 lock), `CreateFromWs*` (strict 2-lock `src -> new`, auto-snap, clean + `born_dirty`), `CreateFromSnap*` (live ws 2-lock & post-`rm` `userPins` 1-lock) | `CreateHost*`, `CreateFromWs*`, `CreateFromSnap*`, `LockHierarchyDeadlockFree`, `LiveWorkspaceBaseReachable` | `src/cli/cmd_create.zig` (`create --from <tree\|snapshot>`, `NodeLock(src) < NodeLock(new)`) |
-| `Snap*` linear CAS & divergent `branch`-before-`head` | `SnapBeginLinear`, `SnapBeginDivergent`, `SnapWriteBranchRef`, `SnapAdvanceHeadRef`, `SnapCommit*`, `SnapAbortClean`, `DivergentHeadOnlyAfterBranch` | `src/git/checkpoint.zig`, `src/cli/cmd_snap_restore.zig` (`snap`) |
-| `RestoreInternal*` & `RestoreExternal*` (atomic reachability + `cursor-next` staging ref) | `RestoreInternal*`, `RestoreExternalBegin`, `RestoreExternalWriteCursorRef`, `RestoreExternalCommit`, `RestoreExternalAbort`, `LiveWorkspaceCursorReachable` | `src/git/rollback.zig`, `src/cli/cmd_snap_restore.zig` (`restore` 6-step protocol) |
-| `pin` / `unpin` (0 `NodeLock`s, lifecycle-independent) | `PinCreate`, `PinOverwrite`, `Unpin` | `src/git/refs.zig` (`pinRefCas`, `unpinRefCas`), `src/cli/cmd_export_rm.zig` |
-| O(1) single-lock `rm` + immutable `deleted_workspaces` audit | `RmStart`, `RmDeleteOwnRefs`, `RmComplete`, `RmFailToCorrupted`, `hasDeletedAudit` | `src/git/refs.zig` (`deleteNodeRefsAtomic`), `src/store/node.zig` (`completeWorkspaceDeletion`), `src/cli/cmd_export_rm.zig` |
-| Adversarial `git gc --prune=now` (prunes unreachable + crashed uncommitted commits) | `GitGcPruneUnreachable`, `IsCommitProtected`, `LiveInFlightTarget` | Git GC reachability axiom (`verifyCommitReachableAndClosed` in `src/git/refs.zig`) |
-| Rebuildable `snapshot_cache` & `sys doctor --repair` / `--rebuild-cache` | `FaultDropSnapCache`, `FaultCorruptReadyNodeWithDeadSnap`, `DoctorRebuildCacheFromGit`, `DoctorRepairCreateAbort`, `DoctorRepairSnapAbort`, `DoctorRepairSnapAdopt`, `DoctorRepairSnapNonReadyRevert`, `DoctorRepairRestoreAbort`, `DoctorRepairRmFinish`, `DoctorMarkCorruptedAbortOp`, `SnapCacheSubsetOfOwnedReachable`, `DoctorRebuildMatchesOwnedGitCommits` | `src/cli/doctor.zig`, `src/git/refs.zig` (`walkOwnedCommitsForRebuild` / `walkOwnedCommitsForRebuildWithLegacy`), `src/store/checkpoint.zig` (`replaceSnapshotCacheForNode`) |
-
----
-
-## 5. Companion `v1.0.0` Git Storage-Substrate Model (`MetaFSGitStorage.tla`)
-
-Formal verification of the two non-atomic Git storage substrates behind the `bench/test_track3_ref_stress.py` failures reproduced on commits `3f6b793` and `ec498f0`:
-
-1. **Two-layer `files` ref backend (`looseRef` + `packedRef`) and empty ref-dir pruning**: concurrent `git pack-refs --all --prune` atomically replaces `packed-refs` (bumping `packedVer`), locks/verifies/unlinks each loose ref one by one, and removes the empty `refs/metafs/nodes/<node_id>/` parent directory (`try_remove_empty_parents`, triggering `cannot lock ref '...': unable to create directory for ...` / `Invalid argument` on concurrent `update-ref`), while `readRefIfExists` / `listMetafsRefs` (`git for-each-ref`) scans `packed-refs` and loose refs non-atomically.
-2. **Loose object fanout directory (`.git/objects/<xx>/`)**: concurrent `git gc` (`prune-packed`) removes an empty fanout shard directory between directory creation (`SnapObjEnsureDir`) and `tmp_obj_*` creation (`SnapObjCreateTmp`) in `commit-tree` / `write-tree` / `hash-object` / `add` / `update-index`. On macOS/APFS/XNU this race surfaces as `EINVAL` (`Invalid argument` in `git` stderr / `error.BadPathName` in Zig 0.16.0) as well as POSIX `ENOENT` (`No such file or directory` / `error.FileNotFound`).
-
-### 5.1 Green-Phase TLC Stats (Exact `./scripts/check_tla.sh` Run)
-
-| Specification | Config | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
-| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
-| **`MetaFSGitStorage.tla`** | `SeqlockEnabled = TRUE`, `ObjRetryEnabled = TRUE`, `RefDirRetryEnabled = TRUE` | **6,162** | **3,201** | **45/45 (1 revisit-only)** | **32** | **0 errors, deadlock-free** | **00s** |
-
-*(Note: TLC's `-coverage 1` report parsed by `scripts/check_tla.sh` reports `45/45` entries covering the 24 variable lines, `Init`, and 20 `Next` actions. The single revisit-only action is `ResetNode` (`0:264`), which cycles a cleanly deleted node back to the initial state to prevent terminal deadlock. Inner retry-path coverage confirmed in TLC output: `SnapScanFinish` 11 seqlock retries / 17 clean scans; `RmScanFinish` 68 seqlock retries / 131 clean scans; `RmVerifyFinish` 73 seqlock retries / 191 clean zero-ref checks; `SnapObjCreateTmp` 56 `ENOENT`/`EINVAL` retries / 84 writes; `SnapUpdateRefEnsureDir` `177:183`; `GitPackRefsRmdirEmptyRefDir` `500:920`; `SnapUpdateRefLockContention` `53:54`; `SnapUpdateRefCas` 99 ref-dir retries / 273 CAS commits; `RmDeleteLockContention` `136:288`.)*
-
-### 5.2 Red-Phase Counterexamples Reproduced (Pre-Fix Toggle Verification)
-
-All counterexamples were reproduced deterministically via `tlc2.TLC -workers 1` against [`MetaFSGitStorage.tla`](MetaFSGitStorage.tla) using temporary scratch `.cfg` files under `/tmp/` (not committed):
-
-| # | Toggle Override | Invariant Violated | Counterexample Depth | TLC Search Stats | Shortest Trace Summary |
-| --- | --- | --- | ---: | --- | --- |
-| 1 | `SeqlockEnabled = FALSE`, `ObjRetryEnabled = TRUE` *(pre-`RefDirRetryEnabled` baseline)* | `NoFalseCasOnOwnedRef` | **9** | 313 generated, 183 distinct, 55 left on queue (`00s`) | `Init -> SnapBegin -> SnapScanStart -> GitPackRefsWritePacked -> GitPackRefsPruneOne("head") -> SnapScanFinish` (phantom `0`) `-> SnapObjEnsureDir -> SnapObjCreateTmp -> SnapUpdateRefCas` (`0 # 1` -> `snapCasMismatch`) |
-| 2 | `SeqlockEnabled = FALSE`, `ObjRetryEnabled = TRUE`, `RefDirRetryEnabled = TRUE` | `RmLeavesZeroRefs` | **7** | 169 generated, 105 distinct, 42 left on queue (`00s`) | `Init -> RmBegin -> RmScanStart -> GitPackRefsWritePacked -> GitPackRefsPruneOne("base") -> RmScanFinish` (misses `"base"`) `-> RmDeleteBatch` (`rmDone = TRUE` with `packedRef["base"] = 1`) |
-| 3 | `SeqlockEnabled = TRUE`, `ObjRetryEnabled = FALSE`, `RefDirRetryEnabled = TRUE` | `NoTransientObjWriteFailure` | **7** | 172 generated, 107 distinct, 43 left on queue (`00s`) | `Init -> SnapBegin -> SnapScanStart -> SnapScanFinish -> SnapObjEnsureDir -> GitGcRmdirEmptyObjDir -> SnapObjCreateTmp` (`ENOENT`/`EINVAL` -> `objWriteFailed`) |
-| 4 | `SeqlockEnabled = TRUE`, `ObjRetryEnabled = TRUE`, `RefDirRetryEnabled = FALSE` | `NoFalseCasOnOwnedRef` | **12** | 941 generated, 508 distinct, 112 left on queue (`00s`) | `Init -> GitPackRefsWritePacked -> GitPackRefsPruneOne("base") -> GitPackRefsPruneOne("head") -> SnapBegin -> SnapScanStart -> SnapScanFinish -> SnapObjEnsureDir -> SnapObjCreateTmp -> SnapUpdateRefEnsureDir -> GitPackRefsRmdirEmptyRefDir` (`refDirExists = FALSE`) `-> SnapUpdateRefCas` (`snapCasMismatch = TRUE`) |
-
-### 5.3 Safety Invariants (8/8 Verified) & Scope Notes
-
-1. `TypeOK`
-2. `NoFalseCasOnOwnedRef` (`~snapCasMismatch /\ ~rmCasMismatch` under exclusive `NodeLock`)
-3. `RmLeavesZeroRefs` (`rmDone => \A r \in Refs : EffectiveRef(r) = 0`)
-4. `NoTransientObjWriteFailure` (`~objWriteFailed`)
-5. `EffectiveRefMatchesLogical` (`\A r \in Refs : EffectiveRef(r) = logicalRef[r]`, confirming `git pack-refs --all` write + lock-checked prune preserves logical values)
-6. `PackToPruneCleanWhenIdle` (`packPhase = "idle" => packToPrune = {}`)
-7. `SnapUpdatesHead` (`snapDone /\ ~rmDone /\ ownerPhase \notin {"rm_verify_start", "rm_verify_finish"} => EffectiveRef("head") = 2`)
-8. `ObjWrittenDisjointFromFailure` (`~(objWritten /\ objWriteFailed)`)
-
-- **Model constants (`MetaFSGitStorage.cfg`)**: `Refs = {"base", "head"}`, `Vals = {1, 2}`, `MaxPackRuns = 2`, `MaxRetries = 2`, `SeqlockEnabled = TRUE`, `ObjRetryEnabled = TRUE`, `RefDirRetryEnabled = TRUE`.
-- **Finite-bound honesty note**: `MaxPackRuns = MaxRetries`, `gcRmdirBudget` starts at `MaxRetries`, and `refDirRmdirBudget` starts at `MaxRetries`, bounding concurrent `git pack-refs` / `git gc` rmdir interference per operation to `<= MaxRetries` (with `SnapUpdateRefLockContention` and `GitPackRefsRmdirEmptyRefDir` sharing the unified `casRetries` budget during `snap_update_ref`, matching `updateRefCas`). Beyond `MaxRetries`, the production implementation fails closed with a transient error (`GitFailed`) rather than issuing a false `CasMismatch` or marking `rm` complete with remaining refs.
-- **Code traceability**: `src/git/refs.zig` (`readRefIfExists`, `listMetafsRefs`, `deleteNodeRefsAtomic`), `src/git/runner.zig` (`updateRefCas`, `classifyRefUpdateFailure` incl. `unable to create directory for` / `Invalid argument`, `isTransientObjectWriteStderr` incl. `ENOENT` / `EINVAL`, object-writing helpers `commit-tree`/`write-tree`/`hash-object`/`add`/`update-index`), `src/git/index_fast.zig` (`writeLooseObject` retrying `error.FileNotFound` / `error.BadPathName`), regression tests in `src/git/tests.zig` and `bench/test_track3_ref_stress.py`.
-
----
-
-## 6. Antigravity Plugin `PreToolUse` Path-Remapping Guardrail Model (`MetaFSPreToolJail.tla`)
-
-Formal verification of the harness-layer `PreToolUse` path-remapping guardrail protocol for `invoke_subagent(TypeName: "self", Workspace: "inherit")` implemented in [`plugins/metafs/hooks.json`](../../plugins/metafs/hooks.json), [`plugins/metafs/scripts/metafs-lib.mjs`](../../plugins/metafs/scripts/metafs-lib.mjs), and [`plugins/metafs/scripts/pre-tool-use.mjs`](../../plugins/metafs/scripts/pre-tool-use.mjs).
-
-### 6.1 Green-Phase TLC Stats (Exact `./scripts/check_tla.sh` Run)
-
-| Specification | Config | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
-| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
-| **`MetaFSPreToolJail.tla`** | All 8 safety toggles `TRUE` (`MaxSessionStart = 4`, `OldNegCacheThreshold = 4`) | **17,301** | **540** | **34/34 (5 revisit-only)** | **14** | **0 errors, deadlock-free** | **01s** |
-
-*(Note: All 6/6 active specs in `./scripts/check_tla.sh` pass with `0` errors and 100% top-level action coverage: `MetaFSBuildSlots` 48/48, `MetaFSGitWorktree` 46/46, `MetaFSNodeLifecycleV2` 71/71, `MetaFSGitStorage` 45/45, `MetaFSPreToolJail` 34/34, and `MetaFSResourceLedger` 20/20 (`MetaFSNodeLifecycle.tla` was removed as superseded by `MetaFSNodeLifecycleV2.tla`).)*
-
-### 6.2 Red-Phase Counterexamples Reproduced (Pre-Hardening Toggle Verification)
-
-Each of the 8 safety toggles was flipped individually to `FALSE` via `tlc2.TLC -workers 1` using temporary scratch `.cfg` files (removed immediately after):
-
-| # | Toggle Override (`= FALSE`) | Invariant Violated | Depth | TLC Search Stats | Shortest Counterexample Trace |
-| --- | --- | --- | ---: | --- | --- |
-| 1 | `StopAtTurnBoundary` | `CoordinatorNeverJailed` | **5** | 97 generated, 39 distinct, 22 left | `Initial -> CoordAdvanceSession -> CoordUserTurn -> CoordReceiveSubReplyWithMarker -> CoordToolCall` |
-| 2 | `SafeNegCache` | `JailedMonotonic` | **7** | 2,289 generated, 236 distinct, 93 left | `Initial -> SubAddSessionStart (×4) -> SubEarlyProbeBeforeBirth -> SubDeliverBirthMarker` |
-| 3 | `FailClosedOnDeletedWs` | `NoFailOpenAfterDeletion` | **5** | 288 generated, 78 distinct, 41 left | `Initial -> SubDeliverBirthMarker -> SubStartModelTurn -> DeleteWorkspace -> SubFileWrite` |
-| 4 | `StrictWriteRootAndSymlinks` | `NoControlPlaneTamper` | **4** | 67 generated, 39 distinct, 23 left | `Initial -> SubDeliverBirthMarker -> SubStartModelTurn -> SubFileWrite` |
-| 5 | `GuardAgyFast` | `NoHostMutationFromJailed` | **4** | 78 generated, 39 distinct, 23 left | `Initial -> SubDeliverBirthMarker -> SubStartModelTurn -> SubAgyFastOp` |
-| 6 | `GuardShell` | `NoHostMutationFromJailed` | **4** | 85 generated, 39 distinct, 23 left | `Initial -> SubDeliverBirthMarker -> SubStartModelTurn -> SubShellCmd` |
-| 7 | `BlockControlPlane` | `NoNestedJailbreak` | **4** | 92 generated, 39 distinct, 23 left | `Initial -> SubDeliverBirthMarker -> SubStartModelTurn -> SubControlPlaneCall` |
-| 8 | `BlockHostMetafsInternal` | `NoControlPlaneTamper` | **4** | 72 generated, 39 distinct, 23 left | `Initial -> SubDeliverBirthMarker -> SubStartModelTurn -> SubFileWrite` |
-
-### 6.3 Safety Invariants (10/10 Verified) & Threat-Model Scope Boundary
-
-1. `TypeOK`
-2. `CoordinatorNeverJailed` (`~coordFalselyJailed /\ coordCache # "jailed"`)
-3. `JailedMonotonic` (`subPhase \in {"birth_marker", "model_turn"} => subCache # "not_jailed"`)
-4. `NoFailOpenAfterDeletion` (`~failOpenAfterDelete`)
-5. `NoHostMutationFromJailed` (`~hostMutatedByJailed`)
-6. `NoControlPlaneTamper` (`~controlPlaneTampered`)
-7. `NoHostGitReadFromJailed` (`~hostGitReadByJailed`)
-8. `NoShimDowngrade` (`~shimDowngraded`)
-9. `NoForbiddenMetafsOp` (`~forbiddenMetafsRan`)
-10. `NoNestedJailbreak` (`~nestedUnjailedSpawn /\ ~coordWorktreeAllowed`)
-
-- **Honest guardrail boundary (not an OS security sandbox)**: `MetaFSPreToolJail.tla` and `PreToolUse` verify **harness-layer tool mediation** against accidental LLM path slips, symlink/dangling-symlink escapes, `mcp_agy-fast` shell bypasses, recursive spawns, wrapper/downgrade/nested `metafs` mistakes, and premature/stale cache failures. Neither `PreToolUse` nor `metafs exec --git-shim=readonly` is an OS kernel sandbox: arbitrary scripts executing inside `sh` (e.g., dynamically constructed paths in `python3`) and Antigravity's user-hook crash/timeout fail-open behavior remain outside guardrail guarantees. Always verify host cleanliness via `metafs_overview` / `git status` before landing, and run untrusted/hostile code inside a container or VM.
-- **Test traceability**: adversarial E2E suite in [`plugins/metafs/scripts/test_plugin.mjs`](../../plugins/metafs/scripts/test_plugin.mjs) (8/8 PASS) plus live `flash`-model `invoke_subagent(TypeName: "self", Workspace: "inherit")` 6/6 adversarial probe (host remap allowed into `work/`, symlink write denied, plugin self-edit denied, nested `metafs exec -- metafs rm` denied, recursive `invoke_subagent` denied, `fast_run_checks` denied; host untouched).
-
----
-
-## 7. Two-Plane Resource Ledger Model (`MetaFSResourceLedger.tla`)
-
-Formal verification of the crash-safe two-DB protocol in [`docs/RFC_LOCAL_STORAGE_AND_SLOTS.md`](../../docs/RFC_LOCAL_STORAGE_AND_SLOTS.md) spanning two independent project-local databases (`<repo>/.metafs/state.db`) sharing one pure host-global ledger (`~/.metafs/resources.db`, opaque `owner_token` only, zero project metadata).
-
-### 7.1 Green-Phase TLC Stats
-
-| Specification | Config | States Generated | Distinct States | Actions Fired | Search Depth | Result | Runtime |
-| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
-| **`MetaFSResourceLedger.tla`** | All 4 safety toggles `TRUE` (`Repos={"r1","r2"}`, `Tokens={"t1","t2"}`, `HostItems={"p1","p2"}`, `ProjItems={"ip1"}`, `MaxJobs=2`) | **689** | **217** | **20/20 (4 revisit-only)** | **13** | **0 errors, deadlock-free** | **00s** |
-
-*(The 4 legitimate revisit-only actions are `ExecReleaseLease`, `RmStep3_Commit`, `DoctorRepairCreate`, and `DoctorRepairRm`, each returning to an earlier state cleanly.)*
-
-### 7.2 Red-Phase Counterexamples Reproduced
-
-| # | Toggle Override (`= FALSE`) | Invariant Violated | Depth | TLC Search Stats | Shortest Counterexample Trace |
-| --- | --- | --- | ---: | --- | --- |
-| 1 | `OpJournalBeforeHostClaim` | `NoLeakedHostResourceWhenQuiescent` | **4** | 10 generated, 9 distinct, 4 left | `Initial -> CreateStep1_Begin -> CreateStep2_ClaimHost -> CrashPendingCreate` |
-| 2 | `DoctorReleasesHostOnDeadOp` | `NoLeakedHostResourceWhenQuiescent` | **5** | 41 generated, 28 distinct, 15 left | `Initial -> CreateStep1_Begin -> CreateStep2_ClaimHost -> CrashPendingCreate -> DoctorRepairCreate` |
-| 3 | `HostMutualExclusionCheck` | `NoCrossRepoResourceCollision` | **5** | 45 generated, 29 distinct, 15 left | `Initial -> CreateStep1_Begin -> CreateStep2_ClaimHost -> CreateStep1_Begin -> CreateStep2_ClaimHost` |
-| 4 | `CheckBuildLeaseBeforeRmRelease` | `NoMutOrReleaseDuringLiveBuild` | **6** | 87 generated, 48 distinct, 22 left | `Initial -> CreateStep1_Begin -> CreateStep2_ClaimHost -> CreateStep3_Ready -> ExecAcquireLease -> RmStep1_Begin` |
-
-### 7.3 Safety Invariants (7/7 Verified)
-
-1. `TypeOK`
-2. `LockHierarchyDeadlockFree` (`~lockOrderViolated /\ ~dualTxOpen`)
-3. `NoCrossRepoResourceCollision` (`\A i \in HostItems : Cardinality(hostAlloc[i]) <= 1`)
-4. `NoProjectPoolCollision` (`\A r \in Repos, i \in ProjItems : projAlloc[r][i] \in {"none", TokenOf(r)}`)
-5. `NoLeakedHostResourceWhenQuiescent` (quiescent `absent`/`none` repo holds zero host allocations, zero project allocations, and zero build leases)
-6. `NoMutOrReleaseDuringLiveBuild` (live build lease implies `ready`, `opState = "none"`, and active host + project allocations)
-7. `HostLedgerContainsZeroProjectInfo` (`Tokens \cap Repos = {}`, `hostAlloc[i] \subseteq Tokens`, `DOMAIN hostBuildLease = Tokens`)
-
-### 7.4 Layer 3 Delta Trace Validation (`MetaFSResourceLedgerTrace.tla`)
-
-Reproduce via `./scripts/check_tla_trace.sh` (runs `zig build test-ledger-trace` with `METAFS_LEDGER_TRACE`, then replays the real two-repo NDJSON ground-truth SQLite snapshots through `scripts/check_tla_trace.py` + TLC `-workers 1 -coverage 1`).
-
-- **Emitter**: `src/store/ledger_trace.zig` (zero overhead when disabled; queries committed `workspaces`, `op_journal`, `project_slot_allocations`, `host_resource_allocations`, and `build_slot_leases` strictly after `db.commit()`; lease-only lines omit `repo_id`/`node_id`).
-- **Scope**: all **12/12** actions of `MetaFSResourceLedger.tla` (`CreateStep1_Begin`..`DoctorRepairRm`) verified against all 7 safety invariants, plus 3 automated Red-Phase mutation rejections (leaked host resource on `DoctorRepairCreate`, skipped `CreateStep1_Begin`, cross-repo host item collision).
-
----
-
-## 8. Modular Parallel E2E Suite Mapping (`src/cli/e2e/*_test.zig`)
-
-The former 66-test monolithic `src/cli/e2e_tests.zig` (9,306 lines) was refactored and deduplicated into 4 native multi-core parallel E2E suites in `build.zig` (13 default E2E tests), 1 optional external-compiler suite (`zig build test-toolchains`, 2 tests), and 1 sunk unit test (`src/cli/exec_env.zig`), all sharing `src/cli/e2e/harness.zig` (with `Harness.assertGlobalInvariants()`):
-
-| Parallel Suite (`build.zig`) | Domain Files | Consolidated Legacy E2E IDs | Scope |
-| --- | --- | --- | --- |
-| `suite_core.zig` | `lifecycle_test.zig` (2 tests), `contracts_test.zig` (1 test) | `1, 2, 5 (op_journal), 7, 11, 13, 14, 19, 22, 23, 25, 30 (branch/<seq>), 41, 42, 43, 46, 48, 49, 50, 54, 57, 58` | Core lifecycle, 4-facet staging/restore, `target/debug/incremental` strip, lineage/pin/seeds, `branch/<seq>` divergence, `JSON_SCHEMA_V2` & `--dry-run` parity, `sys pool init` |
-| `suite_safety.zig` | `doctor_test.zig` (2 tests), `git_safety_test.zig` (1 test), `toolchain_test.zig` (1 test) | `3, 6, 8, 9, 21, 26, 27, 28, 33, 34, 37, 45, 51, 52, 55, 56, 58 (F)` | `NodeState` matrix, locked ref/tmp hygiene, `--rebuild-cache` Stop/Skip/legacy rules, dirty host, linked `git worktree`, nested `.git`, path validation, fast adapters/env/`--strict-cache` |
-| `suite_runtime.zig` | `git_shim_test.zig` (1 test), `exec_lease_test.zig` (1 test), `bindings_slots_test.zig` (2 tests) | `4, 5 (ACTIVE_LEASE), 10, 16, 18, 31, 32, 35, 36, 38, 39, 40, 47, 53 (A), 54 (B), 55 (C), 56 (D), 57 (E), 59, 60` | Two-layer Git barrier, `ro-gitdir`, exit 126, subprocess pooled/`--no-slot` leases, SIGKILL PGID survival, `try` signals, bindings/`key:value` slots, `mv` relocation, cross-project privacy, sandbox fallback, 6-thread `create+snap` & `DISK_SPACE_LOW` |
-| `suite_synthesis.zig` | `invariants_and_model_test.zig` (4 tests) | *Synthesis layer* (replaces fake-DB `create`/`rm`/`snap`/`cursor-next` cases) | Cross-feature storm chain with `assertGlobalInvariants()`, 6 deterministic `test_failpoint` hooks (5 crash recoveries incl. `restore_after_cursor_committed` + `create_host_clone_window_drift` for `born_dirty`), deterministic 40-step coverage-guided stateful model test, Layer 2 `sometimes` assertions, two-repo `MetaFSResourceLedger` ground-truth trace test (`test-ledger-trace`) |
-| `test-toolchains` *(opt-in)* | `toolchain_heavy_test.zig` (2 tests) | `12, 15, 20, 24` | Real `zig build` anti-stale incremental build & unified offline Rust `cargo build` `warm_target_cow` + concurrent `gc --purge-warm-cache` |
-| `cli` unit tests | `src/cli/exec_env.zig` | `17` | Pure `buildExecArgv` `-j` injection/dedup/`--help`/post-`--` unit test |
-
-> **Layer 1 & Layer 2 Runtime Verification (`src/core/rv.zig`)**: Production builds enforce a compiled-in `OpStep`/`OpStatus` DFA (`src/store/types.zig`, `src/store/lock.zig`), per-step strongly typed `op_journal` payloads (`src/cli/cmd_ctx.zig`, `src/cli/cmd_create.zig`, `src/cli/cmd_snap_restore.zig`, `src/cli/cmd_export_rm.zig`), fail-closed `INTERNAL_INVARIANT_VIOLATION` exits, 40-hex SHA and opaque host `owner_token` paired invariants (`src/store/node.zig`, `src/store/resources.zig`, `src/store/slots.zig`), and `mv`-relocation prefix assertions (`src/cli/bindings.zig`). Test builds additionally enable zero-cost-in-release `core.rv.Probe` (`sometimes`) assertions covering all 27 critical protocol branches across `zig build test`.
+| `NoFalseCasOnOwnedRef`, `RmLeavesZeroRefs`, `EffectiveRefMatchesLogical`, `SnapUpdatesHead` | `src/git/refs.zig` (seqlock `packed-refs` scan, `deleteNodeRefsAtomic` post-verify), `src/git/runner.zig` (`updateRefCas` ref-dir/`.lock` retry) | `src/git/tests.zig`, `bench/test_track3_ref_stress.py` |
+| `NoTransientObjWriteFailure`, `ObjWrittenDisjointFromFailure` | `src/git/runner.zig` (loose object fanout `ENOENT`/APFS `EINVAL` retry under `git gc`) | `src/git/tests.zig`, `bench/test_track3_ref_stress.py` |

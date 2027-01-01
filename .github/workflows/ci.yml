@@ -13,38 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      run_lifecycle: ${{ steps.filter.outputs.run_lifecycle }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - id: filter
-        name: Detect TLA+ lifecycle changes
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            BASE="$PR_BASE"
-          else
-            BASE="$PUSH_BEFORE"
-          fi
-          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            echo "run_lifecycle=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if git diff --name-only "$BASE" HEAD | grep -Eq '^(specs/tla/|scripts/check_tla\.sh|\.github/workflows/ci\.yml)'; then
-            echo "run_lifecycle=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run_lifecycle=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  tla-core-and-trace:
+  tla:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -56,23 +25,10 @@ jobs:
         with:
           path: .cache/tla
           key: tla2tools-v1.8.0-660e7b331afb
-      - name: Run fast TLC specs and verify 100% action coverage
-        run: ./scripts/check_tla.sh MetaFSBuildSlots MetaFSGitWorktree MetaFSGitStorage MetaFSPreToolJail MetaFSResourceLedger
-      - name: Run Layer 3 ledger delta trace validation
+      - name: Run all TLC specs and verify 100% action coverage
+        run: ./scripts/check_tla.sh
+      - name: Run Layer 3 resource-plane delta trace validation
         run: ./scripts/check_tla_trace.sh
-
-  tla-lifecycle-v2:
-    needs: changes
-    if: needs.changes.outputs.run_lifecycle == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache@v6
-        with:
-          path: .cache/tla
-          key: tla2tools-v1.8.0-660e7b331afb
-      - name: Run MetaFSNodeLifecycleV2 TLC check and verify 100% action coverage
-        run: ./scripts/check_tla.sh MetaFSNodeLifecycleV2
 
   test-macos:
     runs-on: [self-hosted, macOS, ARM64]

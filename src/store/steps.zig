@@ -1,8 +1,9 @@
 //! First-class `Step` execution & lifecycle ledger (`steps` table).
-//! Tracks causal workspace lineage (`origin_step_id`), zero-object-write state digests,
-//! command fingerprints, resource telemetry, and bounded per-workspace pruning.
+//! Tracks causal workspace lineage (`origin_step_id`), content-addressed Markov
+//! `snap` digest bridges, command fingerprints, telemetry, and fork-safe pruning.
 
 const std = @import("std");
+const core = @import("core");
 const sqlite = @import("sqlite.zig");
 const liveness = @import("liveness.zig");
 
@@ -45,6 +46,26 @@ pub const StepStatus = enum {
 
 inline fn freeOpt(allocator: std.mem.Allocator, opt: ?[]u8) void {
     if (opt) |s| allocator.free(s);
+}
+
+fn isAllHex(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |ch| {
+        if (!std.ascii.isHex(ch)) return false;
+    }
+    return true;
+}
+
+pub fn isValidHex40(s: []const u8) bool {
+    return s.len == 40 and isAllHex(s);
+}
+
+/// Validates a 40-byte `FastStateDigest` string: either a 40-hex Git tree SHA
+/// or `"dirty:"` followed by 34 hex chars.
+pub fn isValidStepDigest(d: []const u8) bool {
+    if (d.len != 40) return false;
+    if (std.mem.startsWith(u8, d, "dirty:")) return isAllHex(d[6..]);
+    return isAllHex(d);
 }
 
 pub const StepRecord = struct {
@@ -202,7 +223,33 @@ fn readStepRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Error!Ste
     const pid = stmt.columnInt64(6);
     const pstart = stmt.columnInt64(7);
     const st: StepStatus = if (raw_st == .running and !liveness.isOpHolderAlive(pid, pstart)) .lost else raw_st;
-    var rec: StepRecord = .{ .step_id = &.{}, .repo_id = &.{}, .node_id = &.{}, .origin_step_id = null, .act = act, .status = st, .holder_pid = pid, .pid_start_time_ms = pstart, .before_digest = null, .after_digest = null, .snapshot_sha = null, .cmd_preview = null, .cmd_id = null, .exit_code = stmt.columnOptInt64(13), .term_signal = stmt.columnOptInt64(14), .jobs_granted = stmt.columnOptInt64(15), .wait_ms = stmt.columnOptInt64(16), .seed_ms = stmt.columnOptInt64(17), .run_ms = stmt.columnOptInt64(18), .cpu_ms = stmt.columnOptInt64(19), .max_proc_rss_mb = stmt.columnOptInt64(20), .oom_kills_during = stmt.columnOptInt64(21), .seed_json = null, .started_at_ms = stmt.columnInt64(23), .ended_at_ms = stmt.columnOptInt64(24) };
+    var rec: StepRecord = .{
+        .step_id = &.{},
+        .repo_id = &.{},
+        .node_id = &.{},
+        .origin_step_id = null,
+        .act = act,
+        .status = st,
+        .holder_pid = pid,
+        .pid_start_time_ms = pstart,
+        .before_digest = null,
+        .after_digest = null,
+        .snapshot_sha = null,
+        .cmd_preview = null,
+        .cmd_id = null,
+        .exit_code = stmt.columnOptInt64(13),
+        .term_signal = stmt.columnOptInt64(14),
+        .jobs_granted = stmt.columnOptInt64(15),
+        .wait_ms = stmt.columnOptInt64(16),
+        .seed_ms = stmt.columnOptInt64(17),
+        .run_ms = stmt.columnOptInt64(18),
+        .cpu_ms = stmt.columnOptInt64(19),
+        .max_proc_rss_mb = stmt.columnOptInt64(20),
+        .oom_kills_during = stmt.columnOptInt64(21),
+        .seed_json = null,
+        .started_at_ms = stmt.columnInt64(23),
+        .ended_at_ms = stmt.columnOptInt64(24),
+    };
     errdefer rec.deinit(allocator);
     rec.step_id = try stmt.columnTextDupe(allocator, 0);
     rec.repo_id = try stmt.columnTextDupe(allocator, 1);
@@ -231,8 +278,17 @@ fn collectSteps(allocator: std.mem.Allocator, stmt: *sqlite.Stmt) Error![]StepRe
     return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
 }
 
+fn validateCommonStepInvariants(act: StepAct, in: StepInput) Error!void {
+    try core.rv.requireImplies(act != .create, in.origin_step_id == null, "step_origin_only_on_create");
+    if (in.origin_step_id) |oid| try core.rv.require(oid.len > 0, "step_nonempty_origin_step_id");
+    if (in.before_digest) |d| try core.rv.require(isValidStepDigest(d), "step_valid_before_digest");
+    if (in.after_digest) |d| try core.rv.require(isValidStepDigest(d), "step_valid_after_digest");
+    if (in.snapshot_sha) |s| try core.rv.require(isValidHex40(s), "step_valid_snapshot_sha");
+}
+
 fn insertStepRow(db: *Db, act: StepAct, status: StepStatus, pid: i64, start_ms: i64, ended: ?i64, in: StepInput) Error!void {
     if (in.step_id.len == 0 or in.repo_id.len == 0 or in.node_id.len == 0) return error.InvalidInput;
+    try validateCommonStepInvariants(act, in);
     var s = try db.prepare("INSERT INTO steps (" ++ step_select_cols ++ ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);");
     defer s.deinit();
     const texts = [_]?[]const u8{ in.step_id, in.repo_id, in.node_id, in.origin_step_id, act.dbName(), status.dbName() };
@@ -250,24 +306,47 @@ fn insertStepRow(db: *Db, act: StepAct, status: StepStatus, pid: i64, start_ms: 
 }
 
 pub fn recordCompletedStep(db: *Db, input: CompletedStepInput) Error!void {
-    return insertStepRow(db, input.act, .done, input.holder_pid, input.pid_start_time_ms, input.ended_at_ms orelse input.started_at_ms, input);
+    const ended = input.ended_at_ms orelse input.started_at_ms;
+    try core.rv.require(ended >= input.started_at_ms, "step_monotonic_timestamps");
+    try core.rv.requireImplies(
+        input.act == .exec,
+        (input.exit_code != null) != (input.term_signal != null),
+        "step_exit_xor_signal",
+    );
+    try core.rv.requireImplies(
+        input.act == .snap,
+        input.before_digest != null and input.after_digest != null and input.snapshot_sha != null and
+            isValidHex40(input.after_digest.?),
+        "snap_step_requires_bridge_digests",
+    );
+    return insertStepRow(db, input.act, .done, input.holder_pid, input.pid_start_time_ms, ended, input);
 }
 
 pub fn beginExecStep(db: *Db, input: BeginExecStepInput) Error!void {
+    try core.rv.require(input.act == .exec, "begin_exec_step_act");
+    try core.rv.require(
+        input.after_digest == null and input.ended_at_ms == null and
+            input.exit_code == null and input.term_signal == null,
+        "begin_exec_step_pending_fields",
+    );
     const pid = if (input.holder_pid != 0) input.holder_pid else liveness.currentPid();
     const start_ms = if (input.pid_start_time_ms != 0) input.pid_start_time_ms else if (pid == liveness.currentPid()) (liveness.getProcessStartTimeMs(pid) orelse 0) else 0;
     return insertStepRow(db, .exec, .running, pid, start_ms, null, input);
 }
 
 /// Deletes excess `act = 'exec' AND status != 'running'` rows beyond newest `keep_limit`,
-/// EXCEPT the single latest `exit_code == 0` row per distinct `after_digest`.
+/// EXCEPT:
+///   1. the single latest `exit_code == 0` row per distinct `after_digest`, AND
+///   2. any `step_id` referenced as `origin_step_id` by another workspace's step (fork lineage).
 pub fn pruneWorkspaceExecSteps(db: *Db, node_id: []const u8, keep_limit: u32) Error!u64 {
     if (node_id.len == 0) return error.InvalidInput;
+    var total_finished: i64 = 0;
     {
         var cnt = try db.prepare("SELECT COUNT(*) FROM steps WHERE node_id = ? AND act = 'exec' AND status != 'running';");
         defer cnt.deinit();
         try cnt.bindText(1, node_id);
-        if ((try cnt.step()) and cnt.columnInt64(0) <= @as(i64, keep_limit)) return 0;
+        if (try cnt.step()) total_finished = cnt.columnInt64(0);
+        if (total_finished <= @as(i64, keep_limit)) return 0;
     }
     var del = try db.prepare(
         \\DELETE FROM steps WHERE node_id = ?1 AND act = 'exec' AND status != 'running'
@@ -275,30 +354,46 @@ pub fn pruneWorkspaceExecSteps(db: *Db, node_id: []const u8, keep_limit: u32) Er
         \\  AND rowid NOT IN (SELECT rowid FROM (
         \\      SELECT rowid, ROW_NUMBER() OVER (PARTITION BY after_digest ORDER BY COALESCE(ended_at_ms, started_at_ms) DESC, started_at_ms DESC, rowid DESC) AS rn
         \\      FROM steps WHERE node_id = ?1 AND act = 'exec' AND status != 'running' AND exit_code = 0 AND after_digest IS NOT NULL AND after_digest != ''
-        \\  ) WHERE rn = 1);
+        \\  ) WHERE rn = 1)
+        \\  AND step_id NOT IN (SELECT origin_step_id FROM steps WHERE origin_step_id IS NOT NULL AND origin_step_id != '');
     );
     defer del.deinit();
     try del.bindText(1, node_id);
     try del.bindInt64(2, @intCast(keep_limit));
     try del.execDone();
-    return @intCast(@max(@as(i64, 0), db.changes()));
+    const deleted: u64 = @intCast(@max(@as(i64, 0), db.changes()));
+    if (total_finished - @as(i64, @intCast(deleted)) > @as(i64, keep_limit)) {
+        core.rv.hit(.step_prune_preserves_green_and_origin);
+    }
+    return deleted;
 }
 
 pub fn finishExecStep(db: *Db, input: FinishExecStepInput) Error!void {
     if (input.step_id.len == 0) return error.InvalidInput;
     if (input.status == .running) return error.InvalidStateTransition;
     var node_buf: [256]u8 = undefined;
+    var started_at_ms: i64 = 0;
     const node_id: []const u8 = blk: {
-        var sel = try db.prepare("SELECT node_id, status FROM steps WHERE step_id = ? LIMIT 1;");
+        var sel = try db.prepare("SELECT node_id, status, started_at_ms FROM steps WHERE step_id = ? LIMIT 1;");
         defer sel.deinit();
         try sel.bindText(1, input.step_id);
         if (!try sel.step()) return error.NotFound;
         if ((try StepStatus.fromDbName(sel.columnText(1))) != .running) return error.StateConflict;
+        started_at_ms = sel.columnInt64(2);
         const raw = sel.columnText(0);
         if (raw.len > node_buf.len) return error.InvalidInput;
         @memcpy(node_buf[0..raw.len], raw);
         break :blk node_buf[0..raw.len];
     };
+    try core.rv.require(input.ended_at_ms >= started_at_ms, "step_monotonic_timestamps");
+    try core.rv.require(
+        (input.status == .done and ((input.exit_code != null) != (input.term_signal != null))) or
+            (input.status == .lost and input.exit_code == null and input.term_signal == null),
+        "step_exit_xor_signal",
+    );
+    if (input.after_digest) |d| try core.rv.require(isValidStepDigest(d), "step_valid_after_digest");
+    if (input.snapshot_sha) |s| try core.rv.require(isValidHex40(s), "step_valid_snapshot_sha");
+
     var upd = try db.prepare("UPDATE steps SET status = ?, after_digest = ?, snapshot_sha = ?, exit_code = ?, term_signal = ?, run_ms = ?, cpu_ms = ?, max_proc_rss_mb = ?, oom_kills_during = ?, ended_at_ms = ? WHERE step_id = ? AND status = 'running';");
     defer upd.deinit();
     try upd.bindText(1, input.status.dbName());
@@ -320,6 +415,41 @@ pub fn latestStepIdForNode(allocator: std.mem.Allocator, db: *Db, node_id: []con
     defer stmt.deinit();
     try stmt.bindText(1, node_id);
     return if (try stmt.step()) try stmt.columnTextDupe(allocator, 0) else null;
+}
+
+/// Resolves the causal `origin_step_id` that produced or anchored `snapshot_sha`
+/// (`act IN ('snap', 'create') AND snapshot_sha = ?`) for `create --from <ws>@ckpt-N` and `pin:<name>`.
+/// When `src_node_id_opt` is given, prefers steps on that source workspace before falling back repo-wide.
+pub fn findOriginStepIdForSnapshot(
+    allocator: std.mem.Allocator,
+    db: *Db,
+    src_node_id_opt: ?[]const u8,
+    snapshot_sha: []const u8,
+) Error!?[]u8 {
+    if (snapshot_sha.len == 0) return error.InvalidInput;
+    try core.rv.require(isValidHex40(snapshot_sha), "step_valid_snapshot_sha");
+    if (!(try db.hasTable("steps"))) return null;
+
+    if (src_node_id_opt) |src_nid| {
+        if (src_nid.len > 0) {
+            var s_node = try db.prepare(
+                "SELECT step_id FROM steps WHERE node_id = ?1 AND act IN ('snap', 'create') AND snapshot_sha = ?2 " ++
+                    "ORDER BY CASE WHEN act = 'snap' THEN 0 ELSE 1 END, started_at_ms DESC, rowid DESC LIMIT 1;",
+            );
+            defer s_node.deinit();
+            try s_node.bindText(1, src_nid);
+            try s_node.bindText(2, snapshot_sha);
+            if (try s_node.step()) return try s_node.columnTextDupe(allocator, 0);
+        }
+    }
+
+    var s_any = try db.prepare(
+        "SELECT step_id FROM steps WHERE act IN ('snap', 'create') AND snapshot_sha = ?1 " ++
+            "ORDER BY CASE WHEN act = 'snap' THEN 0 ELSE 1 END, started_at_ms ASC, rowid ASC LIMIT 1;",
+    );
+    defer s_any.deinit();
+    try s_any.bindText(1, snapshot_sha);
+    return if (try s_any.step()) try s_any.columnTextDupe(allocator, 0) else null;
 }
 
 pub fn listRepoSteps(allocator: std.mem.Allocator, db: *Db, repo_id_opt: ?[]const u8, node_id_opt: ?[]const u8, limit: u32) Error![]StepRecord {
@@ -352,19 +482,41 @@ pub fn listRecentSteps(allocator: std.mem.Allocator, db: *Db, node_id: []const u
     return listRepoSteps(allocator, db, null, node_id, limit);
 }
 
+/// Lists non-mutating `exec` steps that observed `digest`, content-addressed across the repo's
+/// causal `snap` bridge (`before_digest -> after_digest = tree_sha`).
+/// Unsnapped `"dirty:..."` digests remain scoped to `node_id`; immutable 40-hex Git tree SHAs
+/// match repo-wide so forked workspaces inherit `here.verified` immediately.
 pub fn listObservedStepsForDigest(allocator: std.mem.Allocator, db: *Db, node_id: []const u8, digest: []const u8) Error![]StepRecord {
     if (node_id.len == 0 or digest.len == 0) return error.InvalidInput;
     if (!(try db.hasTable("steps"))) return allocator.alloc(StepRecord, 0) catch return error.OutOfMemory;
-    var stmt = try db.prepare(
-        "WITH target_digests(d) AS (VALUES (?2) UNION SELECT before_digest FROM steps WHERE node_id = ?1 AND act = 'snap' AND after_digest = ?2 AND before_digest IS NOT NULL) " ++
-            "SELECT " ++ step_select_cols ++ " FROM steps WHERE node_id = ?1 AND act = 'exec' " ++
-            "AND ((before_digest = after_digest AND after_digest IN target_digests) OR (status = 'running' AND after_digest IS NULL AND before_digest IN target_digests)) " ++
-            "ORDER BY started_at_ms DESC, rowid DESC;",
-    );
+
+    const is_dirty = std.mem.startsWith(u8, digest, "dirty:");
+    var stmt = try db.prepare(if (is_dirty)
+        "SELECT " ++ step_select_cols ++ " FROM steps e WHERE e.node_id = ?1 AND e.act = 'exec' " ++
+            "AND ((e.before_digest = e.after_digest AND e.after_digest = ?2) OR (e.status = 'running' AND e.after_digest IS NULL AND e.before_digest = ?2)) " ++
+            "ORDER BY e.started_at_ms DESC, e.rowid DESC;"
+    else
+        "SELECT " ++ step_select_cols ++ " FROM steps e WHERE e.act = 'exec' AND (" ++
+            "(e.before_digest = e.after_digest AND (e.after_digest = ?2 OR EXISTS (" ++
+            "SELECT 1 FROM steps s WHERE (s.node_id = e.node_id OR e.after_digest NOT LIKE 'dirty:%') AND s.act = 'snap' AND s.after_digest = ?2 AND s.before_digest = e.after_digest))) " ++
+            "OR (e.status = 'running' AND e.after_digest IS NULL AND (e.node_id = ?1 AND (e.before_digest = ?2 OR EXISTS (" ++
+            "SELECT 1 FROM steps s WHERE s.node_id = e.node_id AND s.act = 'snap' AND s.after_digest = ?2 AND s.before_digest = e.before_digest))))) " ++
+            "ORDER BY CASE WHEN e.node_id = ?1 THEN 0 ELSE 1 END, e.started_at_ms DESC, e.rowid DESC;");
     defer stmt.deinit();
     try stmt.bindText(1, node_id);
     try stmt.bindText(2, digest);
-    return collectSteps(allocator, &stmt);
+    const rows = try collectSteps(allocator, &stmt);
+    if (!is_dirty) {
+        for (rows) |r| {
+            if (r.before_digest) |bd| {
+                if (!std.mem.eql(u8, bd, digest)) {
+                    core.rv.hit(.step_snap_verified_bridge);
+                    break;
+                }
+            }
+        }
+    }
+    return rows;
 }
 
 /// Returns reverse-chronological causal step lineage across `origin_step_id` parent workspaces (depth <= 32).
@@ -431,6 +583,7 @@ pub fn traceLineageSteps(allocator: std.mem.Allocator, db: *Db, node_id: []const
         cur_node = try psel.columnTextDupe(allocator, 0);
         cur_owned = true;
         ceiling = .{ .started_ms = psel.columnInt64(1), .rowid = psel.columnInt64(2) };
+        core.rv.hit(.step_lineage_cross_fork);
     }
     return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
 }
