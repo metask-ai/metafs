@@ -313,6 +313,7 @@ pub fn build(b: *std.Build) void {
         "fault_and_doctor_test.",
         "shim_and_contracts_test.",
         "model_and_trace_test.",
+        "verification_oracle_test.",
     };
     for (e2e_filters) |ef| {
         const run_e2e_shard = b.addRunArtifact(e2e_tests);
