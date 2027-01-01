@@ -460,5 +460,47 @@ test "Step ledger: Layer 1 RV, cross-fork snap verification (Bug 3), snapshot or
     try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM steps WHERE step_id='st_r_fork_anchor';"));
     try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM steps WHERE step_id='st_ver_green';"));
 
+    // Top-5 `listTopRepoWorkloadCosts` aggregates `runs`, `MAX(max_proc_rss_mb)`, and `MAX(run_ms)` sorted by RSS DESC, started_at_ms DESC.
+    try std.testing.expectError(error.InvalidInput, store.listTopRepoWorkloadCosts(gpa, &db, "", 5));
+    inline for (.{
+        .{ "st_cost_a1", "cid_a", "zig build", @as(i64, 1400), @as(?i64, 800), @as(i64, 6000) },
+        .{ "st_cost_a2", "cid_a", "zig build", @as(i64, 2100), @as(?i64, 1200), @as(i64, 6010) },
+        .{ "st_cost_b1", "cid_b", "cargo test", @as(i64, 1800), @as(?i64, 900), @as(i64, 6020) },
+        .{ "st_cost_c1", "cid_c", "pytest", @as(i64, 600), @as(?i64, 400), @as(i64, 6030) },
+        .{ "st_cost_d1", "cid_d", "npm test", @as(i64, 600), @as(?i64, 500), @as(i64, 6040) },
+        .{ "st_cost_e1", "cid_e", "go test", @as(i64, 300), null, @as(i64, 6050) },
+        .{ "st_cost_f1", "cid_f", "ls", @as(i64, 50), @as(?i64, 5), @as(i64, 6060) },
+    }) |row| {
+        try store.recordCompletedStep(&db, .{
+            .step_id = row[0],
+            .repo_id = &repo_id,
+            .node_id = "ws_snap_fork",
+            .act = .exec,
+            .before_digest = sha_b,
+            .after_digest = sha_b,
+            .cmd_id = row[1],
+            .cmd_preview = row[2],
+            .exit_code = 0,
+            .max_proc_rss_mb = row[3],
+            .run_ms = row[4],
+            .started_at_ms = row[5],
+            .ended_at_ms = row[5] + 5,
+        });
+    }
+    const top_costs = try store.listTopRepoWorkloadCosts(gpa, &db, &repo_id, 5);
+    defer store.freeRecords(store.WorkloadCostRow, gpa, top_costs);
+    try std.testing.expectEqual(@as(usize, 5), top_costs.len);
+    try std.testing.expectEqualStrings("cid_a", top_costs[0].cmd_id);
+    try std.testing.expectEqualStrings("zig build", top_costs[0].cmd_preview);
+    try std.testing.expectEqual(@as(u32, 2), top_costs[0].runs);
+    try std.testing.expectEqual(@as(i64, 2100), top_costs[0].max_proc_rss_mb);
+    try std.testing.expectEqual(@as(?i64, 1200), top_costs[0].max_run_ms);
+    try std.testing.expectEqualStrings("cid_b", top_costs[1].cmd_id);
+    // Tiebreak at 600 MB: `cid_d` (started_at_ms=6040) beats `cid_c` (started_at_ms=6030).
+    try std.testing.expectEqualStrings("cid_d", top_costs[2].cmd_id);
+    try std.testing.expectEqualStrings("cid_c", top_costs[3].cmd_id);
+    try std.testing.expectEqualStrings("cid_e", top_costs[4].cmd_id);
+    try std.testing.expectEqual(@as(?i64, null), top_costs[4].max_run_ms);
+
     try core.rv.expectAllHitSince(rv_before, &.{ .step_snap_verified_bridge, .step_lineage_cross_fork, .step_prune_preserves_green_and_origin });
 }

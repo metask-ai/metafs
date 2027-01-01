@@ -375,6 +375,41 @@ pub const Harness = struct {
                 try std.testing.expect(std.mem.startsWith(u8, state_digest, "dirty:"));
             }
 
+            // Wave 4 active Markov push invariants on `here.{verified_commands, failed_at_digest, cost_priors}` & `warnings[]`.
+            const vcmds = here.get("verified_commands").?.array.items;
+            if (vcmds.len > 0) try std.testing.expect(here.get("verified").?.bool);
+            for (vcmds) |vc| try std.testing.expect(vc == .string and vc.string.len > 0);
+
+            const failed_cmds = here.get("failed_at_digest").?.array.items;
+            var expect_zpr_warn = false;
+            for (failed_cmds) |fv| {
+                const fo = fv.object;
+                try std.testing.expect(fo.get("cmd_id").?.string.len > 0);
+                _ = fo.get("cmd_preview").?.string;
+                const fcnt = fo.get("fail_count").?.integer;
+                try std.testing.expect(fcnt >= 1);
+                if (fcnt >= 2) expect_zpr_warn = true;
+                try std.testing.expect(fo.get("last_step_id").?.string.len > 0);
+            }
+            var saw_zpr_warn = false;
+            for (st_j.value.object.get("warnings").?.array.items) |warn_v| {
+                if (warn_v == .string and std.mem.startsWith(u8, warn_v.string, "ZERO_PROGRESS_RETRY:")) {
+                    saw_zpr_warn = true;
+                }
+            }
+            try std.testing.expectEqual(expect_zpr_warn, saw_zpr_warn);
+
+            const priors = here.get("cost_priors").?.array.items;
+            try std.testing.expect(priors.len <= 5);
+            for (priors) |pv| {
+                const po = pv.object;
+                try std.testing.expect(po.get("cmd_id").?.string.len > 0);
+                _ = po.get("cmd_preview").?.string;
+                try std.testing.expect(po.get("runs").?.integer >= 1);
+                try std.testing.expect(po.get("max_proc_rss_mb").?.integer >= 0);
+                try std.testing.expect(po.get("recommended_max_jobs").?.integer >= 1);
+            }
+
             const log_r = try self.runCli(&.{ "metafs", "log", id_sel, "--limit", "100", "--json" });
             defer log_r.deinit(a);
             try std.testing.expectEqual(core.ExitCode.ok, log_r.code);
@@ -383,6 +418,15 @@ pub const Harness = struct {
             const log_data = try assertV2OkEnvelope(log_j.value, "log");
             const steps = log_data.get("steps").?.array.items;
             try std.testing.expect(steps.len >= 1);
+            for (steps) |sv| {
+                const so = sv.object;
+                const zpr = so.get("zero_progress_retry").?.bool;
+                if (zpr) {
+                    try std.testing.expectEqualStrings("exec", so.get("act").?.string);
+                    try std.testing.expectEqualStrings("done", so.get("status").?.string);
+                    try std.testing.expectEqualStrings(so.get("before_digest").?.string, so.get("after_digest").?.string);
+                }
+            }
 
             const trail = st_data.get("trail").?.array.items;
             if (trail.len > 0) {

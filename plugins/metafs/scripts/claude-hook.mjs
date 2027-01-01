@@ -32,7 +32,15 @@ try {
               permissionDecisionReason: res.reason,
             },
           }
-        : {}
+        : res.decision === "allow" && res.advisory
+          ? {
+              hookSpecificOutput: {
+                hookEventName: "PreToolUse",
+                permissionDecision: "allow",
+                additionalContext: res.advisory,
+              },
+            }
+          : {}
     );
   } else {
     emit({});

@@ -1,7 +1,7 @@
 {
   "name": "metafs",
-  "version": "2.0.2",
-  "description": "Replace slow cold git worktrees for parallel AI coding agents with MetaFS's three primitives — Isolation (sub-second CoW workspaces and clean branch export), Resource (dynamic port/slot bindings, pooled build leases, and --lock mutexes), and Cache (declarative warm_dirs CoW caching).",
+  "version": "2.1.0",
+  "description": "Replace slow cold git worktrees for parallel AI coding agents with MetaFS's four orthogonal dimensions — Isolation / Workspace (CoW workspaces, Snapshot DAG, and clean branch export), Cache / WarmDir (monotonic CoW build-cache reuse), Resource / Slot & Lease (dynamic port/KV slots, HostEnvelope-throttled pooled build leases, and --lock mutexes), and Trajectory / Step (Markov state digests, verified_commands, ZERO_PROGRESS_RETRY, and cost_priors).",
   "author": {
     "name": "MetaFS",
     "url": "https://metafs.metask.ai"
@@ -21,7 +21,7 @@
   "interface": {
     "displayName": "MetaFS",
     "shortDescription": "Sub-second CoW workspaces replacing git worktree for parallel coding agents",
-    "longDescription": "Provision isolated project-local CoW workspaces (<repo>/.metafs/), dynamic port/KV slot bindings, pooled build leases, dynamic --lock mutexes, declarative warm_dirs CoW caching, and atomic Git branch export without polluting your host repo.",
+    "longDescription": "Four-dimensional Git workspace orchestrator: Isolation / Workspace (<repo>/.metafs/ CoW trees, Snapshot DAG, and atomic branch export), Cache / WarmDir (declarative CoW build-cache reuse), Resource / Slot & Lease (dynamic port/KV slots, HostEnvelope-throttled pooled build leases, and --lock mutexes), and Trajectory / Step (Markov state digests, verified_commands, ZERO_PROGRESS_RETRY, and cost_priors).",
     "developerName": "MetaFS",
     "category": "Developer Tools",
     "capabilities": [
@@ -32,7 +32,7 @@
     "defaultPrompt": [
       "Show MetaFS workspace overview, active leases, and host cleanliness",
       "Prepare isolated MetaFS workspaces for parallel coding agents without git worktrees",
-      "Initialize MetaFS in this repository and explain the three-primitive workflow (Isolation, Resource, Cache)"
+      "Initialize MetaFS in this repository and explain the four-dimensional workflow (Isolation / Workspace, Cache / WarmDir, Resource / Slot & Lease, Trajectory / Step)"
     ],
     "logo": "./assets/logo.svg"
   }

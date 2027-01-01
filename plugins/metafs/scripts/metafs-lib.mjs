@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +18,45 @@ const fmtSnippet = (s, max = 96) => {
   const clean = String(s ?? "").replace(/\s+/g, " ").trim();
   return clean.length > max ? `${clean.slice(0, max - 3)}...` : clean;
 };
+const shortStateDigest = (d) =>
+  typeof d === "string" && d ? (d.startsWith("dirty:") ? d.slice(0, 18) : d.slice(0, 12)) : "unknown";
+const writeU64LE = (n) => {
+  const b = Buffer.allocUnsafe(8);
+  b.writeBigUInt64LE(BigInt(n), 0);
+  return b;
+};
+
+export function computeCommandId(argv) {
+  const h = crypto.createHash("sha256");
+  h.update(writeU64LE(argv.length));
+  for (const arg of argv) {
+    const ab = Buffer.from(String(arg), "utf8");
+    h.update(writeU64LE(ab.length));
+    h.update(ab);
+  }
+  return h.digest("hex").slice(0, 16);
+}
+
+export function sanitizeCommandPreview(argv) {
+  const parts = [];
+  let inLeadingEnv = true;
+  for (const raw of argv) {
+    const arg = String(raw);
+    if (inLeadingEnv && (arg === "env" || arg === "/usr/bin/env")) parts.push(arg);
+    else if (inLeadingEnv && /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) parts.push(`${arg.slice(0, arg.indexOf("=") + 1)}***`);
+    else { inLeadingEnv = false; parts.push(arg); }
+  }
+  const joined = parts.join(" "), buf = Buffer.from(joined, "utf8");
+  if (buf.length <= 240) return joined;
+  let end = 240;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  if (end < buf.length && (buf[end] & 0x80) !== 0) {
+    const b0 = buf[end];
+    const seqLen = (b0 & 0xe0) === 0xc0 ? 2 : (b0 & 0xf0) === 0xe0 ? 3 : (b0 & 0xf8) === 0xf0 ? 4 : 1;
+    if (end + seqLen > 240) return buf.subarray(0, end).toString("utf8");
+  }
+  return buf.subarray(0, 240).toString("utf8");
+}
 
 // 1. MetaFS Binary Discovery, Repo Probing & Worker Brief
 export function resolveMetafsBin() {
@@ -115,7 +155,7 @@ export function isMetaFsRepoSync(startDir, opts = {}) {
 }
 
 export function buildWorkerBrief({
-  name, nodeId = "", hostRoot, workPath, bindings, warmCache = null, ownerScope, doneCriteria, gitShim = "readonly", mode = "subagent", metafsBin = "metafs",
+  name, nodeId = "", hostRoot, workPath, bindings, warmCache = null, trajectory = null, ownerScope, doneCriteria, gitShim = "readonly", mode = "subagent", metafsBin = "metafs",
 }) {
   const shimMode = gitShim === "off" ? "off" : "readonly", shimFlag = `--git-shim=${shimMode}`;
   const jailMarker = `[metafs-jail v1 ws=${name} node=${nodeId || ""} shim=${shimMode} host=${encodeURIComponent(hostRoot)} work=${encodeURIComponent(workPath)}]`;
@@ -131,6 +171,22 @@ export function buildWorkerBrief({
     if (slots.length) bindingLines.push(`- Workspace slots (METAFS_SLOT_*): ${slots.map(([k, v]) => `${k}=${v}`).join(", ")}`);
   } else bindingLines.push("- Bindings: none (legacy slot=null)");
   if (Array.isArray(warmCache) && warmCache.length) bindingLines.push(`- Warm cache: ${warmCache.map((w) => `${w.path}=${w.status}(${w.reason})`).join(", ")}`);
+  if (trajectory && typeof trajectory === "object") {
+    const shortDigest = shortStateDigest(trajectory.state_digest);
+    if (Array.isArray(trajectory.verified_commands) && trajectory.verified_commands.length > 0) {
+      const cmds = trajectory.verified_commands.map((c) => `\`${c}\``).join(", ");
+      bindingLines.push(`- Verified at birth (\`${shortDigest}\`): ${cmds} — SKIP re-running unless you mutate files.`);
+    }
+    const heavyPriors = Array.isArray(trajectory.cost_priors)
+      ? trajectory.cost_priors.filter((p) => p && Number(p.max_proc_rss_mb) > 900)
+      : [];
+    if (heavyPriors.length > 0) {
+      const priors = heavyPriors
+        .map((p) => `\`${p.cmd_preview}\` (peak_rss=${p.max_proc_rss_mb}MB -> recommend \`--jobs <=${p.recommended_max_jobs}\`)`)
+        .join(", ");
+      bindingLines.push(`- Workload cost priors: ${priors} (cap \`--jobs\` to avoid OOM/thrashing).`);
+    }
+  }
   const handoff = mode === "swarm"
     ? `3. Post \`@coordinator [done] ws=${name} snap=<seq/sha> <concise summary + verification results>\` to the board.`
     : `3. Reply directly to the caller with: \`[done] ws=${name} snap=<seq/sha> <concise summary + verification results>\`.`;
@@ -1649,7 +1705,136 @@ function evaluateJailToolCallUncached(toolName, args, jail, callerCwd = "") {
 }
 
 // 8. Unified SessionStart, SubagentStart & PreToolUse Engines (AGY + Claude Code + Codex)
-function formatInsideWorkspaceContext(harness = "agy") {
+function hasLiveMetafsStateDb(hostRoot) {
+  if (!hostRoot) return false;
+  try {
+    const st = fs.statSync(path.join(hostRoot, ".metafs", "state.db"));
+    return st.isFile() && st.size >= 100;
+  } catch { return false; }
+}
+
+function formatWorkspaceTrajectoryLines(wsTarget, hostRoot) {
+  if (!wsTarget || !hasLiveMetafsStateDb(hostRoot)) return [];
+  const stRes = runMetafsJsonSync(["status", wsTarget], hostRoot, 1500);
+  const here = stRes.ok ? stRes.json?.data?.here : null;
+  if (!here || typeof here !== "object") return [];
+  const shortDig = shortStateDigest(here.state_digest);
+  const lines = [];
+  if (Array.isArray(here.verified_commands) && here.verified_commands.length > 0) {
+    lines.push(`[metafs] Verified at state_digest ${shortDig}: ${here.verified_commands.map((c) => `\`${c}\``).join(", ")} — skip re-running unless files change.`);
+  }
+  if (Array.isArray(here.failed_at_digest) && here.failed_at_digest.length > 0) {
+    const failed = here.failed_at_digest
+      .map((f) => `\`${f.cmd_preview}\` (${f.fail_count ?? 1}x${typeof f.last_exit_code === "number" ? `, exit=${f.last_exit_code}` : typeof f.last_term_signal === "number" ? `, sig=${f.last_term_signal}` : ""})`)
+      .join(", ");
+    lines.push(`[metafs] Failed at state_digest ${shortDig}: ${failed} — already failed at unchanged digest — mutate files/flags before retrying.`);
+  }
+  const heavyPriors = Array.isArray(here.cost_priors) ? here.cost_priors.filter((p) => p && Number(p.max_proc_rss_mb) > 900) : [];
+  if (heavyPriors.length > 0) {
+    const priors = heavyPriors
+      .map((p) => `\`${p.cmd_preview}\` (peak_rss=${p.max_proc_rss_mb}MB -> recommend --jobs <=${p.recommended_max_jobs})`)
+      .join(", ");
+    lines.push(`[metafs] Workload cost priors: ${priors} (cap \`--jobs\` to avoid OOM/thrashing).`);
+  }
+  return lines;
+}
+
+function extractPooledMetafsExecTargets(lex) {
+  if (!lex?.ok || (!lex.hasSpecialCmd && !lex.substitutions?.length)) return [];
+  const out = [];
+  const visit = (curLex, depth) => {
+    if (!curLex?.ok || depth > 3) return;
+    for (const seg of curLex.segments) {
+      for (const sub of seg.substitutions) visit(lexShellCommand(sub), depth + 1);
+      if (!seg.hasSpecialCmd) continue;
+      const tokens = seg.tokens, cmdIdx = peelCommandWrappers(tokens);
+      if (cmdIdx >= tokens.length) continue;
+      const shellScript = getShellCommandArg(tokens, cmdIdx);
+      if (shellScript !== null && baseName(tokens[cmdIdx]) !== "metafs") {
+        visit(lexShellCommand(shellScript), depth + 1);
+        continue;
+      }
+      if (baseName(tokens[cmdIdx]) !== "metafs") continue;
+      const subIdx = skipMetafsGlobalFlags(tokens, cmdIdx);
+      if (tokens[subIdx] !== "exec") continue;
+      const preSubFlags = tokens.slice(cmdIdx + 1, subIdx), subArgs = tokens.slice(subIdx + 1);
+      const sepIdx = subArgs.indexOf("--");
+      if (sepIdx < 0 || sepIdx + 1 >= subArgs.length) continue;
+      const headFlags = [...preSubFlags, ...subArgs.slice(0, sepIdx)];
+      if (headFlags.includes("--no-slot") || headFlags.includes("--dry-run")) continue;
+      const parsed = parseWsSubcmdArgs("exec", subArgs, "<ws>");
+      if (!parsed.targetWs) continue;
+      const childArgv = subArgs.slice(sepIdx + 1), argvs = [childArgv];
+      const innerIdx = peelCommandWrappers(childArgv);
+      const innerScript = innerIdx < childArgv.length ? getShellCommandArg(childArgv, innerIdx) : null;
+      if (innerScript !== null) {
+        const innerLex = lexShellCommand(innerScript);
+        if (innerLex.ok && innerLex.segments.length === 1 && innerLex.segments[0].tokens.length > 0) {
+          argvs.push(innerLex.segments[0].tokens);
+        }
+      }
+      out.push({ wsTarget: parsed.targetWs, argvs });
+    }
+  };
+  visit(lex, 0);
+  return out;
+}
+
+function extractDirectWorkspacePooledTarget(wsTarget, rawCmd, lex) {
+  if (!wsTarget || !lex?.ok || !lex.segments.length || isLightweightReadonlyLex(lex, { shim: "readonly" })) return null;
+  const argvs = [];
+  for (const seg of lex.segments) {
+    if (!seg.tokens.length) continue;
+    const cmdIdx = peelCommandWrappers(seg.tokens);
+    if (cmdIdx >= seg.tokens.length || baseName(seg.tokens[cmdIdx]) === "metafs") continue;
+    argvs.push(seg.tokens.slice(cmdIdx));
+    if (cmdIdx > 0) argvs.push(seg.tokens);
+  }
+  if (!argvs.length) return null;
+  const trimmed = rawCmd.trim();
+  if (trimmed) argvs.push(["sh", "-c", trimmed]);
+  return { wsTarget, argvs };
+}
+
+function findZeroProgressRetryAdvisory(hostRoot, targets) {
+  if (!targets.length || !hasLiveMetafsStateDb(hostRoot)) return null;
+  const statusByWs = new Map();
+  for (const t of targets) {
+    if (!t.wsTarget) continue;
+    let stRes = statusByWs.get(t.wsTarget);
+    if (stRes === undefined) {
+      stRes = runMetafsJsonSync(["status", t.wsTarget], hostRoot, 1500);
+      statusByWs.set(t.wsTarget, stRes);
+    }
+    const data = stRes?.ok ? stRes.json?.data : null;
+    const here = data?.here;
+    const failedList = Array.isArray(here?.failed_at_digest) ? here.failed_at_digest : [];
+    if (!failedList.length) continue;
+    const candIds = new Set(), candPreviews = new Set();
+    for (const argv of t.argvs) {
+      if (!Array.isArray(argv) || !argv.length) continue;
+      candIds.add(computeCommandId(argv));
+      candPreviews.add(sanitizeCommandPreview(argv));
+    }
+    const hit = failedList.find((f) => f && ((f.cmd_id && candIds.has(f.cmd_id)) || (f.cmd_preview && candPreviews.has(f.cmd_preview))));
+    if (hit) {
+      const wsLabel = data?.name || t.wsTarget;
+      const shortDig = shortStateDigest(here.state_digest);
+      const exitInfo = typeof hit.last_exit_code === "number" ? ` (exit=${hit.last_exit_code})`
+        : typeof hit.last_term_signal === "number" ? ` (sig=${hit.last_term_signal})` : "";
+      return `[metafs] ZERO_PROGRESS_RETRY WARNING: command \`${hit.cmd_preview}\` already failed ${hit.fail_count ?? 1}x${exitInfo} at unchanged state_digest \`${shortDig}\`; mutate files/flags or inspect \`metafs log ${wsLabel} --json\` before retrying.`;
+    }
+  }
+  return null;
+}
+
+function formatWorkspaceRuleLine(harness = "agy") {
+  return harness === "claude"
+    ? "[metafs] Follow skill `metafs-workspace`: never run `git init` in work/, never touch `<repo>/.metafs/` internals, and prefer CLI/env binding overrides over editing tracked files."
+    : "[metafs] Load skill `metafs-workspace` before starting servers/builds or mutating files; never run `git init` in work/.";
+}
+
+function formatInsideWorkspaceContext(harness = "agy", targetDir = "") {
   const nodeId = process.env.METAFS_NODE_ID, slot = process.env.METAFS_SLOT || "null", ns = process.env.METAFS_NAMESPACE || "n/a";
   const portBase = process.env.METAFS_PORT_BASE || "", portStride = process.env.METAFS_PORT_STRIDE || "", bindingsFile = process.env.METAFS_BINDINGS_FILE || "";
   let portsSummary = "";
@@ -1661,19 +1846,28 @@ function formatInsideWorkspaceContext(harness = "agy") {
     } catch { /* ignore */ }
   }
   const rangeStr = portBase && portStride ? ` port_range=${portBase}..${Number(portBase) + Number(portStride) - 1}` : "";
-  const ruleLine = harness === "claude"
-    ? "[metafs] Follow skill `metafs-workspace`: never run `git init` in work/, never touch `<repo>/.metafs/` internals, and prefer CLI/env binding overrides over editing tracked files."
-    : "[metafs] Load skill `metafs-workspace` before starting servers/builds or mutating files; never run `git init` in work/.";
+  const hostRoot = findHostRepoRootFromWorkspace(targetDir || process.env.METAFS_WORK_DIR || process.cwd(), bindingsFile);
+  const wsTarget = nodeId ? `id:${nodeId}` : (process.env.METAFS_NODE_NAME || "").trim();
+  const trajLines = formatWorkspaceTrajectoryLines(wsTarget, hostRoot);
   return [
     `[metafs] Active isolated workspace: node=${nodeId} slot=${slot} ns=${ns}${rangeStr}${portsSummary}`,
     bindingsFile ? `[metafs] Bindings file (0444): ${bindingsFile}` : null,
-    ruleLine,
+    ...trajLines,
+    formatWorkspaceRuleLine(harness),
   ].filter(Boolean).join("\n");
 }
 
 export function buildSessionContext(targetDir, { harness = "agy" } = {}) {
-  if (process.env.METAFS_NODE_ID) return formatInsideWorkspaceContext(harness);
+  if (process.env.METAFS_NODE_ID) return formatInsideWorkspaceContext(harness, targetDir);
   if (!targetDir) return null;
+  const inferredWs = inferWorkspaceFromCwd(targetDir);
+  if (inferredWs) {
+    return [
+      `[metafs] Active isolated workspace (inferred from cwd): node=${inferredWs.nodeId} work_path=${inferredWs.ownWorkReal}`,
+      ...formatWorkspaceTrajectoryLines(`id:${inferredWs.nodeId}`, inferredWs.hostRoot),
+      formatWorkspaceRuleLine(harness),
+    ].join("\n");
+  }
   const probe = isMetaFsRepoSync(targetDir);
   if (!probe.initialized) return null;
 
@@ -1706,12 +1900,13 @@ export function buildSessionContext(targetDir, { harness = "agy" } = {}) {
 
 export function buildSubagentContext(targetDir) {
   const childForkLine = "[metafs] You may fork helper child workspaces via `metafs create <child> --from <my-ws>` directly from work/ and remove them before finishing.";
-  if (process.env.METAFS_NODE_ID) return `${formatInsideWorkspaceContext("claude")}\n${childForkLine}`;
+  if (process.env.METAFS_NODE_ID) return `${formatInsideWorkspaceContext("claude", targetDir)}\n${childForkLine}`;
   const dir = targetDir || process.cwd();
   const inferredWs = inferWorkspaceFromCwd(dir);
   if (inferredWs) {
     return [
       `[metafs] Active isolated workspace (inferred from cwd): node=${inferredWs.nodeId} work_path=${inferredWs.ownWorkReal}`,
+      ...formatWorkspaceTrajectoryLines(`id:${inferredWs.nodeId}`, inferredWs.hostRoot),
       "[metafs] Stay strictly inside your assigned `work_path`; never edit the host repo or sibling workspaces, never run `git init` in `work/`, run builds/tests via `metafs exec <ws> --git-shim=readonly -- <cmd>`, and checkpoint via `metafs snap <ws> -m \"<msg>\" --json`.",
       childForkLine,
     ].join("\n");
@@ -1776,6 +1971,17 @@ export function evaluatePreToolUse(
   const fallbackDir = Array.isArray(workspacePaths) && workspacePaths[0] ? workspacePaths[0] : "";
   const targetDir = cwd || fallbackDir || (harness === "claude" ? process.cwd() : "");
 
+  const wantAdvisory = harness === "claude" || Boolean(metaOut && typeof metaOut === "object");
+  const attachAdvisory = (res, hostRoot, targets) => {
+    if (!wantAdvisory || res.decision !== "allow" || !targets.length) return res;
+    const advisory = findZeroProgressRetryAdvisory(hostRoot, targets);
+    if (advisory) {
+      res.advisory = advisory;
+      setMeta({ advisory });
+    }
+    return res;
+  };
+
   if (harness === "agy") {
     const jail = resolveConversationJail(conversationId, transcriptPath);
     if (jail) {
@@ -1783,6 +1989,13 @@ export function evaluatePreToolUse(
       try { res = evaluateJailToolCall(name, a, jail, targetDir); }
       catch { res = { decision: "deny", reason: "MetaFS jail: internal guard error (fail-closed)." }; }
       setMeta({ jailed: true, jailWs: jail.ws || "" });
+      if (wantAdvisory && res.decision === "allow" && SHELL_TOOLS.has(name) && !jail.invalid && !jail.missingWork) {
+        const cmdKey = SHELL_CMD_KEYS.find((k) => k in a && a[k] !== undefined) || "CommandLine";
+        const effCmd = res.overwrite?.[cmdKey] ?? extractShellCommand(a);
+        if (effCmd && hasLiveMetafsStateDb(jail.host)) {
+          attachAdvisory(res, jail.host, extractPooledMetafsExecTargets(lexShellCommand(effCmd)));
+        }
+      }
       return res;
     }
   }
@@ -1828,6 +2041,11 @@ export function evaluatePreToolUse(
           });
           if (pathDeny) return { decision: "deny", reason: pathDeny };
         }
+        if (wantAdvisory && wsRoots && hasLiveMetafsStateDb(wsRoots.hostRoot)) {
+          const explicitTargets = extractPooledMetafsExecTargets(preLex);
+          const directTarget = !explicitTargets.length && nodeId ? extractDirectWorkspacePooledTarget(`id:${nodeId}`, rawCmd, preLex) : null;
+          return attachAdvisory({ decision: "allow" }, wsRoots.hostRoot, explicitTargets.length ? explicitTargets : (directTarget ? [directTarget] : []));
+        }
       } else if (isWrite) {
         const rawPaths = extractWriteTargetPaths(a);
         const homeOnlyRoots = wsRoots || (() => {
@@ -1864,6 +2082,10 @@ export function evaluatePreToolUse(
         if (outerWriteDeny) {
           setMeta({ matched: "outer_metafs_exec_host_write", initialized: true });
           return { decision: "deny", reason: outerWriteDeny };
+        }
+        if (wantAdvisory && gitRoot) {
+          const explicitTargets = extractPooledMetafsExecTargets(preLex);
+          if (explicitTargets.length) return attachAdvisory({ decision: "allow" }, gitRoot, explicitTargets);
         }
       } else if (isWrite) {
         const rawPaths = extractWriteTargetPaths(a);

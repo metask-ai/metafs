@@ -79,6 +79,7 @@ pub const Probe = enum {
     step_snap_verified_bridge,
     step_lineage_cross_fork,
     step_prune_preserves_green_and_origin,
+    step_zero_progress_retry,
     slot_foreign_domain_isolated,
     resource_lock_contended_or_reclaimed,
 };

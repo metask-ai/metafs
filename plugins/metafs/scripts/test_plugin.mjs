@@ -10,11 +10,13 @@ import {
   buildSessionContext,
   buildSubagentContext,
   buildWorkerBrief,
+  computeCommandId,
   containsForbiddenWorkspaceShellPath,
   detectWorktreeIntercept,
   evaluateJailToolCall,
   evaluatePreToolUse,
   resolveMetafsBin,
+  sanitizeCommandPreview,
 } from "./metafs-lib.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -507,11 +509,24 @@ function testInProcessUnifiedGuardrails(tmpRoot, metafsBin) {
       slots: { region: "us-east", "server.ip": "10.0.1.10" },
     },
     warmCache: [{ path: "target", status: "hit", reason: "seeded_from_warm" }],
+    trajectory: {
+      state_digest: "0123456789abcdef0123456789abcdef01234567",
+      verified_commands: ["zig fmt --check src/", "zig build test"],
+      cost_priors: [
+        { cmd_id: "c1", cmd_preview: "zig build -Doptimize=ReleaseSafe", runs: 2, max_proc_rss_mb: 2200, max_run_ms: 8000, recommended_max_jobs: 4 },
+        { cmd_id: "c2", cmd_preview: "zig fmt --check src/", runs: 5, max_proc_rss_mb: 120, max_run_ms: 50, recommended_max_jobs: 8 },
+      ],
+    },
     ownerScope: "src/",
     doneCriteria: "pass tests",
     mode: "subagent",
   });
   assert.ok(brief.includes("region=us-east") && brief.includes("server.ip=10.0.1.10") && brief.includes("- Warm cache: target=hit(seeded_from_warm)"));
+  assert.ok(brief.includes("- Verified at birth (`0123456789ab`): `zig fmt --check src/`, `zig build test` — SKIP re-running unless you mutate files."));
+  assert.ok(brief.includes("- Workload cost priors: `zig build -Doptimize=ReleaseSafe` (peak_rss=2200MB -> recommend `--jobs <=4`) (cap `--jobs` to avoid OOM/thrashing)."));
+  assert.ok(!brief.includes("peak_rss=120MB"));
+  assert.equal(sanitizeCommandPreview(["env", "SECRET_KEY=abc", "zig", "build"]), "env SECRET_KEY=*** zig build");
+  assert.notEqual(computeCommandId(["a b", "c"]), computeCommandId(["a", "b c"]));
 
   fs.rmSync(workDir, { recursive: true, force: true });
   withTestEnv(baseEnv, () => {
@@ -675,6 +690,72 @@ async function testMcpServerAndStudio(repoDir, testEnv, gitEnv) {
     const afterRm = (await client.callTool("app_studio_state", { cwd: repoDir, include_deleted: true })).result.structuredContent;
     assert.equal(afterRm.summary.workspace_count, 0);
     assert.ok(afterRm.deleted?.some((d) => d.name === "w-parser"));
+
+    // Active Markov push end-to-end across `metafs_prepare_worker`, `SessionStart`, `SubagentStart`, Claude `PreToolUse`, and AGY `pre-tool-use.mjs` stdout purity.
+    execFileSync(
+      "sh",
+      [
+        "-c",
+        '"$METAFS_BIN" create w-traj --json >/dev/null && "$METAFS_BIN" exec w-traj -- sh -c "true" && "$METAFS_BIN" snap w-traj -m "verified-base" --json >/dev/null && ("$METAFS_BIN" exec w-traj -- sh -c "exit 9" || true) && ("$METAFS_BIN" exec w-traj -- sh -c "exit 9" || true)',
+      ],
+      { cwd: repoDir, env: cleanHostEnv(testEnv), stdio: "pipe" }
+    );
+    const childTraj = await callJson("metafs_prepare_worker", {
+      cwd: repoDir,
+      name: "w-child-traj",
+      from: "w-traj",
+      owner_scope: "src/",
+      done_criteria: "done",
+    });
+    assert.equal(childTraj.ok, true);
+    assert.ok(Array.isArray(childTraj.trajectory?.verified_commands) && childTraj.trajectory.verified_commands.includes("sh -c true"));
+    assert.ok(childTraj.worker_brief.includes("`sh -c true` — SKIP re-running unless you mutate files."));
+
+    const trajSt = JSON.parse(execFileSync(testEnv.METAFS_BIN, ["status", "w-traj", "--json"], { cwd: repoDir, env: cleanHostEnv(testEnv), encoding: "utf8" }));
+    const trajNodeId = trajSt.data.node_id, trajWorkPath = trajSt.data.work_path;
+    withTestEnv({ ...testEnv, METAFS_NODE_ID: trajNodeId, METAFS_WORK_DIR: trajWorkPath }, () => {
+      const ss = buildSessionContext(trajWorkPath, { harness: "claude" }) || "";
+      assert.ok(ss.includes("skip re-running unless files change") && ss.includes("already failed at unchanged digest — mutate files/flags before retrying"));
+    });
+    withTestEnv(testEnv, () => {
+      const sub = buildSubagentContext(trajWorkPath) || "";
+      assert.ok(sub.includes("skip re-running unless files change") && sub.includes("already failed at unchanged digest — mutate files/flags before retrying"));
+      const advHost = evaluatePreToolUse({ harness: "claude", cwd: repoDir, toolName: "Bash", args: { command: 'metafs exec w-traj -- sh -c "exit 9"' } });
+      assert.equal(advHost.decision, "allow");
+      assert.match(advHost.advisory || "", /^\[metafs\] ZERO_PROGRESS_RETRY WARNING:.*sh -c exit 9.*2x/);
+      const advWs = evaluatePreToolUse({ harness: "claude", cwd: trajWorkPath, toolName: "Bash", args: { command: "exit 9" } });
+      assert.equal(advWs.decision, "allow");
+      assert.match(advWs.advisory || "", /^\[metafs\] ZERO_PROGRESS_RETRY WARNING:/);
+      const noAdv = evaluatePreToolUse({ harness: "claude", cwd: repoDir, toolName: "Bash", args: { command: 'metafs exec w-traj --no-slot -- sh -c "exit 9"' } });
+      assert.equal(noAdv.advisory, undefined);
+    });
+
+    // Subprocess verification: Claude PreToolUse emits `additionalContext` while AGY `pre-tool-use.mjs` strips `advisory`!
+    const ccAdvOut = JSON.parse(
+      execFileSync(process.execPath, [path.join(PLUGIN_DIR, "scripts", "claude-hook.mjs"), "pre-tool-use"], {
+        cwd: PLUGIN_DIR,
+        input: JSON.stringify({ cwd: repoDir, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'metafs exec w-traj -- sh -c "exit 9"' } }),
+        encoding: "utf8",
+        env: cleanHostEnv(testEnv),
+      }).trim()
+    );
+    assert.equal(ccAdvOut.hookSpecificOutput?.permissionDecision, "allow");
+    assert.match(ccAdvOut.hookSpecificOutput?.additionalContext || "", /^\[metafs\] ZERO_PROGRESS_RETRY WARNING:/);
+
+    const agyAdvOut = JSON.parse(
+      execFileSync(process.execPath, [path.join(PLUGIN_DIR, "scripts", "pre-tool-use.mjs")], {
+        cwd: PLUGIN_DIR,
+        input: JSON.stringify({ cwd: repoDir, toolCall: { name: "run_command", args: { CommandLine: 'metafs exec w-traj -- sh -c "exit 9"' } } }),
+        encoding: "utf8",
+        env: cleanHostEnv(testEnv),
+      }).trim()
+    );
+    assert.deepEqual(agyAdvOut, { decision: "allow" });
+
+    for (const wsCleanup of ["w-child-traj", "w-traj"]) {
+      const rmRes = await client.callTool("app_studio_action", { cwd: repoDir, action: "rm", ws: wsCleanup, discard_unexported: true, dry_run: false });
+      assert.equal(rmRes.result.isError, false);
+    }
 
     const refsOut = runSubprocess("git", ["for-each-ref", "refs/metafs"], { cwd: repoDir, env: gitEnv, encoding: "utf8" });
     assert.equal(refsOut.trim(), "", "Expected 0 refs/metafs after rm");

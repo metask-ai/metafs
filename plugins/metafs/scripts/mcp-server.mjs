@@ -12,7 +12,10 @@ import {
   runMetafsJson,
 } from "./metafs-lib.mjs";
 
-const SERVER_INFO = { name: "metafs-core", version: "2.0.2" };
+const SERVER_INFO = {
+  name: "metafs-core",
+  version: "2.1.0",
+};
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
 
 const STUDIO_RESOURCE_URI = "ui://metafs/studio.html";
@@ -477,16 +480,20 @@ async function handlePrepareWorker(args) {
     );
   }
   const data = res.json.data || {};
+  const isDryRun = Boolean(res.json.dry_run);
+  const statusRes = isDryRun ? null : await runMetafsJson(["status", name], ctx.gitRoot, 3000);
+  const trajectory = statusRes?.ok ? (statusRes.json?.data?.here ?? null) : null;
   const workPath = data.work_path || `<dry-run:${name}/work>`;
   return toolJsonResult({
     ok: true,
-    dry_run: Boolean(res.json.dry_run),
+    dry_run: isDryRun,
     op_id: res.json.op_id ?? null,
     node_id: data.node_id ?? null,
     name,
     work_path: workPath,
     bindings: data.bindings ?? null,
     warm_cache: data.warm_cache ?? null,
+    trajectory,
     effects: res.json.effects ?? null,
     warnings: res.json.warnings ?? [],
     recommended_subagent_call: { TypeName: "self", Workspace: "inherit" },
@@ -498,6 +505,7 @@ async function handlePrepareWorker(args) {
       workPath,
       bindings: data.bindings || null,
       warmCache: data.warm_cache ?? null,
+      trajectory,
       ownerScope,
       doneCriteria,
       gitShim,

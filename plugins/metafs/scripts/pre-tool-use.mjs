@@ -36,11 +36,15 @@ try {
     ts: Date.now(),
     conv: input.conversationId || "",
     tool: toolName,
+    ...(meta.advisory ? { advisory: true } : {}),
     ...(meta.jailed
       ? { jailed: true, jailWs: meta.jailWs || "", decision: result.decision, overwritten: Boolean(result.overwrite) }
       : { matched: meta.matched ?? null, initialized: Boolean(meta.initialized), decision: result.decision }),
   });
-  emit(result);
+  const agyOut = { decision: result.decision };
+  if (result.reason !== undefined) agyOut.reason = result.reason;
+  if (result.overwrite !== undefined) agyOut.overwrite = result.overwrite;
+  emit(agyOut);
 } catch {
   emit({ decision: "allow" });
 }

@@ -185,6 +185,8 @@ pub const findOriginStepIdForSnapshot = steps.findOriginStepIdForSnapshot;
 pub const listRecentSteps = steps.listRecentSteps;
 pub const listRepoSteps = steps.listRepoSteps;
 pub const listObservedStepsForDigest = steps.listObservedStepsForDigest;
+pub const WorkloadCostRow = steps.WorkloadCostRow;
+pub const listTopRepoWorkloadCosts = steps.listTopRepoWorkloadCosts;
 pub const traceLineageSteps = steps.traceLineageSteps;
 
 // Global build concurrency slot pool
@@ -287,7 +289,7 @@ test "sqlite compile options and v2 version constants" {
     try std.testing.expect(isLoadExtensionOmitted());
     try std.testing.expect(!isFts5Enabled());
     try std.testing.expectEqual(@as(u32, 2), core.schema_version);
-    try std.testing.expectEqualStrings("2.0.2", core.app_version);
+    try std.testing.expectEqualStrings("2.1.0", core.app_version);
 }
 
 test "Db.openFileReadOnlyImmutable reads WAL DB without creating -shm" {

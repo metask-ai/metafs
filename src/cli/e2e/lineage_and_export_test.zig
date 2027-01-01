@@ -17,6 +17,7 @@ const HostGitSnapshot = oracle.HostGitSnapshot;
 const parseJsonTree = oracle.parseJsonTree;
 const assertV2OkEnvelope = oracle.assertV2OkEnvelope;
 const countRefsUnder = oracle.countRefsUnder;
+const runMetafsSubproc = oracle.runMetafsSubproc;
 const Dir = std.Io.Dir;
 
 test "E2E Lineage 1: dirty-world create/fork/snap/restore Markov chain, --snap-first, divergent branch/<seq>, 4-facet isolation, and verified bridge" {
@@ -133,13 +134,114 @@ test "E2E Lineage 1: dirty-world create/fork/snap/restore Markov chain, --snap-f
         try std.testing.expect(j.value.object.get("data").?.object.get("unchanged").?.bool);
     }
 
-    // 4. Clean `fork deadbee child-verified` inherits `here.verified == true` immediately + cross-fork `origin_step_id`!
+    // 4. Clean `fork deadbee child-verified` inherits `here.verified == true` + `verified_commands` immediately + cross-fork `origin_step_id`!
     try h.runCliOk(&.{ "metafs", "fork", "deadbee", "child-verified", "--json" });
     try h.assertCausalTrajectory("child-verified", .{
         .expect_restorable = true,
         .expect_verified = true,
         .require_cross_node_origin = true,
     });
+    {
+        const test_bin = std.mem.span(std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin);
+        var child_ver_work: []u8 = undefined;
+        {
+            const rs0 = try h.runCli(&.{ "metafs", "status", "child-verified", "--json" });
+            defer rs0.deinit(gpa);
+            var js0 = try parseJsonTree(gpa, rs0.stdout);
+            defer js0.deinit();
+            const d0 = try assertV2OkEnvelope(js0.value, "status");
+            child_ver_work = try gpa.dupe(u8, d0.get("work_path").?.string);
+            const vcmds0 = d0.get("here").?.object.get("verified_commands").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), vcmds0.len);
+            try std.testing.expect(std.mem.indexOf(u8, vcmds0[0].string, "local-build-out/out.o") != null);
+            try std.testing.expectEqual(@as(usize, 0), d0.get("here").?.object.get("failed_at_digest").?.array.items.len);
+        }
+        defer gpa.free(child_ver_work);
+
+        // Active Markov push & pipe-purity test:
+        // Run a deterministic failing command twice at unchanged `state_digest`, verifying ZERO extra bytes on child stdout/stderr!
+        const gated_script = "printf 'PURE_OUT\\n'; printf 'PURE_ERR\\n' >&2; test -f eph-tmp/pass.flag";
+        inline for (.{ 1, 2 }) |attempt| {
+            var rf = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+                "exec", "child-verified", "--", "sh", "-c", gated_script,
+            });
+            defer rf.deinit(gpa);
+            try std.testing.expectEqual(@as(u8, 1), rf.exit_code);
+            try std.testing.expectEqualStrings("PURE_OUT\n", rf.stdout);
+            try std.testing.expectEqualStrings("PURE_ERR\n", rf.stderr);
+
+            const rs = try h.runCli(&.{ "metafs", "status", "child-verified", "--json" });
+            defer rs.deinit(gpa);
+            var js = try parseJsonTree(gpa, rs.stdout);
+            defer js.deinit();
+            const here_o = js.value.object.get("data").?.object.get("here").?.object;
+            const fad = here_o.get("failed_at_digest").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), fad.len);
+            try std.testing.expectEqual(@as(i64, attempt), fad[0].object.get("fail_count").?.integer);
+            const warns = js.value.object.get("warnings").?.array.items;
+            if (attempt == 1) {
+                try std.testing.expectEqual(@as(usize, 0), warns.len);
+            } else {
+                try std.testing.expectEqual(@as(usize, 1), warns.len);
+                try std.testing.expect(std.mem.startsWith(u8, warns[0].string, "ZERO_PROGRESS_RETRY:"));
+                try std.testing.expect(here_o.get("cost_priors").?.array.items.len >= 1);
+            }
+        }
+        // Human `status` & `log` surface `verified_cmds`, `failed_at_digest`, stderr warning, and ` zero_progress_retry=true`.
+        {
+            const rhs = try h.runCli(&.{ "metafs", "status", "child-verified" });
+            defer rhs.deinit(gpa);
+            try std.testing.expect(std.mem.indexOf(u8, rhs.stdout, "verified_cmds:") != null);
+            try std.testing.expect(std.mem.indexOf(u8, rhs.stdout, "failed_at_digest:") != null);
+            try std.testing.expect(std.mem.indexOf(u8, rhs.stderr, "warning: ZERO_PROGRESS_RETRY:") != null);
+
+            const rlj = try h.runCli(&.{ "metafs", "log", "child-verified", "--limit", "5", "--json" });
+            defer rlj.deinit(gpa);
+            var jlj = try parseJsonTree(gpa, rlj.stdout);
+            defer jlj.deinit();
+            const lsteps = jlj.value.object.get("data").?.object.get("steps").?.array.items;
+            try std.testing.expect(lsteps[0].object.get("zero_progress_retry").?.bool);
+            try std.testing.expect(!lsteps[1].object.get("zero_progress_retry").?.bool);
+
+            const rlh = try h.runCli(&.{ "metafs", "log", "child-verified", "--limit", "5" });
+            defer rlh.deinit(gpa);
+            try std.testing.expect(std.mem.indexOf(u8, rlh.stdout, " zero_progress_retry=true\n") != null);
+        }
+        // Flip ephemeral `eph-tmp/pass.flag` (leaves `state_digest` unchanged!) and re-run same command -> clears `failed_at_digest` & warning!
+        try h.writeFile(child_ver_work, "eph-tmp/pass.flag", "ok\n");
+        {
+            var rp = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+                "exec", "child-verified", "--", "sh", "-c", gated_script,
+            });
+            defer rp.deinit(gpa);
+            try std.testing.expectEqual(@as(u8, 0), rp.exit_code);
+            try std.testing.expectEqualStrings("PURE_OUT\n", rp.stdout);
+            try std.testing.expectEqualStrings("PURE_ERR\n", rp.stderr);
+
+            const rs = try h.runCli(&.{ "metafs", "status", "child-verified", "--json" });
+            defer rs.deinit(gpa);
+            var js = try parseJsonTree(gpa, rs.stdout);
+            defer js.deinit();
+            const here_o = js.value.object.get("data").?.object.get("here").?.object;
+            try std.testing.expectEqual(@as(usize, 0), here_o.get("failed_at_digest").?.array.items.len);
+            try std.testing.expectEqual(@as(usize, 0), js.value.object.get("warnings").?.array.items.len);
+            try std.testing.expectEqual(@as(usize, 2), here_o.get("verified_commands").?.array.items.len);
+        }
+        // Fail another command at clean digest, then edit `src.txt` -> mutating `state_digest` clears `failed_at_digest`!
+        {
+            var rf2 = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+                "exec", "child-verified", "--", "sh", "-c", "exit 7",
+            });
+            defer rf2.deinit(gpa);
+            try std.testing.expectEqual(@as(u8, 7), rf2.exit_code);
+            try h.writeFile(child_ver_work, "src.txt", "edited-clears-failed-digest\n");
+            const rs = try h.runCli(&.{ "metafs", "status", "child-verified", "--json" });
+            defer rs.deinit(gpa);
+            var js = try parseJsonTree(gpa, rs.stdout);
+            defer js.deinit();
+            try std.testing.expectEqual(@as(usize, 0), js.value.object.get("data").?.object.get("here").?.object.get("failed_at_digest").?.array.items.len);
+        }
+    }
 
     // Dirty `deadbee` and fork `child-autosnap` -> triggers `auto_snap_source` (`deadbee@ckpt-2`).
     try h.writeFile(dead_work, "src.txt", "deadbee-dirty-autosnap\n");
@@ -247,6 +349,7 @@ test "E2E Lineage 1: dirty-world create/fork/snap/restore Markov chain, --snap-f
         .restore_zero_diff_write_tree,
         .step_snap_verified_bridge,
         .step_lineage_cross_fork,
+        .step_zero_progress_retry,
         .rm_complete_o1,
     });
 }

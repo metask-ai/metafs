@@ -519,6 +519,65 @@ pub fn listObservedStepsForDigest(allocator: std.mem.Allocator, db: *Db, node_id
     return rows;
 }
 
+pub const WorkloadCostRow = struct {
+    cmd_id: []u8,
+    cmd_preview: []u8,
+    runs: u32,
+    max_proc_rss_mb: i64,
+    max_run_ms: ?i64,
+
+    pub fn deinit(self: *WorkloadCostRow, allocator: std.mem.Allocator) void {
+        allocator.free(self.cmd_id);
+        allocator.free(self.cmd_preview);
+    }
+};
+
+/// Queries top-N distinct `cmd_id` completed `exec` workloads for `repo_id`, ordered by peak RSS
+/// descending then most recent execution descending (`cost_priors` projection).
+pub fn listTopRepoWorkloadCosts(
+    allocator: std.mem.Allocator,
+    db: *Db,
+    repo_id: []const u8,
+    limit: u32,
+) Error![]WorkloadCostRow {
+    if (repo_id.len == 0) return error.InvalidInput;
+    if (limit == 0 or !(try db.hasTable("steps"))) {
+        return allocator.alloc(WorkloadCostRow, 0) catch return error.OutOfMemory;
+    }
+    var stmt = try db.prepare(
+        "SELECT cmd_id, COALESCE(MAX(cmd_preview), ''), COUNT(*), MAX(max_proc_rss_mb), MAX(run_ms) " ++
+            "FROM steps WHERE repo_id = ?1 AND act = 'exec' AND status = 'done' " ++
+            "AND cmd_id IS NOT NULL AND cmd_id != '' AND max_proc_rss_mb IS NOT NULL " ++
+            "GROUP BY cmd_id ORDER BY MAX(max_proc_rss_mb) DESC, MAX(started_at_ms) DESC LIMIT ?2;",
+    );
+    defer stmt.deinit();
+    try stmt.bindText(1, repo_id);
+    try stmt.bindInt64(2, @intCast(limit));
+
+    var out: std.ArrayList(WorkloadCostRow) = .empty;
+    errdefer {
+        for (out.items) |*r| r.deinit(allocator);
+        out.deinit(allocator);
+    }
+    while (try stmt.step()) {
+        const cid = try stmt.columnTextDupe(allocator, 0);
+        errdefer allocator.free(cid);
+        const cprev = try stmt.columnTextDupe(allocator, 1);
+        errdefer allocator.free(cprev);
+        const runs_i64 = @max(@as(i64, 0), stmt.columnInt64(2));
+        const runs: u32 = @intCast(@min(runs_i64, std.math.maxInt(u32)));
+        try core.rv.require(cid.len > 0 and runs >= 1, "workload_cost_row_nonempty");
+        out.append(allocator, .{
+            .cmd_id = cid,
+            .cmd_preview = cprev,
+            .runs = runs,
+            .max_proc_rss_mb = stmt.columnInt64(3),
+            .max_run_ms = stmt.columnOptInt64(4),
+        }) catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+}
+
 /// Returns reverse-chronological causal step lineage across `origin_step_id` parent workspaces (depth <= 32).
 pub fn traceLineageSteps(allocator: std.mem.Allocator, db: *Db, node_id: []const u8, limit: u32) Error![]StepRecord {
     if (node_id.len == 0) return error.InvalidInput;

@@ -352,7 +352,7 @@ test "v1 command emits CLI_V1_REMOVED with JSON v2 error envelope" {
     try std.testing.expectEqualStrings("CLI_V1_REMOVED", parsed.value.@"error".code);
 }
 
-test "root --help, help config, sys warm --help, and create --help emit rich 3-primitive docs" {
+test "root --help, help config, sys warm --help, and create --help emit rich 4-dimension docs" {
     const gpa = std.testing.allocator;
     {
         var out_buf: [8192]u8 = undefined;
@@ -362,9 +362,11 @@ test "root --help, help config, sys warm --help, and create --help emit rich 3-p
         const argv = [_][:0]const u8{ "metafs", "--help" };
         try std.testing.expectEqual(core.ExitCode.ok, run(&argv, &out_w, &err_w));
         const txt = out_w.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, txt, "Four-dimensional") != null);
         try std.testing.expect(std.mem.indexOf(u8, txt, "Isolation:") != null);
-        try std.testing.expect(std.mem.indexOf(u8, txt, "Resource:") != null);
         try std.testing.expect(std.mem.indexOf(u8, txt, "Cache:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "Resource:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "Trajectory:") != null);
         try std.testing.expect(std.mem.indexOf(u8, txt, "metafs help config") != null);
     }
     {

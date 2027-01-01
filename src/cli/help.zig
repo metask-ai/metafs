@@ -11,8 +11,8 @@ fn stripUsagePrefix(comptime s: []const u8) []const u8 {
 }
 
 pub const root_usage =
-    "metafs - CoW workspace, resource, and cache orchestrator for Git (CLI v2)\n\n" ++
-    "Isolation:\n" ++
+    "metafs - Four-dimensional Git workspace, cache, resource, and trajectory orchestrator (CLI v2)\n\n" ++
+    "Isolation: (Workspace & Snapshot DAG)\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.sys_init) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.create) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.fork) ++ "\n" ++
@@ -22,20 +22,20 @@ pub const root_usage =
     "  " ++ stripUsagePrefix(args_mod.usage.rm) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.pin) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.unpin) ++ "\n\n" ++
-    "Resource:\n" ++
+    "Cache: (WarmDir)\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.sys_warm) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.sys_gc) ++ "\n\n" ++
+    "Resource: (Slot, Lease & HostEnvelope)\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.exec) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.try_cmd) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.leases) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.sys_lease_revoke) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.sys_resources_ls) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.sys_resources_release) ++ "\n\n" ++
-    "Cache:\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.sys_warm) ++ "\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.sys_gc) ++ "\n\n" ++
-    "Observe & Repair:\n" ++
-    "  " ++ stripUsagePrefix(args_mod.usage.ls) ++ "\n" ++
+    "Trajectory: (Step, Observe & Repair)\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.status) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.log) ++ "\n" ++
+    "  " ++ stripUsagePrefix(args_mod.usage.ls) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.show) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.diff) ++ "\n" ++
     "  " ++ stripUsagePrefix(args_mod.usage.refs) ++ "\n" ++
@@ -195,11 +195,13 @@ const help_diff =
     "Pass `--stat` for a compact file summary.\n";
 
 const help_status =
-    "Shows workspace state, base/cursor SHAs, dirty summary, restorable/verified state digest, assigned ports/slots, and active warnings.\n";
+    "Shows workspace state, base/cursor SHAs, dirty summary, Markov state digest (`verified_commands`, `failed_at_digest`,\n" ++
+    "`cost_priors`), assigned ports/slots, active build lease, and `ZERO_PROGRESS_RETRY` / binding warnings.\n";
 
 const help_log =
     "Shows reverse-chronological causal Step history for `<ws>` (active or deleted before GC), walking parent workspace\n" ++
-    "`origin_step_id` lineage across forks with per-step state digests, warm-seed outcomes, and wait/run/CPU/RSS cost telemetry.\n" ++
+    "`origin_step_id` lineage across forks with per-step state digests, `zero_progress_retry` detection, warm-seed outcomes,\n" ++
+    "and wait/run/CPU/RSS cost telemetry.\n" ++
     "Pass `--limit <1..500>` (default: 20) and `--json` for structured step receipts.\n";
 
 const help_ls =

@@ -470,7 +470,11 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
     };
     defer step_view.deinit(a);
     const active_lease = findActiveWorkspaceLease(a, env.io, &ctx, &ws);
-    const warnings = obs.bview.warnings();
+    var merged_warnings: std.ArrayList([]const u8) = .empty;
+    defer merged_warnings.deinit(a);
+    for (obs.bview.warnings()) |w| merged_warnings.append(a, w) catch return .general_error;
+    for (step_view.warnings) |w| merged_warnings.append(a, w) catch return .general_error;
+    const warnings = merged_warnings.items;
 
     if (env.json) {
         return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
