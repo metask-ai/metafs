@@ -4,132 +4,165 @@
 const std = @import("std");
 const core = @import("core");
 
-pub const runner = @import("runner.zig");
-pub const refs = @import("refs.zig");
-pub const base = @import("base.zig");
-pub const seeds = @import("seeds.zig");
-pub const index_fast = @import("index_fast.zig");
-pub const checkpoint = @import("checkpoint.zig");
-pub const rollback = @import("rollback.zig");
-pub const export_branch = @import("export_branch.zig");
+// Internal implementation modules (kept private so tests/callers cannot couple to internal stages).
+const runner_mod = @import("runner.zig");
+const refs_mod = @import("refs.zig");
+const base_mod = @import("base.zig");
+const seeds_mod = @import("seeds.zig");
+const index_reader = @import("index_reader.zig");
+const checkpoint_mod = @import("checkpoint.zig");
+const rollback_mod = @import("rollback.zig");
+const export_branch_mod = @import("export_branch.zig");
+
+// Narrow compatibility namespaces strictly limited to existing Wave 2 `src/cli/` call sites.
+pub const runner = struct {
+    pub const stripPathDir = runner_mod.stripPathDir;
+    pub const probeWorkTreeIgnoreCase = runner_mod.probeWorkTreeIgnoreCase;
+    pub const matchGlob = runner_mod.matchGlob;
+    pub const runHostGitWithEnv = runner_mod.runHostGitWithEnv;
+    pub const matchesAnyExcludePattern = runner_mod.matchesAnyExcludePattern;
+    pub const normalizeRelPath = runner_mod.normalizeRelPath;
+};
+
+pub const refs = struct {
+    pub const listMetafsRefs = refs_mod.listMetafsRefs;
+    pub const walkOwnedCommitsForRebuildWithLegacy = refs_mod.walkOwnedCommitsForRebuildWithLegacy;
+};
+
+pub const rollback = struct {
+    pub const verifyIndexWriteTreeMatches = rollback_mod.verifyIndexWriteTreeMatches;
+};
 
 // Runner & common helpers
-pub const GitEnv = runner.GitEnv;
-pub const GitError = runner.GitError;
-pub const RunResult = runner.RunResult;
-pub const TempIndex = runner.TempIndex;
-pub const zero_sha = runner.zero_sha;
-pub const runExtGit = runner.runExtGit;
-pub const runExtGitWithStdin = runner.runExtGitWithStdin;
-pub const runGitAddAll = runner.runGitAddAll;
-pub const runHostGit = runner.runHostGit;
-pub const runBareGit = runner.runBareGit;
-pub const runBareGitWithStdin = runner.runBareGitWithStdin;
-pub const runGitInCwd = runner.runGitInCwd;
-pub const formatHiddenCheckpointRef = runner.formatHiddenCheckpointRef;
-pub const formatHiddenBaseRef = runner.formatHiddenBaseRef;
-pub const formatHiddenHeadRef = runner.formatHiddenHeadRef;
-pub const formatBranchRef = runner.formatBranchRef;
-pub const formatHiddenPinRef = runner.formatHiddenPinRef;
-pub const updateRefCas = runner.updateRefCas;
-pub const deleteRefCas = runner.deleteRefCas;
-pub const resolveTreeSha = runner.resolveTreeSha;
-pub const parseShaHex = runner.parseShaHex;
-pub const isZeroSha = runner.isZeroSha;
-pub const copyFilePreserveMtime = runner.copyFilePreserveMtime;
+pub const GitEnv = runner_mod.GitEnv;
+pub const GitError = runner_mod.GitError;
+pub const RunResult = runner_mod.RunResult;
+pub const TempIndex = runner_mod.TempIndex;
+pub const zero_sha = runner_mod.zero_sha;
+pub const runExtGit = runner_mod.runExtGit;
+pub const runExtGitWithStdin = runner_mod.runExtGitWithStdin;
+pub const runGitAddAll = runner_mod.runGitAddAll;
+pub const runHostGit = runner_mod.runHostGit;
+pub const runHostGitWithEnv = runner_mod.runHostGitWithEnv;
+pub const runBareGit = runner_mod.runBareGit;
+pub const runBareGitWithStdin = runner_mod.runBareGitWithStdin;
+pub const runGitInCwd = runner_mod.runGitInCwd;
+pub const stripPathDir = runner_mod.stripPathDir;
+pub const probeWorkTreeIgnoreCase = runner_mod.probeWorkTreeIgnoreCase;
+pub const formatHiddenCheckpointRef = runner_mod.formatHiddenCheckpointRef;
+pub const formatHiddenBaseRef = runner_mod.formatHiddenBaseRef;
+pub const formatHiddenHeadRef = runner_mod.formatHiddenHeadRef;
+pub const formatBranchRef = runner_mod.formatBranchRef;
+pub const formatHiddenPinRef = runner_mod.formatHiddenPinRef;
+pub const updateRefCas = runner_mod.updateRefCas;
+pub const deleteRefCas = runner_mod.deleteRefCas;
+pub const resolveTreeSha = runner_mod.resolveTreeSha;
+pub const parseShaHex = runner_mod.parseShaHex;
+pub const isZeroSha = runner_mod.isZeroSha;
+pub const copyFilePreserveMtime = runner_mod.copyFilePreserveMtime;
 
 // MetaFS v2 refs, trailers, revision resolution, and cache rebuild
-pub const RefEntry = refs.RefEntry;
-pub const CommitMeta = refs.CommitMeta;
-pub const RebuiltSnapshot = refs.RebuiltSnapshot;
-pub const RebuildResult = refs.RebuildResult;
-pub const formatBaseRef = refs.formatBaseRef;
-pub const formatHeadRef = refs.formatHeadRef;
-pub const formatCursorRef = refs.formatCursorRef;
-pub const formatCursorNextRef = refs.formatCursorNextRef;
-pub const formatUserPinRef = refs.formatUserPinRef;
-pub const freeRefEntries = refs.freeRefEntries;
-pub const listMetafsRefs = refs.listMetafsRefs;
-pub const readRefIfExists = refs.readRefIfExists;
-pub const pinRefCas = refs.pinRefCas;
-pub const unpinRefCas = refs.unpinRefCas;
-pub const deleteNodeRefsAtomic = refs.deleteNodeRefsAtomic;
-pub const verifyCommitReachableAndClosed = refs.verifyCommitReachableAndClosed;
-pub const resolveGitRev = refs.resolveGitRev;
-pub const TrailerExtras = refs.TrailerExtras;
-pub const formatCommitWithTrailers = refs.formatCommitWithTrailers;
-pub const formatCommitWithTrailersEx = refs.formatCommitWithTrailersEx;
-pub const parseRawCommitObject = refs.parseRawCommitObject;
-pub const readCommitTrailers = refs.readCommitTrailers;
-pub const walkOwnedCommitsForRebuild = refs.walkOwnedCommitsForRebuild;
+pub const RefEntry = refs_mod.RefEntry;
+pub const CommitMeta = refs_mod.CommitMeta;
+pub const RebuiltSnapshot = refs_mod.RebuiltSnapshot;
+pub const RebuildResult = refs_mod.RebuildResult;
+pub const formatBaseRef = refs_mod.formatBaseRef;
+pub const formatHeadRef = refs_mod.formatHeadRef;
+pub const formatCursorRef = refs_mod.formatCursorRef;
+pub const formatCursorNextRef = refs_mod.formatCursorNextRef;
+pub const formatUserPinRef = refs_mod.formatUserPinRef;
+pub const freeRefEntries = refs_mod.freeRefEntries;
+pub const listMetafsRefs = refs_mod.listMetafsRefs;
+pub const readRefIfExists = refs_mod.readRefIfExists;
+pub const pinRefCas = refs_mod.pinRefCas;
+pub const unpinRefCas = refs_mod.unpinRefCas;
+pub const deleteNodeRefsAtomic = refs_mod.deleteNodeRefsAtomic;
+pub const verifyCommitReachableAndClosed = refs_mod.verifyCommitReachableAndClosed;
+pub const resolveGitRev = refs_mod.resolveGitRev;
+pub const TrailerExtras = refs_mod.TrailerExtras;
+pub const formatCommitWithTrailers = refs_mod.formatCommitWithTrailers;
+pub const formatCommitWithTrailersEx = refs_mod.formatCommitWithTrailersEx;
+pub const parseRawCommitObject = refs_mod.parseRawCommitObject;
+pub const readCommitTrailers = refs_mod.readCommitTrailers;
+pub const walkOwnedCommitsForRebuild = refs_mod.walkOwnedCommitsForRebuild;
 
-// Repo discovery, guarded Method B, and freezeBase
-pub const RepoInfo = base.RepoInfo;
-pub const MethodBEligibility = base.MethodBEligibility;
-pub const FreezeBaseOptions = base.FreezeBaseOptions;
-pub const FreezeBaseResult = base.FreezeBaseResult;
-pub const CopyIndexFn = base.CopyIndexFn;
-pub const discoverRepo = base.discoverRepo;
-pub const discoverRepoRoot = base.discoverRepoRoot;
-pub const resolveCommonGitDir = base.resolveCommonGitDir;
-pub const readHeadSha = base.readHeadSha;
-pub const detectHostMergeRebaseState = base.detectHostMergeRebaseState;
-pub const detectHostDirtyState = base.detectHostDirtyState;
-pub const checkMethodBEligibility = base.checkMethodBEligibility;
-pub const freezeBase = base.freezeBase;
-pub const freezeBaseWithOptions = base.freezeBaseWithOptions;
-pub const freeStringSlice = base.freeStringSlice;
-pub const listTrackedFiles = base.listTrackedFiles;
-pub const listTreeFiles = base.listTreeFiles;
-pub const listIgnoredDirs = base.listIgnoredDirs;
-pub const SkipDirFn = base.SkipDirFn;
-pub const detectNestedGitDirs = base.detectNestedGitDirs;
-pub const detectNestedGitDirsFiltered = base.detectNestedGitDirsFiltered;
-pub const collectIgnoredNestedGitPaths = base.collectIgnoredNestedGitPaths;
-pub const freeNestedGitDirs = base.freeNestedGitDirs;
+// Repo discovery, binary index inspection, guarded Method B, and freezeBase
+pub const IndexScan = index_reader.IndexScan;
+pub const inspectIndexBytes = index_reader.inspectIndexBytes;
+pub const inspectIndexFile = index_reader.inspectIndexFile;
+pub const RepoInfo = base_mod.RepoInfo;
+pub const MethodBEligibility = base_mod.MethodBEligibility;
+pub const FreezeBaseOptions = base_mod.FreezeBaseOptions;
+pub const FreezeBaseResult = base_mod.FreezeBaseResult;
+pub const CopyIndexFn = base_mod.CopyIndexFn;
+pub const discoverRepo = base_mod.discoverRepo;
+pub const discoverRepoRoot = base_mod.discoverRepoRoot;
+pub const discoverRepoRootWithEnv = base_mod.discoverRepoRootWithEnv;
+pub const discoverRepoWithEnv = base_mod.discoverRepoWithEnv;
+pub const resolveCommonGitDir = base_mod.resolveCommonGitDir;
+pub const readHeadSha = base_mod.readHeadSha;
+pub const detectHostMergeRebaseState = base_mod.detectHostMergeRebaseState;
+pub const detectHostDirtyState = base_mod.detectHostDirtyState;
+pub const checkMethodBEligibility = base_mod.checkMethodBEligibility;
+pub const freezeBase = base_mod.freezeBase;
+pub const freezeBaseWithOptions = base_mod.freezeBaseWithOptions;
+pub const freeStringSlice = base_mod.freeStringSlice;
+pub const listTrackedFiles = base_mod.listTrackedFiles;
+pub const listTreeFiles = base_mod.listTreeFiles;
+pub const listIgnoredDirs = base_mod.listIgnoredDirs;
+pub const SkipDirFn = base_mod.SkipDirFn;
+pub const detectNestedGitDirs = base_mod.detectNestedGitDirs;
+pub const detectNestedGitDirsFiltered = base_mod.detectNestedGitDirsFiltered;
+pub const collectIgnoredNestedGitPaths = base_mod.collectIgnoredNestedGitPaths;
+pub const freeNestedGitDirs = base_mod.freeNestedGitDirs;
 
-// Seed discovery
-pub const max_seed_hash_bytes = seeds.max_seed_hash_bytes;
-pub const default_ephemeral_patterns = seeds.default_ephemeral_patterns;
-pub const SeedEntry = seeds.SeedEntry;
-pub const freeSeedEntries = seeds.freeSeedEntries;
-pub const matchesPathPattern = seeds.matchesPathPattern;
-pub const matchesAnyPattern = seeds.matchesAnyPattern;
-pub const isBuiltinReservedSeedPath = seeds.isBuiltinReservedSeedPath;
-pub const scanIgnoredSeeds = seeds.scanIgnoredSeeds;
+// Seed discovery & pattern helpers
+pub const max_seed_hash_bytes = seeds_mod.max_seed_hash_bytes;
+pub const default_ephemeral_patterns = seeds_mod.default_ephemeral_patterns;
+pub const SeedEntry = seeds_mod.SeedEntry;
+pub const freeSeedEntries = seeds_mod.freeSeedEntries;
+pub const matchesPathPattern = seeds_mod.matchesPathPattern;
+pub const matchesAnyPattern = seeds_mod.matchesAnyPattern;
+pub const isBuiltinReservedSeedPath = seeds_mod.isBuiltinReservedSeedPath;
+pub const scanIgnoredSeeds = seeds_mod.scanIgnoredSeeds;
 
 // Status, diff, tree SHA, and checkpoints
-pub const DiffSummary = checkpoint.DiffSummary;
-pub const DiffTier = checkpoint.DiffTier;
-pub const DiffResult = checkpoint.DiffResult;
-pub const DiffTreeSpec = checkpoint.DiffTreeSpec;
-pub const DiffEndpoint = checkpoint.DiffEndpoint;
-pub const CheckpointTier = checkpoint.CheckpointTier;
-pub const CheckpointRefTarget = checkpoint.CheckpointRefTarget;
-pub const CheckpointResult = checkpoint.CheckpointResult;
-pub const FastStateDigest = checkpoint.FastStateDigest;
-pub const discoverRepoRootWithEnv = base.discoverRepoRootWithEnv;
-pub const discoverRepoWithEnv = base.discoverRepoWithEnv;
-pub const currentWorkTreeSha = checkpoint.currentWorkTreeSha;
-pub const computeFastStateDigest = checkpoint.computeFastStateDigest;
-pub const isWorkTreeCleanAgainst = checkpoint.isWorkTreeCleanAgainst;
-pub const diffWorkspace = checkpoint.diffWorkspace;
-pub const diffRange = checkpoint.diffRange;
-pub const createCheckpoint = checkpoint.createCheckpoint;
-pub const createCheckpointAtRef = checkpoint.createCheckpointAtRef;
+pub const DiffSummary = checkpoint_mod.DiffSummary;
+pub const DiffTier = checkpoint_mod.DiffTier;
+pub const DiffResult = checkpoint_mod.DiffResult;
+pub const DiffTreeSpec = checkpoint_mod.DiffTreeSpec;
+pub const DiffEndpoint = checkpoint_mod.DiffEndpoint;
+pub const CheckpointTier = checkpoint_mod.CheckpointTier;
+pub const CheckpointRefTarget = checkpoint_mod.CheckpointRefTarget;
+pub const CheckpointResult = checkpoint_mod.CheckpointResult;
+pub const FastStateDigest = checkpoint_mod.FastStateDigest;
+pub const parseDiffStatSummary = checkpoint_mod.parseDiffStatSummary;
+pub const currentWorkTreeSha = checkpoint_mod.currentWorkTreeSha;
+pub const computeFastStateDigest = checkpoint_mod.computeFastStateDigest;
+pub const isWorkTreeCleanAgainst = checkpoint_mod.isWorkTreeCleanAgainst;
+pub const diffWorkspace = checkpoint_mod.diffWorkspace;
+pub const diffRange = checkpoint_mod.diffRange;
+pub const createCheckpoint = checkpoint_mod.createCheckpoint;
+pub const createCheckpointAtRef = checkpoint_mod.createCheckpointAtRef;
 
 // Historical checkout & 4-class rollback
-pub const RollbackOptions = rollback.RollbackOptions;
-pub const RollbackFileAction = rollback.RollbackFileAction;
-pub const RollbackFileEntry = rollback.RollbackFileEntry;
-pub const RollbackReport = rollback.RollbackReport;
-pub const checkoutCommitToWorkTree = rollback.checkoutCommitToWorkTree;
-pub const rollbackWorkspace = rollback.rollbackWorkspace;
+pub const RollbackOptions = rollback_mod.RollbackOptions;
+pub const RollbackFileAction = rollback_mod.RollbackFileAction;
+pub const RollbackFileEntry = rollback_mod.RollbackFileEntry;
+pub const RollbackReport = rollback_mod.RollbackReport;
+pub const checkoutCommitToWorkTree = rollback_mod.checkoutCommitToWorkTree;
+pub const rollbackWorkspace = rollback_mod.rollbackWorkspace;
 
-// Lightweight branch export
-pub const ExportOptions = export_branch.ExportOptions;
-pub const ExportResult = export_branch.ExportResult;
-pub const exportBranch = export_branch.exportBranch;
+// Lightweight branch export & Git-native stacked-fork / 3-way merge parenting
+pub const ExportOptions = export_branch_mod.ExportOptions;
+pub const ExportResult = export_branch_mod.ExportResult;
+pub const MergeTreeOutcome = export_branch_mod.MergeTreeOutcome;
+pub const ExportParentOptions = export_branch_mod.ExportParentOptions;
+pub const ExportParentResolution = export_branch_mod.ExportParentResolution;
+pub const readCommitTreeSha = export_branch_mod.readCommitTreeSha;
+pub const mergeTreeOntoParent = export_branch_mod.mergeTreeOntoParent;
+pub const resolveExportParent = export_branch_mod.resolveExportParent;
+pub const exportBranch = export_branch_mod.exportBranch;
 
 test "formatHiddenCheckpointRef and Gate 0 git contract structs" {
     const gpa = std.testing.allocator;
@@ -170,6 +203,9 @@ test "formatHiddenCheckpointRef and Gate 0 git contract structs" {
 }
 
 test {
-    _ = runner;
+    _ = runner_mod;
+    _ = refs_mod;
+    _ = index_reader;
+    _ = rollback_mod;
     _ = @import("tests.zig");
 }

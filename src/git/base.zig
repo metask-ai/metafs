@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const index_reader = @import("index_reader.zig");
 const runner = @import("runner.zig");
 const refs = @import("refs.zig");
 const Io = std.Io;
@@ -293,126 +294,9 @@ pub fn detectHostDirtyStateWithEnv(
     return if (runner.trimAsciiRight(status_res.stdout).len > 0) .dirty else .clean;
 }
 
-pub const IndexScan = struct {
-    exists: bool = false,
-    parsed_ok: bool = false,
-    has_split_index: bool = false,
-    has_sparse_index: bool = false,
-    has_fsmn: bool = false,
-    has_unknown_mandatory_ext: bool = false,
-    has_assume_unchanged: bool = false,
-    has_skip_worktree: bool = false,
-    has_unmerged: bool = false,
-    has_gitlink: bool = false,
-};
-
-fn readU16Be(bytes: []const u8, offset: usize) u16 {
-    return std.mem.readInt(u16, bytes[offset..][0..2], .big);
-}
-
-fn readU32Be(bytes: []const u8, offset: usize) u32 {
-    return std.mem.readInt(u32, bytes[offset..][0..4], .big);
-}
-
-pub fn parseIndexBytes(bytes: []const u8) IndexScan {
-    var scan: IndexScan = .{ .exists = true };
-    // Header (12 bytes) + SHA-1 trailer (20 bytes)
-    if (bytes.len < 32) return scan;
-    if (!std.mem.eql(u8, bytes[0..4], "DIRC")) return scan;
-
-    const version = readU32Be(bytes, 4);
-    if (version < 2 or version > 4) return scan;
-
-    const entry_count = readU32Be(bytes, 8);
-    const body_end = bytes.len - 20;
-    var offset: usize = 12;
-
-    var i: u32 = 0;
-    while (i < entry_count) : (i += 1) {
-        if (offset + 62 > body_end) return scan;
-        const entry_start = offset;
-        const mode = readU32Be(bytes, entry_start + 24);
-        if ((mode & 0o170000) == 0o040000) {
-            scan.has_sparse_index = true;
-        } else if ((mode & 0o170000) == 0o160000) {
-            scan.has_gitlink = true;
-        }
-        const flags = readU16Be(bytes, entry_start + 60);
-        if ((flags & 0x8000) != 0) scan.has_assume_unchanged = true;
-        if (((flags >> 12) & 0x3) != 0) scan.has_unmerged = true;
-
-        var cursor = entry_start + 62;
-        if ((flags & 0x4000) != 0) {
-            if (version < 3 or cursor + 2 > body_end) return scan;
-            const ext_flags = readU16Be(bytes, cursor);
-            if ((ext_flags & 0x4000) != 0) scan.has_skip_worktree = true;
-            if ((ext_flags & 0x2000) != 0) scan.has_unknown_mandatory_ext = true; // intent-to-add
-            cursor += 2;
-        }
-
-        if (version == 4) {
-            // Prefix-compression strip length varint (MSB continuation encoding)
-            var found_end = false;
-            while (cursor < body_end) {
-                const b = bytes[cursor];
-                cursor += 1;
-                if ((b & 0x80) == 0) {
-                    found_end = true;
-                    break;
-                }
-            }
-            if (!found_end) return scan;
-            const nul_rel = std.mem.indexOfScalar(u8, bytes[cursor..body_end], 0) orelse return scan;
-            offset = cursor + nul_rel + 1;
-        } else {
-            const name_len = flags & 0x0FFF;
-            const name_end = if (name_len < 0x0FFF) blk: {
-                const candidate = cursor + name_len;
-                if (candidate >= body_end or bytes[candidate] != 0) return scan;
-                break :blk candidate;
-            } else blk: {
-                const nul_rel = std.mem.indexOfScalar(u8, bytes[cursor..body_end], 0) orelse return scan;
-                break :blk cursor + nul_rel;
-            };
-            const unpadded = name_end - entry_start;
-            offset = entry_start + ((unpadded + 8) & ~@as(usize, 7));
-            if (offset > body_end) return scan;
-        }
-    }
-
-    // Parse extension blocks up to the 20-byte SHA-1 trailer.
-    while (offset < body_end) {
-        if (offset + 8 > body_end) return scan;
-        const sig = bytes[offset .. offset + 4];
-        const ext_size: usize = readU32Be(bytes, offset + 4);
-        offset += 8;
-        if (ext_size > body_end - offset) return scan;
-
-        if (std.mem.eql(u8, sig, "link")) {
-            scan.has_split_index = true;
-        } else if (std.mem.eql(u8, sig, "sdir")) {
-            scan.has_sparse_index = true;
-        } else if (std.mem.eql(u8, sig, "FSMN")) {
-            scan.has_fsmn = true;
-        } else if (sig[0] >= 'a' and sig[0] <= 'z') {
-            scan.has_unknown_mandatory_ext = true;
-        }
-        offset += ext_size;
-    }
-
-    scan.parsed_ok = (offset == body_end);
-    return scan;
-}
-
-pub fn inspectIndexFile(allocator: std.mem.Allocator, io: Io, index_path: []const u8) IndexScan {
-    const bytes = Dir.cwd().readFileAlloc(io, index_path, allocator, .limited(max_index_bytes)) catch |err| switch (err) {
-        error.FileNotFound => return .{ .exists = false },
-        else => return .{ .exists = true, .parsed_ok = false },
-    };
-    defer allocator.free(bytes);
-
-    return parseIndexBytes(bytes);
-}
+pub const IndexScan = index_reader.IndexScan;
+pub const parseIndexBytes = index_reader.inspectIndexBytes;
+pub const inspectIndexFile = index_reader.inspectIndexFile;
 
 fn inspectHostIndex(allocator: std.mem.Allocator, io: Io, git_dir: []const u8) !IndexScan {
     const index_path = try Dir.path.join(allocator, &.{ git_dir, "index" });
@@ -708,6 +592,7 @@ pub fn freezeBaseWithOptions(
         var wt_res = try runner.runExtGit(allocator, io, env, &.{"write-tree"}, false);
         defer wt_res.deinit(allocator);
         if (wt_res.exit_code != 0) return error.GitFailed;
+        if (env.check_stat_minimal) runner.clampFileMtimeWholeSecond(io, env.index_file);
         break :blk runner.parseShaHex(wt_res.stdout) orelse return error.InvalidSha;
     };
 

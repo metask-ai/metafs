@@ -44,63 +44,39 @@ pub fn probeSameFsFallback(src: []const u8, dst_parent: []const u8) CowError!str
     }
 }
 
-pub fn cloneTreeFallbackAt(
+fn populateFallbackStaging(
+    policy: *const CompiledPolicy,
     allocator: std.mem.Allocator,
     src_fd: posix.Fd,
-    dst_parent_fd: posix.Fd,
-    dst_base: []const u8,
-    policy: *const CompiledPolicy,
-) CowError!struct {
-    backend: BackendUsed,
-    entries_cloned: u64,
-    entries_excluded: u64,
-    bytes_logical: u64,
-    fallback_copies: u64,
-    duration_ms: u64,
-} {
-    const start_ms = posix.nowMs();
-    var dst_base_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dst_base_z = try posix.toCStr(&dst_base_buf, dst_base);
-
-    if (try posix.existsAtNoFollow(dst_parent_fd, dst_base_z)) return CowError.IoFailed;
-
-    const staging = try posix.createTempStagingDir(allocator, dst_parent_fd, ".work.tmp.");
-    defer allocator.free(staging.name);
-    var staging_active = true;
-    var staging_fd_open = true;
-    defer if (staging_fd_open) posix.closeFd(staging.fd);
-    errdefer if (staging_active) {
-        if (staging_fd_open) {
-            posix.closeFd(staging.fd);
-            staging_fd_open = false;
-        }
-        posix.removeEntryAt(dst_parent_fd, staging.name.ptr) catch {};
-    };
-
+    staging_fd: posix.Fd,
+    _: posix.Fd,
+) CowError!posix.StagedCloneReport {
     const stats = try parallel_walk.cloneTreeParallel(
         allocator,
         src_fd,
-        staging.fd,
+        staging_fd,
         policy,
         fallbackCopyFileAt,
         null,
     );
-
-    posix.closeFd(staging.fd);
-    staging_fd_open = false;
-
-    try posix.renameAt(dst_parent_fd, staging.name.ptr, dst_parent_fd, dst_base_z);
-    staging_active = false;
-
-    const end_ms = posix.nowMs();
     return .{
         .backend = .copy_fallback,
         .entries_cloned = stats.entries_cloned,
         .entries_excluded = stats.entries_excluded,
         .bytes_logical = stats.bytes_logical,
         .fallback_copies = stats.fallback_copies,
-        .duration_ms = end_ms -| start_ms,
+        .duration_ms = 0,
     };
+}
+
+pub fn cloneTreeFallbackAt(
+    allocator: std.mem.Allocator,
+    src_fd: posix.Fd,
+    dst_parent_fd: posix.Fd,
+    dst_base: []const u8,
+    policy: *const CompiledPolicy,
+) CowError!posix.StagedCloneReport {
+    return posix.stageAndRenameTreeCloneAt(allocator, src_fd, dst_parent_fd, dst_base, false, policy, populateFallbackStaging);
 }
 
 pub fn cloneTreeFallback(
@@ -108,28 +84,8 @@ pub fn cloneTreeFallback(
     src: []const u8,
     dst: []const u8,
     policy: *const CompiledPolicy,
-) CowError!struct {
-    backend: BackendUsed,
-    entries_cloned: u64,
-    entries_excluded: u64,
-    bytes_logical: u64,
-    fallback_copies: u64,
-    duration_ms: u64,
-} {
-    const parts = try posix.splitParentAndBase(dst);
-    const src_fd = try posix.openDirPathNoFollow(src);
-    defer posix.closeFd(src_fd);
-    const dst_parent_fd = try posix.openDirPathNoFollow(parts.parent);
-    defer posix.closeFd(dst_parent_fd);
-    const res = try cloneTreeFallbackAt(allocator, src_fd, dst_parent_fd, parts.base, policy);
-    return .{
-        .backend = res.backend,
-        .entries_cloned = res.entries_cloned,
-        .entries_excluded = res.entries_excluded,
-        .bytes_logical = res.bytes_logical,
-        .fallback_copies = res.fallback_copies,
-        .duration_ms = res.duration_ms,
-    };
+) CowError!posix.StagedCloneReport {
+    return posix.stageAndRenameTreeClonePaths(allocator, src, dst, false, policy, populateFallbackStaging);
 }
 
 /// Fast single-file CoW clone (`clonefile` with `CLONE_NOFOLLOW_ANY` on macOS, `FICLONE` on Linux)

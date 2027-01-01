@@ -2,29 +2,11 @@
 //! case-insensitive path/ancestor directory indexes, and target tree collision checker.
 
 const std = @import("std");
-const runner = @import("runner.zig");
+const core = @import("core");
 const Dir = std.Io.Dir;
 
-pub const AsciiIgnoreCaseContext = struct {
-    pub fn hash(_: @This(), s: []const u8) u64 {
-        var h = std.hash.Wyhash.init(0);
-        var buf: [64]u8 = undefined;
-        var i: usize = 0;
-        while (i < s.len) {
-            const n = @min(buf.len, s.len - i);
-            for (s[i .. i + n], 0..) |c, j| {
-                buf[j] = std.ascii.toLower(c);
-            }
-            h.update(buf[0..n]);
-            i += n;
-        }
-        return h.final();
-    }
-
-    pub fn eql(_: @This(), a: []const u8, b: []const u8) bool {
-        return std.ascii.eqlIgnoreCase(a, b);
-    }
-};
+pub const AsciiIgnoreCaseContext = core.policy_match.AsciiIgnoreCaseContext;
+pub const sliceHasNonAscii = core.policy_match.sliceHasNonAscii;
 
 pub const ICaseStringSet = std.HashMapUnmanaged(
     []const u8,
@@ -39,13 +21,6 @@ pub const ICaseStringMap = std.HashMapUnmanaged(
     AsciiIgnoreCaseContext,
     std.hash_map.default_max_load_percentage,
 );
-
-pub fn sliceHasNonAscii(s: []const u8) bool {
-    for (s) |b| {
-        if (b >= 0x80) return true;
-    }
-    return false;
-}
 
 /// Builds an $O(1)$ set of every proper ancestor directory prefix (`"a"`, `"a/b"`) of keys in `map`.
 /// Borrows subslices of `map`'s keys (zero string allocations) and exits early when an ancestor
@@ -514,73 +489,6 @@ pub fn foldUnicodeComponent(
         }
     }
     return out.toOwnedSlice(allocator);
-}
-
-pub fn foldRelPathOwned(
-    allocator: std.mem.Allocator,
-    raw_path: []const u8,
-    ignore_case: bool,
-    ignore_unicode_norm: bool,
-) std.mem.Allocator.Error![]u8 {
-    const norm = runner.normalizeRelPath(raw_path);
-    if (norm.len == 0 or (!ignore_case and !ignore_unicode_norm)) {
-        return allocator.dupe(u8, norm);
-    }
-    if (!sliceHasNonAscii(norm)) {
-        if (!ignore_case) return allocator.dupe(u8, norm);
-        const out = try allocator.alloc(u8, norm.len);
-        for (norm, 0..) |c, idx| out[idx] = std.ascii.toLower(c);
-        return out;
-    }
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var it = std.mem.splitScalar(u8, norm, '/');
-    var first = true;
-    while (it.next()) |comp| {
-        if (!first) try out.append(allocator, '/');
-        first = false;
-        if (!sliceHasNonAscii(comp)) {
-            if (ignore_case) {
-                for (comp) |c| try out.append(allocator, std.ascii.toLower(c));
-            } else {
-                try out.appendSlice(allocator, comp);
-            }
-        } else {
-            const folded_comp = try foldUnicodeComponent(allocator, comp, ignore_case);
-            defer allocator.free(folded_comp);
-            try out.appendSlice(allocator, folded_comp);
-        }
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-pub fn pathsAliasUnderUnicodeFold(
-    allocator: std.mem.Allocator,
-    path_a: []const u8,
-    path_b: []const u8,
-    ignore_case: bool,
-) !bool {
-    var it_a = std.mem.splitScalar(u8, path_a, '/');
-    var it_b = std.mem.splitScalar(u8, path_b, '/');
-    while (true) {
-        const ca = it_a.next();
-        const cb = it_b.next();
-        if (ca == null and cb == null) return true;
-        if (ca == null or cb == null) return false;
-        const a = ca.?;
-        const b = cb.?;
-        if (std.mem.eql(u8, a, b)) continue;
-        if (!sliceHasNonAscii(a) and !sliceHasNonAscii(b)) {
-            if (!ignore_case or !std.ascii.eqlIgnoreCase(a, b)) return false;
-            continue;
-        }
-        const fa = try foldUnicodeComponent(allocator, a, ignore_case);
-        defer allocator.free(fa);
-        const fb = try foldUnicodeComponent(allocator, b, ignore_case);
-        defer allocator.free(fb);
-        if (!std.mem.eql(u8, fa, fb)) return false;
-    }
 }
 
 const ParentCompICaseKey = struct {

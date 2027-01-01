@@ -22,7 +22,7 @@ pub const rollback_verify = @import("rollback_verify.zig");
 
 const Io = std.Io;
 const Dir = Io.Dir;
-const InodeType = worktree_fd.InodeType;
+const DevIno = worktree_fd.DevIno;
 
 // Public helper re-exports preserving `git.rollback.*` API stability.
 pub const TrackedModeMap = fs_matcher.TrackedModeMap;
@@ -223,12 +223,8 @@ pub fn rollbackWorkspace(
     const ignore_case = runner.probeWorkTreeIgnoreCase(io, env.work_tree);
     const ignore_unicode_norm = ignore_case or (comptime builtin.os.tag == .macos);
 
-    var fs_match_arena = std.heap.ArenaAllocator.init(allocator);
-    defer fs_match_arena.deinit();
-    const matcher = try fs_matcher.FsMatcher.init(
-        fs_match_arena.allocator(),
+    const matcher = fs_matcher.FsMatcher.init(
         ignore_case,
-        ignore_unicode_norm,
         seed_rel_paths,
         ephemeral_rel_paths,
         effective_eph_policy,
@@ -338,25 +334,25 @@ pub fn rollbackWorkspace(
         }
     }
 
-    var seed_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
+    var seed_inodes: std.AutoHashMapUnmanaged(DevIno, void) = .empty;
     defer seed_inodes.deinit(allocator);
     if (seed_rel_paths.len > 0) {
         try fs_matcher.populateLiteralCandidateInodes(allocator, io, root_dir, seed_rel_paths, &seed_inodes);
     }
 
-    var ephemeral_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
+    var ephemeral_inodes: std.AutoHashMapUnmanaged(DevIno, void) = .empty;
     defer ephemeral_inodes.deinit(allocator);
     if (!opts.clean_build and ephemeral_rel_paths.len > 0) {
         try fs_matcher.populateLiteralCandidateInodes(allocator, io, root_dir, ephemeral_rel_paths, &ephemeral_inodes);
     }
 
-    var deletable_ignored_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
+    var deletable_ignored_inodes: std.AutoHashMapUnmanaged(DevIno, void) = .empty;
     defer deletable_ignored_inodes.deinit(allocator);
     if (deletable_ignored_pre.items.len > 0) {
         try fs_matcher.populateLiteralCandidateInodes(allocator, io, root_dir, deletable_ignored_pre.items, &deletable_ignored_inodes);
     }
 
-    var target_ancestor_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
+    var target_ancestor_inodes: std.AutoHashMapUnmanaged(DevIno, void) = .empty;
     defer target_ancestor_inodes.deinit(allocator);
     var target_ancestors_loaded = false;
 
@@ -545,8 +541,8 @@ pub fn rollbackWorkspace(
             }
             const is_seed_alias = matcher.isSeedPathOrParent(allocator, rel) or blk_ino: {
                 if ((!ignore_case and !ignore_unicode_norm) or seed_inodes.count() == 0) break :blk_ino false;
-                const st_u = worktree_fd.statRelAtRootNoFollow(io, root_dir, rel) orelse break :blk_ino false;
-                break :blk_ino seed_inodes.contains(st_u.inode);
+                const st_u = worktree_fd.statDevInoAtRootNoFollow(io, root_dir, rel) orelse break :blk_ino false;
+                break :blk_ino seed_inodes.contains(st_u.dev_ino);
             };
             if (is_seed_alias) {
                 report.seeds_preserved += 1;
@@ -602,8 +598,8 @@ pub fn rollbackWorkspace(
             }
             const is_seed_alias = matcher.isSeedPathOrParent(allocator, rel) or blk_ino: {
                 if ((!ignore_case and !ignore_unicode_norm) or seed_inodes.count() == 0) break :blk_ino false;
-                const st_i = worktree_fd.statRelAtRootNoFollow(io, root_dir, rel) orelse break :blk_ino false;
-                break :blk_ino seed_inodes.contains(st_i.inode);
+                const st_i = worktree_fd.statDevInoAtRootNoFollow(io, root_dir, rel) orelse break :blk_ino false;
+                break :blk_ino seed_inodes.contains(st_i.dev_ino);
             };
             if (is_seed_alias) {
                 report.seeds_preserved += 1;
@@ -799,6 +795,7 @@ pub fn rollbackWorkspace(
             }
             try verifyIndexWriteTreeMatches(allocator, io, env, expected_tree_sha);
         }
+        if (env.check_stat_minimal) runner.clampFileMtimeWholeSecond(io, env.index_file);
     }
 
     report.files = try entries.toOwnedSlice(allocator);

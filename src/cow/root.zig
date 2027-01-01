@@ -1,4 +1,4 @@
-//! Block-level CoW storage engine vtable interface and platform backends (DESIGN.md §4.1–§4.3).
+//! Block-level CoW storage engine tagged dispatch and platform backends (DESIGN.md §4.1–§4.3).
 //! Dependency rule (DESIGN.md §2.2): depends ONLY on `core`.
 
 const builtin = @import("builtin");
@@ -21,14 +21,7 @@ pub const Fd = posix.Fd;
 /// must NEVER be conflated with `UnsupportedCapability` or symlink escape errors.
 pub const CowError = posix.CowError;
 
-pub const CloneReport = struct {
-    backend: BackendUsed,
-    entries_cloned: u64,
-    entries_excluded: u64,
-    bytes_logical: u64,
-    fallback_copies: u64,
-    duration_ms: u64,
-};
+pub const CloneReport = posix.StagedCloneReport;
 
 pub const FsProbe = struct {
     same_fs: bool,
@@ -36,47 +29,43 @@ pub const FsProbe = struct {
     cow_capability: CowCapability,
 };
 
-pub const CowBackend = struct {
-    ptr: *anyopaque,
-    vtable: *const VTable,
-
-    pub const VTable = struct {
-        capability: *const fn (ptr: *anyopaque) CowCapability,
-        probeSameFs: *const fn (ptr: *anyopaque, src: []const u8, dst_parent: []const u8) anyerror!FsProbe,
-        /// Clone src -> dst according to compiled policy, short-circuiting excluded dirs before cloning.
-        cloneTree: *const fn (
-            ptr: *anyopaque,
-            allocator: std.mem.Allocator,
-            src: []const u8,
-            dst: []const u8,
-            policy: *const CompiledPolicy,
-        ) anyerror!CloneReport,
-        /// FD-anchored clone: clones already-opened `src_fd` into `dst_parent_fd/dst_base`
-        /// without pathname re-resolution.
-        cloneTreeAt: *const fn (
-            ptr: *anyopaque,
-            allocator: std.mem.Allocator,
-            src_fd: Fd,
-            dst_parent_fd: Fd,
-            dst_base: []const u8,
-            policy: *const CompiledPolicy,
-        ) anyerror!CloneReport,
-        /// FD-anchored subtree deletion: implementations open `allowed_root_path`
-        /// as a trusted directory FD and traverse `rel_subpath` component-by-component with
-        /// `openat(..., O_NOFOLLOW)` + `unlinkat` — never canonicalize-then-delete-by-absolute-path.
-        removeSubtree: *const fn (
-            ptr: *anyopaque,
-            allowed_root_path: []const u8,
-            rel_subpath: []const u8,
-        ) anyerror!void,
-    };
+/// Direct tagged CoW backend dispatch (zero `*anyopaque` / vtable indirection).
+pub const CowBackend = enum {
+    native,
+    copy_fallback,
 
     pub fn capability(self: CowBackend) CowCapability {
-        return self.vtable.capability(self.ptr);
+        return switch (self) {
+            .copy_fallback => .copy_fallback,
+            .native => switch (builtin.os.tag) {
+                .macos => .apfs_clonefile,
+                .linux => .linux_ficlone,
+                else => .copy_fallback,
+            },
+        };
     }
 
-    pub fn probeSameFs(self: CowBackend, src: []const u8, dst_parent: []const u8) anyerror!FsProbe {
-        return self.vtable.probeSameFs(self.ptr, src, dst_parent);
+    pub fn probeSameFs(self: CowBackend, src: []const u8, dst_parent: []const u8) CowError!FsProbe {
+        return switch (self) {
+            .copy_fallback => blk: {
+                const res = try fallback.probeSameFsFallback(src, dst_parent);
+                break :blk .{ .same_fs = res.same_fs, .fs_type = res.fs_type, .cow_capability = res.cow_capability };
+            },
+            .native => switch (builtin.os.tag) {
+                .macos => blk: {
+                    const res = try macos.probeFs(src, dst_parent);
+                    break :blk .{ .same_fs = res.same_fs, .fs_type = res.fs_type, .cow_capability = res.cow_capability };
+                },
+                .linux => blk: {
+                    const res = try linux.probeFs(src, dst_parent);
+                    break :blk .{ .same_fs = res.same_fs, .fs_type = res.fs_type, .cow_capability = res.cow_capability };
+                },
+                else => blk: {
+                    const res = try fallback.probeSameFsFallback(src, dst_parent);
+                    break :blk .{ .same_fs = res.same_fs, .fs_type = res.fs_type, .cow_capability = res.cow_capability };
+                },
+            },
+        };
     }
 
     pub fn cloneTree(
@@ -85,8 +74,15 @@ pub const CowBackend = struct {
         src: []const u8,
         dst: []const u8,
         compiled_policy: *const CompiledPolicy,
-    ) anyerror!CloneReport {
-        return self.vtable.cloneTree(self.ptr, allocator, src, dst, compiled_policy);
+    ) CowError!CloneReport {
+        return switch (self) {
+            .copy_fallback => fallback.cloneTreeFallback(allocator, src, dst, compiled_policy),
+            .native => switch (builtin.os.tag) {
+                .macos => macos.cloneTree(allocator, src, dst, compiled_policy),
+                .linux => linux.cloneTree(allocator, src, dst, compiled_policy),
+                else => fallback.cloneTreeFallback(allocator, src, dst, compiled_policy),
+            },
+        };
     }
 
     pub fn cloneTreeAt(
@@ -96,16 +92,23 @@ pub const CowBackend = struct {
         dst_parent_fd: Fd,
         dst_base: []const u8,
         compiled_policy: *const CompiledPolicy,
-    ) anyerror!CloneReport {
-        return self.vtable.cloneTreeAt(self.ptr, allocator, src_fd, dst_parent_fd, dst_base, compiled_policy);
+    ) CowError!CloneReport {
+        return switch (self) {
+            .copy_fallback => fallback.cloneTreeFallbackAt(allocator, src_fd, dst_parent_fd, dst_base, compiled_policy),
+            .native => switch (builtin.os.tag) {
+                .macos => macos.cloneTreeAt(allocator, src_fd, dst_parent_fd, dst_base, compiled_policy),
+                .linux => linux.cloneTreeAt(allocator, src_fd, dst_parent_fd, dst_base, compiled_policy),
+                else => fallback.cloneTreeFallbackAt(allocator, src_fd, dst_parent_fd, dst_base, compiled_policy),
+            },
+        };
     }
 
     pub fn removeSubtree(
-        self: CowBackend,
+        _: CowBackend,
         allowed_root_path: []const u8,
         rel_subpath: []const u8,
-    ) anyerror!void {
-        return self.vtable.removeSubtree(self.ptr, allowed_root_path, rel_subpath);
+    ) CowError!void {
+        return posix.removeSubtree(allowed_root_path, rel_subpath);
     }
 };
 
@@ -143,229 +146,18 @@ pub fn cloneTreeCopyFallback(
     dst: []const u8,
     compiled_policy: *const CompiledPolicy,
 ) CowError!CloneReport {
-    const res = try fallback.cloneTreeFallback(allocator, src, dst, compiled_policy);
-    return .{
-        .backend = res.backend,
-        .entries_cloned = res.entries_cloned,
-        .entries_excluded = res.entries_excluded,
-        .bytes_logical = res.bytes_logical,
-        .fallback_copies = res.fallback_copies,
-        .duration_ms = res.duration_ms,
-    };
+    return fallback.cloneTreeFallback(allocator, src, dst, compiled_policy);
 }
 
-/// Cross-platform FD-anchored copy fallback backend.
 pub const CopyFallbackBackend = struct {
-    var instance_token: u8 = 0;
-
-    fn capabilityImpl(_: *anyopaque) CowCapability {
-        return .copy_fallback;
-    }
-
-    fn probeSameFsImpl(_: *anyopaque, src: []const u8, dst_parent: []const u8) anyerror!FsProbe {
-        const res = try fallback.probeSameFsFallback(src, dst_parent);
-        return .{
-            .same_fs = res.same_fs,
-            .fs_type = res.fs_type,
-            .cow_capability = res.cow_capability,
-        };
-    }
-
-    fn cloneTreeImpl(
-        _: *anyopaque,
-        allocator: std.mem.Allocator,
-        src: []const u8,
-        dst: []const u8,
-        compiled_policy: *const CompiledPolicy,
-    ) anyerror!CloneReport {
-        return cloneTreeCopyFallback(allocator, src, dst, compiled_policy);
-    }
-
-    fn cloneTreeAtImpl(
-        _: *anyopaque,
-        allocator: std.mem.Allocator,
-        src_fd: Fd,
-        dst_parent_fd: Fd,
-        dst_base: []const u8,
-        compiled_policy: *const CompiledPolicy,
-    ) anyerror!CloneReport {
-        const res = try fallback.cloneTreeFallbackAt(allocator, src_fd, dst_parent_fd, dst_base, compiled_policy);
-        return .{
-            .backend = res.backend,
-            .entries_cloned = res.entries_cloned,
-            .entries_excluded = res.entries_excluded,
-            .bytes_logical = res.bytes_logical,
-            .fallback_copies = res.fallback_copies,
-            .duration_ms = res.duration_ms,
-        };
-    }
-
-    fn removeSubtreeImpl(_: *anyopaque, allowed_root_path: []const u8, rel_subpath: []const u8) anyerror!void {
-        return posix.removeSubtree(allowed_root_path, rel_subpath);
-    }
-
-    pub const vtable: CowBackend.VTable = .{
-        .capability = capabilityImpl,
-        .probeSameFs = probeSameFsImpl,
-        .cloneTree = cloneTreeImpl,
-        .cloneTreeAt = cloneTreeAtImpl,
-        .removeSubtree = removeSubtreeImpl,
-    };
-
     pub fn backend() CowBackend {
-        return .{ .ptr = @ptrCast(&instance_token), .vtable = &vtable };
+        return .copy_fallback;
     }
 };
 
-/// macOS APFS `clonefileat` backend.
-pub const ApfsBackend = if (builtin.os.tag == .macos) struct {
-    var instance_token: u8 = 0;
-
-    fn capabilityImpl(_: *anyopaque) CowCapability {
-        return .apfs_clonefile;
-    }
-
-    fn probeSameFsImpl(_: *anyopaque, src: []const u8, dst_parent: []const u8) anyerror!FsProbe {
-        const res = try macos.probeFs(src, dst_parent);
-        return .{
-            .same_fs = res.same_fs,
-            .fs_type = res.fs_type,
-            .cow_capability = res.cow_capability,
-        };
-    }
-
-    fn cloneTreeImpl(
-        _: *anyopaque,
-        allocator: std.mem.Allocator,
-        src: []const u8,
-        dst: []const u8,
-        compiled_policy: *const CompiledPolicy,
-    ) anyerror!CloneReport {
-        const res = try macos.cloneTree(allocator, src, dst, compiled_policy);
-        return .{
-            .backend = res.backend,
-            .entries_cloned = res.entries_cloned,
-            .entries_excluded = res.entries_excluded,
-            .bytes_logical = res.bytes_logical,
-            .fallback_copies = res.fallback_copies,
-            .duration_ms = res.duration_ms,
-        };
-    }
-
-    fn cloneTreeAtImpl(
-        _: *anyopaque,
-        allocator: std.mem.Allocator,
-        src_fd: Fd,
-        dst_parent_fd: Fd,
-        dst_base: []const u8,
-        compiled_policy: *const CompiledPolicy,
-    ) anyerror!CloneReport {
-        const res = try macos.cloneTreeAt(allocator, src_fd, dst_parent_fd, dst_base, compiled_policy);
-        return .{
-            .backend = res.backend,
-            .entries_cloned = res.entries_cloned,
-            .entries_excluded = res.entries_excluded,
-            .bytes_logical = res.bytes_logical,
-            .fallback_copies = res.fallback_copies,
-            .duration_ms = res.duration_ms,
-        };
-    }
-
-    fn removeSubtreeImpl(_: *anyopaque, allowed_root_path: []const u8, rel_subpath: []const u8) anyerror!void {
-        return posix.removeSubtree(allowed_root_path, rel_subpath);
-    }
-
-    pub const vtable: CowBackend.VTable = .{
-        .capability = capabilityImpl,
-        .probeSameFs = probeSameFsImpl,
-        .cloneTree = cloneTreeImpl,
-        .cloneTreeAt = cloneTreeAtImpl,
-        .removeSubtree = removeSubtreeImpl,
-    };
-
-    pub fn backend() CowBackend {
-        return .{ .ptr = @ptrCast(&instance_token), .vtable = &vtable };
-    }
-} else struct {};
-
-/// Linux `FICLONE` backend (cross-compiles cleanly on x86_64/aarch64 musl).
-pub const LinuxFicloneBackend = if (builtin.os.tag == .linux) struct {
-    var instance_token: u8 = 0;
-
-    fn capabilityImpl(_: *anyopaque) CowCapability {
-        return .linux_ficlone;
-    }
-
-    fn probeSameFsImpl(_: *anyopaque, src: []const u8, dst_parent: []const u8) anyerror!FsProbe {
-        const res = try linux.probeFs(src, dst_parent);
-        return .{
-            .same_fs = res.same_fs,
-            .fs_type = res.fs_type,
-            .cow_capability = res.cow_capability,
-        };
-    }
-
-    fn cloneTreeImpl(
-        _: *anyopaque,
-        allocator: std.mem.Allocator,
-        src: []const u8,
-        dst: []const u8,
-        compiled_policy: *const CompiledPolicy,
-    ) anyerror!CloneReport {
-        const res = try linux.cloneTree(allocator, src, dst, compiled_policy);
-        return .{
-            .backend = res.backend,
-            .entries_cloned = res.entries_cloned,
-            .entries_excluded = res.entries_excluded,
-            .bytes_logical = res.bytes_logical,
-            .fallback_copies = res.fallback_copies,
-            .duration_ms = res.duration_ms,
-        };
-    }
-
-    fn cloneTreeAtImpl(
-        _: *anyopaque,
-        allocator: std.mem.Allocator,
-        src_fd: Fd,
-        dst_parent_fd: Fd,
-        dst_base: []const u8,
-        compiled_policy: *const CompiledPolicy,
-    ) anyerror!CloneReport {
-        const res = try linux.cloneTreeAt(allocator, src_fd, dst_parent_fd, dst_base, compiled_policy);
-        return .{
-            .backend = res.backend,
-            .entries_cloned = res.entries_cloned,
-            .entries_excluded = res.entries_excluded,
-            .bytes_logical = res.bytes_logical,
-            .fallback_copies = res.fallback_copies,
-            .duration_ms = res.duration_ms,
-        };
-    }
-
-    fn removeSubtreeImpl(_: *anyopaque, allowed_root_path: []const u8, rel_subpath: []const u8) anyerror!void {
-        return posix.removeSubtree(allowed_root_path, rel_subpath);
-    }
-
-    pub const vtable: CowBackend.VTable = .{
-        .capability = capabilityImpl,
-        .probeSameFs = probeSameFsImpl,
-        .cloneTree = cloneTreeImpl,
-        .cloneTreeAt = cloneTreeAtImpl,
-        .removeSubtree = removeSubtreeImpl,
-    };
-
-    pub fn backend() CowBackend {
-        return .{ .ptr = @ptrCast(&instance_token), .vtable = &vtable };
-    }
-} else struct {};
-
 /// Return the default `CowBackend` for the host operating system.
 pub fn nativeBackend() CowBackend {
-    return switch (builtin.os.tag) {
-        .macos => ApfsBackend.backend(),
-        .linux => LinuxFicloneBackend.backend(),
-        else => CopyFallbackBackend.backend(),
-    };
+    return if (builtin.os.tag == .macos or builtin.os.tag == .linux) .native else .copy_fallback;
 }
 
 test {
@@ -374,80 +166,22 @@ test {
     std.testing.refAllDecls(@This());
     if (builtin.os.tag == .macos) {
         std.testing.refAllDecls(macos);
-        std.testing.refAllDecls(ApfsBackend);
     } else if (builtin.os.tag == .linux) {
         std.testing.refAllDecls(linux);
-        std.testing.refAllDecls(LinuxFicloneBackend);
     }
     std.testing.refAllDecls(CopyFallbackBackend);
 }
 
-test "CowBackend vtable dispatch and distinct CowError variants" {
-    const Dummy = struct {
-        fn capability(_: *anyopaque) CowCapability {
-            return .apfs_clonefile;
-        }
-        fn probe(_: *anyopaque, _: []const u8, _: []const u8) anyerror!FsProbe {
-            return .{ .same_fs = true, .fs_type = "apfs", .cow_capability = .apfs_clonefile };
-        }
-        fn clone(
-            _: *anyopaque,
-            _: std.mem.Allocator,
-            _: []const u8,
-            _: []const u8,
-            _: *const CompiledPolicy,
-        ) anyerror!CloneReport {
-            return .{
-                .backend = .apfs_clonefile,
-                .entries_cloned = 10,
-                .entries_excluded = 2,
-                .bytes_logical = 4096,
-                .fallback_copies = 0,
-                .duration_ms = 1,
-            };
-        }
-        fn cloneAt(
-            _: *anyopaque,
-            _: std.mem.Allocator,
-            _: Fd,
-            _: Fd,
-            _: []const u8,
-            _: *const CompiledPolicy,
-        ) anyerror!CloneReport {
-            return .{
-                .backend = .apfs_clonefile,
-                .entries_cloned = 10,
-                .entries_excluded = 2,
-                .bytes_logical = 4096,
-                .fallback_copies = 0,
-                .duration_ms = 1,
-            };
-        }
-        fn removeSub(_: *anyopaque, _: []const u8, rel_subpath: []const u8) anyerror!void {
-            if (std.mem.indexOf(u8, rel_subpath, "..") != null) return CowError.SymlinkEscape;
-        }
-
-        const vtable: CowBackend.VTable = .{
-            .capability = capability,
-            .probeSameFs = probe,
-            .cloneTree = clone,
-            .cloneTreeAt = cloneAt,
-            .removeSubtree = removeSub,
-        };
-    };
-
-    var dummy: u8 = 0;
-    const backend: CowBackend = .{ .ptr = @ptrCast(&dummy), .vtable = &Dummy.vtable };
-    const compiled_policy: CompiledPolicy = .{};
-
-    try std.testing.expectEqual(CowCapability.apfs_clonefile, backend.capability());
-    const fs_probe = try backend.probeSameFs("/a", "/b");
-    try std.testing.expect(fs_probe.same_fs);
-    const report = try backend.cloneTree(std.testing.allocator, "/a", "/b", &compiled_policy);
-    try std.testing.expectEqual(BackendUsed.apfs_clonefile, report.backend);
-    try std.testing.expectEqual(@as(u64, 10), report.entries_cloned);
-    try backend.removeSubtree("/allowed", "nodes/n_1/work");
-    try std.testing.expectError(CowError.SymlinkEscape, backend.removeSubtree("/allowed", "../escape"));
+test "CowBackend tagged dispatch and distinct CowError variants" {
+    const nb = nativeBackend();
+    const fb = CopyFallbackBackend.backend();
+    try std.testing.expectEqual(CowCapability.copy_fallback, fb.capability());
+    if (builtin.os.tag == .macos) {
+        try std.testing.expectEqual(CowCapability.apfs_clonefile, nb.capability());
+    } else if (builtin.os.tag == .linux) {
+        try std.testing.expectEqual(CowCapability.linux_ficlone, nb.capability());
+    }
+    try std.testing.expectError(CowError.SymlinkEscape, fb.removeSubtree("/allowed", "../escape"));
     try std.testing.expect(CowError.CrossDeviceExdev != CowError.UnsupportedCapability);
 }
 

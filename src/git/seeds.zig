@@ -36,60 +36,13 @@ pub fn freeSeedEntries(allocator: std.mem.Allocator, entries: []SeedEntry) void 
     allocator.free(entries);
 }
 
-/// Matches a normalized repo-relative POSIX path against an ephemeral/seed rule pattern.
-/// Supports exact path, directory prefix (`build/` matches `build` and `build/out`),
-/// and leading `**/` (`**/target/` matches `target`, `pkg/target`, `pkg/target/debug`).
-pub fn matchesPathPattern(raw_path: []const u8, raw_pattern: []const u8) bool {
-    const path = runner.normalizeRelPath(raw_path);
-    var pat = runner.normalizeRelPath(raw_pattern);
-    if (pat.len == 0 or path.len == 0) return false;
+/// Canonical segment-accurate path matcher (`core.policy_match`).
+pub const matchesPathPattern = core.policy_match.matchesPattern;
+pub const matchesAnyPattern = core.policy_match.matchesAnyPattern;
 
-    if (std.mem.startsWith(u8, pat, "**/")) {
-        pat = pat[3..];
-        if (pat.len == 0) return false;
-        if (matchesExactOrPrefix(path, pat)) return true;
-        var pos: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, path, pos, '/')) |slash_idx| {
-            if (matchesExactOrPrefix(path[slash_idx + 1 ..], pat)) return true;
-            pos = slash_idx + 1;
-        }
-        return false;
-    }
-
-    return matchesExactOrPrefix(path, pat);
-}
-
-fn matchesExactOrPrefix(path: []const u8, pat: []const u8) bool {
-    if (std.mem.indexOfAny(u8, pat, "*?") != null) {
-        if (std.mem.indexOfScalar(u8, pat, '/') == null) {
-            const first_end = std.mem.indexOfScalar(u8, path, '/') orelse path.len;
-            return runner.matchGlob(pat, path[0..first_end]);
-        }
-        return runner.matchGlob(pat, path);
-    }
-    if (std.mem.eql(u8, path, pat)) return true;
-    if (path.len > pat.len and
-        std.mem.startsWith(u8, path, pat) and
-        path[pat.len] == '/')
-    {
-        return true;
-    }
-    return false;
-}
-
-pub fn matchesAnyPattern(rel_path: []const u8, patterns: []const []const u8) bool {
-    for (patterns) |pat| {
-        if (matchesPathPattern(rel_path, pat)) return true;
-    }
-    return false;
-}
-
-/// Root-anchored reserved metadata paths that must never be discovered, copied,
-/// or deleted as ignored seed entries (case-insensitive for APFS/NTFS safety).
+/// Root-anchored reserved metadata paths (`.git`, `.metafs`, case-insensitive).
 pub fn isBuiltinReservedSeedPath(norm: []const u8) bool {
-    const first_seg = if (std.mem.indexOfScalar(u8, norm, '/')) |idx| norm[0..idx] else norm;
-    return std.ascii.eqlIgnoreCase(first_seg, ".git") or
-        std.ascii.eqlIgnoreCase(first_seg, ".metafs");
+    return core.policy_match.isBuiltinReservedRootPath(norm);
 }
 
 fn computeFileSha256HexAt(io: Io, parent_dir: Dir, leaf: []const u8) !?[64]u8 {
@@ -132,16 +85,8 @@ fn computeFileSha256HexAt(io: Io, parent_dir: Dir, leaf: []const u8) !?[64]u8 {
 }
 
 fn isSafeWorkTreeRelPath(raw_rel: []const u8, norm: []const u8) bool {
-    if (raw_rel.len == 0 or norm.len == 0) return false;
-    if (raw_rel[0] == '/' or norm[0] == '/') return false;
-    if (std.mem.indexOfScalar(u8, raw_rel, 0) != null) return false;
-    var it = std.mem.splitScalar(u8, norm, '/');
-    while (it.next()) |comp| {
-        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) {
-            return false;
-        }
-    }
-    return true;
+    if (raw_rel.len == 0 or raw_rel[0] == '/') return false;
+    return core.policy_match.validateSafeRelPath(norm) != null;
 }
 
 /// Discovers ignored local seed entries inside `env.work_tree` plus explicit `seed_include` paths,

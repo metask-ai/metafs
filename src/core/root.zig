@@ -48,7 +48,17 @@ pub const parseTarget = address.parseTarget;
 pub const parseRange = address.parseRange;
 
 pub const effects = @import("effects.zig");
+pub const policy_match = @import("policy_match.zig");
 pub const rv = @import("rv.zig");
+pub const normalizeRelPath = policy_match.normalizeRelPath;
+pub const normalizePattern = policy_match.normalizePattern;
+pub const validateSafeRelPath = policy_match.validateSafeRelPath;
+pub const isBuiltinReservedRootPath = policy_match.isBuiltinReservedRootPath;
+pub const matchGlob = policy_match.matchGlob;
+pub const matchesPattern = policy_match.matchesPattern;
+pub const matchesAnyPattern = policy_match.matchesAnyPattern;
+pub const dirMayContainMatch = policy_match.dirMayContainMatch;
+pub const dirMayContainAnyMatch = policy_match.dirMayContainAnyMatch;
 pub const FacetKind = effects.FacetKind;
 pub const SnapshotReason = effects.SnapshotReason;
 pub const WorkspaceAction = effects.WorkspaceAction;
@@ -649,6 +659,7 @@ test {
     _ = bindings;
     _ = address;
     _ = effects;
+    _ = policy_match;
     _ = rv;
 }
 

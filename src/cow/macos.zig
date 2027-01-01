@@ -93,14 +93,13 @@ pub extern "c" fn getxattr(
 pub const tm_exclude_xattr_name: [*:0]const u8 = "com.apple.metadata:com_apple_backup_excludeItem";
 pub const tm_exclude_bplist = [61]u8{
     0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30,
-    0x5f, 0x10, 0x11,
-    'c',  'o',  'm',  '.',  'a',  'p',  'p',  'l',  'e',  '.',  'b',  'a',  'c',  'k',  'u',  'p',  'd',
-    0x08,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x01, 0x01,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x5f, 0x10, 0x11, 'c',  'o',  'm',  '.',  'a',
+    'p',  'p',  'l',  'e',  '.',  'b',  'a',  'c',
+    'k',  'u',  'p',  'd',  0x08, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1c,
+    0x00, 0x00, 0x00, 0x00, 0x1c,
 };
 
 pub fn staticFsTypeName(raw: []const u8) []const u8 {
@@ -402,64 +401,33 @@ fn cloneDirRecursive(
     }
 }
 
-pub fn cloneTreeAt(
+fn populateApfsStaging(
+    policy: *const CompiledPolicy,
     allocator: std.mem.Allocator,
     src_fd: posix.Fd,
-    dst_parent_fd: posix.Fd,
-    dst_base: []const u8,
-    policy: *const CompiledPolicy,
-) CowError!struct {
-    backend: BackendUsed,
-    entries_cloned: u64,
-    entries_excluded: u64,
-    bytes_logical: u64,
-    fallback_copies: u64,
-    duration_ms: u64,
-} {
-    const start_ms = posix.nowMs();
-    var dst_base_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dst_base_z = try posix.toCStr(&dst_base_buf, dst_base);
-
-    // Reject cross-device clones upfront rather than silently degrading to copy.
-    const src_meta = try posix.statFd(src_fd);
-    const dst_parent_meta = try posix.statFd(dst_parent_fd);
-    if (src_meta.dev != dst_parent_meta.dev) return CowError.CrossDeviceExdev;
-
-    // Do not clobber an existing destination path.
-    if (try posix.existsAtNoFollow(dst_parent_fd, dst_base_z)) return CowError.IoFailed;
-
-    // Atomic staging (DESIGN.md §4.3): populate sibling temp dir, then rename into `dst_base`.
-    const staging = try posix.createTempStagingDir(allocator, dst_parent_fd, ".work.tmp.");
-    defer allocator.free(staging.name);
-    var staging_active = true;
-    var staging_fd_open = true;
-    defer if (staging_fd_open) posix.closeFd(staging.fd);
-    errdefer if (staging_active) {
-        if (staging_fd_open) {
-            posix.closeFd(staging.fd);
-            staging_fd_open = false;
-        }
-        posix.removeEntryAt(dst_parent_fd, staging.name.ptr) catch {};
-    };
-
+    staging_fd: posix.Fd,
+    _: posix.Fd,
+) CowError!posix.StagedCloneReport {
     var stats: ApfsCloneStats = .{};
-    try cloneDirRecursive(allocator, src_fd, staging.fd, "", policy, &stats);
-
-    posix.closeFd(staging.fd);
-    staging_fd_open = false;
-
-    try posix.renameAt(dst_parent_fd, staging.name.ptr, dst_parent_fd, dst_base_z);
-    staging_active = false;
-
-    const end_ms = posix.nowMs();
+    try cloneDirRecursive(allocator, src_fd, staging_fd, "", policy, &stats);
     return .{
         .backend = .apfs_clonefile,
         .entries_cloned = stats.entries_cloned,
         .entries_excluded = stats.entries_excluded,
         .bytes_logical = stats.bytes_logical,
         .fallback_copies = stats.fallback_copies,
-        .duration_ms = end_ms -| start_ms,
+        .duration_ms = 0,
     };
+}
+
+pub fn cloneTreeAt(
+    allocator: std.mem.Allocator,
+    src_fd: posix.Fd,
+    dst_parent_fd: posix.Fd,
+    dst_base: []const u8,
+    policy: *const CompiledPolicy,
+) CowError!posix.StagedCloneReport {
+    return posix.stageAndRenameTreeCloneAt(allocator, src_fd, dst_parent_fd, dst_base, true, policy, populateApfsStaging);
 }
 
 pub fn cloneTree(
@@ -467,28 +435,8 @@ pub fn cloneTree(
     src: []const u8,
     dst: []const u8,
     policy: *const CompiledPolicy,
-) CowError!struct {
-    backend: BackendUsed,
-    entries_cloned: u64,
-    entries_excluded: u64,
-    bytes_logical: u64,
-    fallback_copies: u64,
-    duration_ms: u64,
-} {
-    const parts = try posix.splitParentAndBase(dst);
-    const src_fd = try posix.openDirPathNoFollow(src);
-    defer posix.closeFd(src_fd);
-    const dst_parent_fd = try posix.openDirPathNoFollow(parts.parent);
-    defer posix.closeFd(dst_parent_fd);
-    const res = try cloneTreeAt(allocator, src_fd, dst_parent_fd, parts.base, policy);
-    return .{
-        .backend = res.backend,
-        .entries_cloned = res.entries_cloned,
-        .entries_excluded = res.entries_excluded,
-        .bytes_logical = res.bytes_logical,
-        .fallback_copies = res.fallback_copies,
-        .duration_ms = res.duration_ms,
-    };
+) CowError!posix.StagedCloneReport {
+    return posix.stageAndRenameTreeClonePaths(allocator, src, dst, true, policy, populateApfsStaging);
 }
 
 test "clonefileatSafe refuses same-inode file, hardlink, APFS NFC/NFD alias, and self-directory targets" {

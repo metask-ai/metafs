@@ -4,6 +4,8 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const core = @import("core");
+const index_reader = @import("index_reader.zig");
+const worktree_fd = @import("worktree_fd.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
 const File = Io.File;
@@ -38,6 +40,8 @@ pub const GitError = error{
     SymbolicRefForbidden,
     InvalidExportNamespace,
     ForkOntoBaseForbidden,
+    HeadDivergedFromBase,
+    ExportMergeConflict,
     SymlinkEscape,
     UnexpectedDirectory,
     RefNotFastForward,
@@ -876,153 +880,17 @@ pub fn checkIgnoreBatch(
     };
 }
 
-pub fn normalizeExcludePattern(raw: []const u8) []const u8 {
-    var p = raw;
-    while (true) {
-        if (std.mem.startsWith(u8, p, "./")) {
-            p = p[2..];
-        } else if (std.mem.startsWith(u8, p, "/")) {
-            p = p[1..];
-        } else {
-            break;
-        }
-    }
-    while (p.len > 0 and p[p.len - 1] == '/') {
-        p = p[0 .. p.len - 1];
-    }
-    return p;
-}
-
-/// Iterative glob matcher supporting `*` (any sequence of bytes) and `?` (single byte).
-pub fn matchGlob(pattern: []const u8, text: []const u8) bool {
-    var pi: usize = 0;
-    var ti: usize = 0;
-    var star_pi: ?usize = null;
-    var star_ti: usize = 0;
-
-    while (ti < text.len) {
-        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == text[ti])) {
-            pi += 1;
-            ti += 1;
-        } else if (pi < pattern.len and pattern[pi] == '*') {
-            star_pi = pi;
-            star_ti = ti;
-            pi += 1;
-        } else if (star_pi) |sp| {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-
-    while (pi < pattern.len and pattern[pi] == '*') {
-        pi += 1;
-    }
-    return pi == pattern.len;
-}
+pub const normalizeExcludePattern = core.policy_match.normalizePattern;
+pub const matchGlob = core.policy_match.matchGlob;
+pub const matchesExcludePattern = core.policy_match.matchesPattern;
+pub const matchesAnyExcludePattern = core.policy_match.matchesAnyPattern;
 
 fn hasBasicGlobChars(s: []const u8) bool {
-    return std.mem.indexOfAny(u8, s, "*?") != null;
+    return core.policy_match.hasGlobChars(s);
 }
 
 fn hasAnyGitGlobChars(s: []const u8) bool {
     return std.mem.indexOfAny(u8, s, "*?[\\") != null;
-}
-
-fn equalsOrInsidePrefix(path: []const u8, prefix: []const u8) bool {
-    if (prefix.len == 0) return false;
-    return std.mem.eql(u8, path, prefix) or
-        (path.len > prefix.len and path[prefix.len] == '/' and std.mem.startsWith(u8, path, prefix));
-}
-
-const max_inline_segs = 64;
-
-fn splitSegments(path: []const u8, buf: *[max_inline_segs][]const u8) ?[]const []const u8 {
-    var count: usize = 0;
-    var it = std.mem.splitScalar(u8, path, '/');
-    while (it.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-        if (count >= max_inline_segs) return null;
-        buf[count] = seg;
-        count += 1;
-    }
-    return buf[0..count];
-}
-
-fn matchesSegments(pat_segs: []const []const u8, path_segs: []const []const u8) bool {
-    var p: usize = 0;
-    var t: usize = 0;
-    var star_p: ?usize = null;
-    var star_t: usize = 0;
-
-    while (t < path_segs.len) {
-        if (p < pat_segs.len and std.mem.eql(u8, pat_segs[p], "**")) {
-            star_p = p;
-            star_t = t;
-            p += 1;
-        } else if (p < pat_segs.len and matchGlob(pat_segs[p], path_segs[t])) {
-            p += 1;
-            t += 1;
-        } else if (star_p) |sp| {
-            p = sp + 1;
-            star_t += 1;
-            t = star_t;
-        } else {
-            return false;
-        }
-    }
-    while (p < pat_segs.len and std.mem.eql(u8, pat_segs[p], "**")) {
-        p += 1;
-    }
-    return p == pat_segs.len;
-}
-
-/// Root-anchored exclude matcher consistent with `cow/policy.zig` and `runGitAddAll`:
-/// patterns without leading `**/` match from repo root; patterns with leading `**/` match
-/// at any depth. Conservatively returns `false` for Git glob syntax beyond `*`/`?`.
-pub fn matchesExcludePattern(raw_path: []const u8, raw_pattern: []const u8) bool {
-    const path = normalizeExcludePattern(raw_path);
-    const pat = normalizeExcludePattern(raw_pattern);
-    if (pat.len == 0 or path.len == 0) return false;
-    if (std.mem.indexOfAny(u8, pat, "[\\") != null) return false;
-
-    const has_slash = std.mem.indexOfScalar(u8, pat, '/') != null;
-    const is_glob = hasBasicGlobChars(pat);
-
-    if (!has_slash) {
-        if (!is_glob) return equalsOrInsidePrefix(path, pat);
-        if (std.mem.eql(u8, pat, "**")) return true;
-        if (std.mem.indexOf(u8, pat, "**") != null) return false;
-        const first_seg = if (std.mem.indexOfScalar(u8, path, '/')) |idx| path[0..idx] else path;
-        return matchGlob(pat, first_seg);
-    }
-
-    if (!is_glob) return equalsOrInsidePrefix(path, pat);
-
-    var pat_buf: [max_inline_segs][]const u8 = undefined;
-    var path_buf: [max_inline_segs][]const u8 = undefined;
-    const pat_segs = splitSegments(pat, &pat_buf) orelse return false;
-    const path_segs = splitSegments(path, &path_buf) orelse return false;
-    for (pat_segs) |seg| {
-        if (std.mem.indexOf(u8, seg, "**") != null and !std.mem.eql(u8, seg, "**")) {
-            return false;
-        }
-    }
-
-    var end: usize = 1;
-    while (end <= path_segs.len) : (end += 1) {
-        if (matchesSegments(pat_segs, path_segs[0..end])) return true;
-    }
-    return false;
-}
-
-pub fn matchesAnyExcludePattern(raw_path: []const u8, patterns: []const []const u8) bool {
-    for (patterns) |pat| {
-        if (matchesExcludePattern(raw_path, pat)) return true;
-    }
-    return false;
 }
 
 fn allCandidatesIgnored(
@@ -1110,39 +978,9 @@ fn allCandidatesIgnored(
     return seen.count() == 0;
 }
 
-const Stage0IndexEntry = struct {
-    mode: u32,
-    sha_hex: [40]u8,
-    path: []const u8,
-};
-
-const AsciiIgnoreCaseContext = struct {
-    pub fn hash(_: @This(), s: []const u8) u64 {
-        var h = std.hash.Wyhash.init(0);
-        var buf: [64]u8 = undefined;
-        var i: usize = 0;
-        while (i < s.len) {
-            const n = @min(buf.len, s.len - i);
-            for (s[i .. i + n], 0..) |c, j| {
-                buf[j] = std.ascii.toLower(c);
-            }
-            h.update(buf[0..n]);
-            i += n;
-        }
-        return h.final();
-    }
-
-    pub fn eql(_: @This(), a: []const u8, b: []const u8) bool {
-        return std.ascii.eqlIgnoreCase(a, b);
-    }
-};
-
-fn sliceHasNonAscii(s: []const u8) bool {
-    for (s) |b| {
-        if (b >= 0x80) return true;
-    }
-    return false;
-}
+const Stage0IndexEntry = index_reader.Stage0Entry;
+const AsciiIgnoreCaseContext = core.policy_match.AsciiIgnoreCaseContext;
+const sliceHasNonAscii = core.policy_match.sliceHasNonAscii;
 
 fn formatIndexModeStr(mode: u32) []const u8 {
     return switch (mode) {
@@ -1153,59 +991,6 @@ fn formatIndexModeStr(mode: u32) []const u8 {
     };
 }
 
-fn parseIndexStage0V2V3(
-    arena: std.mem.Allocator,
-    bytes: []const u8,
-) !?[]Stage0IndexEntry {
-    if (bytes.len < 32) return null;
-    if (!std.mem.eql(u8, bytes[0..4], "DIRC")) return null;
-    const version = std.mem.readInt(u32, bytes[4..8], .big);
-    if (version != 2 and version != 3) return null;
-
-    const entry_count_u32 = std.mem.readInt(u32, bytes[8..12], .big);
-    const entry_count: usize = entry_count_u32;
-    const body_end = bytes.len - 20;
-    if (entry_count == 0) return &.{};
-    if (entry_count > (body_end - 12) / 62) return null;
-
-    const out = try arena.alloc(Stage0IndexEntry, entry_count);
-    var offset: usize = 12;
-    for (0..entry_count) |i| {
-        if (offset + 62 > body_end) return null;
-        const entry_start = offset;
-        const mode = std.mem.readInt(u32, bytes[entry_start + 24 ..][0..4], .big);
-        const sha1: [20]u8 = bytes[entry_start + 40 ..][0..20].*;
-        const flags = std.mem.readInt(u16, bytes[entry_start + 60 ..][0..2], .big);
-        if (((flags >> 12) & 0x3) != 0) return null; // unmerged stage != 0
-
-        var cursor = entry_start + 62;
-        if ((flags & 0x4000) != 0) {
-            if (version < 3 or cursor + 2 > body_end) return null;
-            cursor += 2;
-        }
-        const name_len = flags & 0x0FFF;
-        const name_end = if (name_len < 0x0FFF) blk: {
-            const cand = cursor + name_len;
-            if (cand >= body_end or bytes[cand] != 0) return null;
-            break :blk cand;
-        } else blk: {
-            const nul_rel = std.mem.indexOfScalar(u8, bytes[cursor..body_end], 0) orelse return null;
-            break :blk cursor + nul_rel;
-        };
-        const path = bytes[cursor..name_end];
-        if (path.len == 0) return null;
-        offset = entry_start + (((name_end - entry_start) + 8) & ~@as(usize, 7));
-        if (offset > body_end) return null;
-
-        out[i] = .{
-            .mode = mode,
-            .sha_hex = std.fmt.bytesToHex(sha1, .lower),
-            .path = path,
-        };
-    }
-    return out;
-}
-
 fn readIndexStage0Entries(
     allocator: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -1214,7 +999,7 @@ fn readIndexStage0Entries(
 ) !?[]Stage0IndexEntry {
     const max_idx_bytes: usize = 256 * 1024 * 1024;
     if (Dir.cwd().readFileAlloc(io, env.index_file, arena, .limited(max_idx_bytes))) |bytes| {
-        if (try parseIndexStage0V2V3(arena, bytes)) |entries| {
+        if (try index_reader.readStage0EntriesFromBytes(arena, bytes)) |entries| {
             return entries;
         }
     } else |err| switch (err) {
@@ -1223,7 +1008,7 @@ fn readIndexStage0Entries(
         else => {},
     }
 
-    // Fallback for DIRC v4 or non-standard index extensions.
+    // Fallback for split-index / sparse-index extensions.
     var ls_res = try runExtGit(allocator, io, env, &.{ "ls-files", "-s", "-z" }, true);
     defer ls_res.deinit(allocator);
     if (ls_res.exit_code != 0) return null;
@@ -1310,25 +1095,7 @@ fn splitPathAtDepth(path: []const u8, depth: usize) ?SplitAtDepth {
 }
 
 fn openSubDirAtRootNoFollow(io: Io, root_dir: Dir, rel_dir: []const u8) ?Dir {
-    var cur = root_dir;
-    var cur_owned = false;
-    errdefer if (cur_owned) cur.close(io);
-
-    var it = std.mem.splitScalar(u8, rel_dir, '/');
-    while (it.next()) |comp| {
-        if (comp.len == 0) continue;
-        const next = cur.openDir(io, comp, .{
-            .iterate = true,
-            .follow_symlinks = false,
-        }) catch {
-            if (cur_owned) cur.close(io);
-            return null;
-        };
-        if (cur_owned) cur.close(io);
-        cur = next;
-        cur_owned = true;
-    }
-    return if (cur_owned) cur else null;
+    return worktree_fd.openSubDirAtRootNoFollow(io, root_dir, rel_dir) catch null;
 }
 
 fn childrenMayAlias(arena: std.mem.Allocator, comps: []const []const u8) !bool {
@@ -1345,22 +1112,6 @@ fn childrenMayAlias(arena: std.mem.Allocator, comps: []const []const u8) !bool {
     return false;
 }
 
-fn validateWorkTreeRelStrict(raw_path: []const u8) ?[]const u8 {
-    if (std.mem.indexOfScalar(u8, raw_path, 0) != null) return null;
-    var trimmed = normalizeRelPath(raw_path);
-    while (trimmed.len > 0 and trimmed[trimmed.len - 1] == '/') {
-        trimmed = trimmed[0 .. trimmed.len - 1];
-    }
-    if (trimmed.len == 0 or trimmed[0] == '/') return null;
-    var it = std.mem.splitScalar(u8, trimmed, '/');
-    while (it.next()) |comp| {
-        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) {
-            return null;
-        }
-    }
-    return trimmed;
-}
-
 fn dirContainsExactEntryName(io: Io, dir: Dir, want: []const u8) bool {
     var iter = dir.iterate();
     while (iter.next(io) catch return false) |entry| {
@@ -1373,7 +1124,7 @@ fn dirContainsExactEntryName(io: Io, dir: Dir, want: []const u8) bool {
 /// in `readdir` (`O_NOFOLLOW` from `root_dir`). Distinguishes genuine on-disk files/hardlinks
 /// from NFC strings synthesized by Git's `precompose_utf8_readdir` over NFD on-disk paths.
 pub fn pathExistsExactInReaddir(io: Io, root_dir: Dir, rel_path: []const u8) bool {
-    const trimmed = validateWorkTreeRelStrict(rel_path) orelse return false;
+    const trimmed = core.policy_match.validateSafeRelPath(rel_path) orelse return false;
     var comp_count: usize = 0;
     var count_it = std.mem.splitScalar(u8, trimmed, '/');
     while (count_it.next()) |_| comp_count += 1;
@@ -1399,38 +1150,9 @@ pub fn pathExistsExactInReaddir(io: Io, root_dir: Dir, rel_path: []const u8) boo
     return true;
 }
 
-fn statWorkTreeRelNoFollow(io: Io, root_dir: Dir, rel_path: []const u8) ?File.Stat {
-    const trimmed = validateWorkTreeRelStrict(rel_path) orelse return null;
-    var comp_count: usize = 0;
-    var count_it = std.mem.splitScalar(u8, trimmed, '/');
-    while (count_it.next()) |_| comp_count += 1;
-
-    var cur = root_dir;
-    var cur_owned = false;
-    defer if (cur_owned) cur.close(io);
-
-    var it = std.mem.splitScalar(u8, trimmed, '/');
-    var idx: usize = 0;
-    while (it.next()) |comp| : (idx += 1) {
-        if (idx + 1 < comp_count) {
-            const next = cur.openDir(io, comp, .{
-                .iterate = true,
-                .follow_symlinks = false,
-            }) catch return null;
-            if (cur_owned) cur.close(io);
-            cur = next;
-            cur_owned = true;
-        } else {
-            return cur.statFile(io, comp, .{ .follow_symlinks = false }) catch null;
-        }
-    }
-    return null;
-}
-
 /// Removes phantom `core.precomposeUnicode=true` untracked aliases from `untracked_set` when an
-/// index tracks NFD paths (e.g. authored on Linux) whose `O_NOFOLLOW` inodes match on disk while
-/// the precomposed NFC spelling is absent from raw `readdir`.
-/// Zero syscalls and zero allocations when `untracked_set` has no non-ASCII entries.
+/// index tracks NFD paths (e.g. authored on Linux) whose `O_NOFOLLOW` `(dev, ino)` matches on disk
+/// while the precomposed NFC spelling is absent from raw `readdir`.
 pub fn filterPhantomUntrackedSet(
     allocator: std.mem.Allocator,
     io: Io,
@@ -1450,8 +1172,7 @@ pub fn filterPhantomUntrackedSet(
     }
     if (!any_non_ascii_untracked) return;
 
-    const InodeType = @TypeOf(@as(File.Stat, undefined).inode);
-    var tracked_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
+    var tracked_inodes: std.AutoHashMapUnmanaged(worktree_fd.DevIno, void) = .empty;
     defer tracked_inodes.deinit(allocator);
     var tracked_loaded = false;
 
@@ -1464,18 +1185,18 @@ pub fn filterPhantomUntrackedSet(
         if (!sliceHasNonAscii(u)) continue;
         if (pathExistsExactInReaddir(io, root_dir, u)) continue;
 
-        const st_u = statWorkTreeRelNoFollow(io, root_dir, u) orelse continue;
+        const st_u = worktree_fd.statDevInoAtRootNoFollow(io, root_dir, u) orelse continue;
         if (!tracked_loaded) {
             var ct_it = current_tracked.iterator();
             while (ct_it.next()) |kv| {
                 if (kv.value_ptr.*) continue;
-                if (statWorkTreeRelNoFollow(io, root_dir, kv.key_ptr.*)) |st_t| {
-                    try tracked_inodes.put(allocator, st_t.inode, {});
+                if (worktree_fd.statDevInoAtRootNoFollow(io, root_dir, kv.key_ptr.*)) |st_t| {
+                    try tracked_inodes.put(allocator, st_t.dev_ino, {});
                 }
             }
             tracked_loaded = true;
         }
-        if (tracked_inodes.contains(st_u.inode)) {
+        if (tracked_inodes.contains(st_u.dev_ino)) {
             try to_remove.append(allocator, u);
         }
     }
@@ -1487,10 +1208,48 @@ pub fn filterPhantomUntrackedSet(
     }
 }
 
+/// Lists untracked non-ignored, non-ephemeral paths (`\0`-separated `RunResult`) honoring
+/// `env.ephemeral_excludes` negative Git glob pathspecs whenever unsupported Git glob syntax
+/// (`[...]`, `\`, `a**b`) is present.
+pub fn listUntrackedWithEphemeralPathspecs(
+    allocator: std.mem.Allocator,
+    io: Io,
+    env: GitEnv,
+    read_only: bool,
+) !RunResult {
+    if (!core.policy_match.hasUnsupportedPatterns(env.ephemeral_excludes)) {
+        return runExtGit(allocator, io, env, &.{ "ls-files", "--others", "--exclude-standard", "-z" }, read_only);
+    }
+
+    var owned_specs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_specs.items) |s| allocator.free(s);
+        owned_specs.deinit(allocator);
+    }
+
+    for (env.ephemeral_excludes) |raw_pat| {
+        const pat = normalizeExcludePattern(raw_pat);
+        if (pat.len == 0) continue;
+        const prefix = if (std.mem.startsWith(u8, pat, "**/")) ":(exclude,glob)" else ":(exclude,glob,top)";
+        const s1 = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, pat });
+        errdefer allocator.free(s1);
+        try owned_specs.append(allocator, s1);
+        const s2 = try std.fmt.allocPrint(allocator, "{s}{s}/**", .{ prefix, pat });
+        errdefer allocator.free(s2);
+        try owned_specs.append(allocator, s2);
+    }
+
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(allocator);
+    try args.ensureTotalCapacity(allocator, 6 + owned_specs.items.len);
+    args.appendSliceAssumeCapacity(&.{ "ls-files", "--others", "--exclude-standard", "-z", "--", "." });
+    args.appendSliceAssumeCapacity(owned_specs.items);
+    return runExtGit(allocator, io, env, args.items, read_only);
+}
+
 /// Returns `true` iff `raw_ls_others` (`\0`-separated `git ls-files --others` output) contains at
 /// least one genuine non-ephemeral untracked entry, filtering out phantom `precomposeUnicode` NFC
-/// aliases of tracked NFD index entries.
-/// Zero syscalls and zero allocations when all non-ephemeral entries are ASCII (or none exist).
+/// aliases of tracked NFD index entries via `(st_dev, st_ino)`.
 pub fn hasNonEphemeralUntracked(
     allocator: std.mem.Allocator,
     io: Io,
@@ -1517,8 +1276,6 @@ pub fn hasNonEphemeralUntracked(
     }) catch return true;
     defer root_dir.close(io);
 
-    // If any non-ephemeral candidate literally exists under those exact bytes in raw `readdir`,
-    // it was not synthesized from an NFD tracked entry and is genuinely untracked.
     {
         var it = std.mem.splitScalar(u8, raw_ls_others, 0);
         while (it.next()) |rec| {
@@ -1530,18 +1287,10 @@ pub fn hasNonEphemeralUntracked(
         }
     }
 
-    // Expand `--directory`-collapsed NFD directory records (which could contain both tracked and
-    // genuinely untracked leaves) into leaf paths.
     var expanded_res: ?RunResult = null;
     defer if (expanded_res) |*r| r.deinit(allocator);
     const leaf_raw: []const u8 = if (saw_dir_collapsed) blk: {
-        const res = try runExtGit(
-            allocator,
-            io,
-            env,
-            &.{ "ls-files", "--others", "--exclude-standard", "-z" },
-            true,
-        );
+        const res = try listUntrackedWithEphemeralPathspecs(allocator, io, env, true);
         expanded_res = res;
         if (res.exit_code != 0) return true;
         break :blk res.stdout;
@@ -1552,12 +1301,11 @@ pub fn hasNonEphemeralUntracked(
     const arena = arena_state.allocator();
 
     const entries = (try readIndexStage0Entries(allocator, arena, io, env)) orelse return true;
-    const InodeType = @TypeOf(@as(File.Stat, undefined).inode);
-    var tracked_inodes: std.AutoHashMapUnmanaged(InodeType, void) = .empty;
+    var tracked_inodes: std.AutoHashMapUnmanaged(worktree_fd.DevIno, void) = .empty;
     for (entries) |e| {
         if ((e.mode & 0o170000) == 0o160000 or (e.mode & 0o170000) == 0o040000) continue;
-        if (statWorkTreeRelNoFollow(io, root_dir, e.path)) |st_t| {
-            try tracked_inodes.put(arena, st_t.inode, {});
+        if (worktree_fd.statDevInoAtRootNoFollow(io, root_dir, e.path)) |st_t| {
+            try tracked_inodes.put(arena, st_t.dev_ino, {});
         }
     }
 
@@ -1569,8 +1317,8 @@ pub fn hasNonEphemeralUntracked(
         if (norm.len == 0) continue;
         if (!sliceHasNonAscii(norm)) return true;
         if (pathExistsExactInReaddir(io, root_dir, norm)) return true;
-        const st_u = statWorkTreeRelNoFollow(io, root_dir, norm) orelse return true;
-        if (!tracked_inodes.contains(st_u.inode)) return true;
+        const st_u = worktree_fd.statDevInoAtRootNoFollow(io, root_dir, norm) orelse return true;
+        if (!tracked_inodes.contains(st_u.dev_ino)) return true;
     }
     return false;
 }
@@ -1616,9 +1364,8 @@ pub fn deduplicateIndexAliases(
         alive[i] = true;
     }
 
-    const InodeType = @TypeOf(@as(File.Stat, undefined).inode);
     const InodeKey = struct {
-        inode: InodeType,
+        dev_ino: worktree_fd.DevIno,
         is_dir: bool,
     };
 
@@ -1673,8 +1420,8 @@ pub fn deduplicateIndexAliases(
 
             var by_inode: std.AutoArrayHashMapUnmanaged(InodeKey, std.ArrayList([]const u8)) = .empty;
             for (comps) |c| {
-                const st = dir_handle.statFile(io, c, .{ .follow_symlinks = false }) catch continue;
-                const ikey: InodeKey = .{ .inode = st.inode, .is_dir = (st.kind == .directory) };
+                const st = worktree_fd.fstatatLeafNoFollow(io, dir_handle, c) orelse continue;
+                const ikey: InodeKey = .{ .dev_ino = st.dev_ino, .is_dir = (st.kind == .directory) };
                 const gop = try by_inode.getOrPut(arena, ikey);
                 if (!gop.found_existing) {
                     gop.value_ptr.* = .empty;
@@ -1841,6 +1588,7 @@ pub fn runGitAddAll(
     errdefer res.deinit(allocator);
     if (res.exit_code == 0) {
         try deduplicateIndexAliases(allocator, io, env);
+        if (env.check_stat_minimal) clampFileMtimeWholeSecond(io, env.index_file);
     }
     return res;
 }
@@ -2451,16 +2199,7 @@ pub fn validateNodeId(node_id: []const u8) !void {
 }
 
 /// Normalizes a repo-relative POSIX path by stripping leading `./` and trailing `/`.
-pub fn normalizeRelPath(raw: []const u8) []const u8 {
-    var p = raw;
-    while (std.mem.startsWith(u8, p, "./")) {
-        p = p[2..];
-    }
-    while (p.len > 0 and p[p.len - 1] == '/') {
-        p = p[0 .. p.len - 1];
-    }
-    return p;
-}
+pub const normalizeRelPath = core.policy_match.normalizeRelPath;
 
 /// Checks if a path exists without following symlinks (`lstat`).
 pub fn pathExistsNoFollow(io: Io, abs_path: []const u8) bool {
@@ -2496,6 +2235,25 @@ pub fn copyFilePreserveMtime(io: Io, src_path: []const u8, dst_path: []const u8)
         .access_timestamp = .{ .new = atime },
         .modify_timestamp = .{ .new = st.mtime },
     });
+}
+
+/// Truncates `path`'s modification timestamp down to whole seconds (`nsec = 0`).
+/// Git compiled with `USE_NSEC` compares `index.mtime.nsec <= entry.mtime.nsec` in `is_racy_stat`
+/// even when `-c core.checkStat=minimal` disables nanosecond comparison in `ce_match_stat_basic`;
+/// clamping written external indexes to `nsec = 0` preserves exact 1-second racy-git safety.
+pub fn clampFileMtimeWholeSecond(io: Io, path: []const u8) void {
+    const f = Dir.cwd().openFile(io, path, .{ .mode = .read_write, .follow_symlinks = false }) catch return;
+    defer f.close(io);
+    const st = f.stat(io) catch return;
+    const ns = st.mtime.toNanoseconds();
+    const rem = @mod(ns, 1_000_000_000);
+    if (rem == 0) return;
+    const clamped: Io.Timestamp = .fromNanoseconds(@intCast(ns - rem));
+    const atime = st.atime orelse st.mtime;
+    f.setTimestamps(io, .{
+        .access_timestamp = .{ .new = atime },
+        .modify_timestamp = .{ .new = clamped },
+    }) catch {};
 }
 
 /// Temporary copy of `env.index_file` so read-only commands (`status`/`diff`/`currentWorkTreeSha`)
@@ -2538,6 +2296,7 @@ pub fn createTempIndexCopy(allocator: std.mem.Allocator, io: Io, env: GitEnv) !T
         error.FileNotFound => {},
         else => return err,
     };
+    if (env.check_stat_minimal) clampFileMtimeWholeSecond(io, tmp_path);
 
     var tmp_env = env;
     tmp_env.index_file = tmp_path;

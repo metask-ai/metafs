@@ -1,8 +1,18 @@
 //! Lightweight atomic branch export without mutating host HEAD/index/worktree (DESIGN.md §5.5).
-//! Enforces fork export semantics: forked workspaces (`depth >= 2`) always flatten onto `public_base_sha`.
+//!
+//! Git-native parent resolution (`resolveExportParent`):
+//! 1. **Promoted stacked-fork**: when a forked workspace's `base_commit_sha` tree equals live
+//!    host `HEAD` (`tree(live_head) == tree(base_commit_sha)`) or `origin_export_sha`'s tree,
+//!    its base is now a public commit — parent directly onto `live_head` / `origin_export_sha`
+//!    with `flattened_fork = false` (100% lossless stacked FF!).
+//! 2. **Parallel sibling safety**: when `live_head` diverged from `base_commit_sha`'s tree,
+//!    never blindly `commit-tree <ws_tree> -p <live_head>` (which would silently revert sibling
+//!    commits); either 3-way merge in object DB (`mergeTreeOntoParent` via `git merge-tree`),
+//!    fail closed (`error.HeadDivergedFromBase`), or parent onto birth `public_base_sha`.
 
 const std = @import("std");
 const core = @import("core");
+const index_reader = @import("index_reader.zig");
 const runner = @import("runner.zig");
 const checkpoint = @import("checkpoint.zig");
 const Io = std.Io;
@@ -17,9 +27,17 @@ pub const ExportOptions = struct {
     expected_last_export_sha: ?[]const u8 = null,
     /// When set, exports this immutable tree SHA directly without touching any workspace index.
     source_tree_sha: ?[40]u8 = null,
-    /// When set (and `source_tree_sha` is null), resolves `<commit>^{tree}` via `resolveTreeSha`
-    /// without touching any workspace index.
+    /// When set (and `source_tree_sha` is null), resolves `<commit>^{tree}` without workspace index.
     source_commit_sha: ?[40]u8 = null,
+    /// Optional explicit live host `HEAD` SHA (auto-probed from `env.git_dir` when null on `.head`).
+    live_head_sha: ?[40]u8 = null,
+    /// Optional exported commit SHA of the origin/parent workspace for pre-FF stacked-fork promotion.
+    origin_export_sha: ?[40]u8 = null,
+    /// When true and `live_head` diverged from `base_commit_sha`, 3-way merges `<ws_tree>` onto
+    /// `live_head` via `git merge-tree --write-tree --merge-base=<base>` instead of using `public_base_sha`.
+    merge_onto_head: bool = false,
+    /// When true and `live_head` diverged (and `merge_onto_head == false`), fails closed with `HeadDivergedFromBase`.
+    fail_on_diverged_head: bool = false,
 };
 
 pub const ExportResult = struct {
@@ -35,6 +53,199 @@ pub const ExportResult = struct {
         self.* = undefined;
     }
 };
+
+pub const MergeTreeOutcome = union(enum) {
+    clean: [40]u8,
+    conflict: []u8,
+
+    pub fn deinit(self: *MergeTreeOutcome, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .clean => {},
+            .conflict => |msg| allocator.free(msg),
+        }
+        self.* = undefined;
+    }
+};
+
+pub const ExportParentOptions = struct {
+    onto: core.ExportOnto,
+    node_depth: u32,
+    public_base_sha: [40]u8,
+    base_commit_sha: [40]u8,
+    live_head_sha: ?[40]u8 = null,
+    origin_export_sha: ?[40]u8 = null,
+    ws_tree_sha: ?[40]u8 = null,
+    merge_onto_head: bool = false,
+    fail_on_diverged_head: bool = false,
+};
+
+pub const ExportParentResolution = struct {
+    parent_sha: [40]u8,
+    tree_sha: ?[40]u8 = null,
+    flattened_fork: bool,
+    promoted_stacked_fork: bool = false,
+};
+
+/// Fast loose-header-first tree SHA reader for a commit (`<commit>^{tree}`).
+pub fn readCommitTreeSha(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    commit_sha: [40]u8,
+    base_environ: ?*const std.process.Environ.Map,
+) ![40]u8 {
+    if (runner.isZeroSha(commit_sha)) return error.InvalidSha;
+    if (index_reader.resolveCommitTreeShaFast(allocator, io, git_dir, commit_sha)) |fast_sha| {
+        return fast_sha;
+    }
+    return runner.resolveTreeSha(allocator, io, git_dir, commit_sha, base_environ);
+}
+
+fn readLiveHeadInGitDir(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    base_environ: ?*const std.process.Environ.Map,
+) ?[40]u8 {
+    var res = runner.runBareGit(
+        allocator,
+        io,
+        git_dir,
+        &.{ "rev-parse", "--verify", "-q", "HEAD" },
+        true,
+        base_environ,
+    ) catch return null;
+    defer res.deinit(allocator);
+    if (res.exit_code != 0) return null;
+    return runner.parseShaHex(res.stdout);
+}
+
+/// Performs an in-object-DB 3-way merge of `ws_tree_sha` (relative to `merge_base_sha`) onto
+/// `parent_commit_sha` via `git merge-tree --write-tree --merge-base=<base> <parent> <ws_tree>`.
+/// Never touches host `HEAD`, `.git/index`, or working tree.
+pub fn mergeTreeOntoParent(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    merge_base_sha: [40]u8,
+    parent_commit_sha: [40]u8,
+    ws_tree_sha: [40]u8,
+    base_environ: ?*const std.process.Environ.Map,
+) !MergeTreeOutcome {
+    if (runner.isZeroSha(merge_base_sha) or runner.isZeroSha(parent_commit_sha) or runner.isZeroSha(ws_tree_sha)) {
+        return error.InvalidSha;
+    }
+    var mb_arg_buf: [64]u8 = undefined;
+    const mb_arg = std.fmt.bufPrint(&mb_arg_buf, "--merge-base={s}", .{&merge_base_sha}) catch unreachable;
+
+    var mt_res = try runner.runBareGit(
+        allocator,
+        io,
+        git_dir,
+        &.{ "merge-tree", "--write-tree", "--messages", mb_arg, &parent_commit_sha, &ws_tree_sha },
+        false,
+        base_environ,
+    );
+    defer mt_res.deinit(allocator);
+
+    if (mt_res.exit_code == 0) {
+        const first_nl = std.mem.indexOfScalar(u8, mt_res.stdout, '\n') orelse mt_res.stdout.len;
+        const tree_sha = runner.parseShaHex(mt_res.stdout[0..first_nl]) orelse return error.InvalidSha;
+        return .{ .clean = tree_sha };
+    }
+    if (mt_res.exit_code == 1) {
+        const first_nl = std.mem.indexOfScalar(u8, mt_res.stdout, '\n');
+        const detail_src = if (first_nl) |nl| std.mem.trim(u8, mt_res.stdout[nl + 1 ..], " \t\r\n") else std.mem.trim(u8, mt_res.stdout, " \t\r\n");
+        const detail = try allocator.dupe(u8, if (detail_src.len > 0) detail_src else "3-way merge conflict onto HEAD");
+        return .{ .conflict = detail };
+    }
+    return if (runner.isObjectPrunedStderr(mt_res.stderr)) error.ObjectPruned else error.GitFailed;
+}
+
+/// Resolves the Git-native export parent commit (and optional 3-way merged tree) without silent reverts.
+pub fn resolveExportParent(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    opts: ExportParentOptions,
+    base_environ: ?*const std.process.Environ.Map,
+) !ExportParentResolution {
+    if (opts.node_depth >= 2 and opts.onto == .base) {
+        return error.ForkOntoBaseForbidden;
+    }
+
+    if (opts.node_depth < 2 and opts.onto == .base) {
+        return .{
+            .parent_sha = opts.base_commit_sha,
+            .flattened_fork = false,
+        };
+    }
+
+    const base_tree_opt: ?[40]u8 = if (!runner.isZeroSha(opts.base_commit_sha))
+        readCommitTreeSha(allocator, io, git_dir, opts.base_commit_sha, base_environ) catch null
+    else
+        null;
+
+    // 1. Live HEAD check: promote stacked fork when `tree(live_head) == tree(base_commit_sha)`,
+    //    or 3-way merge / fail closed when explicitly requested on diverged HEAD.
+    if (opts.live_head_sha) |live_head| {
+        if (!runner.isZeroSha(live_head) and !std.mem.eql(u8, &live_head, &opts.public_base_sha)) {
+            if (base_tree_opt) |base_tree| {
+                if (readCommitTreeSha(allocator, io, git_dir, live_head, base_environ)) |head_tree| {
+                    if (std.mem.eql(u8, &head_tree, &base_tree)) {
+                        return .{
+                            .parent_sha = live_head,
+                            .flattened_fork = false,
+                            .promoted_stacked_fork = opts.node_depth >= 2,
+                        };
+                    }
+                } else |_| {}
+            }
+
+            if (opts.merge_onto_head) {
+                const ws_tree = opts.ws_tree_sha orelse return error.InvalidSha;
+                const merge_base = if (!runner.isZeroSha(opts.base_commit_sha)) opts.base_commit_sha else opts.public_base_sha;
+                var outcome = try mergeTreeOntoParent(allocator, io, git_dir, merge_base, live_head, ws_tree, base_environ);
+                defer outcome.deinit(allocator);
+                return switch (outcome) {
+                    .clean => |merged_tree| .{
+                        .parent_sha = live_head,
+                        .tree_sha = merged_tree,
+                        .flattened_fork = false,
+                    },
+                    .conflict => error.ExportMergeConflict,
+                };
+            }
+
+            if (opts.fail_on_diverged_head) {
+                return error.HeadDivergedFromBase;
+            }
+        }
+    }
+
+    // 2. Origin workspace exported commit check (pre-FF stacked fork promotion).
+    if (opts.origin_export_sha) |origin_exp| {
+        if (!runner.isZeroSha(origin_exp)) {
+            if (base_tree_opt) |base_tree| {
+                if (readCommitTreeSha(allocator, io, git_dir, origin_exp, base_environ)) |orig_tree| {
+                    if (std.mem.eql(u8, &orig_tree, &base_tree)) {
+                        return .{
+                            .parent_sha = origin_exp,
+                            .flattened_fork = false,
+                            .promoted_stacked_fork = opts.node_depth >= 2,
+                        };
+                    }
+                } else |_| {}
+            }
+        }
+    }
+
+    // 3. Default birth public_base_sha anchor (flattens unexported forks; protects sibling deltas).
+    return .{
+        .parent_sha = opts.public_base_sha,
+        .flattened_fork = opts.node_depth >= 2,
+    };
+}
 
 fn normalizeBranchRef(allocator: std.mem.Allocator, raw_branch: []const u8) ![]u8 {
     if (raw_branch.len == 0) return error.InvalidRef;
@@ -74,7 +285,6 @@ fn readTrimmedRefFile(
     return dup;
 }
 
-/// Detects branches actively being rebased or bisected while HEAD is detached.
 fn isBranchActiveInGitDir(
     allocator: std.mem.Allocator,
     io: Io,
@@ -243,7 +453,6 @@ pub fn exportBranch(
     const branch_ref = try normalizeBranchRef(allocator, opts.branch);
     errdefer allocator.free(branch_ref);
 
-    // Validate full ref format using git itself.
     {
         var chk_res = try runner.runBareGit(
             allocator,
@@ -257,7 +466,6 @@ pub fn exportBranch(
         if (chk_res.exit_code != 0) return error.InvalidRef;
     }
 
-    // Reject symbolic destination refs so CAS/update-ref can never redirect onto a checked-out branch.
     {
         var dest_sym = try runner.runBareGit(
             allocator,
@@ -275,22 +483,16 @@ pub fn exportBranch(
         }
     }
 
-    // Refuse overwriting the host repository's currently checked-out, rebasing, or bisecting branch.
     try checkHostHeadNotTarget(allocator, io, env.git_dir, branch_ref, env.base_environ);
-
-    // Refuse overwriting any branch checked out, rebasing, or bisecting in any linked worktree.
     if (try isBranchCheckedOutInAnyWorktree(allocator, io, env.git_dir, branch_ref, env.base_environ)) {
         return error.CannotOverwriteCheckedOutBranch;
     }
 
-    // Enforce default `refs/heads/metafs/*` namespace unless explicitly overridden.
     if (!opts.allow_branch_namespace and !std.mem.startsWith(u8, branch_ref, "refs/heads/metafs/")) {
         return error.InvalidExportNamespace;
     }
 
-    // Resolve exported tree from either an immutable snapshot (zero workspace index access)
-    // or the live workspace (via `currentWorkTreeSha`, zero index mutation).
-    const tree_sha: [40]u8 = if (opts.source_tree_sha) |src_tree| blk: {
+    const raw_tree_sha: [40]u8 = if (opts.source_tree_sha) |src_tree| blk: {
         var spec_buf: [48]u8 = undefined;
         const spec = std.fmt.bufPrint(&spec_buf, "{s}^{{tree}}", .{src_tree}) catch unreachable;
         var chk_tree = try runner.runBareGit(
@@ -307,21 +509,33 @@ pub fn exportBranch(
         }
         break :blk src_tree;
     } else if (opts.source_commit_sha) |src_commit|
-        try runner.resolveTreeSha(allocator, io, env.git_dir, src_commit, env.base_environ)
+        try readCommitTreeSha(allocator, io, env.git_dir, src_commit, env.base_environ)
     else
         try checkpoint.currentWorkTreeSha(allocator, io, env);
 
-    // Parent selection (fork flattening & dirty-host policy):
-    // - depth >= 2 (forked child): ALWAYS flatten onto `public_base_sha` (`onto == .base` already rejected).
-    // - depth < 2 and onto == .head: `public_base_sha`.
-    // - depth < 2 and onto == .base: `base_commit_sha`.
-    const flattened_fork = node_depth >= 2;
-    const parent_sha: [40]u8 = if (flattened_fork or opts.onto == .head)
-        public_base_sha
+    const probed_live_head: ?[40]u8 = if (opts.live_head_sha) |lh|
+        lh
+    else if (opts.onto == .head and (node_depth >= 2 or opts.merge_onto_head or opts.fail_on_diverged_head))
+        readLiveHeadInGitDir(allocator, io, env.git_dir, env.base_environ)
     else
-        base_commit_sha;
+        null;
 
-    // Check existing target ref for CAS fast-forward / same-workspace re-export safety.
+    const parent_res = try resolveExportParent(allocator, io, env.git_dir, .{
+        .onto = opts.onto,
+        .node_depth = node_depth,
+        .public_base_sha = public_base_sha,
+        .base_commit_sha = base_commit_sha,
+        .live_head_sha = probed_live_head,
+        .origin_export_sha = opts.origin_export_sha,
+        .ws_tree_sha = raw_tree_sha,
+        .merge_onto_head = opts.merge_onto_head,
+        .fail_on_diverged_head = opts.fail_on_diverged_head,
+    }, env.base_environ);
+
+    const tree_sha = parent_res.tree_sha orelse raw_tree_sha;
+    const parent_sha = parent_res.parent_sha;
+    const flattened_fork = parent_res.flattened_fork;
+
     var previous_sha: ?[40]u8 = null;
     {
         var rev_res = try runner.runBareGit(
@@ -353,7 +567,6 @@ pub fn exportBranch(
 
     const expected_old: [40]u8 = previous_sha orelse runner.zero_sha;
 
-    // Build single exported commit.
     const commit_sha: [40]u8 = blk: {
         const ct_args: []const []const u8 = if (runner.isZeroSha(parent_sha))
             &.{ "commit-tree", &tree_sha, "-m", opts.message }
@@ -373,13 +586,11 @@ pub fn exportBranch(
         break :blk runner.parseShaHex(ct_res.stdout) orelse return error.InvalidSha;
     };
 
-    // Re-verify host & linked worktree protection immediately before CAS update-ref to close TOCTOU window.
     try checkHostHeadNotTarget(allocator, io, env.git_dir, branch_ref, env.base_environ);
     if (try isBranchCheckedOutInAnyWorktree(allocator, io, env.git_dir, branch_ref, env.base_environ)) {
         return error.CannotOverwriteCheckedOutBranch;
     }
 
-    // Atomic CAS update-ref without dereferencing symbolic refs.
     try runner.updateRefCas(
         allocator,
         io,

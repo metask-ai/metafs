@@ -4,6 +4,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const core = @import("core");
 
 pub const CowError = error{
     CrossDeviceExdev,
@@ -39,11 +40,6 @@ pub const FileMeta = struct {
     kind: FileKind,
 };
 
-pub const DirEntry = struct {
-    name: [:0]const u8,
-    kind: ?FileKind,
-};
-
 pub const ParentAndBase = struct {
     parent: []const u8,
     base: []const u8,
@@ -54,9 +50,13 @@ pub const TempDir = struct {
     fd: Fd,
 };
 
-pub const TempFile = struct {
-    name: [:0]u8,
-    fd: Fd,
+pub const StagedCloneReport = struct {
+    backend: core.BackendUsed,
+    entries_cloned: u64,
+    entries_excluded: u64,
+    bytes_logical: u64,
+    fallback_copies: u64,
+    duration_ms: u64,
 };
 
 fn errnoVal() std.c.E {
@@ -297,38 +297,6 @@ pub fn createFileExclNoFollow(parent_fd: Fd, name_z: [*:0]const u8, mode: u32) C
         const rc = std.c.openat(parent_fd, name_z, flags, @as(std.c.mode_t, @intCast(safe_mode)));
         if (rc < 0) return cErrnoToCowError(std.c.errno(rc));
         return rc;
-    }
-}
-
-pub fn createEmptyFileAt(dir_fd: Fd, name_z: [*:0]const u8) CowError!void {
-    if (is_linux) {
-        const flags: std.os.linux.O = .{
-            .ACCMODE = .WRONLY,
-            .CREAT = true,
-            .EXCL = true,
-            .NOFOLLOW = true,
-            .CLOEXEC = true,
-        };
-        const rc = std.os.linux.openat(dir_fd, name_z, flags, 0o644);
-        const err = std.os.linux.errno(rc);
-        if (err == .EXIST) return;
-        if (err != .SUCCESS) return linuxErrnoToCowError(err);
-        closeFd(@intCast(rc));
-    } else {
-        const flags: std.c.O = .{
-            .ACCMODE = .WRONLY,
-            .CREAT = true,
-            .EXCL = true,
-            .NOFOLLOW = true,
-            .CLOEXEC = true,
-        };
-        const rc = std.c.openat(dir_fd, name_z, flags, @as(std.c.mode_t, 0o644));
-        if (rc < 0) {
-            const err = std.c.errno(rc);
-            if (err == .EXIST) return;
-            return cErrnoToCowError(err);
-        }
-        closeFd(rc);
     }
 }
 
@@ -694,26 +662,72 @@ pub fn createTempStagingDir(allocator: std.mem.Allocator, dst_parent_fd: Fd, pre
     return CowError.IoFailed;
 }
 
-pub fn createTempFileAt(allocator: std.mem.Allocator, dir_fd: Fd, prefix: []const u8, mode: u32) CowError!TempFile {
-    var attempt: usize = 0;
-    while (attempt < 32) : (attempt += 1) {
-        const name = try formatTempName(allocator, prefix);
-        errdefer allocator.free(name);
-
-        const fd = createFileExclNoFollow(dir_fd, name.ptr, mode) catch |err| {
-            if (err == CowError.IoFailed) {
-                allocator.free(name);
-                continue;
-            }
-            return err;
-        };
-        return .{ .name = name, .fd = fd };
-    }
-    return CowError.IoFailed;
-}
-
 pub fn isDotOrDotDot(name: []const u8) bool {
     return std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..");
+}
+
+/// Shared atomic sibling temp-dir staging + `renameAt` engine for `macos`, `linux`, and `fallback`.
+/// Eliminates duplicated staging/cleanup ceremony across CoW backends.
+pub fn stageAndRenameTreeCloneAt(
+    allocator: std.mem.Allocator,
+    src_fd: Fd,
+    dst_parent_fd: Fd,
+    dst_base: []const u8,
+    require_same_dev: bool,
+    ctx: anytype,
+    comptime populate_fn: fn (@TypeOf(ctx), std.mem.Allocator, Fd, Fd, Fd) CowError!StagedCloneReport,
+) CowError!StagedCloneReport {
+    const start_ms = nowMs();
+    var dst_base_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dst_base_z = try toCStr(&dst_base_buf, dst_base);
+
+    if (require_same_dev) {
+        const src_meta = try statFd(src_fd);
+        const dst_parent_meta = try statFd(dst_parent_fd);
+        if (src_meta.dev != dst_parent_meta.dev) return CowError.CrossDeviceExdev;
+    }
+
+    if (try existsAtNoFollow(dst_parent_fd, dst_base_z)) return CowError.IoFailed;
+
+    const staging = try createTempStagingDir(allocator, dst_parent_fd, ".work.tmp.");
+    defer allocator.free(staging.name);
+    var staging_active = true;
+    var staging_fd_open = true;
+    defer if (staging_fd_open) closeFd(staging.fd);
+    errdefer if (staging_active) {
+        if (staging_fd_open) {
+            closeFd(staging.fd);
+            staging_fd_open = false;
+        }
+        removeEntryAt(dst_parent_fd, staging.name.ptr) catch {};
+    };
+
+    var out = try populate_fn(ctx, allocator, src_fd, staging.fd, dst_parent_fd);
+
+    closeFd(staging.fd);
+    staging_fd_open = false;
+
+    try renameAt(dst_parent_fd, staging.name.ptr, dst_parent_fd, dst_base_z);
+    staging_active = false;
+
+    out.duration_ms = nowMs() -| start_ms;
+    return out;
+}
+
+pub fn stageAndRenameTreeClonePaths(
+    allocator: std.mem.Allocator,
+    src: []const u8,
+    dst: []const u8,
+    require_same_dev: bool,
+    ctx: anytype,
+    comptime populate_fn: fn (@TypeOf(ctx), std.mem.Allocator, Fd, Fd, Fd) CowError!StagedCloneReport,
+) CowError!StagedCloneReport {
+    const parts = try splitParentAndBase(dst);
+    const src_fd = try openDirPathNoFollow(src);
+    defer closeFd(src_fd);
+    const dst_parent_fd = try openDirPathNoFollow(parts.parent);
+    defer closeFd(dst_parent_fd);
+    return stageAndRenameTreeCloneAt(allocator, src_fd, dst_parent_fd, parts.base, require_same_dev, ctx, populate_fn);
 }
 
 /// Owned snapshot of directory entries (excluding `.` and `..`).
@@ -904,27 +918,15 @@ pub fn removeEntryAt(parent_fd: Fd, name_z: [*:0]const u8) CowError!void {
 /// Rejects empty paths, leading `/`, `.` / `..` components, interior empty segments,
 /// NUL bytes, and any symlink encountered along `allowed_root_path` or `rel_subpath`.
 pub fn removeSubtree(allowed_root_path: []const u8, rel_subpath: []const u8) CowError!void {
-    if (allowed_root_path.len == 0 or rel_subpath.len == 0) return CowError.SymlinkEscape;
-    try validateNoNul(allowed_root_path);
-    try validateNoNul(rel_subpath);
-    if (rel_subpath[0] == '/') return CowError.SymlinkEscape;
-
-    var trimmed = rel_subpath;
-    while (trimmed.len > 0 and trimmed[trimmed.len - 1] == '/') {
-        trimmed = trimmed[0 .. trimmed.len - 1];
+    if (allowed_root_path.len == 0 or rel_subpath.len == 0 or std.mem.startsWith(u8, rel_subpath, "./") or rel_subpath[0] == '/') {
+        return CowError.SymlinkEscape;
     }
-    if (trimmed.len == 0) return CowError.SymlinkEscape;
+    try validateNoNul(allowed_root_path);
+    const trimmed = core.policy_match.validateSafeRelPath(rel_subpath) orelse return CowError.SymlinkEscape;
 
-    // Pre-validate every component before opening any FD.
     var comp_count: usize = 0;
     var check_it = std.mem.splitScalar(u8, trimmed, '/');
-    while (check_it.next()) |comp| {
-        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) {
-            return CowError.SymlinkEscape;
-        }
-        comp_count += 1;
-    }
-    if (comp_count == 0) return CowError.SymlinkEscape;
+    while (check_it.next()) |_| comp_count += 1;
 
     var cur_fd = try openDirPathNoFollow(allowed_root_path);
     defer closeFd(cur_fd);

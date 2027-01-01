@@ -83,22 +83,17 @@ pub const OpenedRelDir = struct {
 /// Closes every intermediate FD on both success and error.
 pub fn openRelDirNoFollow(root_fd: posix.Fd, rel_dir: []const u8) CowError!OpenedRelDir {
     if (rel_dir.len == 0) return .{ .fd = root_fd, .owned = false };
-    try posix.validateNoNul(rel_dir);
-    if (rel_dir[0] == '/') return CowError.SymlinkEscape;
-
-    var check_it = std.mem.splitScalar(u8, rel_dir, '/');
-    while (check_it.next()) |comp| {
-        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) {
-            return CowError.SymlinkEscape;
-        }
+    if (std.mem.startsWith(u8, rel_dir, "./") or rel_dir[rel_dir.len - 1] == '/') {
+        return CowError.SymlinkEscape;
     }
+    const trimmed = core.policy_match.validateSafeRelPath(rel_dir) orelse return CowError.SymlinkEscape;
 
     var cur_fd: posix.Fd = root_fd;
     var owns_cur = false;
     errdefer if (owns_cur) posix.closeFd(cur_fd);
 
     var comp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var walk_it = std.mem.splitScalar(u8, rel_dir, '/');
+    var walk_it = std.mem.splitScalar(u8, trimmed, '/');
     while (walk_it.next()) |comp| {
         const comp_z = try posix.toCStr(&comp_buf, comp);
         const next_fd = try posix.openDirNoFollow(cur_fd, comp_z);

@@ -6,6 +6,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const core = @import("core");
 const Io = std.Io;
 const Dir = Io.Dir;
 
@@ -53,20 +54,25 @@ pub fn isEphemeralSpecialKind(kind: Io.File.Kind) bool {
 }
 
 pub fn validateRelPathStrict(raw_path: []const u8) ![]const u8 {
-    if (std.mem.indexOfScalar(u8, raw_path, 0) != null) return error.SymlinkEscape;
-    var trimmed = raw_path;
-    while (trimmed.len > 0 and trimmed[trimmed.len - 1] == '/') {
-        trimmed = trimmed[0 .. trimmed.len - 1];
-    }
-    if (trimmed.len == 0 or trimmed[0] == '/') return error.SymlinkEscape;
+    if (std.mem.startsWith(u8, raw_path, "./")) return error.SymlinkEscape;
+    return core.policy_match.validateSafeRelPath(raw_path) orelse error.SymlinkEscape;
+}
+
+pub fn openSubDirAtRootNoFollow(io: Io, root_dir: Dir, rel_dir: []const u8) !Dir {
+    const trimmed = try validateRelPathStrict(rel_dir);
+    var cur = root_dir;
+    var cur_owned = false;
+    errdefer if (cur_owned) cur.close(io);
 
     var it = std.mem.splitScalar(u8, trimmed, '/');
     while (it.next()) |comp| {
-        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) {
-            return error.SymlinkEscape;
-        }
+        const next = try openChildDirNoFollow(io, cur, comp);
+        if (cur_owned) cur.close(io);
+        cur = next;
+        cur_owned = true;
     }
-    return trimmed;
+    if (!cur_owned) return error.FileNotFound;
+    return cur;
 }
 
 pub fn openRootDirNoFollow(io: Io, work_tree: []const u8) !Dir {
@@ -465,15 +471,15 @@ pub fn pruneUnusedOutgoingGitlinkAtRoot(
     if (ctx.target_map.contains(rel_path)) return;
     var ph = openParentDirNoFollow(io, root_dir, rel_path) catch return;
     defer ph.deinit(io);
-    const st = ph.dir.statFile(io, ph.leaf, .{ .follow_symlinks = false }) catch return;
+    const st = fstatatLeafNoFollow(io, ph.dir, ph.leaf) orelse return;
     if (st.kind != .directory) return;
 
-    const is_target_anc = try ctx.isTargetAncestor(io, root_dir, rel_path, st.inode);
+    const is_target_anc = try ctx.isTargetAncestor(io, root_dir, rel_path, st.dev_ino);
     if (!is_target_anc and
         !ctx.fs_matcher.isSeedPathOrParent(ctx.allocator, rel_path) and
         (ctx.clean_build or !ctx.fs_matcher.isEphemeralPathOrParent(ctx.allocator, rel_path)) and
-        !ctx.seed_inodes.contains(st.inode) and
-        (ctx.clean_build or !ctx.ephemeral_inodes.contains(st.inode)) and
+        !ctx.seed_inodes.contains(st.dev_ino) and
+        (ctx.clean_build or !ctx.ephemeral_inodes.contains(st.dev_ino)) and
         isDirTreeOnlyEmptyOrSpecial(ctx.allocator, io, ph.dir, ph.leaf, rel_path, ctx.fs_matcher, ctx.clean_build, 0))
     {
         if (ph.owned) ensureDirOwnerWritable(io, ph.dir);
@@ -614,12 +620,12 @@ pub fn pruneEmptyParentsAtRoot(
                 }
             }
             if (last_err == error.DirNotEmpty and !ctx.target_map.contains(dir_rel)) {
-                const st = ph.dir.statFile(io, ph.leaf, .{ .follow_symlinks = false }) catch break :blk false;
+                const st = fstatatLeafNoFollow(io, ph.dir, ph.leaf) orelse break :blk false;
                 if (st.kind != .directory) break :blk false;
-                const is_target_anc = ctx.isTargetAncestor(io, root_dir, dir_rel, st.inode) catch break :blk false;
+                const is_target_anc = ctx.isTargetAncestor(io, root_dir, dir_rel, st.dev_ino) catch break :blk false;
                 if (!is_target_anc and
-                    !ctx.seed_inodes.contains(st.inode) and
-                    (ctx.clean_build or !ctx.ephemeral_inodes.contains(st.inode)) and
+                    !ctx.seed_inodes.contains(st.dev_ino) and
+                    (ctx.clean_build or !ctx.ephemeral_inodes.contains(st.dev_ino)) and
                     isDirTreeOnlyEmptyOrSpecial(
                         ctx.allocator,
                         io,
