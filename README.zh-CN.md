@@ -2,7 +2,7 @@
 
 **专为多 AI Coding Agent 打造的 `git worktree` 替代品：原生 CoW 秒级真实目录，零 FUSE、零宿主污染、零冷构建惩罚。**
 
-[English](README.md) · `v2.0.0`（`CLI v2` / `JSON_SCHEMA_V2`）· macOS APFS 与 Linux `btrfs`/`xfs`（`ext4`/`overlay` 预览）· MIT 许可证
+[English](README.md) · `v2.1.0`（`CLI v2` / `JSON_SCHEMA_V2`）· macOS APFS 与 Linux `btrfs`/`xfs`（`ext4`/`overlay` 预览）· MIT 许可证
 
 ### 一句话发给你的 Coding Agent（最快上手）
 
@@ -40,12 +40,17 @@ metafs rm agent-1
 - **FUSE VFS 系统调用税。** 编译器动辄发出数十万次 `stat`、`open`、`readlink` 和 `mmap`，绕道用户态 FUSE 会带来持续开销，在 macOS 上还伴随 kext 阻力。
 - **宿主仓库与资源冲突。** 并发 Agent 会弄脏工作区、争抢 `HEAD` 与分支、撞上硬编码调试端口，留下一堆无人认领的试探性分支。
 
-**MetaFS 的解法：**
+**MetaFS 的解法 — 建立在 CoW 存储底座上的四维正交领域模型：**
 
-- **秒级原生目录（真 CoW，零 FUSE）** — 借助 APFS `clonefileat` 与 Linux `FICLONE` 创建真实目录，编译器、链接器、LSP 和测试直跑原生文件系统速度。
-- **项目级 `<repo>/.metafs/` + 宿主仓库零污染** — 数据留在仓库内，天然契合 harness 写边界，随 `mv <repo>` 整体搬迁；两层 `.git` 屏障隔绝误操作，私有 `refs/metafs/*` 与游离只读 `ro-gitdir` 确保宿主工作区、`HEAD` 与分支分毫不动。
-- **内置并发资源隔离底座** — 为每个工作区提供 `slot` 与灵活的 `key:value` 绑定（`.metafs.json` `"slots"` -> `METAFS_SLOT_*`、`bindings.{json,env}`），配合零项目元数据的宿主全局账本 `~/.metafs/resources.db`（安全端口段 `20000–29999`）与基于 `Lease` 的构建并发限流。
-- **Git 级正交原语** — 不可变 `snap`、四类防陈旧 `restore`、脱离生命周期的 `pin`/`unpin`、原子 `export` 到标准 Git 分支，以及无墓碑的 O(1) `rm`（即时释放名称、`slot` 与宿主资源分配）。
+CoW（macOS APFS `clonefileat`、Linux `btrfs`/`xfs` `FICLONE`，零 FUSE）是底层存储机制，而非顶层用户原语。MetaFS `v2.1.0` 将全部能力对称建立在 **4 个正交能力维度 ↔ 4 个一等领域对象** 之上：
+
+1. **Isolation（隔离）↔ `Workspace`（含 Snapshot DAG）** — Git 提交代数 + 原生 CoW 工作目录（`<repo>/.metafs/nodes/<id>/work`，零 `.git`）+ `0444 ro-gitdir` 单向只读屏障（`--git-shim=readonly`）。向内严格隔离（`create`/`fork`/`snap`/`restore`/`diff`/`rm`/`pin` + `exclude_dirs`），**唯独**通过 `export` 向宿主分支汇合（支持 stacked-fork 自动提权快进与 `--onto head` 三方无回退安全合并）。
+2. **Cache（缓存）↔ `WarmDir`** — 独立于 Git 版本真相之外（`.metafs/warm/dirs/<slug>/`），通过 CoW 跨分支单调向外流动（`warm_dirs` + `sys warm` + exit `0` 池化 `exec` 自动收割），支持有损 LRU 预算淘汰（`build.warm_max_mb`），绝不污染版本真相。
+3. **Resource（资源）↔ `Slot & Lease`（含 `HostEnvelope`）** — 短半衰期物理配额：每工作区 `slots`/端口互斥（`METAFS_SLOT_*`，安全端口段 `20000–29999`）、基于容器 `domain_id` 与 Linux cgroup v2 / OS `HostEnvelope` 动态内存断路器限流的池化构建 `Lease`，以及 `--lock` 稀缺资源互斥锁——在 `exec` 提交瞬间原子准入，或即时返回含实时容器/持有者上下文的 `SLOT_TIMEOUT` 拒绝回执。
+4. **Trajectory（轨迹）↔ `Step`** — 马尔可夫状态转移因果边（`before_digest -> act -> after_digest` + `cost`），将 `~2ms` 零对象写入 `FastStateDigest`、`WarmDir` 播种溯源与资源耗时/峰值内存（`wait_ms`、`run_ms`、`cpu_ms`、`max_proc_rss_mb`）折叠到离散因果边上（`status` / `log` / `sys doctor`），驱动 **主动马尔可夫闭环控制（Active Markov Control）**：
+   - **跳过冗余验证**：依据 `here.verified_commands`（跨 `snap` 桥接与 `fork` 谱系内容寻址继承），当前 `state_digest` 已通过的构建/测试无需重跑。
+   - **阻断原地盲目重试（`ZERO_PROGRESS_RETRY`）**：`here.failed_at_digest` / `status.warnings` / `metafs log` 标记未改代码重复失败的确定性命令，引导先改文件/参数再重试。
+   - **按历史峰值内存配置 `--jobs`**：`here.cost_priors` 结合实时 `HostEnvelope` 给出 `recommended_max_jobs`，防止重型链接/测试打爆内存。
 
 ---
 
@@ -85,16 +90,17 @@ metafs create agent-1
 metafs exec agent-1 --git-shim=readonly --lock db -- cmake --build build
 # 随时查看已解析的环境变量：metafs env agent-1 --format sh（或直接读 bindings.json）
 
-# 4. 在不触碰宿主仓库的前提下打快照并对比差异
+# 4. 在不触碰宿主仓库的前提下查看马尔可夫状态、因果轨迹、打快照并对比差异
+metafs status agent-1 --json && metafs log agent-1 --limit 10
 metafs snap agent-1 -m "baseline fix"
 metafs diff agent-1@base..agent-1 --stat
 
-# 5. 将胜出改动原子导出为标准 Git 分支，并 O(1) 删除工作区
+# 5. 将胜出改动安全导出为标准 Git 分支（支持 stacked-fork 快进与 --onto head 三方合并），并 O(1) 删除工作区
 metafs export agent-1 --branch metafs/agent-1 -m "feat: winner"
 metafs rm agent-1
 ```
 
-> **提示 — v2.0.0 三大正交原语配置（`.metafs.json` 或 gitignored `.metafs/config.json`）：** 声明式配置 `exclude_dirs`（`Workspace`）、`resources` + `slots`（`Resource`）与 `warm_dirs`（`Cache`），零 Shell Hook：
+> **提示 — `v2.1.0` 四维正交配置（`.metafs.json` 或 gitignored `.metafs/config.json`）：** 声明式配置 `exclude_dirs`（`Isolation / Workspace`）、`warm_dirs`（`Cache / WarmDir`）与 `resources` + `slots`（`Resource / Slot & Lease`），零 Shell Hook；同时 `Trajectory / Step`（`metafs status` + `metafs log`）自动记录因果摘要、缓存溯源与峰值内存先验：
 > ```json
 > {
 >   "version": 2,
@@ -118,7 +124,7 @@ metafs rm agent-1
 
 ### 双平面存储架构
 
-MetaFS 提供 **27 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读、`3` 个语法糖、`8` 个 `sys`、`1` 个 `update`），底层建立在单一双平面布局与五个正交对象（`Snapshot`、`Workspace`、`Root`、`Lease`、`Op`）之上：
+MetaFS 提供 **28 个操作型 CLI 命令**（`8` 个写操作、`8` 个只读［含 `log`］、`3` 个语法糖、`8` 个 `sys`、`1` 个 `update`），底层以单一双平面布局承载四个一等领域对象（`Workspace` 含 Snapshot DAG、`WarmDir`、`Slot & Lease`、`Step`）：
 
 ```text
 <repo>/                                    宿主 Git 仓库（工作区、HEAD、分支分毫不动）
@@ -127,7 +133,7 @@ MetaFS 提供 **27 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 │   └── pins/<name>                        脱离生命周期的固定快照
 └── .metafs/                               项目本地，随 `mv <repo>` 整体迁移
     ├── .git/                              第 1 层屏障（non-bare，bare = false；阻止 `git clean -fdx` 误删 .metafs/）
-    ├── state.db                           工作区状态、快照、项目级 slot 与操作日志
+    ├── state.db                           workspaces、snapshot_cache、steps 因果账本、项目级 slot 与 op_journal
     ├── locks/                             store.lock 与 nodes/<id>.lock
     ├── nodes/
     │   ├── .git                           第 2 层屏障（无效 gitfile；拦截 work/ 内原生 `git`）
@@ -135,30 +141,31 @@ MetaFS 提供 **27 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
     ├── runtime/<id>/                      0444 bindings.json / bindings.env 与独占目录
     ├── warm/dirs/<slug>/                  声明式 warm_dirs CoW 快照（位于 work/ 外）
     ├── cache/                             项目级缓存目录
-    └── shims/readonly/                    按需启用的只读 `git` shim（`--git-shim=readonly`）
+    └── shims/readonly/                    按需启用的只读白名单 `git` shim（`--git-shim=readonly`）
 
 ~/.metafs/                                 纯宿主全局账本（零项目元数据）
-├── resources.db                           不透明 `owner_token` 租约与宿主资源池（端口 20000–29999）
+├── resources.db                           按 domain_id 隔离的不透明 `owner_token` 租约、资源锁与宿主池（端口 20000–29999）
 ├── resources.json                         可选的自定义宿主资源池与 port_range
 └── locks/resources.lock                   跨项目串行化锁
 ```
 
-- **宿主零污染，两层 `.git` 屏障。** 宿主执行 `git clean -fdx` 会跳过 `.metafs/`；`work/` 内直接执行原生 `git` 会以退出码 `128` 中止，不会向上追溯宿主 `.git`；`--git-shim=readonly` 基于游离 `ro-gitdir/`（`0444` `HEAD` + `commondir`）执行严格只读白名单（`ro-gitdir/` 缺失或损坏时以退出码 `126` fail-closed）。
-- **无全局项目污染。** 100% 的项目状态（`state.db`、`nodes/`、`work/`、`runtime/`、`warm/`、`cache/`、`shims/`）留在 `<repo>/.metafs/` 内。`sys init`、所有只读查询（`ls`/`show`/`diff`/`refs`/`ops`/`status`）和 `--dry-run` **不会**在 `~/.metafs/` 创建任何文件。仅在真实创建/运行工作区时，`~/.metafs/resources.db` 按需记录纯不透明 `owner_token`（零仓库路径/元数据）以防跨项目端口（`20000–29999`）和构建槽冲突；设置 `METAFS_HOST_RESOURCES=local`（或 `~/.metafs/` 不可写时）连运行期也彻底留在 `<repo>/.metafs/state.db`，全局零目录（并发出 `LOCAL_RESOURCE_POOL_FALLBACK` 告警）。
-- **防陈旧 `restore` 与持久化 `Lease`。** `restore` 采用四类差异回滚（除非显式清理，否则保留 seed 与构建产物），将恢复源码的 mtime 抬升到产物之上，并钳制超前时间戳产物。`exec` 与 `try` 运行在进程组 `Lease` 槽位内，按动态内存预算限制并发（默认 `mem_per_job_mb = 900`），并拒绝嵌套池化 `exec`。
+- **宿主零污染，两层 `.git` 屏障。** 宿主执行 `git clean -fdx` 会跳过 `.metafs/`；`work/` 内直接执行原生 `git` 会以退出码 `128` 中止，不会向上追溯宿主 `.git`；`--git-shim=readonly` 基于游离 `ro-gitdir/`（`0444` `HEAD` + `commondir`）执行严格 24 子命令只读白名单 + 危险参数前缀黑名单（非法命令/选项或 `ro-gitdir/` 缺失损坏一律以退出码 `126` fail-closed）。
+- **无全局项目污染与零旁路文件只读查询。** 100% 的项目状态（`state.db`、`nodes/`、`work/`、`runtime/`、`warm/`、`cache/`、`shims/`）留在 `<repo>/.metafs/` 内。`sys init`、所有只读查询（`ls`/`show`/`diff`/`refs`/`ops`/`status`/`log`）和 `--dry-run` 通过内存堆 SHM VFS（`metafs-ro-wal`）打开 WAL 数据库，既不产生 `-wal`/`-shm` 旁路写入，也**不会**在 `~/.metafs/` 创建任何文件。仅在真实创建/运行工作区时，`~/.metafs/resources.db` 按需记录不透明 `owner_token` 与内核 `domain_id`（`<boot_id>:<pid_ns_ino>`，零仓库路径/元数据），兼顾跨容器 PID 命名空间安全与跨项目端口（`20000–29999`）/构建槽协调；设置 `METAFS_HOST_RESOURCES=local`（或 `~/.metafs/` 不可写时）连运行期也彻底留在 `<repo>/.metafs/state.db`（发出 `LOCAL_RESOURCE_POOL_FALLBACK` 告警）。
+- **防陈旧 `restore`、容器感知 `HostEnvelope` 与马尔可夫 `Step` 账本。** `restore` 采用四类差异回滚（除非显式清理，否则保留 seed 与构建产物），将恢复源码的 mtime 抬升到产物之上，并钳制超前时间戳产物。`exec` 与 `try` 运行在进程组 `Lease` 槽位内，按 `HostEnvelope`（Linux cgroup v2 `cpu.max`/`memory.max`/PSI/`oom_kill` 或宿主机内存 + 低内存断路器，默认 `mem_per_job_mb = 900`）动态限流，自动记录 `Step` 状态转移（`before_digest -> act -> after_digest`），并拒绝嵌套池化 `exec`。
 
 ### 与替代方案对比
 
-| 能力 | **MetaFS `v2.0.0`** | `git worktree` | 手动 `cp -cR`（APFS） | FUSE / 虚拟分层文件系统 |
+| 能力 | **MetaFS `v2.1.0`** | `git worktree` | 手动 `cp -cR`（APFS） | FUSE / 虚拟分层文件系统 |
 | --- | --- | --- | --- | --- |
 | `10k` 文件工作区创建 | **398.18 / 421.73 ms**（中位/P95） | 全量 checkout + 重建索引 | 克隆快，Git 接线靠手写 | 挂载快，带 VFS 税 |
-| 宿主仓库隔离 | **零污染**（`refs/metafs/*`、`ro-gitdir`） | 共享 worktree 与锁元数据 | 容易写坏共享 `.git` | 上下层状态易漂移 |
+| 宿主仓库隔离 | **零污染**（`refs/metafs/*`、`0444 ro-gitdir`） | 共享 worktree 与锁元数据 | 容易写坏共享 `.git` | 上下层状态易漂移 |
 | 存储局部性 | **`<repo>/.metafs/`**（可整体搬迁） | 同级目录 + `.git/worktrees/` | 手动管理 | 依赖挂载点 |
-| 快照分支 / 固定 | **内置**（`--from <ws>@<sel> \| pin:<name>`） | 手动建分支 + 复制 | 手动管理 | 手动管理 |
+| 快照分支 / 固定 / 叠栈导出 | **内置**（`--from <ws>@<sel> \| pin:<name>`、三方 `--onto head`） | 手动建分支 + 复制 | 手动管理 | 手动管理 |
 | 无墓碑 O(1) 删除 | **内置**（释放名称、`slot`、宿主租约） | `worktree remove` | 手动删除 | 手动卸载 |
 | 防陈旧恢复 | **内置**（四类差异 + mtime 钳制） | 粗暴覆盖 checkout | 无 | 无 |
 | 编译 / 链接 I/O 路径 | **原生文件系统** | 原生文件系统 | 原生文件系统 | 用户态 VFS 开销 |
-| 构建槽池与端口/KV 隔离 | **内置**（`Lease`、`slots`、`20000–29999`） | 无 | 无 | 无 |
+| 构建槽池、cgroup `HostEnvelope` 与端口/KV 隔离 | **内置**（`Lease`、`HostEnvelope`、`domain_id`、`slots`、`20000–29999`） | 无 | 无 | 无 |
+| 因果 `Step` 轨迹与马尔可夫闭环控制 | **内置**（`log`、~2ms `FastStateDigest`、`verified_commands`、`ZERO_PROGRESS_RETRY`、`cost_priors`） | 无 | 无 | 无 |
 
 ### 实测基准
 
@@ -176,22 +183,22 @@ MetaFS 提供 **27 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 
 *诚实归因：* C++ 增量构建加速主要源于 `ccache`（MetaFS 保持工作树内 `build/` 布局，从而保住 direct hit 命中率）。全局构建槽池有意用部分墙钟并发度换取有界峰值 RSS 与 OOM 防护（8 Agent Zig dogfood 中峰值 RSS 降低 `36.0%`）。
 
-### 语言无关构建缓存策略（`warm_dirs`）
+### 语言无关构建缓存策略（`WarmDir`）
 
-**`v2.0.0`** 删除了全部语言耦合适配器（`src/adapter/*`），收敛为声明式 `warm_dirs`（`[{ "path", "exclude", "max_mb" }]`）、通用并发环境变量（`METAFS_BUILD_JOBS`、`CARGO_BUILD_JOBS`、`CMAKE_BUILD_PARALLEL_LEVEL`、`MAKEFLAGS`）以及与适配器解耦的轻量 `zig build -jN` shim：
+**`v2.0+`** 删除了全部语言耦合适配器（`src/adapter/*`）与编译器专用 PATH 垫片，收敛为声明式 `warm_dirs`（`[{ "path", "exclude", "max_mb" }]`）与通用并发环境变量（`METAFS_BUILD_JOBS`、`CARGO_BUILD_JOBS`、`CMAKE_BUILD_PARALLEL_LEVEL`、`MAKEFLAGS`）：
 
 | 技术栈 | 推荐 `.metafs.json` 配置 | 预热 / 自动收割行为 |
 | --- | --- | --- |
-| **Zig** | `"warm_dirs": [{ "path": ".zig-cache" }]` | `create` 时 CoW 播种、池化 `exec` 前惰性补种、exit `0` 自动收割 |
-| **Rust** | `"warm_dirs": [{ "path": "target", "exclude": ["debug/incremental"] }]` | 按需执行 `metafs sys warm -- cargo build`；`--copy-build-cache` 遵循 `exclude` |
+| **Zig** | `"warm_dirs": [{ "path": ".zig-cache", "exclude": ["tmp"] }]` | `create` 时 CoW 播种、池化 `exec` 前惰性补种、exit `0` 自动收割（跨路径直接复用 `.zig-cache/o` C/静态库编译产物） |
+| **Rust** | `"warm_dirs": [{ "path": "target", "exclude": ["debug/incremental", "tmp"] }]` | 按需执行 `metafs sys warm -- cargo build`；`--copy-build-cache` 遵循 `exclude` |
 | **C / C++** | `"exclude_dirs": ["build", "cmake-build-*"]` | 保留工作树内布局，配合 `ccache` / `sccache` 命中率不变 |
-| **任意语言（JS、Go、Python 等）** | `"warm_dirs"` / `"exclude_dirs"` / `"resources"` | 统一享受 CoW 隔离、动态 `--lock` 与 LRU 缓存 |
+| **任意语言（JS、Go、Python 等）** | `"warm_dirs"` / `"exclude_dirs"` / `"resources"` | 统一享受四维 CoW 隔离、`WarmDir` 播种、动态 `--lock` 与 `Step` 轨迹度量 |
 
-**`v1.x` -> `v2.0.0` 迁移步骤：**
-1. 删除 `.metafs.json` / `.metafs/config.json` 中的 `"adapters"`（否则退出码 `2` / `CONFIG_V1_ADAPTERS_REMOVED`）。
-2. 改用 `"version": 2`、`"exclude_dirs"`、`"warm_dirs"` 与可选 `"resources"`。
-3. 移除 `--adapters`、`--strict-cache` 及语言专用 `sys warm` 参数；改为 `metafs sys warm -- <cmd...>`。
-4. 现有 `state.db`（`uv=5`）与 `resources.db`（`uv=1`）会平滑补齐 `resource_locks` 表；旧版 `workspaces.metadata_json` 仍可兼容读取。
+**`v1.x` / `v2.0.x` -> `v2.1.0` 迁移步骤：**
+1. 删除 `.metafs.json` / `.metafs/config.json` 中残留的 `"adapters"`（否则退出码 `2` / `CONFIG_V1_ADAPTERS_REMOVED`）。
+2. 改用 `"version": 2`、`"exclude_dirs"`、`"warm_dirs"` 与可选 `"resources"` / `"slots"`。
+3. 移除旧版 `--adapters`、`--strict-cache` 及语言专用 `sys warm` 参数；改为 `metafs sys warm -- <cmd...>`。
+4. 现有 `state.db`（`uv=5`）与 `resources.db`（`uv=1`）在打开时自动幂等补齐 `steps`、`resource_locks`、`slot_key` 与 `domain_id` 表/列。
 
 ### AI Agent 与三大宿主集成（可靠性分级）
 
@@ -220,16 +227,13 @@ MetaFS 提供 **27 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 
 ### 形式化验证
 
-**`6/6` 个活跃 TLA+ 规范、`0` 错误、100% 顶层动作覆盖、无死锁**（`./scripts/check_tla.sh`，锁定 `tla2tools.jar v1.8.0`），配合 **Layer 3 真实 SQLite 增量 Trace 验证**（`MetaFSResourceLedgerTrace.tla`，`./scripts/check_tla_trace.sh`，`12/12` 动作 + `3/3` 红阶段变异拦截）。完整矩阵与反例见 [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md)。
+**`3/3` 个收敛正交 TLA+ 规范（TLC 总耗时 `<11s`）、`0` 错误、`142/142`（`100%`）顶层动作覆盖、`38/38` 安全不变量、无死锁**（`./scripts/check_tla.sh`，锁定 `tla2tools.jar v1.8.0`），配合 **Layer 3 真实 SQLite 增量 Trace 验证**（`MetaFSResourcePlaneTrace.tla`，`./scripts/check_tla_trace.sh`，`18` 个提交后真实状态事件、`11/11` 不变量、`12/12` 动作 + `4/4` 红阶段变异在精确 `traceIdx` 处拦截）。完整规范到 Layer 1/2 运行时校验（`src/core/rv.zig`）及双黑盒预言机 E2E（`src/cli/e2e/oracle.zig`）的追溯矩阵见 [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md)。
 
 | 规范文件 | 生成状态 | 去重状态 | 动作覆盖 | 不变量 | 验证的核心性质 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `MetaFSNodeLifecycleV2.tla` | `5,577,299` | `825,702` | `71/71` | `14/14` | 无墓碑生命周期、外部 `restore` 原子可达性、`deleted_workspaces` 审计*（捕获 2 个真实竞态）* |
-| `MetaFSGitStorage.tla` | `6,162` | `3,201` | `45/45` | `8/8` | 并发 `git pack-refs` / `git gc` 下的双层 `files` ref 后端与松散对象扇出安全性 |
-| `MetaFSPreToolJail.tla` | `17,301` | `540` | `34/34` | `10/10` | `PreToolUse` 路径纠偏护栏：Coordinator 不受影响、删除 fail-closed、写根目录/软链与 `.metafs/**` 拦截 |
-| `MetaFSResourceLedger.tla` | `689` | `217` | `20/20` | `7/7` | 崩溃安全的 `.metafs/state.db` ↔ `~/.metafs/resources.db` 协议：零泄漏、宿主库零项目元数据（含 Layer 3 Trace 回放） |
-| `MetaFSBuildSlots.tla` | `387,081` | `58,284` | `48/48` | `8/8` | 锁顺序层级、池化上限、`unpooled` 写操作拦截、PID 复用防护、存活 warm 暂存区 GC 安全 |
-| `MetaFSGitWorktree.tla` | `5,182,501` | `831,396` | `46/46` | `7/7` | 宿主/关联 worktree 分支保护、merge/rebase/bisect 守卫、GC 可达性 |
+| `MetaFSWorkspaceTrajectory.tla` | `224,163` | `79,203` | `60/60` | `19/19` | 4 状态 `Workspace` 生命周期、并发 `git gc` 下的 Git 存活根，以及马尔可夫 `Step` 因果账本（`snap` 验证桥接、分叉安全裁剪、谱系孤儿 GC） |
+| `MetaFSResourcePlane.tla` | `666,049` | `82,818` | `39/39` | `11/11` | 双平面 `.metafs/state.db` ↔ `~/.metafs/resources.db` 不透明 `owner_token` 零元数据隐私、`domain_id` 容器命名空间隔离、`pooled`/`unpooled` PGID 租约、`resource_locks`、`warm` vs `gc`（含 Layer 3 Trace 回放） |
+| `MetaFSGitSubstrate.tla` | `6,162` | `3,201` | `43/43` | `8/8` | 并发 `git pack-refs` / `git gc` 下的双层 `files` ref 后端（`looseRef` + `packedRef`）seqlock 扫描、`update-ref` CAS 与松散对象扇出重试 |
 
 *有限状态模型检测只验证协议逻辑，不证明内核系统调用实现（`clonefileat`、`FICLONE`、`setpgid`）。*
 
@@ -259,7 +263,7 @@ MetaFS 提供 **27 个操作型 CLI 命令**（`8` 个写操作、`7` 个只读�
 - [docs/RFC_V2_DOMAIN_MODEL.md](docs/RFC_V2_DOMAIN_MODEL.md) — 五对象领域模型、锁顺序、`ro-gitdir` 与存储/迁移内部设计
 - [docs/JSON_SCHEMA_V2.md](docs/JSON_SCHEMA_V2.md) — `JSON_SCHEMA_V2` 输出信封、`effects`、退出码与 CLI 参考
 - [plugins/metafs/README.md](plugins/metafs/README.md) — Antigravity 插件、`metafs_studio` MCP App UI、路径纠偏护栏与钩子
-- [skills/metafs/SKILL.md](skills/metafs/SKILL.md) — AI Agent 运行时契约与错误恢复指南
-- [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) — `6/6` 活跃 TLA+ 验证矩阵、Layer 3 Trace 验证与红阶段反例
+- [skills/metafs/SKILL.md](skills/metafs/SKILL.md) — 四维 AI Agent 运行时契约与主动马尔可夫控制律
+- [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) — `3/3` 收敛 TLA+ 验证矩阵、Layer 3 增量 Trace 验证与 Layer 1/2 RV 追溯表
 - [DESIGN.md](DESIGN.md) · [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) · [LICENSE](LICENSE)
 - [docs/JSON_SCHEMA_V1.md](docs/JSON_SCHEMA_V1.md) — *历史归档 `v0.3.0`（`schema_version = 1`）参考文档*

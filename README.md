@@ -2,7 +2,7 @@
 
 **The `git worktree` replacement built for parallel AI coding agents: native CoW sub-second real directories, zero FUSE, zero host repo pollution, zero cold-build penalty.**
 
-[简体中文](README.zh-CN.md) · `v2.0.0` (`CLI v2` / `JSON_SCHEMA_V2`) · macOS APFS & Linux `btrfs`/`xfs` (`ext4`/`overlay` preview) · MIT License
+[简体中文](README.zh-CN.md) · `v2.1.0` (`CLI v2` / `JSON_SCHEMA_V2`) · macOS APFS & Linux `btrfs`/`xfs` (`ext4`/`overlay` preview) · MIT License
 
 ### Give This Prompt to Your Coding Agent (Fastest Start)
 
@@ -40,12 +40,17 @@ Running 5–10 AI coding agents concurrently on a compiled monorepo breaks `git 
 - **FUSE VFS syscall tax.** Compilers issue hundreds of thousands of `stat`, `open`, `readlink`, and `mmap` calls; routing them through userspace FUSE adds constant overhead and macOS kext friction.
 - **Host repo & resource collisions.** Parallel agents dirty working trees, fight over `HEAD`/branches, collide on hardcoded debug ports, and leave orphaned speculative branches behind.
 
-**What MetaFS gives you instead:**
+**What MetaFS gives you instead — Four Orthogonal Dimensions on a CoW Storage Substrate:**
 
-- **Sub-second native directories (true CoW, zero FUSE)** — APFS `clonefileat` and Linux `FICLONE` create real directories so compilers, linkers, LSPs, and tests run at native filesystem speed.
-- **Project-local `<repo>/.metafs/` + spotless host repo** — lives inside the repo for harness write-boundary compatibility, moves intact with `mv <repo>`, shields itself with a two-layer `.git` barrier, and keeps your working tree, `HEAD`, and branches untouched via private `refs/metafs/*` and detached read-only `ro-gitdir`.
-- **Built-in concurrent resource isolation substrate** — per-workspace `slot` and flexible `key:value` bindings (`.metafs.json` `"slots"` -> `METAFS_SLOT_*`, `bindings.{json,env}`), a pure host-global `~/.metafs/resources.db` (zero project metadata, safe port range `20000–29999`), and `Lease`-based build concurrency throttling.
-- **Git-grade orthogonal primitives** — immutable `snap`, 4-class anti-stale `restore`, lifecycle-independent `pin`/`unpin`, atomic `export` to a standard Git branch, and tombstone-free O(1) `rm` that frees name, slot, and host allocations immediately.
+CoW (`clonefileat` on macOS APFS, `FICLONE` on Linux `btrfs`/`xfs`, zero FUSE) is the underlying storage substrate — **not** a standalone user-facing primitive. Every capability in MetaFS `v2.1.0` maps symmetrically onto **4 Capability Dimensions ↔ 4 First-Class Domain Objects**:
+
+1. **Isolation ↔ `Workspace` (incl. Snapshot DAG)** — Git commit algebra + native CoW working directory (`<repo>/.metafs/nodes/<id>/work`, zero `.git`) + `0444 ro-gitdir` one-way read-only barrier (`--git-shim=readonly`). Strictly isolated inward (`create`/`fork`/`snap`/`restore`/`diff`/`rm`/`pin` + `exclude_dirs`), merging back to the host repo **only** via `export` (with stacked-fork auto-promotion & safe 3-way `--onto head` non-revert merge).
+2. **Cache ↔ `WarmDir`** — Outside Git version truth (`.metafs/warm/dirs/<slug>/`), monotonically flowing outward across branches via CoW (`warm_dirs` + `sys warm` + exit-`0` pooled `exec` auto-harvest), and lossily LRU-evictable (`build.warm_max_mb`) without ever polluting version truth.
+3. **Resource ↔ `Slot & Lease` (incl. `HostEnvelope`)** — Short-half-life physical quotas: per-workspace `slots`/ports (`METAFS_SLOT_*`, safe host port range `20000–29999`), container `domain_id`- & Linux cgroup v2 / OS `HostEnvelope`-throttled pooled build `Lease`, and dynamic `--lock` scarce mutexes — atomically admitted at `exec` commit time or returning a fresh `SLOT_TIMEOUT` Rejection Receipt.
+4. **Trajectory ↔ `Step`** — Markov state-transition edge (`before_digest -> act -> after_digest` + `cost`), folding ~2ms zero-object-write `FastStateDigest`, `WarmDir` seed provenance, and resource cost (`wait_ms`, `run_ms`, `cpu_ms`, `max_proc_rss_mb`) onto discrete causal edges (`status` / `log` / `sys doctor`) to drive **Active Markov Closed-Loop Control**:
+   - **Skip redundant verification** via `here.verified_commands` (content-addressed across `snap` bridges and `fork` lineage).
+   - **Stop blind retries (`ZERO_PROGRESS_RETRY`)** via `here.failed_at_digest` / `status.warnings` / `metafs log` whenever a command fails repeatedly at an unchanged `state_digest`.
+   - **Right-size `--jobs`** via `here.cost_priors` (`recommended_max_jobs` sized against live `HostEnvelope` RAM/CPU).
 
 ---
 
@@ -85,16 +90,17 @@ metafs create agent-1
 metafs exec agent-1 --git-shim=readonly --lock db -- cmake --build build
 # Inspect resolved env vars anytime: metafs env agent-1 --format sh  (or read bindings.json)
 
-# 4. Snapshot and diff without touching the host repo
+# 4. Inspect Markov state, causal Step trajectory, snapshot, and diff without touching host
+metafs status agent-1 --json && metafs log agent-1 --limit 10
 metafs snap agent-1 -m "baseline fix"
 metafs diff agent-1@base..agent-1 --stat
 
-# 5. Export the winning patch to a standard Git branch and delete the workspace in O(1)
+# 5. Export the winning patch to a standard Git branch (stacked-fork FF & 3-way --onto head safe) and delete in O(1)
 metafs export agent-1 --branch metafs/agent-1 -m "feat: winner"
 metafs rm agent-1
 ```
 
-> **Tip — v2.0.0 three orthogonal primitives in `.metafs.json` (or gitignored `.metafs/config.json`):** Configure `exclude_dirs` (`Workspace`), `resources` + `slots` (`Resource`), and `warm_dirs` (`Cache`) declaratively with zero shell hooks:
+> **Tip — `v2.1.0` four orthogonal dimensions in `.metafs.json` (or gitignored `.metafs/config.json`):** Configure `exclude_dirs` (`Isolation / Workspace`), `warm_dirs` (`Cache / WarmDir`), and `resources` + `slots` (`Resource / Slot & Lease`) declaratively with zero shell hooks — while `Trajectory / Step` (`metafs status` + `metafs log`) tracks causal digests, cache provenance, and RSS priors automatically:
 > ```json
 > {
 >   "version": 2,
@@ -118,7 +124,7 @@ metafs rm agent-1
 
 ### Two-Plane Storage Architecture
 
-MetaFS ships **27 operational CLI commands** (`8` mutating, `7` read-only, `3` sugar, `8` `sys`, `1` `update`) over a single two-plane layout with five orthogonal objects (`Snapshot`, `Workspace`, `Root`, `Lease`, `Op`):
+MetaFS ships **28 operational CLI commands** (`8` mutating, `8` read-only [incl. `log`], `3` sugar, `8` `sys`, `1` `update`) over a single two-plane layout backing the 4 first-class domain objects (`Workspace` & Snapshot DAG, `WarmDir`, `Slot & Lease`, `Step`):
 
 ```text
 <repo>/                                    Host Git Repo (working tree, HEAD, branches untouched)
@@ -127,7 +133,7 @@ MetaFS ships **27 operational CLI commands** (`8` mutating, `7` read-only, `3` s
 │   └── pins/<name>                        lifecycle-independent pinned snapshots
 └── .metafs/                               project-local, relocatable via `mv <repo>`
     ├── .git/                              Layer 1 barrier (non-bare; bare = false; shields .metafs/ from `git clean -fdx`)
-    ├── state.db                           workspace state, snapshots, project slots, op journal
+    ├── state.db                           workspaces, snapshot_cache, steps causal ledger, project slots, op_journal
     ├── locks/                             store.lock + nodes/<id>.lock
     ├── nodes/
     │   ├── .git                           Layer 2 barrier (invalid gitfile; stops raw `git` inside work/)
@@ -135,30 +141,31 @@ MetaFS ships **27 operational CLI commands** (`8` mutating, `7` read-only, `3` s
     ├── runtime/<id>/                      0444 bindings.json / bindings.env + exclusive dirs
     ├── warm/dirs/<slug>/                  declarative warm_dirs CoW snapshots (outside work/)
     ├── cache/                             project cache storage
-    └── shims/readonly/                    opt-in read-only `git` shim (`--git-shim=readonly`)
+    └── shims/readonly/                    opt-in read-only `git` allowlist shim (`--git-shim=readonly`)
 
 ~/.metafs/                                 pure host-global ledger (ZERO project metadata)
-├── resources.db                           opaque `owner_token` leases + host pools (ports 20000–29999)
+├── resources.db                           domain_id-partitioned opaque `owner_token` leases, locks & host pools (20000–29999)
 ├── resources.json                         optional user-defined host pools & port_range
 └── locks/resources.lock                   cross-project serialization lock
 ```
 
-- **Zero host pollution, two-layer `.git` barrier.** Host `git clean -fdx` skips `.metafs/`, raw `git` inside `work/` exits `128` without walking up to host `.git`, and `--git-shim=readonly` uses detached `ro-gitdir/` (`0444` `HEAD` + `commondir`) with a strict read-only allowlist (missing/corrupt `ro-gitdir/` fails closed with exit `126`).
-- **Zero global project pollution.** 100% of project state (`state.db`, `nodes/`, `work/`, `runtime/`, `warm/`, `cache/`, `shims/`) lives inside `<repo>/.metafs/`. `sys init`, read-only queries (`ls`/`show`/`diff`/`refs`/`ops`/`status`), and `--dry-run` create **zero** files under `~/.metafs/`. On live `create`/`exec`, `~/.metafs/resources.db` stores only opaque `owner_token`s (zero repo paths or metadata) for cross-project port (`20000–29999`) and build-slot coordination; set `METAFS_HOST_RESOURCES=local` (or if `~/.metafs/` is unwritable) to keep live runs strictly inside `<repo>/.metafs/state.db` with zero `~/.metafs/` directory at all (emits `LOCAL_RESOURCE_POOL_FALLBACK`).
-- **Anti-stale `restore` & durable `Lease`.** `restore` uses 4-class diff-only rollback (preserving seeds and build artifacts unless cleaned), bumps restored source mtimes above artifact mtimes, and clamps future-dated artifacts. `exec` and `try` run inside process-group `Lease` slots with dynamic memory-bounded concurrency (`mem_per_job_mb = 900` default) and reject nested pooled `exec`.
+- **Zero host pollution, two-layer `.git` barrier.** Host `git clean -fdx` skips `.metafs/`, raw `git` inside `work/` exits `128` without walking up to host `.git`, and `--git-shim=readonly` uses detached `ro-gitdir/` (`0444` `HEAD` + `commondir`) with a strict 24-subcommand read-only allowlist + dangerous-option denylist (blocked flags or missing/corrupt `ro-gitdir/` fail closed with exit `126`).
+- **Zero global project pollution & zero-sidecar read-only queries.** 100% of project state (`state.db`, `nodes/`, `work/`, `runtime/`, `warm/`, `cache/`, `shims/`) lives inside `<repo>/.metafs/`. `sys init`, read-only queries (`ls`/`show`/`diff`/`refs`/`ops`/`status`/`log`), and `--dry-run` open WAL databases through an in-memory heap-SHM VFS (`metafs-ro-wal`) creating **zero** `-wal`/`-shm` sidecars and **zero** files under `~/.metafs/`. On live `create`/`exec`, `~/.metafs/resources.db` stores only opaque `owner_token`s and kernel `domain_id`s (`<boot_id>:<pid_ns_ino>`, zero repo paths or metadata) for container-safe cross-project port (`20000–29999`) and build-slot coordination; set `METAFS_HOST_RESOURCES=local` (or if `~/.metafs/` is unwritable) to keep live runs strictly inside `<repo>/.metafs/state.db` with zero `~/.metafs/` directory at all (emits `LOCAL_RESOURCE_POOL_FALLBACK`).
+- **Anti-stale `restore`, container-aware `HostEnvelope`, & Markov `Step` ledger.** `restore` uses 4-class diff-only rollback (preserving seeds and build artifacts unless cleaned), bumps restored source mtimes above artifact mtimes, and clamps future-dated artifacts. `exec` and `try` run inside process-group `Lease` slots throttled by `HostEnvelope` (Linux cgroup v2 `cpu.max`/`memory.max`/PSI/`oom_kill` or OS RAM + low-memory circuit breaker, `mem_per_job_mb = 900` default), record causal `Step` transitions (`before_digest -> act -> after_digest`), and reject nested pooled `exec`.
 
 ### Comparison vs Alternatives
 
-| Capability | **MetaFS `v2.0.0`** | `git worktree` | Manual `cp -cR` (APFS) | FUSE / Virtual Layered FS |
+| Capability | **MetaFS `v2.1.0`** | `git worktree` | Manual `cp -cR` (APFS) | FUSE / Virtual Layered FS |
 | --- | --- | --- | --- | --- |
 | `10k`-file workspace create | **398.18 / 421.73 ms** (med/P95) | Full checkout + index rebuild | Fast clone, manual Git wiring | Fast mount, VFS tax |
-| Host repo isolation | **Untouched** (`refs/metafs/*`, `ro-gitdir`) | Shared worktree/lock metadata | Easy to corrupt shared `.git` | Upper/lower layer drift risk |
+| Host repo isolation | **Untouched** (`refs/metafs/*`, `0444 ro-gitdir`) | Shared worktree/lock metadata | Easy to corrupt shared `.git` | Upper/lower layer drift risk |
 | Storage locality | **`<repo>/.metafs/`** (relocatable) | Sibling dirs + `.git/worktrees/` | Manual | Mount points |
-| Snapshot branch / pin | **Built-in** (`--from <ws>@<sel> \| pin:<name>`) | Manual branch + copy | Manual | Manual |
+| Snapshot branch / pin / stacked export | **Built-in** (`--from <ws>@<sel> \| pin:<name>`, 3-way `--onto head`) | Manual branch + copy | Manual | Manual |
 | Tombstone-free O(1) delete | **Built-in** (frees name, slot, host leases) | `worktree remove` | Manual | Manual |
 | Anti-stale restore | **Built-in** (4-class diff + mtime clamp) | Blunt checkout | None | None |
 | Compiler / linker I/O path | **Native filesystem** | Native filesystem | Native filesystem | Userspace VFS overhead |
-| Build-slot & port/KV isolation | **Built-in** (`Lease`, `slots`, `20000–29999`) | None | None | None |
+| Build-slot, cgroup `HostEnvelope` & port/KV isolation | **Built-in** (`Lease`, `HostEnvelope`, `domain_id`, `slots`, `20000–29999`) | None | None | None |
+| Causal `Step` trajectory & Markov closed-loop control | **Built-in** (`log`, ~2ms `FastStateDigest`, `verified_commands`, `ZERO_PROGRESS_RETRY`, `cost_priors`) | None | None | None |
 
 ### Measured Benchmarks
 
@@ -176,22 +183,22 @@ Provenance: macOS rows ran on **Apple M5** (10 CPUs, `32 GiB` RAM, macOS `27.2.1
 
 *Honest attribution:* C++ incremental rebuild speedups come primarily from `ccache` (MetaFS keeps `in_work_tree` `build/` layout so direct hits survive). Global build-slot pooling intentionally trades some wall-clock concurrency for bounded peak RSS and OOM protection (`36.0%` lower peak RSS in the 8-agent Zig dogfood run).
 
-### Language-Agnostic Build Cache Strategy (`warm_dirs`)
+### Language-Agnostic Build Cache Strategy (`WarmDir`)
 
-In **`v2.0.0`**, MetaFS removed all language-coupled adapters (`src/adapter/*`) in favor of declarative `warm_dirs` (`[{ "path", "exclude", "max_mb" }]`) plus universal concurrency env vars (`METAFS_BUILD_JOBS`, `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAKEFLAGS`) and a thin `zig build -jN` shim:
+In **`v2.0+`**, MetaFS removed all language-coupled adapters (`src/adapter/*`) and compiler-specific PATH shims in favor of declarative `warm_dirs` (`[{ "path", "exclude", "max_mb" }]`) plus universal concurrency env vars (`METAFS_BUILD_JOBS`, `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAKEFLAGS`):
 
 | Stack | Recommended `.metafs.json` Config | Pre-warm / Auto-Harvest Behavior |
 | --- | --- | --- |
-| **Zig** | `"warm_dirs": [{ "path": ".zig-cache" }]` | CoW-seeded on `create`, lazy-seeded before pooled `exec`, auto-harvested on exit `0` |
-| **Rust** | `"warm_dirs": [{ "path": "target", "exclude": ["debug/incremental"] }]` | Optional `metafs sys warm -- cargo build`; `--copy-build-cache` honors `exclude` |
+| **Zig** | `"warm_dirs": [{ "path": ".zig-cache", "exclude": ["tmp"] }]` | CoW-seeded on `create`, lazy-seeded before pooled `exec`, auto-harvested on exit `0` (reuses `.zig-cache/o` C/static archives across paths) |
+| **Rust** | `"warm_dirs": [{ "path": "target", "exclude": ["debug/incremental", "tmp"] }]` | Optional `metafs sys warm -- cargo build`; `--copy-build-cache` honors `exclude` |
 | **C / C++** | `"exclude_dirs": ["build", "cmake-build-*"]` | Pairs cleanly with `ccache` / `sccache` via in-worktree layout |
-| **Any language (JS, Go, Python, ...)** | `"warm_dirs"` / `"exclude_dirs"` / `"resources"` | Identical 3-primitive CoW, dynamic `--lock`, and LRU cache controls |
+| **Any language (JS, Go, Python, ...)** | `"warm_dirs"` / `"exclude_dirs"` / `"resources"` | Identical 4D CoW isolation, `WarmDir` seeding, dynamic `--lock`, and `Step` telemetry |
 
-**Upgrading from `v1.x` -> `v2.0.0`:**
-1. Remove `"adapters"` from `.metafs.json` / `.metafs/config.json` (else exit `2` / `CONFIG_V1_ADAPTERS_REMOVED`).
-2. Replace adapters with `"version": 2`, `"exclude_dirs"`, `"warm_dirs"`, and optional `"resources"`.
-3. Drop `--adapters`, `--strict-cache`, and language-specific `sys warm` flags; pass `-- <cmd...>` to `metafs sys warm`.
-4. Existing `state.db` (`uv=5`) and `resources.db` (`uv=1`) upgrade additively (`resource_locks` created automatically), and legacy v1.x `workspaces.metadata_json` continues to decode cleanly.
+**Upgrading from `v1.x` / `v2.0.x` -> `v2.1.0`:**
+1. Remove any legacy `"adapters"` from `.metafs.json` / `.metafs/config.json` (else exit `2` / `CONFIG_V1_ADAPTERS_REMOVED`).
+2. Use `"version": 2`, `"exclude_dirs"`, `"warm_dirs"`, and optional `"resources"` / `"slots"`.
+3. Drop removed v1 `--adapters`, `--strict-cache`, and language-specific `sys warm` flags; pass `-- <cmd...>` to `metafs sys warm`.
+4. Existing `state.db` (`uv=5`) and `resources.db` (`uv=1`) upgrade additively on open (`steps`, `resource_locks`, `slot_key`, and `domain_id` columns/tables are created automatically).
 
 ### AI Agent & Harness Integration (Reliability Tiers)
 
@@ -220,16 +227,13 @@ Not every integration mechanism is equally reliable. **Prefer a native Plugin (d
 
 ### Formal Verification
 
-**`6/6` active TLA+ specs, `0` errors, 100% top-level action coverage, deadlock-free** (`./scripts/check_tla.sh`, pinned `tla2tools.jar v1.8.0`), plus **Layer 3 ground-truth SQLite delta trace validation** (`MetaFSResourceLedgerTrace.tla`, `./scripts/check_tla_trace.sh`, `12/12` actions & `3/3` Red-Phase mutation rejections). See [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) for full matrices and counterexamples.
+**`3/3` consolidated TLA+ specs (`<11s` TLC runtime), `0` errors, `142/142` (`100%`) top-level action coverage, `38/38` safety invariants, deadlock-free** (`./scripts/check_tla.sh`, pinned `tla2tools.jar v1.8.0`), plus **Layer 3 ground-truth SQLite delta trace validation** (`MetaFSResourcePlaneTrace.tla`, `./scripts/check_tla_trace.sh`, `18` post-commit events, `11/11` invariants, `12/12` actions, & `4/4` Red-Phase mutation rejections at exact `traceIdx`). See [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) for full traceability to Layer 1/2 Runtime Verification (`src/core/rv.zig`) and dual-oracle E2E suites (`src/cli/e2e/oracle.zig`).
 
 | Spec | States Gen. | Distinct | Actions | Invariants | Key Property Verified |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `MetaFSNodeLifecycleV2.tla` | `5,577,299` | `825,702` | `71/71` | `14/14` | Tombstone-free lifecycle, atomic reachability on external `restore`, `deleted_workspaces` audit *(caught 2 real races)* |
-| `MetaFSGitStorage.tla` | `6,162` | `3,201` | `45/45` | `8/8` | Two-layer `files` ref backend & loose-object fanout under concurrent `git pack-refs` / `git gc` |
-| `MetaFSPreToolJail.tla` | `17,301` | `540` | `34/34` | `10/10` | `PreToolUse` path-remapping guardrail: coordinator unaffected, fail-closed deletion, symlink/write-root & `.metafs/**` blocking |
-| `MetaFSResourceLedger.tla` | `689` | `217` | `20/20` | `7/7` | Crash-safe `.metafs/state.db` ↔ `~/.metafs/resources.db` protocol, zero leaks, zero project metadata in host DB (+ Layer 3 trace replay) |
-| `MetaFSBuildSlots.tla` | `387,081` | `58,284` | `48/48` | `8/8` | Lock hierarchy, pooled cap, `unpooled` mutation block, PID-reuse guard, live warm-staging GC safety |
-| `MetaFSGitWorktree.tla` | `5,182,501` | `831,396` | `46/46` | `7/7` | Host/linked worktree branch protection, merge/rebase/bisect guards, GC reachability |
+| `MetaFSWorkspaceTrajectory.tla` | `224,163` | `79,203` | `60/60` | `19/19` | 4-state `Workspace` lifecycle, Git survival roots under concurrent `git gc`, and Markov `Step` causal ledger (`snap` verified bridge, fork-safe pruning, lineage GC) |
+| `MetaFSResourcePlane.tla` | `666,049` | `82,818` | `39/39` | `11/11` | Two-plane `.metafs/state.db` ↔ `~/.metafs/resources.db` opaque `owner_token` privacy, `domain_id` container isolation, `pooled`/`unpooled` PGID leases, `resource_locks`, `warm` vs `gc` (+ Layer 3 trace replay) |
+| `MetaFSGitSubstrate.tla` | `6,162` | `3,201` | `43/43` | `8/8` | Two-layer `files` ref backend (`looseRef` + `packedRef`) seqlock `for-each-ref`, `update-ref` CAS, and loose-object fanout retry under concurrent `git pack-refs` / `git gc` |
 
 *Finite model checking verifies protocol logic — it does not prove OS kernel syscall implementations (`clonefileat`, `FICLONE`, `setpgid`).*
 
@@ -259,7 +263,7 @@ Not every integration mechanism is equally reliable. **Prefer a native Plugin (d
 - [docs/RFC_V2_DOMAIN_MODEL.md](docs/RFC_V2_DOMAIN_MODEL.md) — 5-object domain model, lock ordering, `ro-gitdir`, and storage/migration internals
 - [docs/JSON_SCHEMA_V2.md](docs/JSON_SCHEMA_V2.md) — `JSON_SCHEMA_V2` envelopes, `effects`, exit codes, and CLI reference
 - [plugins/metafs/README.md](plugins/metafs/README.md) — Antigravity plugin, `metafs_studio` MCP App UI, path-remapping guardrail, and hooks
-- [skills/metafs/SKILL.md](skills/metafs/SKILL.md) — AI agent runtime contract and error-recovery guide
-- [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) — `6/6` active TLA+ verification matrix, Layer 3 trace validation, and red-phase counterexamples
+- [skills/metafs/SKILL.md](skills/metafs/SKILL.md) — 4D AI agent runtime contract and Active Markov Control Laws
+- [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md) — `3/3` consolidated TLA+ verification matrix, Layer 3 delta trace validation, and Layer 1/2 RV traceability
 - [DESIGN.md](DESIGN.md) · [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) · [LICENSE](LICENSE)
 - [docs/JSON_SCHEMA_V1.md](docs/JSON_SCHEMA_V1.md) — *Historical / archived `v0.3.0` (`schema_version = 1`) reference*

@@ -1,26 +1,33 @@
 ---
 name: metafs-workspace
-description: CoW workspace manager on Git — Isolation (parallel workspaces, clean branch export), Resource (slots/ports, pooled build leases, --lock), and Cache (warm_dirs). Use instead of git worktree for parallel directories, parallel agents/subagents, or isolated builds/ports — and whenever METAFS_NODE_ID is set.
+description: Four-dimensional Git workspace orchestrator on CoW — Isolation (Workspace & Snapshot DAG, clean branch export), Cache (WarmDir), Resource (Slot & Lease, HostEnvelope, --lock), and Trajectory (Markov Step ledger). Use instead of git worktree for parallel directories, parallel agents/subagents, or isolated builds/ports — and whenever METAFS_NODE_ID is set.
 ---
 
 # MetaFS
 
-Requires `git` and a repo with >=1 commit (skip for single-agent edits). State lives in `<repo>/.metafs/`; host working tree, index, and `HEAD` stay untouched.
+Requires `git` and a repo with >=1 commit (skip for single-agent edits). State lives in `<repo>/.metafs/` (CoW storage substrate); host working tree, index, and `HEAD` stay untouched.
 
-## Three Primitives
+## Four Orthogonal Dimensions
 
-- **Isolation**: CoW dir at `<repo>/.metafs/nodes/<id>/work` (no `.git`). `snap` saves **tracked and non-ignored untracked files** (seeds survive `restore`); `pin` protects from `git gc`. `export` writes one commit to a host branch (detached HEAD ok; snapshots default `--onto head`, pass `--onto base` for delta). `rm` keeps pins.
-- **Resource**: `slots` -> `METAFS_SLOT_*`; `bindings` -> `$METAFS_BINDINGS_FILE` (`shared` untouched on `rm`; allocations freed on `rm`). Pooled `exec` sets `METAFS_BUILD_JOBS`/`CARGO_BUILD_JOBS`/`CMAKE_BUILD_PARALLEL_LEVEL`/`MAKEFLAGS`; `--lock <name>[:count]` (config `resources`) sets `METAFS_LOCKS`.
-- **Cache**: prefer gitignored `.metafs/config.json` over tracked `.metafs.json` (objects merge, arrays `exclude_dirs`/`warm_dirs` **replace** `.metafs.json`). Put disposable outputs (`dist`, `zig-out`, `.pytest_cache`) in `exclude_dirs`; put CoW-reusable build caches in `warm_dirs` — e.g. Cargo `{"path": "target", "exclude": ["debug/incremental", "tmp"]}` or Zig `{"path": ".zig-cache", "exclude": ["tmp"]}` (reuses `.zig-cache/o` C/object subtrees across paths while root Zig steps re-link). `exclude` is **relative to `path`**; `warm_dirs` are auto-excluded (do not duplicate in `exclude_dirs`). Even if host has the dir, `create --from host` starts cold (`miss`) until warmed via `sys warm`, `--copy-build-cache`, or clean pooled `exec` (`exit 0`). `warm_cache[].status == "hit"` means CoW seeded, **not** 100% compiler reuse.
+- **Isolation (`Workspace` & Snapshot DAG)**: CoW dir at `<repo>/.metafs/nodes/<id>/work` (no `.git`) + `0444 ro-gitdir` one-way barrier (`--git-shim=readonly`). Strictly isolated inward; `snap` saves **tracked and non-ignored untracked files** (seeds survive `restore`); `pin` protects from `git gc`; `rm` keeps pins. Merges back to host ONLY via `export` (detached HEAD ok; stacked-fork auto-promotion & 3-way `--onto head` non-revert merge; pass `--onto base` for delta or on `EXPORT_MERGE_CONFLICT`).
+- **Cache (`WarmDir`)**: Outside Git version truth (`.metafs/warm/dirs/<slug>/`), flowing outward across branches via CoW and lossily LRU-evictable (`build.warm_max_mb`). Prefer gitignored `.metafs/config.json` over tracked `.metafs.json` (objects merge, arrays `exclude_dirs`/`warm_dirs` **replace** `.metafs.json`). Put disposable outputs (`dist`, `zig-out`, `.pytest_cache`) in `exclude_dirs`; put CoW-reusable build caches in `warm_dirs` — e.g. Cargo `{"path": "target", "exclude": ["debug/incremental", "tmp"]}` or Zig `{"path": ".zig-cache", "exclude": ["tmp"]}` (reuses `.zig-cache/o` C/object subtrees across paths while root Zig steps re-link). `exclude` is **relative to `path`**; `warm_dirs` are auto-excluded (do not duplicate in `exclude_dirs`). Even if host has the dir, `create --from host` starts cold (`miss`) until warmed via `sys warm`, `--copy-build-cache`, or clean pooled `exec` (`exit 0`). `warm_cache[].status == "hit"` means CoW seeded, **not** 100% compiler reuse.
+- **Resource (`Slot & Lease` + `HostEnvelope`)**: `slots` -> `METAFS_SLOT_*`; `bindings` -> `$METAFS_BINDINGS_FILE` (`shared` untouched on `rm`; allocations freed on `rm`). Container `domain_id`- & cgroup v2/OS `HostEnvelope`-throttled pooled `exec` sets `METAFS_BUILD_JOBS`/`CARGO_BUILD_JOBS`/`CMAKE_BUILD_PARALLEL_LEVEL`/`MAKEFLAGS` (or returns a fresh `SLOT_TIMEOUT` Rejection Receipt); `--lock <name>[:count]` (config `resources`) sets `METAFS_LOCKS`.
+- **Trajectory (`Step`)**: Markov transition edge (`before_digest -> act -> after_digest` + `cost`), folding ~2ms zero-object-write `FastStateDigest`, cache seed provenance, and resource cost (`wait_ms`, `run_ms`, `cpu_ms`, `max_proc_rss_mb`) onto causal edges (`status`, `log`, `sys doctor`).
+
+## Active Markov Control Laws
+
+1. **Skip redundant verification**: Check `status --json` (`here.verified_commands`, or birth brief); if your target test/build command already passed (`exit 0`) at the current `state_digest`, skip re-running it.
+2. **Never blind-retry unchanged state (`ZERO_PROGRESS_RETRY`)**: If `here.failed_at_digest` / `status.warnings` shows a command already failed deterministically at the current `state_digest`, mutate files/flags or inspect `metafs log <ws> --json` before retrying.
+3. **Size `--jobs` from `here.cost_priors` & `leases.envelope`**: When `here.cost_priors` shows high peak RSS (`max_proc_rss_mb > 900`), pass `--jobs <= recommended_max_jobs`.
 
 ## Commands
 
 Pass `--json` (except live `exec`, which streams child output; `sys warm --json` redirects child stdout to stderr) and `--dry-run` to preview. Run `metafs help <cmd>` or `metafs help config` for flags, full config schema, and examples.
 
-- **Isolation**: `sys init`, `create`, `fork`, `snap`, `restore`, `export`, `rm`, `pin`, `unpin`
-- **Resource**: `exec`, `try`, `leases`, `sys lease revoke`, `sys resources ls|release`
-- **Cache**: `sys warm`, `sys gc [--purge-warm-cache]`
-- **Observe**: `ls`, `status`, `show`, `diff`, `refs`, `ops`, `env`, `sys doctor --repair`
+- **Isolation (`Workspace`)**: `sys init`, `create`, `fork`, `snap`, `restore`, `export`, `rm`, `pin`, `unpin`
+- **Cache (`WarmDir`)**: `sys warm`, `sys gc [--purge-warm-cache]`
+- **Resource (`Slot & Lease`)**: `exec`, `try`, `leases`, `env`, `sys lease revoke`, `sys resources ls|release`
+- **Trajectory (`Step` & Observe)**: `status`, `log`, `ls`, `show`, `diff`, `refs`, `ops`, `sys doctor --repair`
 
 ## Examples
 
@@ -30,8 +37,8 @@ printf '{"version":2,"exclude_dirs":["dist"],"warm_dirs":[{"path":"target","excl
 metafs sys warm --from host --json -- cargo test --no-run
 metafs create fix-a --from host --json && metafs create fix-b --from host --json
 metafs exec fix-a --git-shim=readonly --lock db -- cargo test
-metafs snap fix-a -m "fix-a passing" --json
-metafs diff fix-a@base..fix-a --stat
+metafs status fix-a --json && metafs log fix-a --limit 10 --json
+metafs snap fix-a -m "fix-a passing" --json && metafs diff fix-a@base..fix-a --stat
 metafs export fix-a --branch metafs/fix-a -m "fix: approach A" --json
 git cherry-pick metafs/fix-a && metafs rm fix-a --json && metafs rm fix-b --discard-unexported --json && git branch -D metafs/fix-a
 ```
@@ -41,8 +48,8 @@ Inside `work/` (`METAFS_NODE_ID` set): `metafs status fix-a --json` then `PORT="
 
 ## Subagents
 
-- **Coordinator**: never use `isolation: "worktree"`, `EnterWorktree`, or `git worktree add`. Configure `.metafs/config.json` + `sys warm` before fan-out, create one workspace per writer, brief `work_path`/`<ws>`/boundary (edit only `work_path`, run builds via `metafs exec --git-shim=readonly`, end with `snap`), then diff, export, merge, and `rm`.
-- **Worker in `work/`**: `metafs` auto-discovers the host repo. Run `status`/`diff`/`snap`/leaf pooled `exec`; unjailed external CLI / `/swarm` workers (not jailed Antigravity `self` subagents) can also fork/remove child workspaces. Never `restore`/`rm` your active workspace.
+- **Coordinator**: never use `isolation: "worktree"`, `EnterWorktree`, or `git worktree add`. Configure `.metafs/config.json` + `sys warm` before fan-out, create one workspace per writer, brief `work_path`/`<ws>`/boundary + birth trajectory (`verified_commands`, `cost_priors`), then inspect `status`/`log`/`diff`, `export`, merge, and `rm`.
+- **Worker in `work/`**: `metafs` auto-discovers the host repo. Follow the 3 Markov Control Laws (`status`/`log`), run `diff`/`snap`/leaf pooled `exec`; unjailed external CLI / `/swarm` workers (not jailed Antigravity `self` subagents) can also fork/remove child workspaces. Never `restore`/`rm` your active workspace.
 
 ## Rules
 

@@ -1,8 +1,8 @@
-# MetaFS JSON Schema v2 (Frozen — `CLI v2` / `v2.0.0`)
+# MetaFS JSON Schema v2 (Frozen — `CLI v2` / `v2.1.0`)
 
 `schema_version` is frozen at `2`. All `--json` responses emit **exact single-line JSON** to `stdout` matching either the success envelope or the error envelope below (exception: non-`--dry-run` `metafs exec` streams child stdout/stderr and preserves the child exit code `0–255` directly).
 
-> **Scope note (`v2.0.0`)**: Language-agnostic 3-primitive architecture (`Workspace`, `Resource`, `Cache`) — `src/adapter/*`, `adapters`, `--adapters`, `--strict-cache`, and language-specific `sys warm` flags were removed. Hard cut to `CLI v2` — zero `v1` aliases, zero `DEPRECATED` shims, zero shell hooks in `.metafs.json`. `plugins/metafs/` ships a shared stdio MCP wrapper (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio` + 3 app-only Studio tools) over `CLI v2 --json`. Two-plane local storage (`<repo>/.metafs/` + `~/.metafs/resources.db`), project `state.db` `PRAGMA user_version = 5`, host `resources.db` `PRAGMA user_version = 1` (with additive `resource_locks` table), flexible `.metafs.json` `"slots"`, `"resources"`, `"exclude_dirs"`, and `"warm_dirs"` are all served under `schema_version = 2`. Legacy v1.x `workspaces.metadata_json` continues to decode tolerantly (`ignore_unknown_fields = true`). For historical `v0.3.0` (`schema_version = 1`), see [`JSON_SCHEMA_V1.md`](JSON_SCHEMA_V1.md).
+> **Scope note (`v2.1.0`)**: Symmetrical four-dimensional orthogonal domain model on a CoW storage substrate — **Isolation ↔ `Workspace` (incl. Snapshot DAG)**, **Cache ↔ `WarmDir`**, **Resource ↔ `Slot & Lease` (incl. `HostEnvelope` & `domain_id`)**, and **Trajectory ↔ `Step`** (Markov causal ledger + active closed-loop push: `metafs log`, `here.verified_commands`, `here.failed_at_digest` / `ZERO_PROGRESS_RETRY`, `here.cost_priors`). Hard cut to `CLI v2` (`28` operational commands + `version`) — zero `v1` aliases, zero `DEPRECATED` shims, zero language adapters (`src/adapter/*`), zero compiler-specific PATH shims, and zero shell hooks in `.metafs.json`. `plugins/metafs/` ships a shared stdio MCP wrapper (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio` + 3 app-only Studio tools) over `CLI v2 --json`. Two-plane local storage (`<repo>/.metafs/` + `~/.metafs/resources.db`), project `state.db` `PRAGMA user_version = 5` (with additive `steps` and `resource_locks` tables, plus zero-write in-memory heap-SHM `metafs-ro-wal` VFS for `--dry-run` and read-only queries), host `resources.db` `PRAGMA user_version = 1` (with additive `resource_locks`, `slot_key`, and `domain_id` columns), and declarative `.metafs.json` `"slots"`, `"resources"`, `"exclude_dirs"`, and `"warm_dirs"` are all served under `schema_version = 2`. For historical `v0.3.0` (`schema_version = 1`), see [`JSON_SCHEMA_V1.md`](JSON_SCHEMA_V1.md).
 
 ## Envelopes
 
@@ -56,10 +56,10 @@
 | Mutating commands (live) | `op_journal.op_id` (`string`) | `false` | Full `Effects` object |
 | `pin`, `unpin` (live) | `null` *(pure Git atomic CAS; zero `NodeLock`, zero `op_journal` write)* | `false` | Full `Effects` object (`refs_written` / `refs_deleted`) |
 | Mutating / `pin` / `unpin` (`--dry-run`) | `null` | `true` | Full `Effects` object **isomorphic** to live execution (predicted snapshots, refs, mutations, facets, runtime paths, degradations) |
-| Read-only commands (`ls`, `show`, `diff`, `refs`, `leases`, `ops`, `env`, `status`, `version`) | `null` | `false` | `null` |
+| Read-only commands (`ls`, `show`, `diff`, `refs`, `leases`, `ops`, `env`, `log`, `status`, `version`) | `null` | `false` | `null` |
 | Any error response | `op_id` if an op was created, else `null` | request value | `null` |
 
-Canonical `command` values match the v2 verb (including `"sys init"`, `"sys doctor"`, `"sys gc"`, `"sys pool init"`, `"sys warm"`, `"sys lease revoke"`, `"sys resources ls"`, `"sys resources release"`, and `"version"` for `--version --json`).
+Canonical `command` values match the v2 verb (including `"log"`, `"sys init"`, `"sys doctor"`, `"sys gc"`, `"sys pool init"`, `"sys warm"`, `"sys lease revoke"`, `"sys resources ls"`, `"sys resources release"`, and `"version"` for `--version --json`).
 
 ### Dispatcher Fallback Guarantee
 
@@ -144,9 +144,9 @@ Configuration loads in two layers unless `--config <path>` is passed explicitly 
 - `build.warm_max_mb`: `integer` (default `4096`; `0` disables warm cache pruning and LRU bucket eviction under `.metafs/warm/dirs/*`).
 - `min_free_disk_mb`: `integer` (default `512`; `0` disables the `statfs` floor check on `create` / `fork`; below floor returns exit `5` / `DISK_SPACE_LOW`).
 - `git_shim`: `"off" | "readonly"` (default `"off"`; overridable per invocation with `--git-shim=readonly|off`).
-  - Under `"readonly"`, `env`/`exec` prepend `<repo>/.metafs/shims/readonly` to `PATH`, scrub ambient `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `PAGER` / `MANPAGER` / `BROWSER` / `LESSOPEN` / `LESSCLOSE`, pin `--no-pager` / `-c core.pager=cat` / `-c diff.autoRefreshIndex=false` / `GIT_OPTIONAL_LOCKS=0`, and point `METAFS_GIT_SHIM_GIT_DIR` at canonical `<node_dir>/ro-gitdir` (dir `0755`, detached `HEAD` + canonical `commondir` files `0444`, **never** a GC root, **never** registered in `.git/worktrees/`).
+  - Under `"readonly"`, `env`/`exec` prepend `<repo>/.metafs/shims/readonly` to `PATH`, scrub ambient `GIT_*` / `METAFS_GIT_SHIM_*` / `PAGER` / `MANPAGER` / `BROWSER` / `LESSOPEN` / `LESSCLOSE`, pin `--no-pager` / `--no-optional-locks` / `-c core.hooksPath=/dev/null` / `-c core.fsmonitor=false` / `-c core.pager=cat` / `-c diff.autoRefreshIndex=false`, and point `METAFS_GIT_SHIM_GIT_DIR` at canonical `<node_dir>/ro-gitdir` (dir `0755`, detached `HEAD` + canonical `commondir` files `0444`, **never** a GC root, **never** registered in `.git/worktrees/`).
   - `common_git_dir` is resolved dynamically via pure-Zig `<git_dir>/commondir` + `realPath` (0 subprocesses) with `git rev-parse --path-format=absolute --git-common-dir` fallback; `repos` has **no** `common_git_dir_path` column.
-  - Mutating git commands, `--output`, `--help`, `status -v`/`--verbose`, `grep -*O*`/`--open-files-in-pager`/`--no-index`/`--textconv`, `cat-file --textconv`/`--filters`, and missing/corrupt `ro-gitdir` all fail closed with **exit `126`** (never falling back to host `repo.git_dir_path`). Host/global `.gitattributes` `filter.<driver>.clean`/`.smudge` remain outside the shim rewrite boundary.
+  - Enforces a fail-closed 24-subcommand read-only allowlist (`status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`, `ls-tree`, `cat-file`, `for-each-ref`, `grep`, `blame`, `shortlog`, `describe`, `name-rev`, `check-ignore`, `check-attr`, `merge-base`, `rev-list`, `diff-tree`, `diff-index`, `diff-files`, `var`, `version`, plus read-only `branch` inspection) + all-arg dangerous-option-prefix denylist (`--output`, `--ext-diff`, `--textconv`, `--filters`, `--no-index`, `-O`, `--open-files-in-pager`, `--dirty`, `--broken`, `--git-dir`, `--work-tree`, `--exec-path`, mutating `-c` keys, out-of-worktree `-C`); blocked commands/flags and missing/corrupt `ro-gitdir` fail closed with **exit `126`** (never falling back to host `repo.git_dir_path`). Host/global `.gitattributes` `filter.<driver>.clean`/`.smudge` remain outside the shim rewrite boundary.
 - `bindings`: optional declarative block:
   - `port_pool`: `{ base: integer (>= 1024, default 20000), stride: integer (>= 1, default 16) }` (`METAFS_PORT_BASE = base + slot * stride`).
   - `ports`: `string[]` (`ports.len <= stride`; allocated ports `port_base + i <= 65535`).
@@ -182,7 +182,7 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 | `1` | `general_error` | `INTERNAL_ERROR`, `INTERNAL_INVARIANT_VIOLATION`, `ENV_REQUIRED`, `BARRIER_FAILED`, `DB_OPEN_FAILED`, `DB_QUERY_FAILED`, `DB_INSERT_FAILED`, `DB_TX_FAILED`, `DB_COMMIT_FAILED`, `LOCK_FAILED`, `JOURNAL_FAILED`, `CLONE_FAILED`, `MKDIR_FAILED`, `REMOVE_FAILED`, `REALPATH_FAILED`, `PATH_FAILED`, `FS_PROBE_FAILED`, `CONFIG_READ_FAILED`, `POLICY_LOAD_FAILED`, `BINDINGS_FAILED`, `BINDINGS_MATERIALIZE_FAILED`, `IMAGE_CREATE_FAILED`, `IMAGE_PUBLISH_FAILED`, `TRUNCATE_FAILED`, `MKFS_FAILED`, `OOM` |
 | `2` | `usage_or_config` | `INVALID_ARGUMENT`, `CLI_V1_REMOVED`, `FORCE_FLAG_REMOVED`, `INVALID_NAME`, `INVALID_CONFIG`, `CONFIG_V1_ADAPTERS_REMOVED`, `NO_WARM_DIRS_CONFIGURED`, `LOCK_EXCEEDS_CAPACITY`, `INVALID_SELECTOR`, `INVALID_REF`, `INVALID_PATH`, `SEEDS_FLAG_REQUIRED`, `MUTUALLY_EXCLUSIVE_FLAGS`, `ACK_UNSAFE_REQUIRED`, `FORK_ONTO_BASE_FORBIDDEN`, `POOL_LINUX_ONLY`, `UNTRUSTED_PARENT_DIR`, `SYMLINK_ESCAPE` |
 | `3` | `state_conflict` | `TARGET_NOT_FOUND`, `SEED_SOURCE_DELETED`, `SNAPSHOT_NOT_FOUND`, `PIN_NOT_FOUND`, `NAME_CONFLICT`, `REPO_NOT_INITIALIZED`, `INVALID_STATE`, `DIRTY_WORKTREE`, `SOURCE_DIRTY`, `BORN_DIRTY`, `UNEXPORTED_CHANGES`, `ACTIVE_LEASE`, `NESTED_POOLED_EXEC`, `NODE_BUSY`, `LEASE_NOT_FOUND`, `LOCK_NOT_FOUND`, `SLOT_RESOURCE_EXHAUSTED`, `UNSUPPORTED_LEGACY_SCHEMA`, `UNSUPPORTED_FUTURE_SCHEMA`, `MISSING_BASE`, `MISSING_INDEX`, `POOL_IMAGE_EXISTS`, `POOL_DIR_NOT_EMPTY`, `POOL_IMAGE_TAMPERED` |
-| `4` | `git_conflict` | `NOT_A_GIT_REPO`, `NO_HOST_HEAD`, `NESTED_GIT_UNSUPPORTED`, `SUBMODULE_GITLINK_UNSUPPORTED`, `CANNOT_OVERWRITE_HOST_HEAD`, `CHECKED_OUT_BRANCH_CONFLICT`, `SYMBOLIC_REF_FORBIDDEN`, `DIRTY_HOST_ONTO_REQUIRED`, `REF_NOT_FAST_FORWARD`, `REF_CAS_CONFLICT`, `INVALID_EXPORT_NAMESPACE`, `AMBIGUOUS_SHA`, `OBJECT_PRUNED`, `CACHE_TRAILER_MISMATCH` *(diagnostic)*, `DUPLICATE_SEQ_CONFLICT`, `GIT_FAILED` |
+| `4` | `git_conflict` | `NOT_A_GIT_REPO`, `NO_HOST_HEAD`, `NESTED_GIT_UNSUPPORTED`, `SUBMODULE_GITLINK_UNSUPPORTED`, `CANNOT_OVERWRITE_HOST_HEAD`, `CHECKED_OUT_BRANCH_CONFLICT`, `SYMBOLIC_REF_FORBIDDEN`, `DIRTY_HOST_ONTO_REQUIRED`, `EXPORT_MERGE_CONFLICT`, `REF_NOT_FAST_FORWARD`, `REF_CAS_CONFLICT`, `INVALID_EXPORT_NAMESPACE`, `AMBIGUOUS_SHA`, `OBJECT_PRUNED`, `CACHE_TRAILER_MISMATCH` *(diagnostic)*, `DUPLICATE_SEQ_CONFLICT`, `GIT_FAILED` |
 | `5` | `env_missing` | `EXDEV_CROSS_FS`, `DISK_SPACE_LOW`, `CACHE_TOOL_MISSING`, `MKFS_TOOL_MISSING`, `MOUNT_PERMISSION_REQUIRED` |
 | `6` | `slot_timeout` | `SLOT_TIMEOUT`, `LOCK_TIMEOUT` |
 
@@ -212,8 +212,11 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 | `UNSUPPORTED_LEGACY_SCHEMA` | `3` | `false` | Pre-v1.0 `state.db` schema (`user_version < 5` or legacy tables present) is unsupported; remove `<repo>/.metafs/state.db` and re-run `metafs sys init` |
 | `POOL_IMAGE_TAMPERED` | `3` | `false` | Staged or published loopback pool image `(st_dev, st_ino)` identity changed before `mkfs`, publish, or `mount` |
 | `DIRTY_HOST_ONTO_REQUIRED` | `4` | `false` | Workspace created from a dirty host requires explicit `--onto head` or `--onto base` on `export` |
+| `EXPORT_MERGE_CONFLICT` | `4` | `false` | 3-way object-DB merge onto diverged live `HEAD` (`export --onto head`) conflicted; `message` lists conflicting paths and `hint` guides `--onto base` / birth-base export or conflict resolution |
 | `DISK_SPACE_LOW` | `5` | `false` | Free volume space on `ws_root` below `min_free_disk_mb` |
 | `MOUNT_PERMISSION_REQUIRED` | `5` | `false` | Pool image formatted, but `mount -o loop` failed due to missing `CAP_SYS_ADMIN`/root or loop device support |
+| `SLOT_TIMEOUT` | `6` | `true` | Pooled build-slot Rejection Receipt reporting live `used/global_max` jobs, `HostEnvelope` (`source`, `cpus`, `avail_mb/max_ram_mb`, `low_mem_throttled`), and `oldest_holder=(age_ms,scope=same_repo\|foreign)` |
+| `LOCK_TIMEOUT` | `6` | `true` | Dynamic `--lock` wait timed out; reports active lock holder count and guides `metafs leases --json` or `--lock-wait-timeout <S>` |
 | `REALPATH_FAILED` | `1` | `false` | Canonical path resolution (`realpath`) failed for repository root, `git_dir`, or `ws_root` |
 | `BARRIER_FAILED` | `1` | `false` | `sys init` failed to install the two-layer `.git` barrier under `<repo>/.metafs/` or update `.git/info/exclude` |
 | `FS_PROBE_FAILED` | `1` | `false` | Filesystem capability or same-FS probe failed |
@@ -228,13 +231,13 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 
 ---
 
-## Command `data` Schemas (26 CLI v2 Commands + `--version`)
+## Command `data` Schemas (28 CLI v2 Commands + `--version`)
 
 ### Version
 
 #### `version` (`metafs --version --json`)
 Read-only (`op_id: null`, `effects: null`).
-- `version`: `string` (`"2.0.0"`)
+- `version`: `string` (`"2.1.0"`)
 - `git_commit`: `string` (12-char short SHA or `"unknown"`)
 - `zig_version`: `string`
 - `sqlite_version`: `string`
@@ -297,7 +300,9 @@ Read-only (`op_id: null`, `effects: null`).
 - `bumped_mtime_ns`: `integer`
 
 #### 4. `export` (`metafs export <ws|snapshot> --branch <name> -m <msg> [--onto head|base] [--overwrite-ref] [--allow-branch-namespace] [--dry-run] --json`)
-Accepts either a live workspace `<ws>` (uses `public_base_sha` / `base_commit_sha` for fork flattening and updates `last_export_*`) or an immutable `<snapshot>` (zero `NodeLock`, zero workspace mutation).
+Accepts either a live workspace `<ws>` (uses live `host_head`, `public_base_sha`, and `base_commit_sha`, updating `last_export_*` and recording an `act: "export"` `Step`) or an immutable `<snapshot>` (zero `NodeLock`, zero workspace mutation).
+- **Stacked-fork auto-promotion**: when a forked workspace's base tree equals `tree(live_head)` (parent already exported and fast-forwarded onto host `HEAD`) or equals its origin workspace's `last_export_tree_sha`, `export` auto-promotes `parent_sha` to `live_head` / `origin.last_export_sha` with `flattened_fork: false` (lossless fast-forward).
+- **Safe 3-way `--onto head` merge**: when `--onto head` is explicitly requested and live host `HEAD` has diverged from `public_base_sha` / `base_commit_sha`, `export` performs a pure object-DB 3-way merge (`git merge-tree`) onto live `HEAD` without touching host working tree/index or reverting sibling commits; conflicting paths fail closed with exit `4` / `EXPORT_MERGE_CONFLICT`.
 - `source_kind`: `"workspace" | "snapshot"`
 - `node_id`: `string | null` *(`null` when exporting a bare `<sha>` or `pin:<name>` snapshot not bound to a live workspace)*
 - `source_commit_sha`: `string | null` (40-hex when `source_kind == "snapshot"`, else `null` or cursor)
@@ -347,7 +352,7 @@ Pure Git atomic CAS (`op_id: null`).
   - `command`: `string`
   - `argv`: `string[]`
 
-### B. 7 Read-Only Observations (`op_id: null`, `effects: null`)
+### B. 8 Read-Only Observations (`op_id: null`, `effects: null`)
 
 #### 9. `ls` (`metafs ls [--deleted] --json`)
 - `repo_id`: `string`
@@ -392,12 +397,14 @@ Reads Git `refs/metafs/*` directly (no SQLite `node_git_refs` table).
 - `refs`: `Array<{ ref: string, sha: string, kind: "base" | "head" | "branch" | "cursor" | "cursor_next" | "pin", node_id: string | null, seq: integer | null, pin_name: string | null, transient: boolean }>`
 
 #### 13. `leases` (`metafs leases --json`)
-Read-only across `~/.metafs/resources.db` and project `<repo>/.metafs/state.db` (deduped across ledgers on `(holder_pid, pid_start_time_ms)`; falls back to `immutable=1` read-only handles under read-only/Seatbelt `METAFS_HOME`; never creates directories, DBs, or migrates schema).
+Read-only across `~/.metafs/resources.db` and project `<repo>/.metafs/state.db` via `CompositeLeaseView` (deduped across ledgers on `(domain_id, holder_pid, pid_start_time_ms)` and partitioned by kernel `domain_id` so bind-mounted containers never false-reclaim sibling PID namespaces; uses zero-write in-memory heap-SHM `metafs-ro-wal` VFS with `immutable=1` fallback; never creates directories, DBs, or migrates schema).
 - `ledger_scope`: `"global" | "repo_fallback" | "composite"`
+- `domain_id`: `string` *(kernel boot + PID-namespace domain identifier, e.g. `"<boot_id>:<pid_ns_ino>"` on Linux)*
+- `envelope`: `{ source: "cgroup_v2" | "host_os", effective_cpus: integer, max_ram_mb: integer, avail_ram_mb: integer, low_mem_throttled: boolean, cpu_pressure_avg10: number | null, mem_pressure_avg10: number | null, oom_kill_count: integer | null }`
 - `global_max_jobs`: `integer`
 - `used_pooled_jobs`: `integer`
-- `leases`: `Array<{ slot_id: integer, ledger: "global" | "repo_local", owner_token: string | null, workspace_name: string | null, holder_pid: integer, holder_pgid: integer, jobs_granted: integer, lease_mode: "pooled" | "unpooled", acquired_at_ms: integer, alive_status: "alive" | "dead" | "indeterminate" }>`
-- `resource_locks`: `Array<{ lock_id: integer, resource_name: string, count_granted: integer, capacity_hint: integer, owner_token: string | null, workspace_name: string | null, holder_pid: integer, holder_pgid: integer, acquired_at_ms: integer, alive_status: "alive" | "dead" | "indeterminate", ledger: "global" | "repo_local" }>`
+- `leases`: `Array<{ slot_id: integer, domain_id: string, owner_token: string | null, workspace_name: string | null, holder_pid: integer, holder_pgid: integer, jobs_granted: integer, lease_mode: "pooled" | "unpooled", acquired_at_ms: integer, alive_status: "alive" | "dead" | "indeterminate", ledger: "global" | "repo_local" }>`
+- `resource_locks`: `Array<{ lock_id: integer, domain_id: string, resource_name: string, count_granted: integer, capacity_hint: integer, owner_token: string | null, workspace_name: string | null, holder_pid: integer, holder_pgid: integer, acquired_at_ms: integer, alive_status: "alive" | "dead" | "indeterminate", ledger: "global" | "repo_local" }>`
 
 #### 14. `ops` (`metafs ops [--all] [--node <ws>] --json`)
 Default returns `status IN ('pending', 'needs_doctor')`; `--all` includes `committed` and `aborted`.
@@ -413,13 +420,39 @@ Default returns `status IN ('pending', 'needs_doctor')`; `--all` includes `commi
 - `ro_gitdir`: `string | null`
 - `env`: `Record<string, string>` *(includes `METAFS_BUILD_JOBS`, `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAKEFLAGS`)*
 
+#### 16. `log` (`metafs log <ws> [--limit <1..500>] [--json]`)
+Read-only causal `Step` lineage across workspace fork history (`op_id: null`, `effects: null`; default `--limit 20`, accepts `<ws>`, `<node_id>`, or `id:<node_id>` for both active and deleted workspaces).
+- `target_kind`: `"workspace_log"`
+- `node_id`: `string`
+- `name`: `string`
+- `steps`: `Array<{`
+  - `step_id`: `string` (`"step_<16 hex>"`)
+  - `node_id`: `string`
+  - `workspace_name`: `string | null`
+  - `origin_step_id`: `string | null` *(causal parent `step_id` across `create` / `fork`, `<ws>@ckpt-N`, and `pin:<name>`)*
+  - `act`: `"create" | "snap" | "restore" | "exec" | "export"`
+  - `status`: `"running" | "done" | "lost"`
+  - `before_digest`: `string | null` *(40-char `FastStateDigest`: 40-hex Git tree SHA when clean at cursor, or `"dirty:<34-hex>"`)*
+  - `after_digest`: `string | null`
+  - `snapshot_sha`: `string | null` *(40-hex commit SHA on `create` / `snap` / `restore` / `export`)*
+  - `cmd_preview`: `string | null` *(leading `KEY=VAL` assignments redacted as `KEY=***`, truncated to `<= 240` UTF-8 bytes)*
+  - `cmd_id`: `string | null` *(16-hex deterministic command fingerprint on `exec`)*
+  - `exit_code`: `integer | null`
+  - `term_signal`: `integer | null`
+  - `zero_progress_retry`: `boolean` *(`true` when an `exec` step failed deterministically without mutating `state_digest` after an older deterministic failure for the same `(before_digest, cmd_id)` without an intervening green run)*
+  - `started_at_ms`: `integer`
+  - `ended_at_ms`: `integer | null`
+  - `cost`: `{ jobs_granted: integer | null, wait_ms: integer | null, seed_ms: integer | null, run_ms: integer | null, cpu_ms: integer | null, max_proc_rss_mb: integer | null, oom_kills_during: integer | null }`
+  - `seed`: `Array<{ path: string, status: string, reason: string }> | null`
+`}>`
+
 ### C. 3 Sugar Commands (Isomorphic `effects` to Expanded Primitives)
 
-#### 16. `fork` (`metafs fork <a> <b> [flags] [--dry-run] --json`)
+#### 17. `fork` (`metafs fork <a> <b> [flags] [--dry-run] --json`)
 Strictly isomorphic to `create <b> --from <a> [flags]`. Identical `data` and `effects` schema as `create` (`command: "fork"`). Rejects removed `--at` with exit `2` / `CLI_V1_REMOVED`.
 
-#### 17. `try` (`metafs try <ws> [-m <msg>] [exec-flags] [--dry-run] -- <cmd...> --json`)
-Non-interactive batch only (`SIGINT`/`SIGTERM` waits for child PGID exit and `Lease` release, then auto-runs `restore <ws> <pre_snap> --discard-changes`; `SIGKILL` cannot auto-restore and emits `restore_hint`).
+#### 18. `try` (`metafs try <ws> [-m <msg>] [exec-flags] [--dry-run] -- <cmd...> --json`)
+Non-interactive batch only (`SIGINT`/`SIGTERM` waits for child PGID exit and `Lease` release, then auto-runs `restore <ws> <pre_snap> --discard-changes`; caught `SIGINT` exiting `0` preserves `exit_code: 0` without rollback; `SIGKILL` cannot auto-restore and emits `restore_hint`).
 - `node_id`: `string`
 - `name`: `string`
 - `pre_snap_sha`: `string | null` (`null` on `--dry-run`)
@@ -433,17 +466,33 @@ Non-interactive batch only (`SIGINT`/`SIGTERM` waits for child PGID exit and `Le
 
 Envelope `effects`: includes `try_pre_snap` in `snapshots_created` (when created) and `restored` in `workspaces_mutated` (when auto-restored).
 
-#### 18. `status` (`metafs status <ws> --json`)
-Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@base..<ws> --stat`:
+#### 19. `status` (`metafs status <ws> --json`)
+Read-only (`op_id: null`, `effects: null`, zero `NodeLock` / sidecar writes). Combines `show <ws>` + `diff <ws>@base..<ws> --stat` + active `Lease` + ~2ms `FastStateDigest` Markov `Step` state & closed-loop control signals:
 - All fields from `show <ws>` (`target_kind: "workspace"`), plus:
+- `active_lease`: `{ slot_id: integer, holder_pid: integer, jobs_granted: integer, lease_mode: "pooled" | "unpooled", ledger: "global" | "repo_local", elapsed_ms: integer } | null`
 - `current_tree_sha`: `string`
 - `files_changed`: `integer`
 - `additions`: `integer`
 - `deletions`: `integer`
+- `snapshots`: `Array<{ seq: integer, commit_sha: string, parent_commit_sha: string | null, parent_seq: integer | null, kind: "base" | "snap", message: string, files_changed: integer, on_cursor_lineage: boolean }>`
+- `here`: `{`
+  - `state_digest`: `string` *(40-hex Git tree SHA when clean at cursor, or `"dirty:<34-hex>"`)*
+  - `cursor_tree_sha`: `string` *(40-hex)*
+  - `changed_since_cursor`: `integer`
+  - `is_clean_at_cursor`: `boolean`
+  - `restorable`: `boolean` *(`true` iff `is_clean_at_cursor`)*
+  - `verified`: `boolean` *(`true` when `>= 1` observed `exec` step at `state_digest` finished `done` with `exit_code == 0`, content-addressed across `snap` bridges and `fork`)*
+  - `verified_commands`: `string[]` *(distinct `cmd_preview`s of `done`, `exit_code == 0`, non-mutating `exec` steps observed at `state_digest` across `snap` bridge and fork lineage)*
+  - `failed_at_digest`: `Array<{ cmd_id: string, cmd_preview: string, fail_count: integer, last_exit_code: integer | null, last_term_signal: integer | null, last_step_id: string }>` *(commands that deterministically failed without mutating `state_digest` and have no newer `exit_code == 0` step for the same `cmd_id` at `state_digest`)*
+  - `cost_priors`: `Array<{ cmd_id: string, cmd_preview: string, runs: integer, max_proc_rss_mb: integer, max_run_ms: integer | null, recommended_max_jobs: integer }>` *(top-5 recent distinct `cmd_id` workloads in repo ordered by peak RSS, sizing `recommended_max_jobs` against `HostEnvelope`)*
+  - `observed`: `Array<{ step_id: string, cmd_preview: string | null, status: "running" | "done" | "lost", exit_code: integer | null, term_signal: integer | null, ended_at_ms: integer | null, elapsed_ms: integer | null }>` *(up to 5 observed steps at `state_digest`; `elapsed_ms` is non-null while `status == "running"`)*
+`}`
+- `trail`: `Array<{ step_id: string, act: "create" | "snap" | "restore" | "exec" | "export", status: "running" | "done" | "lost", cmd_preview: string | null, exit_code: integer | null, term_signal: integer | null, snapshot_sha: string | null, wait_ms: integer | null, run_ms: integer | null, elapsed_ms: integer | null, started_at_ms: integer }>` *(up to 5 recent workspace steps; `elapsed_ms` is non-null while `status == "running"`)*
+- Envelope `warnings[]`: includes `"ZERO_PROGRESS_RETRY: command '<cmd_preview>' failed <fail_count>x at unchanged state_digest <short_digest>; mutate files/flags or inspect 'metafs log <ws>' before retrying"` whenever any `here.failed_at_digest` entry has `fail_count >= 2`.
 
 ### D. 8 `sys` Operations Commands
 
-#### 19. `sys init` (`metafs sys init [--ws-root <path>] [--exclude pat] [--allow-cross-fs-copy] [--dry-run] --json`)
+#### 20. `sys init` (`metafs sys init [--ws-root <path>] [--exclude pat] [--allow-cross-fs-copy] [--dry-run] --json`)
 `command: "sys init"`. Defaults to single-layout project-local `<repo>/.metafs/` (`--ws-root` is an optional external escape hatch, e.g. for Linux loopback CoW pools). `--adapters` was removed in `v2.0.0`. `repos` table stores no `common_git_dir_path` column.
 - `repo_id`: `string`
 - `host_root_path`: `string`
@@ -454,7 +503,7 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 - `default_excludes`: `string[]`
 - `already_initialized`: `boolean`
 
-#### 20. `sys doctor` (`metafs sys doctor [--repair] [--rebuild-cache] [--dry-run] --json`)
+#### 21. `sys doctor` (`metafs sys doctor [--repair] [--rebuild-cache] [--dry-run] --json`)
 `command: "sys doctor"`.
 - `healthy`: `boolean`
 - `repair`: `boolean`
@@ -481,15 +530,15 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 - `duplicate_seq_conflicts`: `string[]`
 - `issues`: `string[]`
 
-#### 21. `sys gc` (`metafs sys gc [--purge-warm-cache] [--dry-run] --json`)
-`command: "sys gc"`. Pure hygiene — never touches live refs or `workspaces` correctness (no tombstones in v2).
+#### 22. `sys gc` (`metafs sys gc [--purge-warm-cache] [--dry-run] --json`)
+`command: "sys gc"`. Pure hygiene — never touches live refs or `workspaces` correctness (no tombstones in v2; prunes finished `op_journal` rows older than 30 days and orphan `steps` outside live workspace/fork lineage and live tree digests).
 - `purge_warm_cache`: `boolean`
 - `orphan_temp_dirs_removed`: `integer`
 - `stale_lock_files_removed`: `integer`
 - `old_ops_pruned`: `integer`
 - `warm_caches_purged`: `integer`
 
-#### 22. `sys pool init` (`metafs sys pool init [--size <40G|512M|...>] [--fs btrfs|xfs] [--path <dir>] [--dry-run] --json`)
+#### 23. `sys pool init` (`metafs sys pool init [--size <40G|512M|...>] [--fs btrfs|xfs] [--path <dir>] [--dry-run] --json`)
 `command: "sys pool init"`. Linux only (non-Linux hosts return exit `2` / `POOL_LINUX_ONLY`).
 - `pool_dir`: `string`
 - `image_path`: `string`
@@ -502,29 +551,29 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 - `commands`: `string[]`
 - `next_steps`: `string[]`
 
-#### 23. `sys warm` (`metafs sys warm [<ws>|--from host|<ws>] [--jobs N] [--no-slot] [--lock <name>[:count]] [--lock-wait-timeout S] [--dry-run] [--json] -- <cmd...>`)
+#### 24. `sys warm` (`metafs sys warm [<ws>|--from host|<ws>] [--jobs N] [--no-slot] [--lock <name>[:count]] [--lock-wait-timeout S] [--dry-run] [--json] -- <cmd...>`)
 `command: "sys warm"`. Language-agnostic; requires `warm_dirs` in `.metafs.json` / `.metafs/config.json` (else `NO_WARM_DIRS_CONFIGURED`). Defaults to `host` staging under `.metafs/warm/.tmp-stage-<pid>-<seq>/{work,ro-gitdir,index}` and runs under the read-only `git` shim (matching workspace mode). Warm manifests under `.metafs/warm/dirs/<slug>/manifest.json` use `schema_version: 4`. When `--json` is passed, child stdout is redirected to stderr so stdout remains a valid single-line JSON envelope.
 - `target`: `string` (`"host"` or workspace name)
 - `warm_dirs`: `string[]`
 - `command`: `string[]` *(on `--dry-run`)*
 - `harvested`: `string[]` *(on live run)*
 
-#### 24. `sys lease revoke` (`metafs sys lease revoke <slot_id|lock:<lock_id>> --ack-unsafe [--dry-run] --json`)
+#### 25. `sys lease revoke` (`metafs sys lease revoke <slot_id|lock:<lock_id>> --ack-unsafe [--dry-run] --json`)
 `command: "sys lease revoke"`. Requires `--ack-unsafe` (else exit `2` / `ACK_UNSAFE_REQUIRED`). Emits an `AUDIT` entry in `warnings[]`. Returns `LEASE_NOT_FOUND` (for `<slot_id>`) or `LOCK_NOT_FOUND` (for `lock:<lock_id>`) if absent.
 - Build slot (`<slot_id>`): `slot_id`, `owner_token`, `holder_pid`, `holder_pgid`, `alive_status`, `lease_revoked`
 - Dynamic lock (`lock:<lock_id>`): `lock_id`, `resource_name`, `owner_token`, `holder_pid`, `holder_pgid`, `alive_status`, `lease_revoked`
 
-#### 25. `sys resources ls` (`metafs sys resources ls --json`)
+#### 26. `sys resources ls` (`metafs sys resources ls --json`)
 `command: "sys resources ls"`. Read-only (`op_id: null`, `effects: null`) across `~/.metafs/resources.db` (returns empty `allocations` if `resources.db` does not exist).
 - `allocations`: `Array<{ pool_name: string, item_key: string, value_json: string, owner_token: string, allocated_at_ms: integer }>`
 
-#### 26. `sys resources release` (`metafs sys resources release <owner_token> [--dry-run] --json`)
+#### 27. `sys resources release` (`metafs sys resources release <owner_token> [--dry-run] --json`)
 `command: "sys resources release"`. Releases orphan host allocations keyed by opaque `owner_token` in `~/.metafs/resources.db` (`op_id: null`, `effects.facets_touched: ["runtime"]`).
 - `owner_token`: `string`
 - `released_count`: `integer`
 
-#### 27. `update` (`metafs update [--version <ver>] [--check] [--binary-only] [--dry-run] --json`)
-`command: "update"`. Pure-Zig SHA-256-verified self-updater (`op_id: null`). Does not require a Git repository or `.metafs/`, and never runs remote shell scripts. Uses `METAFS_BASE_URL` (default `https://metafs.metask.ai`; supports GitHub Releases `.../releases` and `file://` for offline testing) and `METAFS_INSTALL_DIR` (defaults to the running executable's directory; refuses live self-update of `.../zig-out/bin/metafs` with `DEV_BUILD_SELF_UPDATE`).
+#### 28. `update` (`metafs update [--version <ver>] [--check] [--binary-only] [--dry-run] --json`)
+`command: "update"`. Pure-Zig SHA-256-verified binary self-updater (`op_id: null`). Does not require a Git repository or `.metafs/`, and never runs remote shell scripts or plugin marketplace subprocesses (use `install.sh --auto` to install or refresh harness plugins/skills). Uses `METAFS_BASE_URL` (default `https://metafs.metask.ai`; supports GitHub Releases `.../releases` and `file://` for offline testing) and `METAFS_INSTALL_DIR` (defaults to the running executable's directory; refuses live self-update of `.../zig-out/bin/metafs` with `DEV_BUILD_SELF_UPDATE`).
 - `effects`: `null` on `--check`; otherwise `facets_touched: ["runtime"]` with `runtime_paths: [<install_path>]`.
 - `current_version`: `string`
 - `target_version`: `string`
@@ -537,5 +586,5 @@ Read-only (`op_id: null`, `effects: null`). Combines `show <ws>` + `diff <ws>@ba
 - `binary_only`: `boolean`
 - `sha256`: `string | null` (`null` on `--check`, `--dry-run`, or `already_latest`)
 - `verified_version`: `string | null` (`<target_bin> --version` stdout when `updated: true`)
-- `synced_components`: `string[]` (subset of `["binary", "skill", "antigravity", "claude", "codex"]`; optional plugin CLI sync warnings are reported in `warnings[]`)
+- `synced_components`: `string[]` (`["binary"]` when `updated: true`, else `[]`)
 - Error codes: `UNSUPPORTED_PLATFORM`, `INVALID_CONFIG`, `INVALID_ARGUMENT`, `DEV_BUILD_SELF_UPDATE`, `DOWNLOAD_FAILED`, `INVALID_VERSION`, `INVALID_CHECKSUM`, `CHECKSUM_MISMATCH`, `EXTRACT_FAILED`, `INVALID_ARCHIVE`, `VERIFY_FAILED`, `INTERNAL_ERROR`.

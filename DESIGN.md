@@ -1,9 +1,16 @@
-# MetaFS v1 架构设计文档
+# MetaFS v1 架构设计文档（历史基线 + `v2.1.0` 四维正交架构演进索引）
 
-> **状态**：Historical (v0.2.0; superseded by docs/RFC_V2_DOMAIN_MODEL.md and docs/JSON_SCHEMA_V2.md for v1.0.0 / CLI v2)  
-> **实现技术栈**：Zig 0.16.0（锁定单一版本、单静态二进制、内置编译 SQLite3 C 源码）  
+> **状态**：Historical M0/v0.2.0 Baseline — superseded by the **`v2.1.0` Symmetrical Four-Dimensional Orthogonal Domain Model** ([`docs/JSON_SCHEMA_V2.md`](docs/JSON_SCHEMA_V2.md), [`docs/RFC_V2_DOMAIN_MODEL.md`](docs/RFC_V2_DOMAIN_MODEL.md), [`docs/RFC_LOCAL_STORAGE_AND_SLOTS.md`](docs/RFC_LOCAL_STORAGE_AND_SLOTS.md), and [`specs/tla/COVERAGE_MATRIX.md`](specs/tla/COVERAGE_MATRIX.md)).
+>
+> **`v2.1.0` 现行架构对照（阅读下文 `v0.2.0` 历史设计时以此为准）**：
+> 1. **Isolation（隔离）↔ `Workspace`（含 Snapshot DAG）**：存储从全局 `~/.metafs/repos/` 迁回项目内可搬迁 `<repo>/.metafs/`（两层 `.git` 屏障 + `0444 ro-gitdir` + `831L` 只读子命令白名单 `src/cli/git_shim.zig`，`exit 126` fail-closed）；生命周期收敛为无墓碑 4 状态（`creating | ready | deleting | corrupted` + `deleted_workspaces` 审计），仅通过 `export` 向宿主汇合（支持 stacked-fork 自动提权快进与 `--onto head` 对象库三方无回退合并 / `EXPORT_MERGE_CONFLICT`）。
+> 2. **Cache（缓存）↔ `WarmDir`**：`src/adapter/` 语言耦合适配器与多调用 `zig` 劫持垫片已彻底移除；统一为语言无关声明式 `warm_dirs`（`<repo>/.metafs/warm/dirs/<slug>/`，`sys warm` 预热 + exit `0` 池化 `exec` 自动收割 + LRU 淘汰）与 `exclude_dirs`。
+> 3. **Resource（资源）↔ `Slot & Lease`（含 `HostEnvelope` & `domain_id`）**：跨项目零元数据账本 `~/.metafs/resources.db`（端口 `20000–29999`）、容器 `domain_id`（`<boot_id>:<pid_ns_ino>`）PID 命名空间隔离、Linux cgroup v2 / OS `HostEnvelope` 动态内存断路器、`--lock` 命名资源互斥锁，以及超时的 `SLOT_TIMEOUT` 拒绝回执。
+> 4. **Trajectory（轨迹）↔ `Step`**：一等公民马尔可夫因果边（`before_digest -> act -> after_digest` + `cost`），基于 `~2ms` 零对象写入 `FastStateDigest`、`metafs log` 与主动闭环反馈（`here.verified_commands`、`here.failed_at_digest` / `ZERO_PROGRESS_RETRY`、`here.cost_priors`）；形式化验证收敛为 `<11s` 3 规范 TLA+ 套件（`MetaFSWorkspaceTrajectory`、`MetaFSResourcePlane`、`MetaFSGitSubstrate` + `MetaFSResourcePlaneTrace`），端到端测试收敛为单次链接 5 分片并行双黑盒预言机二进制（`src/cli/e2e/suite_all.zig` + `oracle.zig`）。
+>
+> **实现技术栈**：Zig 0.16.0（锁定单一版本、单静态二进制、内置 `cwd_relative` 静态库编译 `vendor/sqlite3/sqlite3.c`）  
 > **目标平台**：macOS（APFS）+ Linux（Btrfs / XFS reflink / bcachefs / ext4 降级 + 可选 loopback 池）  
-> **核心定位**：面向自研可控 AI Coding Agent 的**宿主机原生块级 CoW 工作区引擎 + 双层克隆状态树 + 外置 Git Plumbing 层 + 编译器缓存协同层**
+> **历史 v0.2.0 定位（下文保留 M0 实测数据备查）**：面向自研可控 AI Coding Agent 的宿主机原生块级 CoW 工作区引擎 + 外置 Git Plumbing 层
 
 ---
 
