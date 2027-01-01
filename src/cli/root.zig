@@ -17,7 +17,6 @@ pub const warm_cache = @import("warm_cache.zig");
 pub const doctor = @import("doctor.zig");
 pub const pool = @import("pool.zig");
 pub const git_shim = @import("git_shim.zig");
-pub const zig_shim = @import("zig_shim.zig");
 pub const bindings = @import("bindings.zig");
 pub const cmd_update = @import("cmd_update.zig");
 pub const cmd_step_log = @import("cmd_step_log.zig");
@@ -418,7 +417,6 @@ test "root --help, help config, sys warm --help, and create --help emit rich 3-p
 test {
     _ = pool;
     _ = git_shim;
-    _ = zig_shim;
     _ = bindings;
     _ = commands.cmd_create;
     _ = cmd_update;
