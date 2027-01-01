@@ -196,7 +196,7 @@ const help_diff =
 
 const help_status =
     "Shows workspace state, base/cursor SHAs, dirty summary, Markov state digest (`verified_commands`, `failed_at_digest`,\n" ++
-    "`cost_priors`), assigned ports/slots, active build lease, and `ZERO_PROGRESS_RETRY` / binding warnings.\n";
+    "`cost_priors`, scoped by `--git-shim=readonly|off`), assigned ports/slots, active build lease, and warnings.\n";
 
 const help_log =
     "Shows reverse-chronological causal Step history for `<ws>` (active or deleted before GC), walking parent workspace\n" ++

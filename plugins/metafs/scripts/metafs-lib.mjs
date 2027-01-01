@@ -126,21 +126,23 @@ function formatMetafsErr(err, bin, codeKey) {
   return { ok: Boolean(json?.ok), exitCode: typeof err?.[codeKey] === "number" ? err[codeKey] : 1, json, stdout, stderr, bin };
 }
 
-export function runMetafsJsonSync(args, cwd, timeoutMs = 3000) {
+export function runMetafsJsonSync(args, cwd, timeoutMs = 3000, extraEnv = null) {
   const bin = resolveMetafsBin();
   if (!bin) return { ...NO_BIN_RES };
   try {
-    const stdout = execFileSync(bin, ensureJsonArg(args), { cwd, timeout: timeoutMs, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 8 * 1024 * 1024 });
+    const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
+    const stdout = execFileSync(bin, ensureJsonArg(args), { cwd, env, timeout: timeoutMs, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 8 * 1024 * 1024 });
     const json = parseJsonSafe(stdout);
     return { ok: Boolean(json?.ok), exitCode: 0, json, stdout, stderr: "", bin };
   } catch (err) { return formatMetafsErr(err, bin, "status"); }
 }
 
-export async function runMetafsJson(args, cwd, timeoutMs = 30000) {
+export async function runMetafsJson(args, cwd, timeoutMs = 30000, extraEnv = null) {
   const bin = resolveMetafsBin();
   if (!bin) return { ...NO_BIN_RES };
   try {
-    const { stdout, stderr } = await execFileAsync(bin, ensureJsonArg(args), { cwd, timeout: timeoutMs, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+    const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
+    const { stdout, stderr } = await execFileAsync(bin, ensureJsonArg(args), { cwd, env, timeout: timeoutMs, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
     const json = parseJsonSafe(stdout);
     return { ok: Boolean(json?.ok), exitCode: 0, json, stdout, stderr: stderr || "", bin };
   } catch (err) { return formatMetafsErr(err, bin, "code"); }
@@ -244,6 +246,7 @@ const FORBIDDEN_METAFS_SUBCMDS = wordSet("rm export restore sys create pin unpin
 const METAFS_EXEC_VALUE_FLAGS = wordSet("--git-shim --jobs --slot-wait-timeout --lock --lock-wait-timeout");
 const METAFS_EXEC_BOOL_FLAGS = wordSet("--no-slot --json --dry-run");
 const METAFS_ENV_VALUE_FLAGS = wordSet("--format --jobs --git-shim");
+const METAFS_STATUS_VALUE_FLAGS = wordSet("--git-shim");
 const METAFS_SNAP_VALUE_FLAGS = wordSet("-m --message");
 const METAFS_LOG_VALUE_FLAGS = wordSet("--limit");
 const METAFS_COMMON_BOOL_FLAGS = wordSet("--json --dry-run");
@@ -1462,6 +1465,7 @@ export const containsForbiddenWorkspaceShellPath = (rawCmd, opts = {}) => Boolea
 function parseWsSubcmdArgs(subcmd, args, wsName) {
   const [valueFlags, boolFlags] = subcmd === "exec" ? [METAFS_EXEC_VALUE_FLAGS, METAFS_EXEC_BOOL_FLAGS]
     : subcmd === "env" ? [METAFS_ENV_VALUE_FLAGS, METAFS_COMMON_BOOL_FLAGS]
+    : subcmd === "status" ? [METAFS_STATUS_VALUE_FLAGS, METAFS_COMMON_BOOL_FLAGS]
     : subcmd === "snap" ? [METAFS_SNAP_VALUE_FLAGS, METAFS_COMMON_BOOL_FLAGS]
     : subcmd === "log" ? [METAFS_LOG_VALUE_FLAGS, METAFS_COMMON_BOOL_FLAGS]
     : [new Set(), METAFS_COMMON_BOOL_FLAGS];
@@ -1733,9 +1737,10 @@ function hasLiveMetafsStateDb(hostRoot) {
   } catch { return false; }
 }
 
-function formatWorkspaceTrajectoryLines(wsTarget, hostRoot) {
+function formatWorkspaceTrajectoryLines(wsTarget, hostRoot, gitShim) {
   if (!wsTarget || !hasLiveMetafsStateDb(hostRoot)) return [];
-  const stRes = runMetafsJsonSync(["status", wsTarget], hostRoot, 1500);
+  const shimEnv = typeof gitShim === "string" && gitShim ? { METAFS_GIT_SHIM_MODE: gitShim } : null;
+  const stRes = runMetafsJsonSync(["status", wsTarget], hostRoot, 1500, shimEnv);
   const here = stRes.ok ? stRes.json?.data?.here : null;
   if (!here || typeof here !== "object") return [];
   const shortDig = shortStateDigest(here.state_digest);
@@ -1762,7 +1767,7 @@ function formatWorkspaceTrajectoryLines(wsTarget, hostRoot) {
   return lines;
 }
 
-function extractPooledMetafsExecTargets(lex) {
+function extractPooledMetafsExecTargets(lex, fallbackShim = null) {
   if (!lex?.ok || (!lex.hasSpecialCmd && !lex.substitutions?.length)) return [];
   const out = [];
   const visit = (curLex, depth) => {
@@ -1787,6 +1792,7 @@ function extractPooledMetafsExecTargets(lex) {
       if (headFlags.includes("--no-slot") || headFlags.includes("--dry-run")) continue;
       const parsed = parseWsSubcmdArgs("exec", subArgs, "<ws>");
       if (!parsed.targetWs) continue;
+      const effShim = parsed.gitShim === "readonly" || parsed.gitShim === "off" ? parsed.gitShim : fallbackShim;
       const childArgv = subArgs.slice(sepIdx + 1), argvs = [childArgv];
       const innerIdx = peelCommandWrappers(childArgv);
       const innerScript = innerIdx < childArgv.length ? getShellCommandArg(childArgv, innerIdx) : null;
@@ -1796,7 +1802,7 @@ function extractPooledMetafsExecTargets(lex) {
           argvs.push(innerLex.segments[0].tokens);
         }
       }
-      out.push({ wsTarget: parsed.targetWs, argvs });
+      out.push({ wsTarget: parsed.targetWs, argvs, shims: [effShim] });
     }
   };
   visit(lex, 0);
@@ -1816,38 +1822,44 @@ function extractDirectWorkspacePooledTarget(wsTarget, rawCmd, lex) {
   if (!argvs.length) return null;
   const trimmed = rawCmd.trim();
   if (trimmed) argvs.push(["sh", "-c", trimmed]);
-  return { wsTarget, argvs };
+  const envShim = process.env.METAFS_GIT_SHIM_MODE;
+  const shims = envShim === "readonly" || envShim === "off" ? [envShim] : ["readonly", "off"];
+  return { wsTarget, argvs, shims };
 }
 
 function findZeroProgressRetryAdvisory(hostRoot, targets) {
   if (!targets.length || !hasLiveMetafsStateDb(hostRoot)) return null;
-  const statusByWs = new Map();
+  const statusByKey = new Map();
   for (const t of targets) {
     if (!t.wsTarget) continue;
-    let stRes = statusByWs.get(t.wsTarget);
-    if (stRes === undefined) {
-      stRes = runMetafsJsonSync(["status", t.wsTarget], hostRoot, 1500);
-      statusByWs.set(t.wsTarget, stRes);
-    }
-    const data = stRes?.ok ? stRes.json?.data : null;
-    const here = data?.here;
-    const failedList = Array.isArray(here?.failed_at_digest) ? here.failed_at_digest : [];
-    if (!failedList.length) continue;
-    const candIds = new Set(), candPreviews = new Set();
-    for (const argv of t.argvs) {
-      if (!Array.isArray(argv) || !argv.length) continue;
-      candIds.add(computeCommandId(argv));
-      candIds.add(computeScopedCommandId("off", argv));
-      candIds.add(computeScopedCommandId("readonly", argv));
-      candPreviews.add(sanitizeCommandPreview(argv));
-    }
-    const hit = failedList.find((f) => f && ((f.cmd_id && candIds.has(f.cmd_id)) || (f.cmd_preview && candPreviews.has(f.cmd_preview))));
-    if (hit) {
-      const wsLabel = data?.name || t.wsTarget;
-      const shortDig = shortStateDigest(here.state_digest);
-      const exitInfo = typeof hit.last_exit_code === "number" ? ` (exit=${hit.last_exit_code})`
-        : typeof hit.last_term_signal === "number" ? ` (sig=${hit.last_term_signal})` : "";
-      return `[metafs] ZERO_PROGRESS_RETRY WARNING: command \`${hit.cmd_preview}\` already failed ${hit.fail_count ?? 1}x${exitInfo} at unchanged state_digest \`${shortDig}\`; mutate files/flags or inspect \`metafs log ${wsLabel} --json\` before retrying.`;
+    const shims = Array.isArray(t.shims) && t.shims.length ? t.shims : [null];
+    for (const shim of shims) {
+      const cacheKey = `${t.wsTarget}\0${shim ?? ""}`;
+      let stRes = statusByKey.get(cacheKey);
+      if (stRes === undefined) {
+        stRes = runMetafsJsonSync(["status", t.wsTarget], hostRoot, 1500, { METAFS_GIT_SHIM_MODE: shim ?? "" });
+        statusByKey.set(cacheKey, stRes);
+      }
+      const data = stRes?.ok ? stRes.json?.data : null;
+      const here = data?.here;
+      const failedList = Array.isArray(here?.failed_at_digest) ? here.failed_at_digest : [];
+      if (!failedList.length) continue;
+      const activeShim = here?.git_shim || shim || "off";
+      const candIds = new Set(), candPreviews = new Set();
+      for (const argv of t.argvs) {
+        if (!Array.isArray(argv) || !argv.length) continue;
+        candIds.add(computeCommandId(argv));
+        candIds.add(computeScopedCommandId(activeShim, argv));
+        candPreviews.add(sanitizeCommandPreview(argv));
+      }
+      const hit = failedList.find((f) => f && ((f.cmd_id && candIds.has(f.cmd_id)) || (f.cmd_preview && candPreviews.has(f.cmd_preview))));
+      if (hit) {
+        const wsLabel = data?.name || t.wsTarget;
+        const shortDig = shortStateDigest(here.state_digest);
+        const exitInfo = typeof hit.last_exit_code === "number" ? ` (exit=${hit.last_exit_code})`
+          : typeof hit.last_term_signal === "number" ? ` (sig=${hit.last_term_signal})` : "";
+        return `[metafs] ZERO_PROGRESS_RETRY WARNING: command \`${hit.cmd_preview}\` already failed ${hit.fail_count ?? 1}x${exitInfo} at unchanged state_digest \`${shortDig}\`; mutate files/flags or inspect \`metafs log ${wsLabel} --json\` before retrying.`;
+      }
     }
   }
   return null;
@@ -1873,7 +1885,8 @@ function formatInsideWorkspaceContext(harness = "agy", targetDir = "") {
   const rangeStr = portBase && portStride ? ` port_range=${portBase}..${Number(portBase) + Number(portStride) - 1}` : "";
   const hostRoot = findHostRepoRootFromWorkspace(targetDir || process.env.METAFS_WORK_DIR || process.cwd(), bindingsFile);
   const wsTarget = nodeId ? `id:${nodeId}` : (process.env.METAFS_NODE_NAME || "").trim();
-  const trajLines = formatWorkspaceTrajectoryLines(wsTarget, hostRoot);
+  const effShim = process.env.METAFS_GIT_SHIM_MODE || "readonly";
+  const trajLines = formatWorkspaceTrajectoryLines(wsTarget, hostRoot, effShim);
   return [
     `[metafs] Active isolated workspace: node=${nodeId} slot=${slot} ns=${ns}${rangeStr}${portsSummary}`,
     bindingsFile ? `[metafs] Bindings file (0444): ${bindingsFile}` : null,
@@ -1887,9 +1900,10 @@ export function buildSessionContext(targetDir, { harness = "agy" } = {}) {
   if (!targetDir) return null;
   const inferredWs = inferWorkspaceFromCwd(targetDir);
   if (inferredWs) {
+    const effShim = process.env.METAFS_GIT_SHIM_MODE || "readonly";
     return [
       `[metafs] Active isolated workspace (inferred from cwd): node=${inferredWs.nodeId} work_path=${inferredWs.ownWorkReal}`,
-      ...formatWorkspaceTrajectoryLines(`id:${inferredWs.nodeId}`, inferredWs.hostRoot),
+      ...formatWorkspaceTrajectoryLines(`id:${inferredWs.nodeId}`, inferredWs.hostRoot, effShim),
       formatWorkspaceRuleLine(harness),
     ].join("\n");
   }
@@ -1929,9 +1943,10 @@ export function buildSubagentContext(targetDir) {
   const dir = targetDir || process.cwd();
   const inferredWs = inferWorkspaceFromCwd(dir);
   if (inferredWs) {
+    const effShim = process.env.METAFS_GIT_SHIM_MODE || "readonly";
     return [
       `[metafs] Active isolated workspace (inferred from cwd): node=${inferredWs.nodeId} work_path=${inferredWs.ownWorkReal}`,
-      ...formatWorkspaceTrajectoryLines(`id:${inferredWs.nodeId}`, inferredWs.hostRoot),
+      ...formatWorkspaceTrajectoryLines(`id:${inferredWs.nodeId}`, inferredWs.hostRoot, effShim),
       "[metafs] Stay strictly inside your assigned `work_path`; never edit the host repo or sibling workspaces, never run `git init` in `work/`, run builds/tests via `metafs exec <ws> --git-shim=readonly -- <cmd>`, and checkpoint via `metafs snap <ws> -m \"<msg>\" --json`.",
       childForkLine,
     ].join("\n");
@@ -2018,7 +2033,7 @@ export function evaluatePreToolUse(
         const cmdKey = SHELL_CMD_KEYS.find((k) => k in a && a[k] !== undefined) || "CommandLine";
         const effCmd = res.overwrite?.[cmdKey] ?? extractShellCommand(a);
         if (effCmd && hasLiveMetafsStateDb(jail.host)) {
-          attachAdvisory(res, jail.host, extractPooledMetafsExecTargets(lexShellCommand(effCmd)));
+          attachAdvisory(res, jail.host, extractPooledMetafsExecTargets(lexShellCommand(effCmd), jail.shim));
         }
       }
       return res;

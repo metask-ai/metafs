@@ -1,7 +1,7 @@
 {
   "name": "metafs",
   "displayName": "MetaFS",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Replace slow cold git worktrees for parallel AI agents and swarms with MetaFS's four orthogonal dimensions — Isolation / Workspace (CoW workspaces, Snapshot DAG, and clean branch export), Cache / WarmDir (monotonic CoW build-cache reuse), Resource / Slot & Lease (dynamic port/KV slots, HostEnvelope-throttled pooled build leases, and --lock mutexes), and Trajectory / Step (Markov state digests, verified_commands, ZERO_PROGRESS_RETRY, and cost_priors).",
   "logo": "assets/logo.svg",
   "author": {

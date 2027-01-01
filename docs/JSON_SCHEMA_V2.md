@@ -1,8 +1,8 @@
-# MetaFS JSON Schema v2 (Frozen — `CLI v2` / `v2.1.0`)
+# MetaFS JSON Schema v2 (Frozen — `CLI v2` / `v2.1.1`)
 
 `schema_version` is frozen at `2`. All `--json` responses emit **exact single-line JSON** to `stdout` matching either the success envelope or the error envelope below (exception: non-`--dry-run` `metafs exec` streams child stdout/stderr and preserves the child exit code `0–255` directly).
 
-> **Scope note (`v2.1.0`)**: Symmetrical four-dimensional orthogonal domain model on a CoW storage substrate — **Isolation ↔ `Workspace` (incl. Snapshot DAG)**, **Cache ↔ `WarmDir`**, **Resource ↔ `Slot & Lease` (incl. `HostEnvelope` & `domain_id`)**, and **Trajectory ↔ `Step`** (Markov causal ledger + `(state_digest, seeds_digest, git_shim, exact argv)` verification equivalence & failure revocation + active closed-loop push: `metafs log`, `here.seeds_digest`, `here.verified_commands`, `here.failed_at_digest` / `ZERO_PROGRESS_RETRY`, `here.cost_priors`). Hard cut to `CLI v2` (`28` operational commands + `version`) — zero `v1` aliases, zero `DEPRECATED` shims, zero language adapters (`src/adapter/*`), zero compiler-specific PATH shims, and zero shell hooks in `.metafs.json`. `plugins/metafs/` ships a shared stdio MCP wrapper (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio` + 3 app-only Studio tools) over `CLI v2 --json`. Two-plane local storage (`<repo>/.metafs/` + `~/.metafs/resources.db`), project `state.db` `PRAGMA user_version = 5` (with additive `steps` [incl. `verify_key`] and `resource_locks` tables, plus zero-write in-memory heap-SHM `metafs-ro-wal` VFS for `--dry-run` and read-only queries), host `resources.db` `PRAGMA user_version = 1` (with additive `resource_locks`, `slot_key`, and `domain_id` columns), and declarative `.metafs.json` `"slots"`, `"resources"`, `"exclude_dirs"`, and `"warm_dirs"` are all served under `schema_version = 2`. For historical `v0.3.0` (`schema_version = 1`), see [`JSON_SCHEMA_V1.md`](JSON_SCHEMA_V1.md).
+> **Scope note (`v2.1.1`)**: Symmetrical four-dimensional orthogonal domain model on a CoW storage substrate — **Isolation ↔ `Workspace` (incl. Snapshot DAG)**, **Cache ↔ `WarmDir`**, **Resource ↔ `Slot & Lease` (incl. `HostEnvelope` & `domain_id`)**, and **Trajectory ↔ `Step`** (Markov causal ledger + `(state_digest, seeds_digest, git_shim, exact argv)` verification equivalence & failure revocation + active closed-loop push: `metafs log`, `here.seeds_digest`, `here.verified_commands`, `here.failed_at_digest` / `ZERO_PROGRESS_RETRY`, `here.cost_priors`). Hard cut to `CLI v2` (`28` operational commands + `version`) — zero `v1` aliases, zero `DEPRECATED` shims, zero language adapters (`src/adapter/*`), zero compiler-specific PATH shims, and zero shell hooks in `.metafs.json`. `plugins/metafs/` ships a shared stdio MCP wrapper (`metafs_overview`, `metafs_prepare_worker`, `metafs_studio` + 3 app-only Studio tools) over `CLI v2 --json`. Two-plane local storage (`<repo>/.metafs/` + `~/.metafs/resources.db`), project `state.db` `PRAGMA user_version = 5` (with additive `steps` [incl. `verify_key`] and `resource_locks` tables, plus zero-write in-memory heap-SHM `metafs-ro-wal` VFS for `--dry-run` and read-only queries), host `resources.db` `PRAGMA user_version = 1` (with additive `resource_locks`, `slot_key`, and `domain_id` columns), and declarative `.metafs.json` `"slots"`, `"resources"`, `"exclude_dirs"`, and `"warm_dirs"` are all served under `schema_version = 2`. For historical `v0.3.0` (`schema_version = 1`), see [`JSON_SCHEMA_V1.md`](JSON_SCHEMA_V1.md).
 
 ## Envelopes
 
@@ -237,7 +237,7 @@ Standard commands emit exit codes `0–6`. Non-`--dry-run` `metafs exec` and `me
 
 #### `version` (`metafs --version --json`)
 Read-only (`op_id: null`, `effects: null`).
-- `version`: `string` (`"2.1.0"`)
+- `version`: `string` (`"2.1.1"`)
 - `git_commit`: `string` (12-char short SHA or `"unknown"`)
 - `zig_version`: `string`
 - `sqlite_version`: `string`
@@ -466,7 +466,7 @@ Non-interactive batch only (`SIGINT`/`SIGTERM` waits for child PGID exit and `Le
 
 Envelope `effects`: includes `try_pre_snap` in `snapshots_created` (when created) and `restored` in `workspaces_mutated` (when auto-restored).
 
-#### 19. `status` (`metafs status <ws> --json`)
+#### 19. `status` (`metafs status <ws> [--git-shim=readonly|off] --json`)
 Read-only (`op_id: null`, `effects: null`, zero `NodeLock` / sidecar writes). Combines `show <ws>` + `diff <ws>@base..<ws> --stat` + active `Lease` + ~2ms `FastStateDigest` Markov `Step` state & closed-loop control signals:
 - All fields from `show <ws>` (`target_kind: "workspace"`), plus:
 - `active_lease`: `{ slot_id: integer, holder_pid: integer, jobs_granted: integer, lease_mode: "pooled" | "unpooled", ledger: "global" | "repo_local", elapsed_ms: integer } | null`
@@ -478,6 +478,7 @@ Read-only (`op_id: null`, `effects: null`, zero `NodeLock` / sidecar writes). Co
 - `here`: `{`
   - `state_digest`: `string` *(40-hex Git tree SHA when clean at cursor, or `"dirty:<34-hex>"` over tracked + non-ignored untracked files; dirty regular files `<= 4 MiB` hash full SHA-256 content alongside executable bit and size)*
   - `seeds_digest`: `string | null` *(64-hex SHA-256 over local `.gitignore`d seed files, symlinks, and directories — excluding `.git`, `.metafs`, and `warm_dirs` / `exclude_dirs` derived caches; `null` when unavailable or over the tight stat-first budget [`<= 4 MiB` single file, `<= 16 MiB` total bytes, `<= 512` entries, depth `<= 64`], escaping symlink, or special file [FIFO/socket/device], failing closed to `verified: false` and `verified_commands: []`)*
+  - `git_shim`: `"off" | "readonly"` *(active Git shim mode scoping `verified`, `verified_commands`, and `failed_at_digest`; resolved via `--git-shim` flag -> `METAFS_GIT_SHIM_MODE` env -> workspace `cfg.git_shim` -> `"off"`)*
   - `cursor_tree_sha`: `string` *(40-hex)*
   - `changed_since_cursor`: `integer`
   - `is_clean_at_cursor`: `boolean`
@@ -489,7 +490,7 @@ Read-only (`op_id: null`, `effects: null`, zero `NodeLock` / sidecar writes). Co
   - `observed`: `Array<{ step_id: string, cmd_preview: string | null, status: "running" | "done" | "lost", exit_code: integer | null, term_signal: integer | null, ended_at_ms: integer | null, elapsed_ms: integer | null }>` *(up to 5 historical observed steps at `state_digest` for diagnostic inspection only — never sufficient alone to authorize skipping; `elapsed_ms` is non-null while `status == "running"`)*
 `}`
 - `trail`: `Array<{ step_id: string, act: "create" | "snap" | "restore" | "exec" | "export", status: "running" | "done" | "lost", cmd_preview: string | null, exit_code: integer | null, term_signal: integer | null, snapshot_sha: string | null, wait_ms: integer | null, run_ms: integer | null, elapsed_ms: integer | null, started_at_ms: integer }>` *(up to 5 recent workspace steps; `elapsed_ms` is non-null while `status == "running"`)*
-- Envelope `warnings[]`: includes `"ZERO_PROGRESS_RETRY: command '<cmd_preview>' failed <fail_count>x at unchanged state_digest <short_digest>; mutate files/flags or inspect 'metafs log <ws>' before retrying"` whenever any `here.failed_at_digest` entry has `fail_count >= 2`.
+- Envelope `warnings[]`: includes `"ZERO_PROGRESS_RETRY: command '<cmd_preview>' failed <fail_count>x at unchanged state_digest <short_digest>; mutate files/flags or inspect 'metafs log <ws>' before retrying"` whenever any `here.failed_at_digest` entry has `fail_count >= 2`, and `"SHIM_SCOPED_VERIFICATION: <N> command(s) verified under --git-shim=readonly; pass 'metafs status <ws> --git-shim=readonly' to inspect"` when implicit default `here.git_shim == "off"` is unverified while `--git-shim=readonly` has unrevoked verified commands at the same `(state_digest, seeds_digest)`.
 
 ### D. 8 `sys` Operations Commands
 

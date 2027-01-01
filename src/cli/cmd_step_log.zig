@@ -140,6 +140,7 @@ pub const CostPriorJson = struct {
 pub const StatusHereJson = struct {
     state_digest: []const u8,
     seeds_digest: ?[]const u8 = null,
+    git_shim: []const u8,
     cursor_tree_sha: []const u8,
     changed_since_cursor: u32,
     is_clean_at_cursor: bool,
@@ -182,6 +183,7 @@ pub const DerivedDigestSignals = struct {
 
 pub const VerifyFilterOpts = struct {
     require_verify_key: bool = false,
+    record_rv: bool = true,
     node_id: []const u8 = "",
     git_shim: []const u8 = "off",
     seeds_digest: ?[]const u8 = null,
@@ -243,15 +245,17 @@ pub fn deriveObservedDigestSignals(allocator: std.mem.Allocator, obs_rows: []con
             const same_env = pvk != null and opts.seeds_digest != null and std.mem.eql(u8, pvk.?.git_shim, opts.git_shim) and std.mem.eql(u8, pvk.?.seeds_digest, opts.seeds_digest.?);
             const same_local_unseeded = pvk == null and opts.seeds_digest == null and opts.node_id.len > 0 and std.mem.eql(u8, r.node_id, opts.node_id);
             qualifies = cid.len > 0 and cp.len > 0 and !colliding and same_env and pvk.?.status == .ok;
-            if (pvk != null and pvk.?.status == .revoked) core.rv.hit(.verify_revoked_by_newer_failure) else if (!qualifies) core.rv.hit(.verify_reuse_rejected_input_or_env);
+            if (opts.record_rv) {
+                if (pvk != null and pvk.?.status == .revoked) core.rv.hit(.verify_revoked_by_newer_failure) else if (!qualifies) core.rv.hit(.verify_reuse_rejected_input_or_env);
+            }
             if (!same_env and !same_local_unseeded) continue;
         }
         const gop = try by_cmd.getOrPut(allocator, if (cid.len > 0) cid else if (cp.len > 0) cp else r.step_id);
         if (!gop.found_existing) {
-            if (opts.require_verify_key and qualifies) core.rv.hit(.verify_reuse_qualified_hit);
+            if (opts.record_rv and opts.require_verify_key and qualifies) core.rv.hit(.verify_reuse_qualified_hit);
             gop.value_ptr.* = .{ .outcome = if (qualifies) .verified_ok else .withheld_green, .done_streak = true, .cmd_preview = cp };
         } else if (!gop.value_ptr.done_streak) {
-            if (opts.require_verify_key and qualifies) core.rv.hit(.verify_revoked_by_newer_failure);
+            if (opts.record_rv and opts.require_verify_key and qualifies) core.rv.hit(.verify_revoked_by_newer_failure);
             gop.value_ptr.done_streak = true;
         }
     }
@@ -290,7 +294,7 @@ pub fn deriveObservedDigestSignals(allocator: std.mem.Allocator, obs_rows: []con
     const short_dig = shortStateDigest(state_digest);
     for (failed_list.items) |fc| {
         if (fc.fail_count >= 2) {
-            core.rv.hit(.step_zero_progress_retry);
+            if (opts.record_rv) core.rv.hit(.step_zero_progress_retry);
             const w = try std.fmt.allocPrint(
                 allocator,
                 "ZERO_PROGRESS_RETRY: command '{s}' failed {d}x at unchanged state_digest {s}; mutate files/flags or inspect 'metafs log {s}' before retrying",
@@ -322,12 +326,14 @@ pub const StatusStepView = struct {
     cost_priors: []CostPriorJson = &.{},
     warnings: [][]u8 = &.{},
     trail: []TrailStepJson = &.{},
+    git_shim: []const u8 = "off",
     verified: bool = false,
 
     pub fn hereJson(self: *const StatusStepView) StatusHereJson {
         return .{
             .state_digest = self.fd.state_digest[0..],
             .seeds_digest = if (self.has_seeds_digest) self.seeds_digest_buf[0..] else null,
+            .git_shim = self.git_shim,
             .cursor_tree_sha = self.fd.cursor_tree_sha[0..],
             .changed_since_cursor = self.fd.changed_since_cursor,
             .is_clean_at_cursor = self.fd.is_clean_at_cursor,
@@ -410,6 +416,7 @@ pub fn buildStatusStepView(
     ws: *const store.WorkspaceRecord,
     g_env: git.GitEnv,
     snaps: []const store.SnapshotCacheRecord,
+    git_shim_override: ?core.GitShimMode,
 ) !StatusStepView {
     const fd = try git.computeFastStateDigest(allocator, io, g_env, ws.cursor_commit_sha);
     const now_ms = cmd_ctx.nowMs(io);
@@ -419,29 +426,40 @@ pub fn buildStatusStepView(
     var eff_opt: ?exec_env.EffectiveNodeState = exec_env.loadEffectiveNodeState(allocator, io, repo, ws) catch null;
     defer if (eff_opt) |*e| e.deinit(allocator);
     const seeds_digest_opt = exec_env.computeEffectiveSeedsDigest(allocator, io, g_env, if (eff_opt) |*e| e else null);
-    const active_shim: []const u8 = blk: {
-        if (g_env.base_environ) |em| if (em.get("METAFS_GIT_SHIM_MODE")) |raw| if (raw.len > 0) {
-            break :blk if (core.GitShimMode.fromString(raw)) |sm| sm.asString() else "invalid";
-        };
-        if (eff_opt) |*e| if (core.GitShimMode.fromString(e.cfg.git_shim)) |sm| break :blk sm.asString();
-        break :blk "off";
-    };
+    const seeds_slice: ?[]const u8 = if (seeds_digest_opt) |*sd| sd[0..] else null;
+    const env_raw = if (g_env.base_environ) |em| (em.get("METAFS_GIT_SHIM_MODE") orelse "") else "";
+    const env_shim = if (env_raw.len > 0) core.GitShimMode.fromString(env_raw) else null;
+    const cfg_shim = if (eff_opt) |*e| core.GitShimMode.fromString(e.cfg.git_shim) else null;
+    const active_mode = git_shim_override orelse env_shim orelse cfg_shim orelse .off;
+    const filter_shim: []const u8 = if (git_shim_override == null and env_raw.len > 0 and env_shim == null) "invalid" else active_mode.asString();
 
     const obs_rows: []store.StepRecord = store.listObservedStepsForDigest(allocator, db, ws.node_id, &fd.state_digest) catch &.{};
     errdefer if (obs_rows.len > 0) store.freeRecords(store.StepRecord, allocator, obs_rows);
-    const colliding: [][]u8 = if (obs_rows.len > 0) (store.steps.listCollidingCommandPreviews(allocator, db, ws.repo_id, active_shim) catch &.{}) else &.{};
+    const colliding: [][]u8 = if (obs_rows.len > 0) (store.steps.listCollidingCommandPreviews(allocator, db, ws.repo_id, filter_shim) catch &.{}) else &.{};
     defer {
         for (colliding) |c| allocator.free(c);
         if (colliding.len > 0) allocator.free(colliding);
     }
-    var signals = try deriveObservedDigestSignals(allocator, obs_rows, ws.name, &fd.state_digest, .{
-        .require_verify_key = true,
-        .node_id = ws.node_id,
-        .git_shim = active_shim,
-        .seeds_digest = if (seeds_digest_opt) |*sd| sd[0..] else null,
-        .colliding_previews = colliding,
-    });
+    var signals = try deriveObservedDigestSignals(allocator, obs_rows, ws.name, &fd.state_digest, .{ .require_verify_key = true, .node_id = ws.node_id, .git_shim = filter_shim, .seeds_digest = seeds_slice, .colliding_previews = colliding });
     errdefer signals.deinit(allocator);
+    if (git_shim_override == null and env_raw.len == 0 and active_mode == .off and !signals.verified and obs_rows.len > 0) {
+        const ro_col = store.steps.listCollidingCommandPreviews(allocator, db, ws.repo_id, "readonly") catch &.{};
+        defer {
+            for (ro_col) |c| allocator.free(c);
+            if (ro_col.len > 0) allocator.free(ro_col);
+        }
+        var ro_sigs = try deriveObservedDigestSignals(allocator, obs_rows, ws.name, &fd.state_digest, .{ .require_verify_key = true, .record_rv = false, .node_id = ws.node_id, .git_shim = "readonly", .seeds_digest = seeds_slice, .colliding_previews = ro_col });
+        defer ro_sigs.deinit(allocator);
+        if (ro_sigs.verified_commands.len > 0) {
+            const msg = try std.fmt.allocPrint(allocator, "SHIM_SCOPED_VERIFICATION: {d} command(s) verified under --git-shim=readonly; pass 'metafs status {s} --git-shim=readonly' to inspect", .{ ro_sigs.verified_commands.len, ws.name });
+            errdefer allocator.free(msg);
+            const merged = try allocator.alloc([]u8, signals.warnings.len + 1);
+            @memcpy(merged[0..signals.warnings.len], signals.warnings);
+            merged[signals.warnings.len] = msg;
+            if (signals.warnings.len > 0) allocator.free(signals.warnings);
+            signals.warnings = merged;
+        }
+    }
 
     const obs_cap = @min(obs_rows.len, 5);
     const observed: []ObservedStepJson = if (obs_cap > 0) try allocator.alloc(ObservedStepJson, obs_cap) else &.{};
@@ -508,6 +526,7 @@ pub fn buildStatusStepView(
         .cost_priors = cost_priors,
         .warnings = signals.warnings,
         .trail = trail,
+        .git_shim = active_mode.asString(),
         .verified = signals.verified,
     };
 }
@@ -515,8 +534,8 @@ pub fn buildStatusStepView(
 pub fn printHumanStatusExtras(stdout: *Io.Writer, view: *const StatusStepView) !void {
     const dig = view.fd.state_digest[0..];
     const dig_short = shortStateDigest(dig);
-    try stdout.print("here: digest={s} restorable={} verified={} changed_since_cursor={d}\n", .{
-        dig_short, view.fd.is_clean_at_cursor, view.verified, view.fd.changed_since_cursor,
+    try stdout.print("here: digest={s} shim={s} restorable={} verified={} changed_since_cursor={d}\n", .{
+        dig_short, view.git_shim, view.fd.is_clean_at_cursor, view.verified, view.fd.changed_since_cursor,
     });
     if (view.verified_commands.len > 0) {
         try stdout.writeAll("verified_cmds: ");

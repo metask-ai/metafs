@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.1.1 (2027-01-01)
+
+Soundness & last-mile wiring patch for `Trajectory ↔ Step` verification equivalence, monotonic failure revocation, `--git-shim=readonly` status/plugin propagation, and 6-shard black-box Direct-Execution Oracle proofs (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2`; `state.db` `user_version = 5` and `resources.db` `user_version = 1` unchanged).
+
+### Added
+- **`metafs status <ws> [--git-shim=readonly|off]` & cross-shim hint (`src/cli/args.zig`, `src/cli/cmd_step_log.zig`, `src/cli/help.zig`, `docs/JSON_SCHEMA_V2.md`)**: added `--git-shim=<readonly|off>` to `status` (precedence: `--git-shim` flag -> `METAFS_GIT_SHIM_MODE` env -> workspace `cfg.git_shim` -> `"off"`), exposed `here.git_shim` (`"off" | "readonly"`), and emitted a non-fatal `SHIM_SCOPED_VERIFICATION` warning when implicit default `"off"` is unverified while `--git-shim=readonly` has unrevoked verified commands at the same `(state_digest, seeds_digest)`.
+- **6-shard black-box Direct-Execution Oracle & TLA+ `wsSeeds` soundness proofs (`src/cli/e2e/verification_oracle_test.zig`, `specs/tla/MetaFSWorkspaceTrajectory.tla`)**: added independent direct-execution ground-truth oracle shard (`has_verified_cmd => oracle_exit == 0`, boolean consistency, `verified_commands` vs `failed_at_digest` disjointness, and `<1ms` sub-tick seed/tracked edits) plus TLA+ `wsSeeds` / `VerifyEquivalentReuseSound` state-space proofs.
+
+### Fixed
+- **Trajectory verification equivalence (`src/git/checkpoint.zig`, `src/cli/exec_env.zig`, `src/store/steps.zig`)**: scoped `here.verified_commands` to `(state_digest, seeds_digest, git_shim, exact argv)` via `verify_key` and `(git_shim, argv)`-scoped `cmd_id` (`"metafs-cmd-v2"`), hashing full content on dirty files `<= 4 MiB` and local `.gitignore`d seeds while excluding `warm_dirs` / `exclude_dirs` derived caches and failing closed (`seeds_digest: null`) on budget/symlink/special-file violations, `--lock` / `shared` bindings, forwarded signals, retained leases, or preview collisions.
+- **Monotonic failure revocation & `:revoked:`-safe pruning (`src/store/steps.zig`, `src/cli/cmd_step_log.zig`)**: any newer failing run (including `--no-slot` or self-mutating failures) monotonically revokes matching `:ok:` rows to `:revoked:`; 500-step pruning preserves `:revoked:` tombstones alongside fork roots; `deriveObservedDigestSignals` uses a single-Map `Latest-Wins` reducer with RV probes (`verify_reuse_qualified_hit`, `verify_reuse_rejected_input_or_env`, `verify_revoked_by_newer_failure`).
+- **Plugin `METAFS_GIT_SHIM_MODE` trajectory propagation (`plugins/metafs/scripts/{mcp-server.mjs, metafs-lib.mjs, test_plugin.mjs}`)**: propagated `METAFS_GIT_SHIM_MODE` across `metafs_prepare_worker`, `SessionStart` / `SubagentStart` (`formatWorkspaceTrajectoryLines`), and `PreToolUse` `ZERO_PROGRESS_RETRY` advisories so `--git-shim=readonly` verification and failure signals flow end-to-end without weakening `off` vs `readonly` soundness.
+
 ## v2.1.0 (2027-01-01)
 
 Symmetrical **Four-Dimensional Orthogonal Domain Model** (`Isolation ↔ Workspace`, `Cache ↔ WarmDir`, `Resource ↔ Slot & Lease`, `Trajectory ↔ Step`), Active Markov Closed-Loop Push (`metafs log`, ~2ms `FastStateDigest`, `verified_commands`, `ZERO_PROGRESS_RETRY`, `cost_priors`), container-aware `HostEnvelope` & `domain_id` isolation, stacked-fork & safe 3-way `export --onto head`, Issues `#1`–`#4` hardening, and `-28,000+` LOC Linus-grade orthogonalization (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2`; `state.db` `user_version = 5` with additive `steps` table, `resources.db` `user_version = 1` with additive `domain_id` / `slot_key` columns).

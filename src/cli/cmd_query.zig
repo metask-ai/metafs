@@ -465,7 +465,7 @@ pub fn cmdStatus(env: ExecEnv, args: args_mod.StatusArgs) core.ExitCode {
 
     var obs = WorkspaceObs.load(a, env, &ctx, &ws) catch return .general_error;
     defer obs.deinit(a);
-    var step_view = cmd_step_log.buildStatusStepView(a, env.io, &ctx.db, &ctx.repo, &ws, g_env, obs.snaps) catch {
+    var step_view = cmd_step_log.buildStatusStepView(a, env.io, &ctx.db, &ctx.repo, &ws, g_env, obs.snaps, args.git_shim) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to compute workspace state digest", false, "");
     };
     defer step_view.deinit(a);

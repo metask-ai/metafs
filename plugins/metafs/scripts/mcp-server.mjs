@@ -14,7 +14,7 @@ import {
 
 const SERVER_INFO = {
   name: "metafs-core",
-  version: "2.1.0",
+  version: "2.1.1",
 };
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
 
@@ -481,7 +481,7 @@ async function handlePrepareWorker(args) {
   }
   const data = res.json.data || {};
   const isDryRun = Boolean(res.json.dry_run);
-  const statusRes = isDryRun ? null : await runMetafsJson(["status", name], ctx.gitRoot, 3000);
+  const statusRes = isDryRun ? null : await runMetafsJson(["status", name], ctx.gitRoot, 3000, { METAFS_GIT_SHIM_MODE: gitShim });
   const rawHere = statusRes?.ok ? (statusRes.json?.data?.here ?? null) : null;
   const trajectory = rawHere && typeof rawHere === "object" ? { seeds_digest: null, ...rawHere } : null;
   const workPath = data.work_path || `<dry-run:${name}/work>`;

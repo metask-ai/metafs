@@ -698,12 +698,12 @@ async function testMcpServerAndStudio(repoDir, testEnv, gitEnv) {
     assert.equal(afterRm.summary.workspace_count, 0);
     assert.ok(afterRm.deleted?.some((d) => d.name === "w-parser"));
 
-    // Active Markov push end-to-end across `metafs_prepare_worker`, `SessionStart`, `SubagentStart`, Claude `PreToolUse`, and AGY `pre-tool-use.mjs` stdout purity.
+    // Active Markov push end-to-end (`--git-shim=readonly`) across `metafs_prepare_worker`, `SessionStart`, `SubagentStart`, Claude `PreToolUse`, and AGY `pre-tool-use.mjs` stdout purity.
     execFileSync(
       "sh",
       [
         "-c",
-        '"$METAFS_BIN" create w-traj --json >/dev/null && "$METAFS_BIN" exec w-traj -- sh -c "true" && "$METAFS_BIN" snap w-traj -m "verified-base" --json >/dev/null && ("$METAFS_BIN" exec w-traj -- sh -c "exit 9" || true) && ("$METAFS_BIN" exec w-traj -- sh -c "exit 9" || true)',
+        '"$METAFS_BIN" create w-traj --json >/dev/null && "$METAFS_BIN" exec w-traj --git-shim=readonly -- sh -c "true" && "$METAFS_BIN" snap w-traj -m "verified-base" --json >/dev/null && ("$METAFS_BIN" exec w-traj --git-shim=readonly -- sh -c "exit 9" || true) && ("$METAFS_BIN" exec w-traj --git-shim=readonly -- sh -c "exit 9" || true)',
       ],
       { cwd: repoDir, env: cleanHostEnv(testEnv), stdio: "pipe" }
     );
@@ -716,18 +716,42 @@ async function testMcpServerAndStudio(repoDir, testEnv, gitEnv) {
     });
     assert.equal(childTraj.ok, true);
     assert.ok(childTraj.trajectory && Object.hasOwn(childTraj.trajectory, "seeds_digest"));
+    assert.equal(childTraj.trajectory.git_shim, "readonly");
+    assert.equal(childTraj.trajectory.verified, true);
     assert.ok(childTraj.trajectory.seeds_digest === null || /^[0-9a-f]{64}$/.test(childTraj.trajectory.seeds_digest));
     assert.ok(Array.isArray(childTraj.trajectory?.verified_commands) && childTraj.trajectory.verified_commands.includes("sh -c true"));
     assert.ok(
+      childTraj.worker_brief.includes("- Verified at birth (state=`") &&
+      childTraj.worker_brief.includes("shim=`readonly`") &&
       childTraj.worker_brief.includes("`sh -c true` — skip ONLY exact matching command(s) while workspace files, local seeds, `--git-shim`, and OS env/toolchain remain unchanged") &&
       childTraj.worker_brief.includes("seeds=`")
     );
 
+    const childOff = await callJson("metafs_prepare_worker", {
+      cwd: repoDir,
+      name: "w-child-off",
+      from: "w-traj",
+      git_shim: "off",
+      owner_scope: "src/",
+      done_criteria: "done",
+    });
+    assert.equal(childOff.ok, true);
+    assert.equal(childOff.trajectory?.git_shim, "off");
+    assert.equal(childOff.trajectory?.verified, false);
+    assert.deepEqual(childOff.trajectory?.verified_commands, []);
+
     const trajSt = JSON.parse(execFileSync(testEnv.METAFS_BIN, ["status", "w-traj", "--json"], { cwd: repoDir, env: cleanHostEnv(testEnv), encoding: "utf8" }));
+    assert.equal(trajSt.data.here.git_shim, "off");
+    assert.equal(trajSt.data.here.verified, false);
+    assert.ok(trajSt.warnings.some((w) => w.startsWith("SHIM_SCOPED_VERIFICATION:")));
+    const trajStRo = JSON.parse(execFileSync(testEnv.METAFS_BIN, ["status", "w-traj", "--git-shim=readonly", "--json"], { cwd: repoDir, env: cleanHostEnv(testEnv), encoding: "utf8" }));
+    assert.equal(trajStRo.data.here.git_shim, "readonly");
+    assert.equal(trajStRo.data.here.verified, true);
     const trajNodeId = trajSt.data.node_id, trajWorkPath = trajSt.data.work_path;
     withTestEnv({ ...testEnv, METAFS_NODE_ID: trajNodeId, METAFS_WORK_DIR: trajWorkPath }, () => {
       const ss = buildSessionContext(trajWorkPath, { harness: "claude" }) || "";
       assert.ok(
+        ss.includes("[metafs] Verified at state_digest=") &&
         ss.includes("seeds_digest=") &&
         ss.includes("skip ONLY exact matching command(s) while workspace files, local seeds, `--git-shim`, and OS env/toolchain remain unchanged") &&
         ss.includes("already failed at unchanged digest — mutate files/flags before retrying")
@@ -736,17 +760,20 @@ async function testMcpServerAndStudio(repoDir, testEnv, gitEnv) {
     withTestEnv(testEnv, () => {
       const sub = buildSubagentContext(trajWorkPath) || "";
       assert.ok(
+        sub.includes("[metafs] Verified at state_digest=") &&
         sub.includes("seeds_digest=") &&
         sub.includes("skip ONLY exact matching command(s) while workspace files, local seeds, `--git-shim`, and OS env/toolchain remain unchanged") &&
         sub.includes("already failed at unchanged digest — mutate files/flags before retrying")
       );
-      const advHost = evaluatePreToolUse({ harness: "claude", cwd: repoDir, toolName: "Bash", args: { command: 'metafs exec w-traj -- sh -c "exit 9"' } });
+      const advHost = evaluatePreToolUse({ harness: "claude", cwd: repoDir, toolName: "Bash", args: { command: 'metafs exec w-traj --git-shim=readonly -- sh -c "exit 9"' } });
       assert.equal(advHost.decision, "allow");
       assert.match(advHost.advisory || "", /^\[metafs\] ZERO_PROGRESS_RETRY WARNING:.*sh -c exit 9.*2x/);
+      const noCrossShimAdv = evaluatePreToolUse({ harness: "claude", cwd: repoDir, toolName: "Bash", args: { command: 'metafs exec w-traj --git-shim=off -- sh -c "exit 9"' } });
+      assert.equal(noCrossShimAdv.advisory, undefined);
       const advWs = evaluatePreToolUse({ harness: "claude", cwd: trajWorkPath, toolName: "Bash", args: { command: "exit 9" } });
       assert.equal(advWs.decision, "allow");
       assert.match(advWs.advisory || "", /^\[metafs\] ZERO_PROGRESS_RETRY WARNING:/);
-      const noAdv = evaluatePreToolUse({ harness: "claude", cwd: repoDir, toolName: "Bash", args: { command: 'metafs exec w-traj --no-slot -- sh -c "exit 9"' } });
+      const noAdv = evaluatePreToolUse({ harness: "claude", cwd: repoDir, toolName: "Bash", args: { command: 'metafs exec w-traj --no-slot --git-shim=readonly -- sh -c "exit 9"' } });
       assert.equal(noAdv.advisory, undefined);
     });
 
@@ -754,7 +781,7 @@ async function testMcpServerAndStudio(repoDir, testEnv, gitEnv) {
     const ccAdvOut = JSON.parse(
       execFileSync(process.execPath, [path.join(PLUGIN_DIR, "scripts", "claude-hook.mjs"), "pre-tool-use"], {
         cwd: PLUGIN_DIR,
-        input: JSON.stringify({ cwd: repoDir, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'metafs exec w-traj -- sh -c "exit 9"' } }),
+        input: JSON.stringify({ cwd: repoDir, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'metafs exec w-traj --git-shim=readonly -- sh -c "exit 9"' } }),
         encoding: "utf8",
         env: cleanHostEnv(testEnv),
       }).trim()
@@ -765,14 +792,14 @@ async function testMcpServerAndStudio(repoDir, testEnv, gitEnv) {
     const agyAdvOut = JSON.parse(
       execFileSync(process.execPath, [path.join(PLUGIN_DIR, "scripts", "pre-tool-use.mjs")], {
         cwd: PLUGIN_DIR,
-        input: JSON.stringify({ cwd: repoDir, toolCall: { name: "run_command", args: { CommandLine: 'metafs exec w-traj -- sh -c "exit 9"' } } }),
+        input: JSON.stringify({ cwd: repoDir, toolCall: { name: "run_command", args: { CommandLine: 'metafs exec w-traj --git-shim=readonly -- sh -c "exit 9"' } } }),
         encoding: "utf8",
         env: cleanHostEnv(testEnv),
       }).trim()
     );
     assert.deepEqual(agyAdvOut, { decision: "allow" });
 
-    for (const wsCleanup of ["w-child-traj", "w-traj"]) {
+    for (const wsCleanup of ["w-child-off", "w-child-traj", "w-traj"]) {
       const rmRes = await client.callTool("app_studio_action", { cwd: repoDir, action: "rm", ws: wsCleanup, discard_unexported: true, dry_run: false });
       assert.equal(rmRes.result.isError, false);
     }

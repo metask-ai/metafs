@@ -141,7 +141,7 @@ pub const TryArgs = struct {
     cmd: []const [:0]const u8,
 };
 
-pub const StatusArgs = struct { ws: []const u8 };
+pub const StatusArgs = struct { ws: []const u8, git_shim: ?core.GitShimMode = null };
 
 pub const InitArgs = struct {
     ws_root: ?[]const u8 = null,
@@ -266,7 +266,7 @@ pub const usage = struct {
     pub const log = "usage: metafs log <ws> [--limit <N>] [--json]";
     pub const fork = "usage: metafs fork <src> <new> [--seeds <tree|none>] [--no-snap-source] [--require-clean] [--copy-build-cache] [--config <path>] [--exclude <pat>] [--allow-cross-fs-copy] [--dry-run] [--json]";
     pub const try_cmd = "usage: metafs try <ws> [-m <msg>] [--jobs N] [--no-slot] [--lock <name>[:count]] [--slot-wait-timeout S] [--lock-wait-timeout S] [--git-shim=readonly|off] [--dry-run] [--json] -- <cmd...>";
-    pub const status = "usage: metafs status <ws> [--json]";
+    pub const status = "usage: metafs status <ws> [--git-shim=readonly|off] [--json]";
     pub const sys = "usage: metafs sys <init|doctor|gc|pool init|warm|lease revoke|resources ls|resources release> [flags]";
     pub const sys_init = "usage: metafs sys init [--ws-root <path>] [--exclude pat] [--allow-cross-fs-copy] [--dry-run] [--json]";
     pub const sys_doctor = "usage: metafs sys doctor [--repair] [--rebuild-cache] [--dry-run] [--json]";
@@ -496,12 +496,12 @@ const ExecCommonOpts = struct {
     git_shim: ?core.GitShimMode = null,
 };
 
-fn stepJobsOrGitShim(jobs: *?u32, git_shim: *?core.GitShimMode, allow_git_shim: bool, cur: *FlagCursor, tok: []const u8) CursorDone!bool {
-    if (std.mem.eql(u8, tok, "--jobs")) {
+fn stepJobsOrGitShim(jobs: ?*?u32, git_shim: *?core.GitShimMode, allow_git_shim: bool, cur: *FlagCursor, tok: []const u8) CursorDone!bool {
+    if (jobs) |jp| if (std.mem.eql(u8, tok, "--jobs")) {
         const v = try cur.takeNonEmpty("missing value for --jobs", "pass --jobs <N>");
-        jobs.* = parsePositiveU32(v) orelse return cur.stopErr(v, "--jobs must be a positive integer >= 1");
+        jp.* = parsePositiveU32(v) orelse return cur.stopErr(v, "--jobs must be a positive integer >= 1");
         return true;
-    }
+    };
     if (!allow_git_shim) return false;
     if (std.mem.startsWith(u8, tok, "--git-shim=") or std.mem.eql(u8, tok, "--git-shim")) {
         const raw = if (std.mem.startsWith(u8, tok, "--git-shim="))
@@ -764,14 +764,16 @@ fn parseSinglePosCmd(comptime cmd: []const u8, comptime u: []const u8, comptime 
     return runCur(cmd, cmd, u, rest, json_in, dry_in, null, struct {
         fn run(c: *FlagCursor) CursorDone!ParseResult {
             var pos: ?[]const u8 = null;
+            var git_shim: ?core.GitShimMode = null;
             while (try c.nextArg(false)) |a| {
+                if (comptime std.mem.eql(u8, cmd, "status")) if (try stepJobsOrGitShim(null, &git_shim, true, c, a)) continue;
                 if (std.mem.startsWith(u8, a, "-")) return c.stopErr(a, u);
                 if (pos == null) pos = a else return c.stopErr(a, "unexpected extra positional argument");
             }
             const v = pos orelse return c.stopErr(missing_msg, u);
             if (comptime std.mem.eql(u8, cmd, "unpin")) return c.finish(.{ .unpin = .{ .name = v } });
             if (comptime std.mem.eql(u8, cmd, "show")) return c.finish(.{ .show = .{ .target = v } });
-            return c.finish(.{ .status = .{ .ws = v } });
+            return c.finish(.{ .status = .{ .ws = v, .git_shim = git_shim } });
         }
     }.run);
 }
@@ -1130,6 +1132,10 @@ test "all 26 canonical CLI v2 commands, shared flag cursors, and help passthroug
         try std.testing.expectEqualStrings(tc.name, commandName(r.ok.command));
     }
     try std.testing.expectEqualStrings("-h", parse(&.{ "metafs", "snap", "w1", "-m", "-h" }).ok.command.snap.message);
+    try std.testing.expectEqual(@as(?core.GitShimMode, null), parse(&.{ "metafs", "status", "w1" }).ok.command.status.git_shim);
+    try std.testing.expectEqual(core.GitShimMode.readonly, parse(&.{ "metafs", "status", "w1", "--git-shim=readonly" }).ok.command.status.git_shim.?);
+    try std.testing.expectEqual(core.GitShimMode.off, parse(&.{ "metafs", "status", "w1", "--git-shim", "off" }).ok.command.status.git_shim.?);
+    try std.testing.expect(parse(&.{ "metafs", "status", "w1", "--git-shim=bogus" }) == .err);
 
     const help_r = parse(&.{ "metafs", "sys", "init", "--help", "--json" });
     try std.testing.expect(help_r == .ok and help_r.ok.json and std.mem.eql(u8, help_r.ok.command.help.topic.?, "sys init"));
