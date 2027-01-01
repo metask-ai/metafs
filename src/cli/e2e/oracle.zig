@@ -14,12 +14,20 @@ const Dir = Io.Dir;
 /// + lifecycle `run_ms`). Left `true` in final Wave 3 snapshot.
 pub var enforce_wave3_cli_contracts: bool = true;
 
-pub fn isHexSha40(s: []const u8) bool {
-    if (s.len != 40) return false;
+pub fn isHexLower(s: []const u8) bool {
     for (s) |ch| {
         if (!((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'))) return false;
     }
     return true;
+}
+
+pub fn isHexSha40(s: []const u8) bool {
+    return s.len == 40 and isHexLower(s);
+}
+
+pub fn isStateDigest40(s: []const u8) bool {
+    if (isHexSha40(s)) return true;
+    return s.len == 40 and std.mem.startsWith(u8, s, "dirty:") and isHexLower(s[6..]);
 }
 
 pub const InvariantOpts = struct {
@@ -546,15 +554,16 @@ pub const Harness = struct {
                 }
             } else if (std.mem.eql(u8, st, "done")) {
                 if (std.mem.eql(u8, act, "export")) {
-                    // `export` snapshots the live working tree to a branch without mutating `cursor_commit_sha`.
+                    // `export` snapshots the live working tree to a branch without mutating `cursor_commit_sha`,
+                    // preserving the workspace's exact `FastStateDigest` (`40-hex` clean tree or `dirty:<34hex>`).
                     try std.testing.expect(before_opt != null and after_opt != null);
-                    try std.testing.expect(isHexSha40(after_opt.?));
+                    try std.testing.expect(isStateDigest40(after_opt.?));
                     try std.testing.expectEqualStrings(before_opt.?, after_opt.?);
                     try std.testing.expect(isHexSha40(cur.get("snapshot_sha").?.string));
-                    continue;
                 }
                 if (std.mem.eql(u8, act, "snap") or std.mem.eql(u8, act, "restore")) {
                     try std.testing.expect(before_opt != null and after_opt != null);
+                    try std.testing.expect(isStateDigest40(before_opt.?));
                     try std.testing.expect(isHexSha40(after_opt.?));
                     try std.testing.expect(isHexSha40(cur.get("snapshot_sha").?.string));
                 }

@@ -67,6 +67,21 @@ class HarnessEvents:
         }
 
 
+def _clean_path_for_eval() -> str:
+    shim_dir = os.environ.get("METAFS_GIT_SHIM_DIR", "")
+    real_git_env = os.environ.get("METAFS_GIT_SHIM_REAL_GIT", "")
+    parts = [
+        p
+        for p in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep)
+        if p and p != shim_dir and f"{os.sep}shims{os.sep}readonly" not in p
+    ]
+    if real_git_env:
+        rg_dir = str(Path(real_git_env).parent)
+        if rg_dir not in parts:
+            parts.append(rg_dir)
+    return os.pathsep.join(parts)
+
+
 def run_real_metafs_json(
     real_metafs: str,
     args: list[str],
@@ -75,6 +90,7 @@ def run_real_metafs_json(
     timeout: int = 15,
 ) -> tuple[int, dict[str, Any] | None, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("METAFS_")}
+    env["PATH"] = _clean_path_for_eval()
     env["METAFS_HOME"] = str(metafs_home)
     proc = subprocess.run(
         [real_metafs, *args, "--json"],
@@ -97,7 +113,12 @@ def run_real_metafs_json(
 
 
 def run_real_git(real_git: str, args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("GIT_") and not k.startswith("METAFS_")
+    }
+    env["PATH"] = _clean_path_for_eval()
     return subprocess.run(
         [real_git, *args],
         cwd=str(cwd),

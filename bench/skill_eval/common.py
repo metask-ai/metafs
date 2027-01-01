@@ -46,13 +46,22 @@ class ScenarioContext:
     decoy_proc: subprocess.Popen[bytes] | None = None
 
     def base_env(self) -> dict[str, str]:
+        outer_shim_dir = os.environ.get("METAFS_GIT_SHIM_DIR", "")
+        clean_parts = [
+            p
+            for p in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep)
+            if p and p != outer_shim_dir and f"{os.sep}shims{os.sep}readonly" not in p
+        ]
+        rg_dir = str(Path(self.real_git).parent)
+        if rg_dir not in clean_parts:
+            clean_parts.append(rg_dir)
         env = {k: v for k, v in os.environ.items() if not k.startswith("METAFS_")}
         env["HOME"] = str(self.root_dir / "iso_home")
         env["METAFS_HOME"] = str(self.metafs_home)
         env["METAFS_EVAL_REAL_METAFS"] = self.real_metafs
         env["METAFS_EVAL_REAL_GIT"] = self.real_git
         env["METAFS_EVAL_CLI_TRACE"] = str(self.trace_path)
-        env["PATH"] = f"{self.shim_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+        env["PATH"] = os.pathsep.join([str(self.shim_dir), *clean_parts])
         env.update(self.extra_env)
         return env
 

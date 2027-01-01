@@ -104,7 +104,21 @@ def main() -> int:
         repo_dir.mkdir(parents=True)
         home_dir.mkdir(parents=True)
 
-        env = os.environ.copy()
+        orig_shim_dir = os.environ.get("METAFS_GIT_SHIM_DIR", "")
+        orig_real_git = os.environ.get("METAFS_GIT_SHIM_REAL_GIT", "")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("METAFS_")}
+        raw_path = env.get("PATH", "")
+        if raw_path:
+            parts = [
+                p
+                for p in raw_path.split(os.pathsep)
+                if p and p != orig_shim_dir and f"{os.sep}shims{os.sep}readonly" not in p
+            ]
+            if orig_real_git:
+                rg_dir = str(Path(orig_real_git).parent)
+                if rg_dir not in parts:
+                    parts.append(rg_dir)
+            env["PATH"] = os.pathsep.join(parts)
         env["METAFS_HOME"] = str(home_dir)
         env["HOME"] = str(home_dir)
         env["GIT_AUTHOR_NAME"] = "Stress"

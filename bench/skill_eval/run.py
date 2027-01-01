@@ -25,19 +25,35 @@ from scenarios import SCENARIO_MAP, SCENARIOS, ScenarioContext, ScenarioSpec
 from shims import SHIM_TEMPLATE, extract_metafs_verb, install_shims, load_cli_trace
 
 
+def _clean_outer_shim_path() -> str:
+    shim_dir = os.environ.get("METAFS_GIT_SHIM_DIR", "")
+    real_git_env = os.environ.get("METAFS_GIT_SHIM_REAL_GIT", "")
+    parts = [
+        p
+        for p in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep)
+        if p and p != shim_dir and f"{os.sep}shims{os.sep}readonly" not in p
+    ]
+    if real_git_env:
+        rg_dir = str(Path(real_git_env).parent)
+        if rg_dir not in parts:
+            parts.append(rg_dir)
+    return os.pathsep.join(parts)
+
+
 def _resolve_real_metafs(explicit: str | None) -> str:
-    if explicit:
-        p = Path(explicit).expanduser().resolve()
+    cand = explicit or os.environ.get("METAFS_BIN")
+    if cand:
+        p = Path(cand).expanduser().resolve()
         if not p.is_file():
             raise SystemExit(f"ERROR: metafs binary not found: {p}")
         return str(p)
-    found = shutil.which("metafs")
+    found = shutil.which("metafs", path=_clean_outer_shim_path())
     if found:
         return str(Path(found).resolve())
     local = Path.home() / ".local" / "bin" / "metafs"
     if local.is_file():
         return str(local)
-    raise SystemExit("ERROR: could not locate metafs binary (pass --metafs-bin)")
+    raise SystemExit("ERROR: could not locate metafs binary (pass --metafs-bin or METAFS_BIN)")
 
 
 def _run_one(
@@ -546,7 +562,7 @@ def main() -> int:
         return 0
 
     real_metafs = _resolve_real_metafs(args.metafs_bin)
-    real_git = shutil.which("git")
+    real_git = os.environ.get("METAFS_GIT_SHIM_REAL_GIT") or shutil.which("git", path=_clean_outer_shim_path())
     if not real_git:
         raise SystemExit("ERROR: git binary not found in PATH")
     real_git = str(Path(real_git).resolve())

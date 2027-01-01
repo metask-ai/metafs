@@ -802,15 +802,9 @@ fn formatLocksCsv(allocator: std.mem.Allocator, specs: []const store.LockSpec) !
     return try aw.toOwnedSlice();
 }
 
-fn queryCtxCompositeLeases(allocator: std.mem.Allocator, ctx: *commands.RepoCtx) store.Error!store.CompositeLeaseView {
-    const host_db: ?*store.Db = if (!ctx.res_fallback_local) (if (ctx.res_db_opt) |*rdb| rdb else null) else (if (ctx.peer_ro_res_db_opt) |*pdb| pdb else null);
-    const local_db: ?*store.Db = if (ctx.res_fallback_local or ctx.hasDistinctLocalPeer()) &ctx.db else null;
-    return store.CompositeLeaseView.queryReadOnly(allocator, host_db, local_db, ctx.res_fallback_local and host_db == null);
-}
-
 fn emitLockTimeoutError(allocator: std.mem.Allocator, env: commands.ExecEnv, ctx: *commands.RepoCtx, t_cmd: []const u8) core.ExitCode {
     var active_count: usize = 0;
-    if (queryCtxCompositeLeases(allocator, ctx)) |view_val| {
+    if (ctx.queryCompositeLeasesReadOnly(allocator)) |view_val| {
         var view = view_val;
         defer view.deinit(allocator);
         for (view.resource_locks) |le| if (le.alive_status != .dead) {
@@ -831,7 +825,7 @@ pub fn emitSlotTimeoutError(allocator: std.mem.Allocator, env: commands.ExecEnv,
     var oldest_owner_tok: ?[]u8 = null;
     defer if (oldest_owner_tok) |t| allocator.free(t);
 
-    if (queryCtxCompositeLeases(allocator, ctx)) |view_val| {
+    if (ctx.queryCompositeLeasesReadOnly(allocator)) |view_val| {
         var view = view_val;
         defer view.deinit(allocator);
         used_pooled_jobs = view.live_used_pooled_jobs;

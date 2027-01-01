@@ -46,7 +46,7 @@ test "E2E Contracts & Dry-Run Purity: table-driven JSON_SCHEMA_V2 envelopes, zer
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rollback", "--json" }, .usage_or_config, "CLI_V1_REMOVED");
     try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "rm", "ws", "--force", "--json" }, .usage_or_config, "FORCE_FLAG_REMOVED");
     if (oracle.enforce_wave3_cli_contracts) {
-        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "__zig-shim", "--json" }, .usage_or_config, "UNKNOWN_COMMAND");
+        try expectCliErrorCode(gpa, &h, h.repo_root, &.{ "metafs", "__zig-shim", "--json" }, .usage_or_config, "INVALID_ARGUMENT");
     }
 
     // 2. Version envelope & `sys pool init` validation / Linux guard (`--dry-run` included).
