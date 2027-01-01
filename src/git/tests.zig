@@ -967,10 +967,13 @@ test "rollback rejects symlink-replaced tracked dir and unexpected file-to-dir t
         try Dir.cwd().deleteTree(io, sub_abs);
         try Dir.cwd().symLink(io, victim_dir, sub_abs, .{});
 
+        var sym_cp: ?[]u8 = null;
+        defer if (sym_cp) |p| gpa.free(p);
         try std.testing.expectError(
             error.SymlinkEscape,
-            git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &b0.base_commit_sha }, &.{}, &.{}),
+            git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &b0.base_commit_sha, .out_conflict_path = &sym_cp }, &.{}, &.{}),
         );
+        try std.testing.expectEqualStrings("sub", sym_cp.?);
         const victim_after = try Dir.cwd().readFileAlloc(io, victim_file, gpa, .limited(64));
         defer gpa.free(victim_after);
         try std.testing.expectEqualStrings("MUST_SURVIVE", victim_after);
@@ -1000,10 +1003,13 @@ test "rollback rejects symlink-replaced tracked dir and unexpected file-to-dir t
         try Dir.cwd().writeFile(io, .{ .sub_path = keep_abs, .data = "DO_NOT_DELETE" });
 
         // Protected seed inside outgoing `f_to_d/` fails closed before any disk mutation.
+        var ud_cp1: ?[]u8 = null;
+        defer if (ud_cp1) |p| gpa.free(p);
         try std.testing.expectError(
             error.UnexpectedDirectory,
-            git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &b0.base_commit_sha }, &.{"f_to_d/keep.txt"}, &.{}),
+            git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &b0.base_commit_sha, .out_conflict_path = &ud_cp1 }, &.{"f_to_d/keep.txt"}, &.{}),
         );
+        try std.testing.expectEqualStrings("f_to_d/keep.txt", ud_cp1.?);
         const keep_after = try Dir.cwd().readFileAlloc(io, keep_abs, gpa, .limited(64));
         defer gpa.free(keep_after);
         try std.testing.expectEqualStrings("DO_NOT_DELETE", keep_after);
@@ -1015,10 +1021,13 @@ test "rollback rejects symlink-replaced tracked dir and unexpected file-to-dir t
         defer gpa.free(nested_git_head);
         try Dir.cwd().createDirPath(io, nested_git_dir);
         try Dir.cwd().writeFile(io, .{ .sub_path = nested_git_head, .data = "ref: refs/heads/main\n" });
+        var ud_cp2: ?[]u8 = null;
+        defer if (ud_cp2) |p| gpa.free(p);
         try std.testing.expectError(
             error.UnexpectedDirectory,
-            git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &b0.base_commit_sha }, &.{}, &.{}),
+            git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &b0.base_commit_sha, .out_conflict_path = &ud_cp2 }, &.{}, &.{}),
         );
+        try std.testing.expectEqualStrings("f_to_d/.git", ud_cp2.?);
         try Dir.cwd().deleteTree(io, nested_git_dir);
 
         // Once unprotected, `f_to_d/keep.txt` is an authorized untracked deletion and `f_to_d/` prunes cleanly.
@@ -5694,6 +5703,8 @@ test "P0-1: rollbackWorkspace protects preserved seeds, post-clone ignored, and 
 
     for ([_]bool{ true, false }) |dry| {
         var mutated = true;
+        var cp: ?[]u8 = null;
+        defer if (cp) |p| gpa.free(p);
         try std.testing.expectError(
             error.PreservedSeedConflict,
             git.rollbackWorkspace(
@@ -5706,12 +5717,14 @@ test "P0-1: rollbackWorkspace protects preserved seeds, post-clone ignored, and 
                     .clean_build = true,
                     .dry_run = dry,
                     .out_mutated = &mutated,
+                    .out_conflict_path = &cp,
                 },
                 seed_list,
                 git.default_ephemeral_patterns,
             ),
         );
         try std.testing.expect(!mutated);
+        try std.testing.expectEqualStrings(".env", cp.?);
     }
     const env_bytes = try Dir.cwd().readFileAlloc(io, env_abs, gpa, .limited(128));
     defer gpa.free(env_bytes);
@@ -5774,10 +5787,15 @@ test "P0-1: rollbackWorkspace protects preserved seeds, post-clone ignored, and 
         .{ .mode = "100644", .path = "post.ignored", .content = "TRACKED_POST_IGNORED\n" },
         .{ .mode = "100644", .path = "ign_blocker/sub.txt", .content = "TRACKED_UNDER_BLOCKER\n" },
     }, "tracks post.ignored and ign_blocker/sub.txt");
-    try std.testing.expectError(
-        error.PreservedIgnoredConflict,
-        git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_tracks_ign, .clean_ignored = false }, seed_list, git.default_ephemeral_patterns),
-    );
+    {
+        var ign_cp: ?[]u8 = null;
+        defer if (ign_cp) |p| gpa.free(p);
+        try std.testing.expectError(
+            error.PreservedIgnoredConflict,
+            git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_tracks_ign, .clean_ignored = false, .out_conflict_path = &ign_cp }, seed_list, git.default_ephemeral_patterns),
+        );
+        try std.testing.expect(std.mem.eql(u8, ign_cp.?, "post.ignored") or std.mem.eql(u8, ign_cp.?, "ign_blocker"));
+    }
     {
         var rb_ci = try git.rollbackWorkspace(
             gpa,
@@ -5812,10 +5830,15 @@ test "P0-1: rollbackWorkspace protects preserved seeds, post-clone ignored, and 
         .{ .mode = "100644", .path = "src/app.zig", .content = "pub const v = 1;\n" },
         .{ .mode = "100644", .path = "build/app.o", .content = "TRACKED_BUILD_OBJ\n" },
     }, "tracks build/app.o");
-    try std.testing.expectError(
-        error.PreservedBuildConflict,
-        git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_tracks_build, .clean_build = false }, seed_list, git.default_ephemeral_patterns),
-    );
+    {
+        var bld_cp: ?[]u8 = null;
+        defer if (bld_cp) |p| gpa.free(p);
+        try std.testing.expectError(
+            error.PreservedBuildConflict,
+            git.rollbackWorkspace(gpa, io, repo.env, .{ .target_commit_sha = &c_tracks_build, .clean_build = false, .out_conflict_path = &bld_cp }, seed_list, git.default_ephemeral_patterns),
+        );
+        try std.testing.expectEqualStrings("build/app.o", bld_cp.?);
+    }
     {
         var rb_cb = try git.rollbackWorkspace(
             gpa,
@@ -6267,5 +6290,3 @@ test "P0-3 & P1-2: checkTargetTreeRepresentable rejects case/Unicode collisions 
         try std.testing.expect(elapsed_ms < 500);
     }
 }
-
-
