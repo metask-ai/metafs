@@ -50,22 +50,17 @@ fn pathSegEql(a: []const u8, b: []const u8) bool {
 fn buildSanitizedTestPath(b: *std.Build) ?[]const u8 {
     const raw_path = b.graph.environ_map.get("PATH") orelse return null;
     const git_shim_dir = b.graph.environ_map.get("METAFS_GIT_SHIM_DIR") orelse "";
-    const zig_shim_dir = b.graph.environ_map.get("METAFS_ZIG_SHIM_DIR") orelse "";
     const real_git = b.graph.environ_map.get("METAFS_GIT_SHIM_REAL_GIT") orelse "";
     const real_git_dir = if (real_git.len > 0) (std.Io.Dir.path.dirname(real_git) orelse "") else "";
-    const real_zig = b.graph.environ_map.get("METAFS_ZIG_SHIM_REAL") orelse
-        (b.graph.environ_map.get("METAFS_ZIG_SHIM_REAL_ZIG") orelse "");
-    const real_zig_dir = if (real_zig.len > 0) (std.Io.Dir.path.dirname(real_zig) orelse "") else "";
     const path_delim: u8 = if (builtin.os.tag == .windows) ';' else ':';
 
     var buf: std.ArrayList(u8) = .empty;
     var changed = false;
     var has_real_git_dir = false;
-    var has_real_zig_dir = false;
     var it = std.mem.splitScalar(u8, raw_path, path_delim);
     while (it.next()) |seg| {
         if (seg.len == 0) continue;
-        if (pathSegEql(seg, git_shim_dir) or pathSegEql(seg, zig_shim_dir)) {
+        if (pathSegEql(seg, git_shim_dir)) {
             changed = true;
             continue;
         }
@@ -76,7 +71,6 @@ fn buildSanitizedTestPath(b: *std.Build) ?[]const u8 {
             continue;
         }
         if (pathSegEql(seg, real_git_dir)) has_real_git_dir = true;
-        if (pathSegEql(seg, real_zig_dir)) has_real_zig_dir = true;
         if (buf.items.len > 0) buf.append(b.allocator, path_delim) catch return null;
         buf.appendSlice(b.allocator, seg) catch return null;
     }
@@ -84,11 +78,6 @@ fn buildSanitizedTestPath(b: *std.Build) ?[]const u8 {
         changed = true;
         if (buf.items.len > 0) buf.append(b.allocator, path_delim) catch return null;
         buf.appendSlice(b.allocator, real_git_dir) catch return null;
-    }
-    if (real_zig_dir.len > 0 and !has_real_zig_dir) {
-        changed = true;
-        if (buf.items.len > 0) buf.append(b.allocator, path_delim) catch return null;
-        buf.appendSlice(b.allocator, real_zig_dir) catch return null;
     }
     return if (changed) buf.items else null;
 }
@@ -266,8 +255,8 @@ pub fn build(b: *std.Build) void {
     }
     run_step.dependOn(&run_cmd.step);
 
-    const test_step = b.step("test", "Run unit tests and parallel E2E suites");
-    const test_unit_step = b.step("test-unit", "Run all 6 module unit test suites without E2E binaries");
+    const test_step = b.step("test", "Run unit tests and unified dual-oracle E2E suite");
+    const test_unit_step = b.step("test-unit", "Run all 6 module unit test suites without E2E binary");
 
     const UnitTarget = struct {
         step_name: ?[]const u8,
@@ -303,33 +292,36 @@ pub fn build(b: *std.Build) void {
         .{ .name = "git", .module = git_mod },
         .{ .name = "cli", .module = cli_mod },
     };
-    const E2eShard = struct {
-        step_name: []const u8,
-        desc: []const u8,
-        path: []const u8,
+
+    // Single unified E2E module/binary (`suite_all.zig`) eliminating 4x redundant 1GB LLVM Debug links,
+    // executed in parallel across the 5 orthogonal domains via `test_runner.zig` (`METAFS_E2E_FILTER`).
+    const e2e_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli/e2e/suite_all.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &e2e_imports,
+    });
+    const e2e_tests = b.addTest(.{
+        .root_module = e2e_mod,
+        .test_runner = .{ .path = b.path("src/cli/e2e/test_runner.zig"), .mode = .server },
+    });
+    const test_e2e_step = b.step("test-e2e", "Run unified dual-oracle E2E suite (suite_all.zig) in parallel");
+    const e2e_filters = [_][]const u8{
+        "lineage_and_export_test.",
+        "cache_and_resource_test.",
+        "fault_and_doctor_test.",
+        "shim_and_contracts_test.",
+        "model_and_trace_test.",
     };
-    const e2e_shards = [_]E2eShard{
-        .{ .step_name = "test-e2e-core", .desc = "Run core E2E shard (suite_core.zig)", .path = "src/cli/e2e/suite_core.zig" },
-        .{ .step_name = "test-e2e-safety", .desc = "Run safety E2E shard (suite_safety.zig)", .path = "src/cli/e2e/suite_safety.zig" },
-        .{ .step_name = "test-e2e-runtime", .desc = "Run runtime E2E shard (suite_runtime.zig)", .path = "src/cli/e2e/suite_runtime.zig" },
-        .{ .step_name = "test-e2e-synthesis", .desc = "Run synthesis E2E shard (suite_synthesis.zig)", .path = "src/cli/e2e/suite_synthesis.zig" },
-    };
-    for (e2e_shards) |shard| {
-        const suite_mod = b.createModule(.{
-            .root_source_file = b.path(shard.path),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &e2e_imports,
-        });
-        const suite_tests = b.addTest(.{ .root_module = suite_mod });
-        const run_suite_tests = b.addRunArtifact(suite_tests);
-        configureTestRunEnv(b, run_suite_tests, clean_test_path);
-        run_suite_tests.step.dependOn(b.getInstallStep());
-        run_suite_tests.setEnvironmentVariable("METAFS_TEST_BIN", b.getInstallPath(.bin, "metafs"));
-        test_step.dependOn(&run_suite_tests.step);
-        const shard_step = b.step(shard.step_name, shard.desc);
-        shard_step.dependOn(&run_suite_tests.step);
+    for (e2e_filters) |ef| {
+        const run_e2e_shard = b.addRunArtifact(e2e_tests);
+        configureTestRunEnv(b, run_e2e_shard, clean_test_path);
+        run_e2e_shard.step.dependOn(b.getInstallStep());
+        run_e2e_shard.setEnvironmentVariable("METAFS_TEST_BIN", b.getInstallPath(.bin, "metafs"));
+        run_e2e_shard.setEnvironmentVariable("METAFS_E2E_FILTER", ef);
+        test_step.dependOn(&run_e2e_shard.step);
+        test_e2e_step.dependOn(&run_e2e_shard.step);
     }
 
     const test_toolchains_step = b.step("test-toolchains", "Run external compiler E2E tests (zig build, cargo build)");
@@ -347,21 +339,11 @@ pub fn build(b: *std.Build) void {
     run_tc_tests.setEnvironmentVariable("METAFS_TEST_BIN", b.getInstallPath(.bin, "metafs"));
     test_toolchains_step.dependOn(&run_tc_tests.step);
 
-    const test_ledger_trace_step = b.step("test-ledger-trace", "Run two-repo MetaFSResourceLedger ground-truth trace test");
-    const lt_mod = b.createModule(.{
-        .root_source_file = b.path("src/cli/e2e/suite_synthesis.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &e2e_imports,
-    });
-    const lt_tests = b.addTest(.{
-        .root_module = lt_mod,
-        .filters = &.{"E2E Synthesis 4"},
-    });
-    const run_lt_tests = b.addRunArtifact(lt_tests);
+    const test_ledger_trace_step = b.step("test-ledger-trace", "Run two-repo MetaFSResourcePlane ground-truth trace test");
+    const run_lt_tests = b.addRunArtifact(e2e_tests);
     configureTestRunEnv(b, run_lt_tests, clean_test_path);
     run_lt_tests.step.dependOn(b.getInstallStep());
     run_lt_tests.setEnvironmentVariable("METAFS_TEST_BIN", b.getInstallPath(.bin, "metafs"));
+    run_lt_tests.setEnvironmentVariable("METAFS_E2E_FILTER", "E2E Synthesis 4");
     test_ledger_trace_step.dependOn(&run_lt_tests.step);
 }
