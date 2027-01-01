@@ -14,6 +14,7 @@ pub const checkpoint = @import("checkpoint.zig");
 pub const lock = @import("lock.zig");
 pub const gc = @import("gc.zig");
 pub const slots = @import("slots.zig");
+pub const steps = @import("steps.zig");
 pub const resources = @import("resources.zig");
 pub const ledger_trace = @import("ledger_trace.zig");
 pub const liveness = @import("liveness.zig");
@@ -178,10 +179,32 @@ pub const hasRecoverableOpForNode = lock.hasRecoverableOpForNode;
 
 // Pure hygiene GC
 pub const purgeOldFinishedOps = gc.purgeOldFinishedOps;
+pub const purgeOrphanSteps = gc.purgeOrphanSteps;
+
+// First-class Step ledger
+pub const StepAct = steps.StepAct;
+pub const StepStatus = steps.StepStatus;
+pub const StepRecord = steps.StepRecord;
+pub const CompletedStepInput = steps.CompletedStepInput;
+pub const BeginExecStepInput = steps.BeginExecStepInput;
+pub const FinishExecStepInput = steps.FinishExecStepInput;
+pub const sanitizeCommandPreview = steps.sanitizeCommandPreview;
+pub const computeCommandId = steps.computeCommandId;
+pub const recordCompletedStep = steps.recordCompletedStep;
+pub const beginExecStep = steps.beginExecStep;
+pub const finishExecStep = steps.finishExecStep;
+pub const pruneWorkspaceExecSteps = steps.pruneWorkspaceExecSteps;
+pub const latestStepIdForNode = steps.latestStepIdForNode;
+pub const listRecentSteps = steps.listRecentSteps;
+pub const listRepoSteps = steps.listRepoSteps;
+pub const listObservedStepsForDigest = steps.listObservedStepsForDigest;
+pub const traceLineageSteps = steps.traceLineageSteps;
 
 // Global build concurrency slot pool
 pub const LeaseMode = slots.LeaseMode;
 pub const HostResources = slots.HostResources;
+pub const EnvelopeSource = slots.EnvelopeSource;
+pub const HostEnvelope = slots.HostEnvelope;
 pub const BuildSlotLeaseRecord = slots.BuildSlotLeaseRecord;
 pub const LockSpec = slots.LockSpec;
 pub const ResourceLockRecord = slots.ResourceLockRecord;
@@ -189,8 +212,18 @@ pub const AcquiredResources = slots.AcquiredResources;
 pub const SlotRequest = slots.SlotRequest;
 pub const AcquiredSlot = slots.AcquiredSlot;
 pub const BuildSlotsLock = slots.BuildSlotsLock;
+pub const currentKernelDomainId = slots.currentKernelDomainId;
+pub const probeHostEnvelope = slots.probeHostEnvelope;
+pub const probeContainerOomKills = slots.probeContainerOomKills;
 pub const probeHostResources = slots.probeHostResources;
 pub const computeGlobalMaxJobs = slots.computeGlobalMaxJobs;
+pub const isLowMemThrottled = slots.isLowMemThrottled;
+pub const parseCgroupSelfRelPath = slots.parseCgroupSelfRelPath;
+pub const parseCgroupCpuMax = slots.parseCgroupCpuMax;
+pub const parseCgroupMemoryMax = slots.parseCgroupMemoryMax;
+pub const parseCgroupInactiveFileBytes = slots.parseCgroupInactiveFileBytes;
+pub const parseCgroupOomKills = slots.parseCgroupOomKills;
+pub const parsePsiSomeAvg10 = slots.parsePsiSomeAvg10;
 pub const defaultPooledJobsCap = slots.defaultPooledJobsCap;
 pub const computeGrantedJobs = slots.computeGrantedJobs;
 pub const currentPid = slots.currentPid;
@@ -242,6 +275,7 @@ pub const listProjectAllocationsForNode = resources.listProjectAllocationsForNod
 test {
     _ = liveness;
     _ = slots;
+    _ = steps;
     _ = ledger_trace;
     _ = @import("state_matrix_tests.zig");
 }

@@ -48,11 +48,28 @@ pub const LeaseMode = enum {
 
 const backoff_schedule_ms = [_]u64{ 20, 50, 100, 250 };
 const mib_bytes: u64 = 1024 * 1024;
+const default_mem_per_job_mb: u32 = 900;
 
 pub const HostResources = struct {
     total_cpus: u32,
     total_ram_mb: u64,
     avail_ram_mb: u64,
+};
+
+pub const EnvelopeSource = enum {
+    cgroup_v2,
+    host_os,
+};
+
+pub const HostEnvelope = struct {
+    source: EnvelopeSource,
+    effective_cpus: u32,
+    max_ram_mb: u64,
+    avail_ram_mb: u64,
+    low_mem_throttled: bool,
+    cpu_pressure_avg10: ?f32 = null,
+    mem_pressure_avg10: ?f32 = null,
+    oom_kill_count: ?u64 = null,
 };
 
 pub const BuildSlotLeaseRecord = struct {
@@ -68,9 +85,11 @@ pub const BuildSlotLeaseRecord = struct {
     acquired_at_ms: i64,
     heartbeat_at_ms: i64,
     lease_mode: LeaseMode,
+    domain_id: []u8,
 
     pub fn deinit(self: *BuildSlotLeaseRecord, allocator: std.mem.Allocator) void {
         if (self.owner_token) |s| allocator.free(s);
+        allocator.free(self.domain_id);
     }
 };
 
@@ -92,10 +111,12 @@ pub const ResourceLockRecord = struct {
     pgid_start_time_ms: i64,
     acquired_at_ms: i64,
     heartbeat_at_ms: i64,
+    domain_id: []u8,
 
     pub fn deinit(self: *ResourceLockRecord, allocator: std.mem.Allocator) void {
         allocator.free(self.resource_name);
         if (self.owner_token) |s| allocator.free(s);
+        allocator.free(self.domain_id);
     }
 };
 
@@ -301,28 +322,221 @@ const macos = if (builtin.os.tag == .macos) struct {
 } else struct {};
 
 const linux = if (builtin.os.tag == .linux) struct {
-    fn probeHostResources() HostResources {
-        const cpu_raw = std.Thread.getCpuCount() catch 1;
-        const cpus: u32 = @max(@as(u32, 1), @as(u32, @intCast(@min(cpu_raw, std.math.maxInt(u32)))));
+    fn probeKernelDomainId(out: *[96]u8) []const u8 {
+        var boot_buf: [128]u8 = undefined;
+        const boot_raw = liveness.linux.readAllFixed("/proc/sys/kernel/random/boot_id", &boot_buf) orelse "";
+        const boot_trim = std.mem.trim(u8, boot_raw, " \t\r\n");
+        const boot_id = if (boot_trim.len > 0) boot_trim[0..@min(boot_trim.len, 64)] else "linux";
+        var sx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, "/proc/self/ns/pid", 0, .{ .INO = true }, &sx);
+        const ns_ino: u64 = if (std.os.linux.errno(rc) == .SUCCESS) sx.ino else 0;
+        return std.fmt.bufPrint(out, "{s}:{d}", .{ boot_id, ns_ino }) catch "linux:0";
+    }
 
-        var buf: [8192]u8 = undefined;
-        if (liveness.linux.readAllFixed("/proc/meminfo", &buf)) |content| {
+    fn readLeafBytes(dir_path: []const u8, file_name: []const u8, buf: []u8) ?[]const u8 {
+        var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const pz = std.fmt.bufPrintZ(&pbuf, "{s}/{s}", .{ dir_path, file_name }) catch return null;
+        return liveness.linux.readAllFixed(pz.ptr, buf);
+    }
+
+    fn levelAvailBytes(cur_dir: []const u8, limit_bytes: u64, fbuf: []u8) ?u64 {
+        const cur_raw = readLeafBytes(cur_dir, "memory.current", fbuf) orelse return null;
+        const m_cur = parseCgroupMemoryMax(cur_raw) orelse return null;
+        const inact = if (readLeafBytes(cur_dir, "memory.stat", fbuf)) |st_raw| (parseCgroupInactiveFileBytes(st_raw) orelse 0) else 0;
+        return limit_bytes -| (m_cur -| inact);
+    }
+
+    fn probeContainerOomKills() ?u64 {
+        var cg_buf: [1024]u8 = undefined;
+        const rel = parseCgroupSelfRelPath(liveness.linux.readAllFixed("/proc/self/cgroup", &cg_buf) orelse return null) orelse return null;
+        var leaf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const leaf = if (rel.len == 0) "/sys/fs/cgroup" else (std.fmt.bufPrint(&leaf_buf, "/sys/fs/cgroup/{s}", .{rel}) catch return null);
+        var ev_buf: [2048]u8 = undefined;
+        return parseCgroupOomKills(readLeafBytes(leaf, "memory.events", &ev_buf) orelse return null);
+    }
+
+    fn probeHostEnvelope() HostEnvelope {
+        const cpu_raw = std.Thread.getCpuCount() catch 1;
+        var effective_cpus: u32 = @max(@as(u32, 1), @as(u32, @intCast(@min(cpu_raw, std.math.maxInt(u32)))));
+        var host_total_mb: u64 = 1024;
+        var host_avail_mb: u64 = 512;
+        var mem_buf: [8192]u8 = undefined;
+        if (liveness.linux.readAllFixed("/proc/meminfo", &mem_buf)) |content| {
             const parsed = parseProcMeminfo(content);
-            const total_mb = if (parsed.total_mb) |t| @max(@as(u64, 1), t) else 1024;
-            const avail_raw = parsed.avail_mb orelse parsed.free_mb orelse (total_mb / 2);
-            return .{
-                .total_cpus = cpus,
-                .total_ram_mb = total_mb,
-                .avail_ram_mb = @min(avail_raw, total_mb),
-            };
+            host_total_mb = if (parsed.total_mb) |t| @max(@as(u64, 1), t) else 1024;
+            host_avail_mb = @min(parsed.avail_mb orelse parsed.free_mb orelse (host_total_mb / 2), host_total_mb);
         }
+        var saw_cg_v2 = false;
+        var tightest_mem_max_bytes: ?u64 = null;
+        var tightest_cg_avail_bytes: ?u64 = null;
+        var cpu_psi: ?f32 = null;
+        var mem_psi: ?f32 = null;
+        var oom_kills: ?u64 = null;
+
+        var cg_buf: [1024]u8 = undefined;
+        if (liveness.linux.readAllFixed("/proc/self/cgroup", &cg_buf)) |cg_raw| if (parseCgroupSelfRelPath(cg_raw)) |rel| {
+            var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const root_prefix = "/sys/fs/cgroup";
+            @memcpy(dir_buf[0..root_prefix.len], root_prefix);
+            var dir_len: usize = root_prefix.len;
+            var seg_it = std.mem.tokenizeScalar(u8, rel, '/');
+            var fbuf: [4096]u8 = undefined;
+            while (true) {
+                const cur_dir = dir_buf[0..dir_len];
+                if (readLeafBytes(cur_dir, "cgroup.controllers", &fbuf) != null) saw_cg_v2 = true;
+                if (readLeafBytes(cur_dir, "cpu.max", &fbuf)) |c_raw| {
+                    saw_cg_v2 = true;
+                    if (parseCgroupCpuMax(c_raw)) |c_cap| effective_cpus = @min(effective_cpus, c_cap);
+                }
+                if (readLeafBytes(cur_dir, "memory.max", &fbuf)) |m_raw| {
+                    saw_cg_v2 = true;
+                    if (parseCgroupMemoryMax(m_raw)) |m_max| {
+                        tightest_mem_max_bytes = if (tightest_mem_max_bytes) |p| @min(p, m_max) else m_max;
+                        if (levelAvailBytes(cur_dir, m_max, &fbuf)) |la| {
+                            tightest_cg_avail_bytes = if (tightest_cg_avail_bytes) |p| @min(p, la) else la;
+                        }
+                    }
+                }
+                const seg = seg_it.next() orelse {
+                    if (tightest_mem_max_bytes) |tmax| if (levelAvailBytes(cur_dir, tmax, &fbuf)) |la| {
+                        tightest_cg_avail_bytes = if (tightest_cg_avail_bytes) |p| @min(p, la) else la;
+                    };
+                    if (readLeafBytes(cur_dir, "memory.events", &fbuf)) |ev| oom_kills = parseCgroupOomKills(ev);
+                    if (readLeafBytes(cur_dir, "cpu.pressure", &fbuf)) |cp| cpu_psi = parsePsiSomeAvg10(cp);
+                    if (readLeafBytes(cur_dir, "memory.pressure", &fbuf)) |mp| mem_psi = parsePsiSomeAvg10(mp);
+                    break;
+                };
+                if (dir_len + 1 + seg.len >= dir_buf.len) break;
+                dir_buf[dir_len] = '/';
+                @memcpy(dir_buf[dir_len + 1 .. dir_len + 1 + seg.len], seg);
+                dir_len += 1 + seg.len;
+            }
+        };
+
+        const max_ram_mb: u64 = if (tightest_mem_max_bytes) |b| @min(host_total_mb, @max(@as(u64, 1), b / mib_bytes)) else host_total_mb;
+        var avail_ram_mb: u64 = @min(host_avail_mb, max_ram_mb);
+        if (tightest_cg_avail_bytes) |ab| avail_ram_mb = @min(avail_ram_mb, ab / mib_bytes);
         return .{
-            .total_cpus = cpus,
-            .total_ram_mb = 1024,
-            .avail_ram_mb = 512,
+            .source = if (saw_cg_v2) .cgroup_v2 else .host_os,
+            .effective_cpus = effective_cpus,
+            .max_ram_mb = max_ram_mb,
+            .avail_ram_mb = avail_ram_mb,
+            .low_mem_throttled = isLowMemThrottled(max_ram_mb, avail_ram_mb, default_mem_per_job_mb),
+            .cpu_pressure_avg10 = cpu_psi,
+            .mem_pressure_avg10 = mem_psi,
+            .oom_kill_count = oom_kills,
         };
     }
 } else struct {};
+
+var kernel_domain_buf: [96]u8 = undefined;
+var kernel_domain_len: usize = 0;
+var kernel_domain_state: std.atomic.Value(u8) = .init(0);
+
+pub fn currentKernelDomainId() []const u8 {
+    while (true) {
+        const st = kernel_domain_state.load(.acquire);
+        if (st == 2) return kernel_domain_buf[0..kernel_domain_len];
+        if (st == 0 and kernel_domain_state.cmpxchgWeak(0, 1, .acq_rel, .acquire) == null) {
+            const probed: []const u8 = switch (builtin.os.tag) {
+                .linux => linux.probeKernelDomainId(&kernel_domain_buf),
+                .macos => blk: {
+                    var raw: [96]u8 = undefined;
+                    var len: usize = raw.len;
+                    if (macos.sysctlbyname("kern.bootsessionuuid", &raw, &len, null, 0) == 0 and len > 0) {
+                        const slice = raw[0..@min(len, raw.len)];
+                        const nul_cut = if (std.mem.indexOfScalar(u8, slice, 0)) |z| slice[0..z] else slice;
+                        const trimmed = std.mem.trim(u8, nul_cut, " \t\r\n");
+                        if (trimmed.len > 0 and trimmed.len <= kernel_domain_buf.len) {
+                            @memcpy(kernel_domain_buf[0..trimmed.len], trimmed);
+                            break :blk kernel_domain_buf[0..trimmed.len];
+                        }
+                    }
+                    break :blk "darwin-local";
+                },
+                else => "local-domain",
+            };
+            if (probed.ptr != &kernel_domain_buf) @memcpy(kernel_domain_buf[0..probed.len], probed);
+            kernel_domain_len = probed.len;
+            kernel_domain_state.store(2, .release);
+            return kernel_domain_buf[0..kernel_domain_len];
+        }
+        std.atomic.spinLoopHint();
+    }
+}
+
+pub fn parseCgroupSelfRelPath(content: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (!std.mem.startsWith(u8, line, "0::")) continue;
+        const after = line[3..];
+        if (after.len == 0 or after[0] != '/') return null;
+        const rel = std.mem.trim(u8, after, "/");
+        var it = std.mem.tokenizeScalar(u8, rel, '/');
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return null;
+        }
+        return rel;
+    }
+    return null;
+}
+
+pub fn parseCgroupCpuMax(content: []const u8) ?u32 {
+    var it = std.mem.tokenizeAny(u8, content, " \t\r\n");
+    const quota_tok = it.next() orelse return null;
+    if (std.mem.eql(u8, quota_tok, "max")) return null;
+    const period_tok = it.next() orelse return null;
+    const quota = std.fmt.parseInt(u64, quota_tok, 10) catch return null;
+    const period = std.fmt.parseInt(u64, period_tok, 10) catch return null;
+    if (quota == 0 or period == 0) return null;
+    const ceil_cpus = (quota +| (period - 1)) / period;
+    return @intCast(@max(@as(u64, 1), @min(ceil_cpus, std.math.maxInt(u32))));
+}
+
+pub fn parseCgroupMemoryMax(content: []const u8) ?u64 {
+    const trimmed = std.mem.trim(u8, content, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "max")) return null;
+    const bytes = std.fmt.parseInt(u64, trimmed, 10) catch return null;
+    if (bytes >= (@as(u64, 1) << 56)) return null;
+    return bytes;
+}
+
+fn parseCgroupKvU64(content: []const u8, want_key: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        var it = std.mem.tokenizeAny(u8, line, " \t\r");
+        const k = it.next() orelse continue;
+        if (!std.mem.eql(u8, k, want_key)) continue;
+        const v = it.next() orelse return null;
+        return std.fmt.parseInt(u64, v, 10) catch null;
+    }
+    return null;
+}
+
+pub fn parseCgroupInactiveFileBytes(content: []const u8) ?u64 {
+    return parseCgroupKvU64(content, "inactive_file");
+}
+
+pub fn parseCgroupOomKills(content: []const u8) ?u64 {
+    return parseCgroupKvU64(content, "oom_kill");
+}
+
+pub fn parsePsiSomeAvg10(content: []const u8) ?f32 {
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        var it = std.mem.tokenizeAny(u8, line, " \t\r");
+        const kind = it.next() orelse continue;
+        if (!std.mem.eql(u8, kind, "some")) continue;
+        while (it.next()) |tok| {
+            if (std.mem.startsWith(u8, tok, "avg10=")) {
+                const v = std.fmt.parseFloat(f32, tok["avg10=".len..]) catch return null;
+                return if (std.math.isFinite(v) and v >= 0) v else null;
+            }
+        }
+    }
+    return null;
+}
 
 const ProcMeminfo = struct {
     total_mb: ?u64 = null,
@@ -355,28 +569,55 @@ fn parseProcMeminfo(content: []const u8) ProcMeminfo {
     return out;
 }
 
-pub fn probeHostResources() HostResources {
+pub fn probeContainerOomKills() ?u64 {
+    return if (builtin.os.tag == .linux) linux.probeContainerOomKills() else null;
+}
+
+pub fn probeHostEnvelope() HostEnvelope {
     return switch (builtin.os.tag) {
-        .macos => macos.probeHostResources(),
-        .linux => linux.probeHostResources(),
+        .linux => linux.probeHostEnvelope(),
+        .macos => blk: {
+            const res = macos.probeHostResources();
+            break :blk .{
+                .source = .host_os,
+                .effective_cpus = res.total_cpus,
+                .max_ram_mb = res.total_ram_mb,
+                .avail_ram_mb = res.avail_ram_mb,
+                .low_mem_throttled = isLowMemThrottled(res.total_ram_mb, res.avail_ram_mb, default_mem_per_job_mb),
+            };
+        },
         else => blk: {
             const raw = std.Thread.getCpuCount() catch 1;
+            const cpus: u32 = @max(@as(u32, 1), @as(u32, @intCast(@min(raw, std.math.maxInt(u32)))));
             break :blk .{
-                .total_cpus = @max(@as(u32, 1), @as(u32, @intCast(@min(raw, std.math.maxInt(u32))))),
-                .total_ram_mb = 4096,
+                .source = .host_os,
+                .effective_cpus = cpus,
+                .max_ram_mb = 4096,
                 .avail_ram_mb = 2048,
+                .low_mem_throttled = false,
             };
         },
     };
 }
 
-/// Global concurrency budget per DESIGN.md §6.3.
+pub fn probeHostResources() HostResources {
+    const env = probeHostEnvelope();
+    return .{
+        .total_cpus = env.effective_cpus,
+        .total_ram_mb = env.max_ram_mb,
+        .avail_ram_mb = env.avail_ram_mb,
+    };
+}
+
+pub fn isLowMemThrottled(total_ram_mb: u64, avail_ram_mb: u64, mem_per_job_mb: u32) bool {
+    const min_job_mb: u64 = @max(@as(u32, 1), mem_per_job_mb);
+    return avail_ram_mb < @max(min_job_mb, (total_ram_mb *| 15) / 100);
+}
+
+/// Global static concurrency ceiling (eliminates live `avail_ram_mb` double-deduction).
 pub fn computeGlobalMaxJobs(res: HostResources, mem_per_job_mb: u32) u32 {
     const cpu_budget: u32 = @max(@as(u32, 1), res.total_cpus -| 1);
-    const mem_cap: u64 = @min(
-        (res.total_ram_mb *| 70) / 100,
-        (res.avail_ram_mb *| 85) / 100,
-    );
+    const mem_cap: u64 = (res.total_ram_mb *| 70) / 100;
     const denom: u64 = @max(@as(u64, 1), @as(u64, mem_per_job_mb));
     const mem_jobs_u64: u64 = @max(@as(u64, 1), mem_cap / denom);
     const mem_jobs: u32 = @intCast(@min(mem_jobs_u64, std.math.maxInt(u32)));
@@ -418,71 +659,55 @@ pub fn computeGrantedJobs(
 // Slot lease CRUD & serialized acquisition
 // ---------------------------------------------------------------------------
 
-/// Deletes all `build_slot_leases` rows whose holder PID/PGID is dead or recycled.
-/// Caller is responsible for holding `BuildSlotsLock` and an active transaction when atomicity
-/// with subsequent queries is required.
-pub fn reclaimDeadBuildSlots(allocator: std.mem.Allocator, db: *Db) Error!u64 {
+fn reclaimDeadDomainRows(allocator: std.mem.Allocator, db: *Db, select_sql: [:0]const u8, delete_sql: [:0]const u8) Error!u64 {
     var dead_ids: std.ArrayList(i64) = .empty;
     defer dead_ids.deinit(allocator);
-
     {
-        var stmt = try db.prepare(
-            "SELECT slot_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms FROM build_slot_leases;",
-        );
+        var stmt = try db.prepare(select_sql);
         defer stmt.deinit();
+        try stmt.bindText(1, currentKernelDomainId());
         while (try stmt.step()) {
-            const slot_id = stmt.columnInt64(0);
-            const holder_pid = stmt.columnInt64(1);
-            const start_time_ms = stmt.columnInt64(2);
-            const holder_pgid = stmt.columnInt64(3);
-            const pgid_start_time_ms = stmt.columnInt64(4);
-            if (!isLeaseRecordAlive(holder_pid, start_time_ms, holder_pgid, pgid_start_time_ms)) {
-                try dead_ids.append(allocator, slot_id);
+            if (!isLeaseRecordAlive(stmt.columnInt64(1), stmt.columnInt64(2), stmt.columnInt64(3), stmt.columnInt64(4))) {
+                try dead_ids.append(allocator, stmt.columnInt64(0));
             }
         }
     }
-
     if (dead_ids.items.len == 0) return 0;
-
-    var del = try db.prepare("DELETE FROM build_slot_leases WHERE slot_id = ?;");
+    var del = try db.prepare(delete_sql);
     defer del.deinit();
-
     var reclaimed: u64 = 0;
-    for (dead_ids.items) |slot_id| {
+    for (dead_ids.items) |row_id| {
         try del.reset();
         try del.clearBindings();
-        try del.bindInt64(1, slot_id);
+        try del.bindInt64(1, row_id);
         try del.execDone();
         const changed = db.changes();
         if (changed > 0) reclaimed += @intCast(changed);
     }
+    return reclaimed;
+}
+
+/// Deletes all `build_slot_leases` rows in the current kernel domain whose holder PID/PGID is dead or recycled.
+pub fn reclaimDeadBuildSlots(allocator: std.mem.Allocator, db: *Db) Error!u64 {
+    const reclaimed = try reclaimDeadDomainRows(
+        allocator,
+        db,
+        "SELECT slot_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms FROM build_slot_leases WHERE (domain_id = '' OR domain_id = ?);",
+        "DELETE FROM build_slot_leases WHERE slot_id = ?;",
+    );
     if (reclaimed > 0) core.rv.hit(.slot_reclaim_dead_lease);
     return reclaimed;
 }
 
 /// Serialized zombie slot cleanup intended for `metafs doctor --repair`.
-pub fn reclaimDeadBuildSlotsLocked(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    db: *Db,
-    locks_dir: []const u8,
-) Error!u64 {
+pub fn reclaimDeadBuildSlotsLocked(allocator: std.mem.Allocator, io: std.Io, db: *Db, locks_dir: []const u8) Error!u64 {
     var guard = try BuildSlotsLock.acquire(io, locks_dir);
     defer guard.release();
-
     try db.beginImmediate();
     errdefer db.rollback();
-
     const reclaimed = try reclaimDeadBuildSlots(allocator, db);
     try db.commit();
     return reclaimed;
-}
-
-fn resolveGlobalMaxJobs(req: SlotRequest) u32 {
-    if (req.global_max_jobs_override) |override| {
-        return @max(@as(u32, 1), override);
-    }
-    return computeGlobalMaxJobs(probeHostResources(), req.mem_per_job_mb);
 }
 
 fn validateNodeReadyForBuild(db: *Db, node_id: []const u8) Error!void {
@@ -512,8 +737,8 @@ fn insertBuildSlotRow(
     var ins = try db.prepare(
         \\INSERT INTO build_slot_leases (
         \\    owner_token, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
-        \\    jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode
-        \\) VALUES (?, ?, ?, 0, 0, ?, ?, ?, ?, ?);
+        \\    jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode, domain_id
+        \\) VALUES (?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?);
     );
     defer ins.deinit();
 
@@ -525,6 +750,7 @@ fn insertBuildSlotRow(
     try ins.bindInt64(6, now_ms);
     try ins.bindInt64(7, now_ms);
     try ins.bindText(8, req.lease_mode.dbName());
+    try ins.bindText(9, currentKernelDomainId());
     try ins.execDone();
 
     return db.lastInsertRowId();
@@ -561,8 +787,8 @@ fn insertResourceLockRow(
         \\INSERT INTO resource_locks (
         \\    resource_name, count_granted, capacity_hint, owner_token,
         \\    holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
-        \\    acquired_at_ms, heartbeat_at_ms
-        \\) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?);
+        \\    acquired_at_ms, heartbeat_at_ms, domain_id
+        \\) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?);
     );
     defer ins.deinit();
     try ins.bindText(1, spec.name);
@@ -573,48 +799,20 @@ fn insertResourceLockRow(
     try ins.bindInt64(6, pid_start_ms);
     try ins.bindInt64(7, now_ms);
     try ins.bindInt64(8, now_ms);
+    try ins.bindText(9, currentKernelDomainId());
     try ins.execDone();
     return db.lastInsertRowId();
 }
 
-/// Deletes all `resource_locks` rows whose holder PID/PGID is dead or recycled.
+/// Deletes all `resource_locks` rows in the current kernel domain whose holder PID/PGID is dead or recycled.
 pub fn reclaimDeadResourceLocks(allocator: std.mem.Allocator, db: *Db) Error!u64 {
     if (!try db.hasTable("resource_locks")) return 0;
-    var dead_ids: std.ArrayList(i64) = .empty;
-    defer dead_ids.deinit(allocator);
-
-    {
-        var stmt = try db.prepare(
-            "SELECT lock_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms FROM resource_locks;",
-        );
-        defer stmt.deinit();
-        while (try stmt.step()) {
-            const lock_id = stmt.columnInt64(0);
-            const holder_pid = stmt.columnInt64(1);
-            const start_time_ms = stmt.columnInt64(2);
-            const holder_pgid = stmt.columnInt64(3);
-            const pgid_start_time_ms = stmt.columnInt64(4);
-            if (!isLeaseRecordAlive(holder_pid, start_time_ms, holder_pgid, pgid_start_time_ms)) {
-                try dead_ids.append(allocator, lock_id);
-            }
-        }
-    }
-
-    if (dead_ids.items.len == 0) return 0;
-
-    var del = try db.prepare("DELETE FROM resource_locks WHERE lock_id = ?;");
-    defer del.deinit();
-
-    var reclaimed: u64 = 0;
-    for (dead_ids.items) |lock_id| {
-        try del.reset();
-        try del.clearBindings();
-        try del.bindInt64(1, lock_id);
-        try del.execDone();
-        const changed = db.changes();
-        if (changed > 0) reclaimed += @intCast(changed);
-    }
-    return reclaimed;
+    return reclaimDeadDomainRows(
+        allocator,
+        db,
+        "SELECT lock_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms FROM resource_locks WHERE (domain_id = '' OR domain_id = ?);",
+        "DELETE FROM resource_locks WHERE lock_id = ?;",
+    );
 }
 
 pub fn reclaimDeadResourceLocksLocked(
@@ -679,7 +877,19 @@ pub fn acquireBuildSlotAndLocks(
     var backoff_idx: usize = 0;
 
     while (true) {
-        const global_max = resolveGlobalMaxJobs(req);
+        const env_opt: ?HostEnvelope = if (req.global_max_jobs_override == null) probeHostEnvelope() else null;
+        const global_max: u32 = if (req.global_max_jobs_override) |ov|
+            @max(@as(u32, 1), ov)
+        else
+            computeGlobalMaxJobs(.{
+                .total_cpus = env_opt.?.effective_cpus,
+                .total_ram_mb = env_opt.?.max_ram_mb,
+                .avail_ram_mb = env_opt.?.avail_ram_mb,
+            }, req.mem_per_job_mb);
+        const low_mem_throttled = if (env_opt) |env|
+            (env.low_mem_throttled or isLowMemThrottled(env.max_ram_mb, env.avail_ram_mb, req.mem_per_job_mb))
+        else
+            false;
         var slot_blocked = false;
         var lock_blocked = false;
 
@@ -773,9 +983,10 @@ pub fn acquireBuildSlotAndLocks(
                 var used: i64 = 0;
                 {
                     var p_stmt = try db.prepare(
-                        "SELECT holder_pid, pid_start_time_ms, jobs_granted FROM build_slot_leases WHERE lease_mode = 'pooled';",
+                        "SELECT holder_pid, pid_start_time_ms, jobs_granted FROM build_slot_leases WHERE lease_mode = 'pooled' AND (domain_id = '' OR domain_id = ?);",
                     );
                     defer p_stmt.deinit();
+                    try p_stmt.bindText(1, currentKernelDomainId());
                     while (try p_stmt.step()) {
                         const pid_v = p_stmt.columnInt64(0);
                         const start_v = p_stmt.columnInt64(1);
@@ -798,11 +1009,14 @@ pub fn acquireBuildSlotAndLocks(
                     }
                     if (!dup) used += pe.jobs;
                 }
-                if (used >= @as(i64, global_max)) {
+                const used_pooled: u32 = @intCast(@min(@max(@as(i64, 0), used), @as(i64, std.math.maxInt(u32))));
+                free_jobs = global_max -| used_pooled;
+                if (req.global_max_jobs_override == null and low_mem_throttled) {
+                    free_jobs = if (used_pooled == 0) @min(free_jobs, 1) else 0;
+                }
+                if (free_jobs == 0) {
                     slot_fits = false;
                     slot_blocked = true;
-                } else {
-                    free_jobs = @intCast(@as(i64, global_max) - used);
                 }
             }
 
@@ -818,10 +1032,11 @@ pub fn acquireBuildSlotAndLocks(
                     var used_lock: i64 = 0;
                     {
                         var lstmt = try db.prepare(
-                            "SELECT holder_pid, pid_start_time_ms, count_granted FROM resource_locks WHERE resource_name = ?;",
+                            "SELECT holder_pid, pid_start_time_ms, count_granted FROM resource_locks WHERE resource_name = ? AND (domain_id = '' OR domain_id = ?);",
                         );
                         defer lstmt.deinit();
                         try lstmt.bindText(1, spec.name);
+                        try lstmt.bindText(2, currentKernelDomainId());
                         while (try lstmt.step()) {
                             const pid_v = lstmt.columnInt64(0);
                             const start_v = lstmt.columnInt64(1);
@@ -987,6 +1202,8 @@ fn readResourceLockRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) E
     errdefer allocator.free(resource_name);
     const owner_token = try stmt.columnOptTextDupe(allocator, 4);
     errdefer if (owner_token) |s| allocator.free(s);
+    const domain_id = try stmt.columnTextDupe(allocator, 11);
+    errdefer allocator.free(domain_id);
     const count_raw = stmt.columnInt64(2);
     const cap_raw = stmt.columnInt64(3);
     return .{
@@ -1001,24 +1218,23 @@ fn readResourceLockRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) E
         .pgid_start_time_ms = stmt.columnInt64(8),
         .acquired_at_ms = stmt.columnInt64(9),
         .heartbeat_at_ms = stmt.columnInt64(10),
+        .domain_id = domain_id,
     };
 }
 
-pub fn listActiveResourceLocks(
-    allocator: std.mem.Allocator,
-    db: *Db,
-) Error![]ResourceLockRecord {
-    if (!try db.hasTable("resource_locks")) {
-        return try allocator.alloc(ResourceLockRecord, 0);
-    }
-    var stmt = try db.prepare(
-        \\SELECT lock_id, resource_name, count_granted, capacity_hint, owner_token,
-        \\       holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
-        \\       acquired_at_ms, heartbeat_at_ms
-        \\FROM resource_locks
-        \\ORDER BY lock_id ASC;
-    );
+const resource_lock_base_cols =
+    "lock_id, resource_name, count_granted, capacity_hint, owner_token, " ++
+    "holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, acquired_at_ms, heartbeat_at_ms";
+
+pub fn listActiveResourceLocks(allocator: std.mem.Allocator, db: *Db) Error![]ResourceLockRecord {
+    if (!try db.hasTable("resource_locks")) return try allocator.alloc(ResourceLockRecord, 0);
+    const has_dom = try db.hasColumn("PRAGMA table_info(resource_locks);", "domain_id");
+    var stmt = try db.prepare(if (has_dom)
+        "SELECT " ++ resource_lock_base_cols ++ ", domain_id FROM resource_locks WHERE (domain_id = '' OR domain_id = ?) ORDER BY lock_id ASC;"
+    else
+        "SELECT " ++ resource_lock_base_cols ++ ", '' FROM resource_locks ORDER BY lock_id ASC;");
     defer stmt.deinit();
+    if (has_dom) try stmt.bindText(1, currentKernelDomainId());
     var out: std.ArrayList(ResourceLockRecord) = .empty;
     errdefer {
         for (out.items) |*item| item.deinit(allocator);
@@ -1032,35 +1248,27 @@ pub fn listActiveResourceLocks(
     return try out.toOwnedSlice(allocator);
 }
 
-pub fn listActiveResourceLocksReadOnly(
-    allocator: std.mem.Allocator,
-    db: *Db,
-) Error![]ResourceLockRecord {
+pub fn listActiveResourceLocksReadOnly(allocator: std.mem.Allocator, db: *Db) Error![]ResourceLockRecord {
     return listActiveResourceLocks(allocator, db);
 }
 
 pub fn hasActiveResourceLocks(db: *Db, owner_token: []const u8) Error!bool {
     if (!try db.hasTable("resource_locks")) return false;
-    var stmt = try db.prepare(
-        "SELECT holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms FROM resource_locks WHERE owner_token = ?;",
-    );
+    const has_dom = try db.hasColumn("PRAGMA table_info(resource_locks);", "domain_id");
+    var stmt = try db.prepare(if (has_dom)
+        "SELECT holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms FROM resource_locks WHERE owner_token = ? AND (domain_id = '' OR domain_id = ?);"
+    else
+        "SELECT holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms FROM resource_locks WHERE owner_token = ?;");
     defer stmt.deinit();
     try stmt.bindText(1, owner_token);
+    if (has_dom) try stmt.bindText(2, currentKernelDomainId());
     while (try stmt.step()) {
-        if (isLeaseRecordAlive(stmt.columnInt64(0), stmt.columnInt64(1), stmt.columnInt64(2), stmt.columnInt64(3))) {
-            return true;
-        }
+        if (isLeaseRecordAlive(stmt.columnInt64(0), stmt.columnInt64(1), stmt.columnInt64(2), stmt.columnInt64(3))) return true;
     }
     return false;
 }
 
-pub fn revokeResourceLock(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    db: *Db,
-    locks_dir: []const u8,
-    lock_id: i64,
-) Error!?ResourceLockRecord {
+pub fn revokeResourceLock(allocator: std.mem.Allocator, io: std.Io, db: *Db, locks_dir: []const u8, lock_id: i64) Error!?ResourceLockRecord {
     var guard = try BuildSlotsLock.acquire(io, locks_dir);
     defer guard.release();
     try db.beginImmediate();
@@ -1072,13 +1280,7 @@ pub fn revokeResourceLock(
         return null;
     }
     var rec = blk: {
-        var sel = try db.prepare(
-            \\SELECT lock_id, resource_name, count_granted, capacity_hint, owner_token,
-            \\       holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
-            \\       acquired_at_ms, heartbeat_at_ms
-            \\FROM resource_locks
-            \\WHERE lock_id = ?;
-        );
+        var sel = try db.prepare("SELECT " ++ resource_lock_base_cols ++ ", domain_id FROM resource_locks WHERE lock_id = ?;");
         defer sel.deinit();
         try sel.bindInt64(1, lock_id);
         if (!try sel.step()) {
@@ -1164,6 +1366,8 @@ fn readBuildSlotRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Erro
     const lease_mode = try LeaseMode.fromDbName(stmt.columnText(10));
     const owner_token = try stmt.columnOptTextDupe(allocator, 5);
     errdefer if (owner_token) |s| allocator.free(s);
+    const domain_id = try stmt.columnTextDupe(allocator, 11);
+    errdefer allocator.free(domain_id);
 
     const jobs_raw = stmt.columnInt64(6);
     const mem_raw = stmt.columnInt64(7);
@@ -1180,33 +1384,24 @@ fn readBuildSlotRow(allocator: std.mem.Allocator, stmt: *const sqlite.Stmt) Erro
         .acquired_at_ms = stmt.columnInt64(8),
         .heartbeat_at_ms = stmt.columnInt64(9),
         .lease_mode = lease_mode,
+        .domain_id = domain_id,
     };
 }
 
+const build_slot_cols =
+    "slot_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms, " ++
+    "owner_token, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode, domain_id";
+
 /// Explicitly revokes a build slot lease under `BuildSlotsLock -> BEGIN IMMEDIATE`.
-/// Returns the deleted record if present, or `null` if no lease matched `slot_id`.
-pub fn revokeBuildSlotLocked(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    db: *Db,
-    locks_dir: []const u8,
-    slot_id: i64,
-) Error!?BuildSlotLeaseRecord {
+pub fn revokeBuildSlotLocked(allocator: std.mem.Allocator, io: std.Io, db: *Db, locks_dir: []const u8, slot_id: i64) Error!?BuildSlotLeaseRecord {
     var guard = try BuildSlotsLock.acquire(io, locks_dir);
     defer guard.release();
-
     try db.beginImmediate();
     var tx_open = true;
     errdefer if (tx_open) db.rollback();
 
     var rec = blk: {
-        var sel = try db.prepare(
-            \\SELECT slot_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
-            \\       owner_token, jobs_granted, mem_budget_mb, acquired_at_ms,
-            \\       heartbeat_at_ms, lease_mode
-            \\FROM build_slot_leases
-            \\WHERE slot_id = ?;
-        );
+        var sel = try db.prepare("SELECT " ++ build_slot_cols ++ " FROM build_slot_leases WHERE slot_id = ?;");
         defer sel.deinit();
         try sel.bindInt64(1, slot_id);
         if (!try sel.step()) {
@@ -1217,30 +1412,20 @@ pub fn revokeBuildSlotLocked(
         break :blk try readBuildSlotRow(allocator, &sel);
     };
     errdefer rec.deinit(allocator);
-
     var del = try db.prepare("DELETE FROM build_slot_leases WHERE slot_id = ?;");
     defer del.deinit();
     try del.bindInt64(1, slot_id);
     try del.execDone();
-
     try db.commit();
     tx_open = false;
     return rec;
 }
 
-/// Lists all currently stored `build_slot_leases` rows ordered by `slot_id ASC`.
-pub fn listActiveBuildSlots(
-    allocator: std.mem.Allocator,
-    db: *Db,
-) Error![]BuildSlotLeaseRecord {
-    var stmt = try db.prepare(
-        \\SELECT slot_id, holder_pid, pid_start_time_ms, holder_pgid, pgid_start_time_ms,
-        \\       owner_token, jobs_granted, mem_budget_mb, acquired_at_ms,
-        \\       heartbeat_at_ms, lease_mode
-        \\FROM build_slot_leases
-        \\ORDER BY slot_id ASC;
-    );
+/// Lists all currently stored `build_slot_leases` rows in the current kernel domain ordered by `slot_id ASC`.
+pub fn listActiveBuildSlots(allocator: std.mem.Allocator, db: *Db) Error![]BuildSlotLeaseRecord {
+    var stmt = try db.prepare("SELECT " ++ build_slot_cols ++ " FROM build_slot_leases WHERE (domain_id = '' OR domain_id = ?) ORDER BY slot_id ASC;");
     defer stmt.deinit();
+    try stmt.bindText(1, currentKernelDomainId());
 
     var out: std.ArrayList(BuildSlotLeaseRecord) = .empty;
     errdefer {
@@ -1257,7 +1442,7 @@ pub fn listActiveBuildSlots(
     return try out.toOwnedSlice(allocator);
 }
 
-/// Read-only listing compatible with pure `owner_token` schema and legacy `node_id` schema.
+/// Read-only listing compatible with pure `owner_token`, unmigrated `v2.0.2`, and legacy `node_id` schemas.
 pub fn listActiveBuildSlotsReadOnly(
     allocator: std.mem.Allocator,
     db: *Db,
@@ -1270,24 +1455,28 @@ pub fn listActiveBuildSlotsReadOnly(
     const has_pgid_start = try db.hasColumn("PRAGMA table_info(build_slot_leases);", "pgid_start_time_ms");
     const has_owner = try db.hasColumn("PRAGMA table_info(build_slot_leases);", "owner_token");
     const has_mode = try db.hasColumn("PRAGMA table_info(build_slot_leases);", "lease_mode");
+    const has_dom = try db.hasColumn("PRAGMA table_info(build_slot_leases);", "domain_id");
 
     const pgid_expr: []const u8 = if (has_pgid) "holder_pgid" else "0";
     const pgid_start_expr: []const u8 = if (has_pgid_start) "pgid_start_time_ms" else "0";
     const owner_expr: []const u8 = if (has_owner) "owner_token" else "node_id";
     const mode_expr: []const u8 = if (has_mode) "lease_mode" else "'pooled'";
+    const dom_expr: []const u8 = if (has_dom) "domain_id" else "''";
+    const where_clause: []const u8 = if (has_dom) " WHERE (domain_id = '' OR domain_id = ?)" else "";
 
-    var sql_buf: [512]u8 = undefined;
+    var sql_buf: [640]u8 = undefined;
     const sql = std.fmt.bufPrintZ(
         &sql_buf,
         "SELECT slot_id, holder_pid, pid_start_time_ms, {s}, {s}, " ++
             "{s}, jobs_granted, mem_budget_mb, acquired_at_ms, " ++
-            "heartbeat_at_ms, {s} " ++
-            "FROM build_slot_leases ORDER BY slot_id ASC;",
-        .{ pgid_expr, pgid_start_expr, owner_expr, mode_expr },
+            "heartbeat_at_ms, {s}, {s} " ++
+            "FROM build_slot_leases{s} ORDER BY slot_id ASC;",
+        .{ pgid_expr, pgid_start_expr, owner_expr, mode_expr, dom_expr, where_clause },
     ) catch return error.PrepareFailed;
 
     var stmt = try db.prepare(sql);
     defer stmt.deinit();
+    if (has_dom) try stmt.bindText(1, currentKernelDomainId());
 
     var out: std.ArrayList(BuildSlotLeaseRecord) = .empty;
     errdefer {
@@ -1329,12 +1518,16 @@ test "probeHostResources and computeGlobalMaxJobs bounds" {
         .avail_ram_mb = 49_152,
     }, 900));
 
-    // Available RAM 85% bound dominates: floor(3000 * 0.85) = 2550 -> 2550 / 900 = 2.
-    try std.testing.expectEqual(@as(u32, 2), computeGlobalMaxJobs(.{
+    // Static ceiling ignores live avail_ram_mb (no double deduction), while low-RAM circuit breaker triggers below max(mem_per_job, 15% total).
+    try std.testing.expectEqual(@as(u32, 15), computeGlobalMaxJobs(.{
         .total_cpus = 16,
         .total_ram_mb = 32_768,
         .avail_ram_mb = 3_000,
     }, 900));
+    try std.testing.expect(isLowMemThrottled(32_768, 3_000, 900));
+    try std.testing.expect(!isLowMemThrottled(32_768, 5_000, 900));
+    try std.testing.expect(isLowMemThrottled(4_000, 899, 900));
+    try std.testing.expect(!isLowMemThrottled(4_000, 900, 900));
 
     // Total RAM 70% bound dominates: floor(4000 * 0.70) = 2800 -> 2800 / 1000 = 2.
     try std.testing.expectEqual(@as(u32, 2), computeGlobalMaxJobs(.{

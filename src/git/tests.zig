@@ -6290,3 +6290,186 @@ test "P0-3 & P1-2: checkTargetTreeRepresentable rejects case/Unicode collisions 
         try std.testing.expect(elapsed_ms < 500);
     }
 }
+
+fn countGitObjectsRecursive(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) !usize {
+    var dir = Dir.cwd().openDir(io, dir_path, .{ .iterate = true, .follow_symlinks = false }) catch return 0;
+    defer dir.close(io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        const sub = try Dir.path.join(gpa, &.{ dir_path, entry.name });
+        defer gpa.free(sub);
+        if (entry.kind == .directory) {
+            count += try countGitObjectsRecursive(gpa, io, sub);
+        } else {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+test "computeFastStateDigest: zero-object-write clean/dirty fast path, stat/symlink sensitivity, and read-only fallback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    _ = try setupBaseRepo(&repo, gpa, io);
+    try repo.writeHostFile(gpa, io, ".gitignore", "*.ignored\nbuild_out/\n");
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "add", ".gitignore" });
+    try runChecked(gpa, io, repo.host_path, &.{ "git", "commit", "-m", "add gitignore" });
+
+    var rev = try git.runBareGit(gpa, io, repo.git_dir, &.{ "rev-parse", "HEAD" }, true, null);
+    defer rev.deinit(gpa);
+    const head_sha = git.parseShaHex(rev.stdout).?;
+
+    try repo.copyHostToWs(gpa, io);
+    const b0 = try git.freezeBase(gpa, io, repo.env, "ws_fast_digest", repo.host_path, head_sha, null);
+
+    const objs_dir = try Dir.path.join(gpa, &.{ repo.git_dir, "objects" });
+    defer gpa.free(objs_dir);
+    const objs_before = try countGitObjectsRecursive(gpa, io, objs_dir);
+    const idx_st_before = try Dir.cwd().statFile(io, repo.index_path, .{ .follow_symlinks = false });
+
+    // 1. Clean workspace at cursor -> returns cursor_tree_sha, changed=0, is_clean=true, 0 object writes.
+    const d_clean = try git.computeFastStateDigest(gpa, io, repo.env, &b0.base_commit_sha);
+    try std.testing.expect(d_clean.is_clean_at_cursor);
+    try std.testing.expectEqual(@as(u32, 0), d_clean.changed_since_cursor);
+    try std.testing.expectEqualStrings(&b0.base_tree_sha, &d_clean.cursor_tree_sha);
+    try std.testing.expectEqualStrings(&b0.base_tree_sha, &d_clean.state_digest);
+
+    // 2. Ignored files + empty untracked directory keep digest clean at cursor.
+    try repo.writeWsFile(gpa, io, "scratch.ignored", "ignore me\n");
+    try repo.writeWsFile(gpa, io, "build_out/app.o", "obj\n");
+    const empty_dir = try Dir.path.join(gpa, &.{ repo.ws_path, "empty_untracked_dir" });
+    defer gpa.free(empty_dir);
+    try Dir.cwd().createDirPath(io, empty_dir);
+
+    const d_still_clean = try git.computeFastStateDigest(gpa, io, repo.env, &b0.base_commit_sha);
+    try std.testing.expect(d_still_clean.is_clean_at_cursor);
+    try std.testing.expectEqual(@as(u32, 0), d_still_clean.changed_since_cursor);
+    try std.testing.expectEqualStrings(&b0.base_tree_sha, &d_still_clean.state_digest);
+
+    // 3. Tracked modification + unignored untracked file -> deterministic `dirty:<34hex>` with zero object writes.
+    try repo.writeWsFile(gpa, io, "src/main.zig", "pub fn main() void { _ = 1; }\n");
+    try repo.writeWsFile(gpa, io, "notes.txt", "draft v1\n");
+
+    const d_dirty1 = try git.computeFastStateDigest(gpa, io, repo.env, &b0.base_commit_sha);
+    const d_dirty1_repeat = try git.computeFastStateDigest(gpa, io, repo.env, &b0.base_commit_sha);
+    try std.testing.expect(!d_dirty1.is_clean_at_cursor);
+    try std.testing.expectEqual(@as(u32, 2), d_dirty1.changed_since_cursor);
+    try std.testing.expect(std.mem.startsWith(u8, &d_dirty1.state_digest, "dirty:"));
+    try std.testing.expectEqualStrings(&d_dirty1.state_digest, &d_dirty1_repeat.state_digest);
+
+    // Mutating untracked file content/size changes `state_digest`.
+    try repo.writeWsFile(gpa, io, "notes.txt", "draft v2 longer\n");
+    const d_dirty2 = try git.computeFastStateDigest(gpa, io, repo.env, &b0.base_commit_sha);
+    try std.testing.expect(!std.mem.eql(u8, &d_dirty1.state_digest, &d_dirty2.state_digest));
+
+    // 4. Fallback path: non-empty unignored untracked directory (`new_pkg/lib.zig`) + edited inner file.
+    try repo.writeWsFile(gpa, io, "new_pkg/lib.zig", "pub const x = 1;\n");
+    const d_fb1 = try git.computeFastStateDigest(gpa, io, repo.env, &b0.base_commit_sha);
+    try std.testing.expect(!d_fb1.is_clean_at_cursor);
+    try std.testing.expectEqual(@as(u32, 3), d_fb1.changed_since_cursor);
+    try std.testing.expect(std.mem.startsWith(u8, &d_fb1.state_digest, "dirty:"));
+
+    try repo.writeWsFile(gpa, io, "new_pkg/lib.zig", "pub const x = 222;\n");
+    const d_fb2 = try git.computeFastStateDigest(gpa, io, repo.env, &b0.base_commit_sha);
+    try std.testing.expect(!std.mem.eql(u8, &d_fb1.state_digest, &d_fb2.state_digest));
+
+    // Verify ZERO `.git/objects` writes and ZERO workspace `index` mutations occurred across all fast & fallback calls!
+    try std.testing.expectEqual(objs_before, try countGitObjectsRecursive(gpa, io, objs_dir));
+    const idx_st_after = try Dir.cwd().statFile(io, repo.index_path, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(idx_st_before.mtime.toNanoseconds(), idx_st_after.mtime.toNanoseconds());
+    try std.testing.expectEqual(idx_st_before.size, idx_st_after.size);
+
+    // 5. After checkpointing (`snap 1`) while host `HEAD` stays behind at `head_sha`, both fast path AND fallback path
+    //    report `is_clean_at_cursor = true` against `snap1.commit_sha`!
+    var snap1 = try git.createCheckpoint(gpa, io, repo.env, "ws_fast_digest", 1, &b0.base_commit_sha, "snap 1");
+    defer snap1.deinit(gpa);
+
+    const d_post_snap = try git.computeFastStateDigest(gpa, io, repo.env, &snap1.commit_sha);
+    try std.testing.expect(d_post_snap.is_clean_at_cursor);
+    try std.testing.expectEqual(@as(u32, 0), d_post_snap.changed_since_cursor);
+    try std.testing.expectEqualStrings(&snap1.tree_sha, &d_post_snap.state_digest);
+
+    // Force fallback (`parseIndex == null` via corrupt index header copy? No, via `.gitignore` touch -> `needs_fallback`)
+    // Actually deleting a non-existent file doesn't trigger fallback, so test missing/corrupt index fallback on a separate env:
+    const bad_idx = try Dir.path.join(gpa, &.{ repo.root_path, "meta", "corrupt_index" });
+    defer gpa.free(bad_idx);
+    try Dir.cwd().writeFile(io, .{ .sub_path = bad_idx, .data = "NOT_DIRC" });
+    var bad_env = repo.env;
+    bad_env.index_file = bad_idx;
+    try std.testing.expectError(error.GitFailed, git.computeFastStateDigest(gpa, io, bad_env, &snap1.commit_sha));
+    try std.testing.expectError(error.InvalidSha, git.computeFastStateDigest(gpa, io, repo.env, "not-a-sha"));
+
+    // 6. P1 canonical invariance across:
+    //    (a) non-gitignored `env.ephemeral_excludes` directories & files (both tracked and untracked),
+    //    (b) Git index stat-cache refresh (`git status` rewriting index trailer SHA-1 / ctime / ino),
+    //    (c) Fast path (`allow_fast = true`) vs Slow fallback path (`allow_fast = false` AND `>= 256` fallback).
+    var eph_env = repo.env;
+    eph_env.ephemeral_excludes = &.{ "non_gitignored_dist", "ephemeral_cache.bin" };
+
+    // Dirty the workspace with tracked modify ('M'), tracked delete ('D'), and untracked file ('U').
+    try repo.writeWsFile(gpa, io, "src/main.zig", "pub fn main() void { _ = 42; }\n");
+    const readme_ws = try Dir.path.join(gpa, &.{ repo.ws_path, "README.md" });
+    defer gpa.free(readme_ws);
+    try Dir.cwd().deleteFile(io, readme_ws);
+    try repo.writeWsFile(gpa, io, "alpha_new.txt", "untracked payload\n");
+
+    const d_fast_base = try git.checkpoint.computeFastStateDigestMode(gpa, io, eph_env, &snap1.commit_sha, true);
+    const d_slow_base = try git.checkpoint.computeFastStateDigestMode(gpa, io, eph_env, &snap1.commit_sha, false);
+    try std.testing.expect(!d_fast_base.is_clean_at_cursor);
+    try std.testing.expectEqual(@as(u32, 3), d_fast_base.changed_since_cursor);
+    try std.testing.expectEqual(d_fast_base.changed_since_cursor, d_slow_base.changed_since_cursor);
+    try std.testing.expectEqualStrings(&d_fast_base.state_digest, &d_slow_base.state_digest);
+
+    // (a) Writing build artifacts into non-gitignored `env.ephemeral_excludes` MUST NOT change `state_digest` on fast or slow path!
+    try repo.writeWsFile(gpa, io, "non_gitignored_dist/bundle.js", "console.log('built');\n");
+    try repo.writeWsFile(gpa, io, "ephemeral_cache.bin", "cache-bytes-123\n");
+    const d_fast_after_eph = try git.checkpoint.computeFastStateDigestMode(gpa, io, eph_env, &snap1.commit_sha, true);
+    const d_slow_after_eph = try git.checkpoint.computeFastStateDigestMode(gpa, io, eph_env, &snap1.commit_sha, false);
+    try std.testing.expectEqual(@as(u32, 3), d_fast_after_eph.changed_since_cursor);
+    try std.testing.expectEqualStrings(&d_fast_base.state_digest, &d_fast_after_eph.state_digest);
+    try std.testing.expectEqualStrings(&d_fast_base.state_digest, &d_slow_after_eph.state_digest);
+
+    // (b) Force a real `git status` index stat-cache refresh (`optional_locks_zero = false`) that rewrites the 20-byte index trailer!
+    // Touch an unmodified tracked file (`.gitignore`) with identical content so `git status` refreshes its index stat entry & trailer SHA-1.
+    const gi_ws = try Dir.path.join(gpa, &.{ repo.ws_path, ".gitignore" });
+    defer gpa.free(gi_ws);
+    {
+        const gi_bytes = try Dir.cwd().readFileAlloc(io, gi_ws, gpa, .limited(4096));
+        defer gpa.free(gi_bytes);
+        const idx_before_bytes = try Dir.cwd().readFileAlloc(io, repo.index_path, gpa, .limited(1024 * 1024));
+        defer gpa.free(idx_before_bytes);
+
+        // Bump `.gitignore` mtime by +2 seconds with identical bytes, then run `git update-index --refresh` / `git status` to rewrite index trailer.
+        const gi_file = try Dir.cwd().openFile(io, gi_ws, .{ .mode = .read_write, .follow_symlinks = false });
+        const gi_st = try gi_file.stat(io);
+        try gi_file.setTimestamps(io, .{
+            .access_timestamp = .unchanged,
+            .modify_timestamp = .{ .new = .fromNanoseconds(gi_st.mtime.toNanoseconds() + 2_000_000_000) },
+        });
+        gi_file.close(io);
+
+        var refresh_res = try git.runExtGit(gpa, io, eph_env, &.{"status"}, false);
+        defer refresh_res.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), refresh_res.exit_code);
+
+        const idx_after_bytes = try Dir.cwd().readFileAlloc(io, repo.index_path, gpa, .limited(1024 * 1024));
+        defer gpa.free(idx_after_bytes);
+        // Confirm the raw 20-byte Git index trailer genuinely changed on disk!
+        try std.testing.expect(!std.mem.eql(
+            u8,
+            idx_before_bytes[idx_before_bytes.len - 20 ..],
+            idx_after_bytes[idx_after_bytes.len - 20 ..],
+        ));
+    }
+
+    // Despite the raw 20-byte index trailer changing on disk, `computeFastStateDigest` stays 100% invariant on BOTH fast & slow paths!
+    const d_fast_after_refresh = try git.checkpoint.computeFastStateDigestMode(gpa, io, eph_env, &snap1.commit_sha, true);
+    const d_slow_after_refresh = try git.checkpoint.computeFastStateDigestMode(gpa, io, eph_env, &snap1.commit_sha, false);
+    try std.testing.expectEqualStrings(&d_fast_base.state_digest, &d_fast_after_refresh.state_digest);
+    try std.testing.expectEqualStrings(&d_fast_base.state_digest, &d_slow_after_refresh.state_digest);
+}

@@ -931,3 +931,361 @@ test "v2.0.2 pre-slot_key read-only open creates zero sidecars/migrations, NodeL
         }
     }
 }
+
+test "cgroup v2 pure parsers, HostEnvelope, static ceiling vs low-RAM circuit breaker, and domain_id isolation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Pure cgroup v2 parser helpers (exercised on both macOS and Linux).
+    try std.testing.expectEqualStrings(
+        "kubepods.slice/pod123/ctr_abc",
+        store.parseCgroupSelfRelPath("1:name=systemd:/\n0::/kubepods.slice/pod123/ctr_abc\n").?,
+    );
+    try std.testing.expectEqualStrings("", store.parseCgroupSelfRelPath("0::/\r\n").?);
+    try std.testing.expect(store.parseCgroupSelfRelPath("1:cpu:/docker/abc\n") == null);
+    try std.testing.expect(store.parseCgroupSelfRelPath("0::/kubepods/../escape\n") == null);
+
+    try std.testing.expect(store.parseCgroupCpuMax("max 100000\n") == null);
+    try std.testing.expectEqual(@as(?u32, 2), store.parseCgroupCpuMax("200000 100000\n"));
+    try std.testing.expectEqual(@as(?u32, 3), store.parseCgroupCpuMax("250000 100000\n"));
+    try std.testing.expectEqual(@as(?u32, 1), store.parseCgroupCpuMax("50000 100000\n"));
+    try std.testing.expect(store.parseCgroupCpuMax("0 100000") == null);
+    try std.testing.expect(store.parseCgroupCpuMax("100000 0") == null);
+
+    try std.testing.expect(store.parseCgroupMemoryMax("max\n") == null);
+    try std.testing.expectEqual(@as(?u64, 4_294_967_296), store.parseCgroupMemoryMax("4294967296\n"));
+    try std.testing.expect(store.parseCgroupMemoryMax("9223372036854771712\n") == null);
+
+    const mem_stat = "anon 104857600\nfile 524288000\ninactive_file 419430400\nactive_file 104857600\n";
+    try std.testing.expectEqual(@as(?u64, 419_430_400), store.parseCgroupInactiveFileBytes(mem_stat));
+
+    const mem_events = "low 0\nhigh 0\nmax 9\noom 12\noom_kill 7\noom_group_kill 1\n";
+    try std.testing.expectEqual(@as(?u64, 7), store.parseCgroupOomKills(mem_events));
+
+    const psi = "some avg10=14.25 avg60=3.10 avg300=0.50 total=999\nfull avg10=1.50 avg60=0.10 avg300=0.00 total=12\n";
+    try std.testing.expectApproxEqAbs(@as(f32, 14.25), store.parsePsiSomeAvg10(psi).?, 0.001);
+
+    const env = store.probeHostEnvelope();
+    try std.testing.expect(env.effective_cpus >= 1);
+    try std.testing.expect(env.max_ram_mb >= 1);
+    try std.testing.expect(env.avail_ram_mb <= env.max_ram_mb);
+    _ = store.probeContainerOomKills();
+
+    const dom1 = store.currentKernelDomainId();
+    const dom2 = store.currentKernelDomainId();
+    try std.testing.expect(dom1.len > 0 and dom1.len <= 96);
+    try std.testing.expectEqualStrings(dom1, dom2);
+
+    // 2. domain_id partitioning across containers + raw-SQL `domain_id = ''` visibility + unmigrated v2.0.2 read-only compatibility.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const locks_dir = try std.Io.Dir.path.join(gpa, &.{ root, "dom_locks" });
+    defer gpa.free(locks_dir);
+
+    var db = try Db.openMemory();
+    defer db.close();
+    try db.initHostResourcesSchema();
+
+    // Insert dead-PID rows belonging to ANOTHER container domain (`other-boot:4242`) that would otherwise saturate max_jobs=2 & lock `gpu` cap=1.
+    try db.exec(
+        \\INSERT INTO build_slot_leases (owner_token, holder_pid, pid_start_time_ms, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms, lease_mode, domain_id)
+        \\VALUES ('tok_other_ctr', 999999991, 1000, 2, 1800, 1, 1, 'pooled', 'other-boot:4242');
+        \\INSERT INTO resource_locks (resource_name, count_granted, capacity_hint, owner_token, holder_pid, pid_start_time_ms, acquired_at_ms, heartbeat_at_ms, domain_id)
+        \\VALUES ('gpu', 1, 1, 'tok_other_ctr', 999999991, 1000, 1, 1, 'other-boot:4242');
+    );
+
+    // Foreign-domain rows must NEVER be falsely reclaimed, listed, or counted against local capacity!
+    try std.testing.expectEqual(@as(u64, 0), try store.reclaimDeadBuildSlotsLocked(gpa, io, &db, locks_dir));
+    try std.testing.expectEqual(@as(u64, 0), try store.reclaimDeadResourceLocksLocked(gpa, io, &db, locks_dir));
+    try std.testing.expect(!(try store.hasActiveResourceLocks(&db, "tok_other_ctr")));
+
+    var acq = try store.acquireBuildSlotAndLocks(gpa, io, &db, locks_dir, .{
+        .owner_token = "tok_this_ctr",
+        .requested_jobs = 2,
+        .global_max_jobs_override = 2,
+        .locks = &.{.{ .name = "gpu", .count = 1, .capacity = 1 }},
+        .timeout_ms = 50,
+        .lock_timeout_ms = 50,
+    });
+    defer acq.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 2), acq.slot.?.jobs_granted);
+
+    const visible_slots = try store.listActiveBuildSlots(gpa, &db);
+    defer store.freeRecords(store.BuildSlotLeaseRecord, gpa, visible_slots);
+    try std.testing.expectEqual(@as(usize, 1), visible_slots.len);
+    try std.testing.expectEqualStrings(dom1, visible_slots[0].domain_id);
+
+    const visible_locks = try store.listActiveResourceLocks(gpa, &db);
+    defer store.freeRecords(store.ResourceLockRecord, gpa, visible_locks);
+    try std.testing.expectEqual(@as(usize, 1), visible_locks.len);
+    try std.testing.expectEqualStrings(dom1, visible_locks[0].domain_id);
+
+    try store.releaseResourceLocks(io, &db, locks_dir, acq.lock_ids);
+    try store.releaseBuildSlot(io, &db, locks_dir, acq.slot.?.slot_id);
+
+    // Foreign container rows are STILL intact in SQLite after local acquire + reclaim + release!
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM build_slot_leases WHERE domain_id = 'other-boot:4242';"));
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM resource_locks WHERE domain_id = 'other-boot:4242';"));
+
+    // Raw-SQL test rows (`domain_id = ''`) remain visible and reclaimable in the current domain.
+    try db.exec("INSERT INTO build_slot_leases (owner_token, holder_pid, pid_start_time_ms, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms) VALUES ('tok_raw_empty', 999999992, 1000, 1, 900, 1, 1);");
+    try std.testing.expectEqual(@as(u64, 1), try store.reclaimDeadBuildSlotsLocked(gpa, io, &db, locks_dir));
+
+    // Unmigrated v2.0.2 read-only `resources.db` lacking `domain_id` on `resource_locks` and `build_slot_leases`.
+    const v202_res_z = try std.Io.Dir.path.joinZ(gpa, &.{ root, "v202_res.db" });
+    defer gpa.free(v202_res_z);
+    {
+        var w = try Db.openFile(v202_res_z);
+        defer w.close();
+        try w.exec(
+            \\CREATE TABLE build_slot_leases (slot_id INTEGER PRIMARY KEY AUTOINCREMENT, owner_token TEXT, holder_pid INTEGER NOT NULL, pid_start_time_ms INTEGER NOT NULL, holder_pgid INTEGER NOT NULL DEFAULT 0, pgid_start_time_ms INTEGER NOT NULL DEFAULT 0, jobs_granted INTEGER NOT NULL, mem_budget_mb INTEGER NOT NULL, acquired_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER NOT NULL, lease_mode TEXT NOT NULL DEFAULT 'pooled');
+            \\CREATE TABLE resource_locks (lock_id INTEGER PRIMARY KEY AUTOINCREMENT, resource_name TEXT NOT NULL, count_granted INTEGER NOT NULL, capacity_hint INTEGER NOT NULL, owner_token TEXT, holder_pid INTEGER NOT NULL, pid_start_time_ms INTEGER NOT NULL, holder_pgid INTEGER NOT NULL DEFAULT 0, pgid_start_time_ms INTEGER NOT NULL DEFAULT 0, acquired_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER NOT NULL);
+            \\INSERT INTO build_slot_leases (owner_token, holder_pid, pid_start_time_ms, jobs_granted, mem_budget_mb, acquired_at_ms, heartbeat_at_ms) VALUES ('tok_v202', 1, 0, 2, 1800, 10, 10);
+            \\INSERT INTO resource_locks (resource_name, count_granted, capacity_hint, owner_token, holder_pid, pid_start_time_ms, acquired_at_ms, heartbeat_at_ms) VALUES ('db', 1, 1, 'tok_v202', 1, 0, 10, 10);
+            \\PRAGMA user_version = 1;
+        );
+    }
+    {
+        var ro = try Db.openFileReadOnly(v202_res_z);
+        defer ro.close();
+        const s_ro = try store.listActiveBuildSlotsReadOnly(gpa, &ro);
+        defer store.freeRecords(store.BuildSlotLeaseRecord, gpa, s_ro);
+        try std.testing.expectEqual(@as(usize, 1), s_ro.len);
+        try std.testing.expectEqualStrings("", s_ro[0].domain_id);
+
+        const l_ro = try store.listActiveResourceLocksReadOnly(gpa, &ro);
+        defer store.freeRecords(store.ResourceLockRecord, gpa, l_ro);
+        try std.testing.expectEqual(@as(usize, 1), l_ro.len);
+        try std.testing.expectEqualStrings("", l_ro[0].domain_id);
+    }
+}
+
+test "Step ledger: redaction, cmd_id, 500-row digest-preserving prune, snap bridge, dead-PID lost resolution, multi-hop lineage, and orphan GC" {
+    const gpa = std.testing.allocator;
+
+    // 1. sanitizeCommandPreview & computeCommandId.
+    const prev1 = try store.sanitizeCommandPreview(gpa, &.{ "env", "API_TOKEN=super_secret", "FOO_2=bar", "zig", "build", "-Dflag=keep_me" });
+    defer gpa.free(prev1);
+    try std.testing.expectEqualStrings("env API_TOKEN=*** FOO_2=*** zig build -Dflag=keep_me", prev1);
+
+    const long_arg = "a" ** 300;
+    const prev_long = try store.sanitizeCommandPreview(gpa, &.{ "SECRET=hide", "echo", long_arg });
+    defer gpa.free(prev_long);
+    try std.testing.expectEqual(@as(usize, 240), prev_long.len);
+    try std.testing.expect(std.mem.startsWith(u8, prev_long, "SECRET=*** echo aaaa"));
+
+    const id1 = store.computeCommandId(&.{ "KEY=a", "cargo", "test" });
+    const id2 = store.computeCommandId(&.{ "KEY=b", "cargo", "test" });
+    const id_boundary_a = store.computeCommandId(&.{ "a b", "c" });
+    const id_boundary_b = store.computeCommandId(&.{ "a", "b c" });
+    try std.testing.expect(!std.mem.eql(u8, &id1, &id2));
+    try std.testing.expect(!std.mem.eql(u8, &id_boundary_a, &id_boundary_b));
+
+    // 2. Step lifecycle, observed steps across `snap` bridge, and dead-PID `.running` -> `.lost`.
+    var db = try Db.openMemory();
+    defer db.close();
+    const repo_id = try setupMatrixRepo(&db);
+    try insertWsInState(&db, &repo_id, "ws_root", "root", .ready, 0);
+    try insertWsInState(&db, &repo_id, "ws_child", "child", .ready, 1);
+
+    try store.recordCompletedStep(&db, .{
+        .step_id = "st_r_create",
+        .repo_id = &repo_id,
+        .node_id = "ws_root",
+        .act = .create,
+        .after_digest = sha_a,
+        .snapshot_sha = sha_a,
+        .seed_ms = 3,
+        .seed_json = "{\"warm\":\"hit\"}",
+        .started_at_ms = 100,
+        .ended_at_ms = 105,
+    });
+
+    // Green non-mutating exec on dirty state, followed by mutating exec (excluded), crashed exec (.lost), live running exec, and snap!
+    const dirty_d = "dirty:0123456789abcdef0123456789abcdef01";
+    try store.beginExecStep(&db, .{
+        .step_id = "st_r_green",
+        .repo_id = &repo_id,
+        .node_id = "ws_root",
+        .origin_step_id = "st_r_create",
+        .before_digest = dirty_d,
+        .cmd_preview = "zig build test",
+        .cmd_id = &id1,
+        .jobs_granted = 4,
+        .wait_ms = 2,
+        .started_at_ms = 200,
+    });
+    try store.finishExecStep(&db, .{
+        .step_id = "st_r_green",
+        .after_digest = dirty_d,
+        .exit_code = 0,
+        .run_ms = 150,
+        .cpu_ms = 420,
+        .max_proc_rss_mb = 128,
+        .oom_kills_during = 0,
+        .ended_at_ms = 350,
+    });
+    try std.testing.expectError(error.StateConflict, store.finishExecStep(&db, .{ .step_id = "st_r_green", .ended_at_ms = 351 }));
+
+    // Mutating exec (`before_digest != after_digest`) must NOT count as observing `dirty_d`.
+    try store.recordCompletedStep(&db, .{
+        .step_id = "st_r_mut",
+        .repo_id = &repo_id,
+        .node_id = "ws_root",
+        .act = .exec,
+        .before_digest = sha_a,
+        .after_digest = dirty_d,
+        .exit_code = 0,
+        .started_at_ms = 150,
+        .ended_at_ms = 160,
+    });
+
+    // Crashed running exec with dead PID -> resolved to `.lost`.
+    try store.beginExecStep(&db, .{
+        .step_id = "st_r_crashed",
+        .repo_id = &repo_id,
+        .node_id = "ws_root",
+        .holder_pid = 999_999_993,
+        .pid_start_time_ms = 1000,
+        .before_digest = dirty_d,
+        .cmd_preview = "cargo test",
+        .started_at_ms = 360,
+    });
+
+    // Snap transitions `dirty_d` -> `sha_b`.
+    try store.recordCompletedStep(&db, .{
+        .step_id = "st_r_snap1",
+        .repo_id = &repo_id,
+        .node_id = "ws_root",
+        .act = .snap,
+        .before_digest = dirty_d,
+        .after_digest = sha_b,
+        .snapshot_sha = sha_b,
+        .started_at_ms = 400,
+        .ended_at_ms = 405,
+    });
+
+    // Post-fork step on `ws_root` (must NOT appear in `ws_child` lineage forked at `st_r_snap1`!).
+    try store.recordCompletedStep(&db, .{
+        .step_id = "st_r_postfork",
+        .repo_id = &repo_id,
+        .node_id = "ws_root",
+        .act = .@"export",
+        .before_digest = sha_b,
+        .after_digest = sha_b,
+        .started_at_ms = 900,
+        .ended_at_ms = 905,
+    });
+
+    const obs = try store.listObservedStepsForDigest(gpa, &db, "ws_root", sha_b);
+    defer store.freeRecords(store.StepRecord, gpa, obs);
+    try std.testing.expectEqual(@as(usize, 2), obs.len);
+    try std.testing.expectEqualStrings("st_r_crashed", obs[0].step_id);
+    try std.testing.expectEqual(store.StepStatus.lost, obs[0].status);
+    try std.testing.expectEqualStrings("st_r_green", obs[1].step_id);
+    try std.testing.expectEqual(store.StepStatus.done, obs[1].status);
+    try std.testing.expectEqual(@as(?i64, 0), obs[1].exit_code);
+
+    // 3. Causal lineage across `origin_step_id` + cycle / 32-hop depth guard.
+    try store.recordCompletedStep(&db, .{
+        .step_id = "st_c_create",
+        .repo_id = &repo_id,
+        .node_id = "ws_child",
+        .origin_step_id = "st_r_snap1",
+        .act = .create,
+        .after_digest = sha_b,
+        .started_at_ms = 500,
+        .ended_at_ms = 502,
+    });
+    try store.recordCompletedStep(&db, .{
+        .step_id = "st_c_restore",
+        .repo_id = &repo_id,
+        .node_id = "ws_child",
+        .origin_step_id = "st_c_create",
+        .act = .restore,
+        .before_digest = sha_b,
+        .after_digest = sha_a,
+        .started_at_ms = 600,
+        .ended_at_ms = 605,
+    });
+
+    const latest_c = (try store.latestStepIdForNode(gpa, &db, "ws_child")).?;
+    defer gpa.free(latest_c);
+    try std.testing.expectEqualStrings("st_c_restore", latest_c);
+
+    const lineage = try store.traceLineageSteps(gpa, &db, "ws_child", 20);
+    defer store.freeRecords(store.StepRecord, gpa, lineage);
+    try std.testing.expectEqual(@as(usize, 7), lineage.len);
+    try std.testing.expectEqualStrings("st_c_restore", lineage[0].step_id);
+    try std.testing.expectEqualStrings("st_c_create", lineage[1].step_id);
+    try std.testing.expectEqualStrings("st_r_snap1", lineage[2].step_id);
+    try std.testing.expectEqualStrings("st_r_create", lineage[6].step_id);
+    for (lineage) |sr| try std.testing.expect(!std.mem.eql(u8, sr.step_id, "st_r_postfork"));
+
+    // Adversarial cycle (`ws_cyc_a <-> ws_cyc_b`) and 40-hop chain (> 32 guard).
+    try store.recordCompletedStep(&db, .{ .step_id = "cyc_a", .repo_id = &repo_id, .node_id = "ws_cyc_a", .origin_step_id = "cyc_b", .act = .create, .started_at_ms = 10 });
+    try store.recordCompletedStep(&db, .{ .step_id = "cyc_b", .repo_id = &repo_id, .node_id = "ws_cyc_b", .origin_step_id = "cyc_a", .act = .create, .started_at_ms = 20 });
+    const cyc_lin = try store.traceLineageSteps(gpa, &db, "ws_cyc_a", 50);
+    defer store.freeRecords(store.StepRecord, gpa, cyc_lin);
+    try std.testing.expectEqual(@as(usize, 2), cyc_lin.len);
+
+    var prev_step_buf: [32]u8 = undefined;
+    var prev_step: ?[]const u8 = null;
+    for (0..36) |hop| {
+        var sid_buf: [32]u8 = undefined;
+        var nid_buf: [32]u8 = undefined;
+        const sid = try std.fmt.bufPrint(&sid_buf, "st_hop_{d}", .{hop});
+        const nid = try std.fmt.bufPrint(&nid_buf, "ws_hop_{d}", .{hop});
+        try store.recordCompletedStep(&db, .{
+            .step_id = sid,
+            .repo_id = &repo_id,
+            .node_id = nid,
+            .origin_step_id = prev_step,
+            .act = .create,
+            .started_at_ms = @intCast(1000 + hop),
+        });
+        @memcpy(prev_step_buf[0..sid.len], sid);
+        prev_step = prev_step_buf[0..sid.len];
+    }
+    const deep_lin = try store.traceLineageSteps(gpa, &db, "ws_hop_35", 100);
+    defer store.freeRecords(store.StepRecord, gpa, deep_lin);
+    try std.testing.expectEqual(@as(usize, 32), deep_lin.len);
+
+    // 4. `finishExecStep` auto-prunes beyond 500 finished exec rows while preserving latest `exit_code == 0` per distinct `after_digest` and active `running` rows!
+    try insertWsInState(&db, &repo_id, "ws_prune", "prune", .ready, 2);
+    // Oldest #0: unique green digest -> MUST survive beyond newest 500!
+    try store.recordCompletedStep(&db, .{ .step_id = "st_p_green_uniq", .repo_id = &repo_id, .node_id = "ws_prune", .act = .exec, .after_digest = "d_uniq_green", .exit_code = 0, .started_at_ms = 1, .ended_at_ms = 2 });
+    // Oldest #1 and #2: duplicate green digest -> only #2 (`st_p_green_dup_latest`) MUST survive!
+    try store.recordCompletedStep(&db, .{ .step_id = "st_p_green_dup_old", .repo_id = &repo_id, .node_id = "ws_prune", .act = .exec, .after_digest = "d_dup_green", .exit_code = 0, .started_at_ms = 3, .ended_at_ms = 4 });
+    try store.recordCompletedStep(&db, .{ .step_id = "st_p_green_dup_latest", .repo_id = &repo_id, .node_id = "ws_prune", .act = .exec, .after_digest = "d_dup_green", .exit_code = 0, .started_at_ms = 5, .ended_at_ms = 6 });
+    // Oldest #3: failed digest (`exit_code = 1`) -> MUST be pruned!
+    try store.recordCompletedStep(&db, .{ .step_id = "st_p_red_old", .repo_id = &repo_id, .node_id = "ws_prune", .act = .exec, .after_digest = "d_red_old", .exit_code = 1, .started_at_ms = 7, .ended_at_ms = 8 });
+    // Old running row -> MUST survive!
+    try store.beginExecStep(&db, .{ .step_id = "st_p_running", .repo_id = &repo_id, .node_id = "ws_prune", .before_digest = sha_a, .started_at_ms = 9 });
+
+    for (0..499) |idx| {
+        var sbuf: [32]u8 = undefined;
+        const sid = try std.fmt.bufPrint(&sbuf, "st_p_bulk_{d}", .{idx});
+        try store.recordCompletedStep(&db, .{ .step_id = sid, .repo_id = &repo_id, .node_id = "ws_prune", .act = .exec, .after_digest = sha_c, .exit_code = 1, .started_at_ms = @intCast(100 + idx), .ended_at_ms = @intCast(101 + idx) });
+    }
+    // 500th newest finished exec via `beginExecStep` + `finishExecStep` triggers `pruneWorkspaceExecSteps(db, "ws_prune", 500)`.
+    try store.beginExecStep(&db, .{ .step_id = "st_p_trigger", .repo_id = &repo_id, .node_id = "ws_prune", .before_digest = sha_c, .started_at_ms = 999 });
+    try store.finishExecStep(&db, .{ .step_id = "st_p_trigger", .after_digest = sha_c, .exit_code = 1, .ended_at_ms = 1000 });
+
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM steps WHERE step_id = 'st_p_green_uniq';"));
+    try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM steps WHERE step_id = 'st_p_green_dup_old';"));
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM steps WHERE step_id = 'st_p_green_dup_latest';"));
+    try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM steps WHERE step_id = 'st_p_red_old';"));
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM steps WHERE step_id = 'st_p_running';"));
+    // Total on ws_prune: 500 newest finished + 2 protected older green digests + 1 running = 503.
+    try std.testing.expectEqual(@as(i64, 503), try db.queryInt("SELECT COUNT(*) FROM steps WHERE node_id = 'ws_prune';"));
+
+    // 5. `purgeOrphanSteps` deletes orphan steps older than cutoff while keeping live workspace steps and newer orphan steps.
+    const purged_steps = try store.purgeOrphanSteps(&db, 1020);
+    // `cyc_a` (10), `cyc_b` (20), and `ws_hop_0..ws_hop_19` (1000..1019) are orphans (`NOT IN workspaces`) with `started_at_ms < 1020` -> 22 rows purged!
+    try std.testing.expectEqual(@as(u64, 22), purged_steps);
+    try std.testing.expectEqual(@as(i64, 16), try db.queryInt("SELECT COUNT(*) FROM steps WHERE node_id LIKE 'ws_hop_%';"));
+    try std.testing.expectEqual(@as(i64, 503), try db.queryInt("SELECT COUNT(*) FROM steps WHERE node_id = 'ws_prune';"));
+}

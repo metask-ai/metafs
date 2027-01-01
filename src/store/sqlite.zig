@@ -197,7 +197,8 @@ const resource_locks_ddl: [:0]const u8 =
     \\    count_granted INTEGER NOT NULL CHECK (count_granted > 0), capacity_hint INTEGER NOT NULL CHECK (capacity_hint > 0),
     \\    owner_token TEXT, holder_pid INTEGER NOT NULL, pid_start_time_ms INTEGER NOT NULL,
     \\    holder_pgid INTEGER NOT NULL DEFAULT 0, pgid_start_time_ms INTEGER NOT NULL DEFAULT 0,
-    \\    acquired_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER NOT NULL
+    \\    acquired_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER NOT NULL,
+    \\    domain_id TEXT NOT NULL DEFAULT ''
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_resource_locks_name ON resource_locks(resource_name);
     \\CREATE INDEX IF NOT EXISTS idx_resource_locks_pid ON resource_locks(holder_pid, pid_start_time_ms);
@@ -211,7 +212,8 @@ const host_resources_ddl: [:0]const u8 =
     \\    holder_pgid INTEGER NOT NULL DEFAULT 0, pgid_start_time_ms INTEGER NOT NULL DEFAULT 0,
     \\    jobs_granted INTEGER NOT NULL CHECK (jobs_granted > 0), mem_budget_mb INTEGER NOT NULL CHECK (mem_budget_mb >= 0),
     \\    acquired_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER NOT NULL,
-    \\    lease_mode TEXT NOT NULL DEFAULT 'pooled' CHECK (lease_mode IN ('pooled', 'unpooled'))
+    \\    lease_mode TEXT NOT NULL DEFAULT 'pooled' CHECK (lease_mode IN ('pooled', 'unpooled')),
+    \\    domain_id TEXT NOT NULL DEFAULT ''
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_build_slots_pid ON build_slot_leases(holder_pid, pid_start_time_ms);
     \\CREATE INDEX IF NOT EXISTS idx_build_slots_owner ON build_slot_leases(owner_token) WHERE owner_token IS NOT NULL;
@@ -225,7 +227,25 @@ const host_resources_ddl: [:0]const u8 =
     \\CREATE TABLE IF NOT EXISTS global_config (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
 ;
 
-/// Complete schema v2 DDL (`PRAGMA user_version = 5`, 11 tables).
+const steps_ddl: [:0]const u8 =
+    \\CREATE TABLE IF NOT EXISTS steps (
+    \\    step_id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, node_id TEXT NOT NULL,
+    \\    origin_step_id TEXT,
+    \\    act TEXT NOT NULL CHECK (act IN ('create', 'snap', 'restore', 'exec', 'export')),
+    \\    status TEXT NOT NULL CHECK (status IN ('running', 'done', 'lost')),
+    \\    holder_pid INTEGER NOT NULL DEFAULT 0, pid_start_time_ms INTEGER NOT NULL DEFAULT 0,
+    \\    before_digest TEXT, after_digest TEXT, snapshot_sha TEXT,
+    \\    cmd_preview TEXT, cmd_id TEXT,
+    \\    exit_code INTEGER, term_signal INTEGER, jobs_granted INTEGER,
+    \\    wait_ms INTEGER, seed_ms INTEGER, run_ms INTEGER, cpu_ms INTEGER,
+    \\    max_proc_rss_mb INTEGER, oom_kills_during INTEGER,
+    \\    seed_json TEXT, started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_steps_node_time ON steps(node_id, started_at_ms DESC);
+    \\CREATE INDEX IF NOT EXISTS idx_steps_node_after ON steps(node_id, act, after_digest);
+;
+
+/// Complete schema v2 DDL (`PRAGMA user_version = 5`, 13 tables).
 pub const schema_v2_sql: [:0]const u8 =
     \\CREATE TABLE IF NOT EXISTS repos (
     \\    repo_id TEXT PRIMARY KEY, host_root_path TEXT NOT NULL UNIQUE,
@@ -310,7 +330,7 @@ pub const schema_v2_sql: [:0]const u8 =
     \\    slot_released INTEGER, created_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER NOT NULL, deleted_by_op_id TEXT
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_deleted_workspaces_repo_name ON deleted_workspaces(repo_id, name, deleted_at_ms DESC);
-;
+++ "\n" ++ steps_ddl;
 
 fn mapStepError(rc: c_int) Error {
     return switch (rc & 0xff) {
@@ -907,6 +927,7 @@ pub const Db = struct {
 
     pub const resource_locks_schema_sql: [:0]const u8 = resource_locks_ddl;
     pub const host_resources_schema_sql: [:0]const u8 = host_resources_ddl;
+    pub const steps_schema_sql: [:0]const u8 = steps_ddl;
 
     fn openRaw(filename: [*:0]const u8, flags: c_int, vfs: ?[*:0]const u8) Error!Db {
         var handle: ?*sqlite3 = null;
@@ -1199,7 +1220,9 @@ pub const Db = struct {
         const uv = try self.getUserVersion();
         if (uv > 1) return error.UnsupportedFutureSchema;
         if (uv == 1 and (try self.hasAllTables(core_tables)) and (try self.hasTable("resource_locks")) and
-            (try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"))) return;
+            (try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key")) and
+            (try self.hasColumn("PRAGMA table_info(build_slot_leases);", "domain_id")) and
+            (try self.hasColumn("PRAGMA table_info(resource_locks);", "domain_id"))) return;
 
         try self.beginImmediate();
         var committed = false;
@@ -1212,6 +1235,12 @@ pub const Db = struct {
             if (!(try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"))) {
                 try self.exec("ALTER TABLE host_resource_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
             }
+            if (!(try self.hasColumn("PRAGMA table_info(build_slot_leases);", "domain_id"))) {
+                try self.exec("ALTER TABLE build_slot_leases ADD COLUMN domain_id TEXT NOT NULL DEFAULT '';");
+            }
+            if (!(try self.hasColumn("PRAGMA table_info(resource_locks);", "domain_id"))) {
+                try self.exec("ALTER TABLE resource_locks ADD COLUMN domain_id TEXT NOT NULL DEFAULT '';");
+            }
             try self.commit();
             committed = true;
             return;
@@ -1220,6 +1249,12 @@ pub const Db = struct {
         try self.exec(host_resources_schema_sql);
         if (!(try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"))) {
             try self.exec("ALTER TABLE host_resource_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
+        }
+        if (!(try self.hasColumn("PRAGMA table_info(build_slot_leases);", "domain_id"))) {
+            try self.exec("ALTER TABLE build_slot_leases ADD COLUMN domain_id TEXT NOT NULL DEFAULT '';");
+        }
+        if (!(try self.hasColumn("PRAGMA table_info(resource_locks);", "domain_id"))) {
+            try self.exec("ALTER TABLE resource_locks ADD COLUMN domain_id TEXT NOT NULL DEFAULT '';");
         }
         try self.exec("PRAGMA user_version = 1;");
         try self.commit();
@@ -1239,8 +1274,11 @@ pub const Db = struct {
         if (uv > 5) return error.UnsupportedFutureSchema;
         if (uv != 0 and uv != 5) return error.UnsupportedLegacySchema;
         if (uv == 5 and (try self.hasAllTables(v202_tables)) and (try self.hasTable("resource_locks")) and
+            (try self.hasTable("steps")) and
             (try self.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key")) and
-            (try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"))) return;
+            (try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key")) and
+            (try self.hasColumn("PRAGMA table_info(build_slot_leases);", "domain_id")) and
+            (try self.hasColumn("PRAGMA table_info(resource_locks);", "domain_id"))) return;
 
         try self.beginImmediate();
         var committed = false;
@@ -1250,11 +1288,18 @@ pub const Db = struct {
         if (tx_uv > 5) return error.UnsupportedFutureSchema;
         if (tx_uv == 5 and (try self.hasAllTables(v202_tables))) {
             if (!(try self.hasTable("resource_locks"))) try self.exec(resource_locks_schema_sql);
+            if (!(try self.hasTable("steps"))) try self.exec(steps_schema_sql);
             if (!(try self.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key"))) {
                 try self.exec("ALTER TABLE project_slot_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
             }
             if (!(try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"))) {
                 try self.exec("ALTER TABLE host_resource_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
+            }
+            if (!(try self.hasColumn("PRAGMA table_info(build_slot_leases);", "domain_id"))) {
+                try self.exec("ALTER TABLE build_slot_leases ADD COLUMN domain_id TEXT NOT NULL DEFAULT '';");
+            }
+            if (!(try self.hasColumn("PRAGMA table_info(resource_locks);", "domain_id"))) {
+                try self.exec("ALTER TABLE resource_locks ADD COLUMN domain_id TEXT NOT NULL DEFAULT '';");
             }
             try self.commit();
             committed = true;
@@ -1294,7 +1339,10 @@ test "v2.0.2 read-only schema validation and serialized BEGIN IMMEDIATE migratio
         defer sdb.close();
         try sdb.initSchemaV2();
         try sdb.exec(
+            \\DROP TABLE steps;
             \\DROP TABLE resource_locks;
+            \\DROP TABLE build_slot_leases;
+            \\CREATE TABLE build_slot_leases (slot_id INTEGER PRIMARY KEY AUTOINCREMENT, owner_token TEXT, holder_pid INTEGER NOT NULL, pid_start_time_ms INTEGER NOT NULL, holder_pgid INTEGER NOT NULL DEFAULT 0, pgid_start_time_ms INTEGER NOT NULL DEFAULT 0, jobs_granted INTEGER NOT NULL, mem_budget_mb INTEGER NOT NULL, acquired_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER NOT NULL, lease_mode TEXT NOT NULL DEFAULT 'pooled');
             \\DROP TABLE project_slot_allocations;
             \\CREATE TABLE project_slot_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, node_id TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
             \\DROP TABLE host_resource_allocations;
@@ -1307,6 +1355,8 @@ test "v2.0.2 read-only schema validation and serialized BEGIN IMMEDIATE migratio
         defer ro.db.close();
         try ro.db.validateSchemaV2ReadOnly();
         try std.testing.expect(!(try ro.db.hasTable("resource_locks")));
+        try std.testing.expect(!(try ro.db.hasTable("steps")));
+        try std.testing.expect(!(try ro.db.hasColumn("PRAGMA table_info(build_slot_leases);", "domain_id")));
         try std.testing.expect(!(try ro.db.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key")));
     }
     {
@@ -1315,6 +1365,8 @@ test "v2.0.2 read-only schema validation and serialized BEGIN IMMEDIATE migratio
         try rdb.initHostResourcesSchema();
         try rdb.exec(
             \\DROP TABLE resource_locks;
+            \\DROP TABLE build_slot_leases;
+            \\CREATE TABLE build_slot_leases (slot_id INTEGER PRIMARY KEY AUTOINCREMENT, owner_token TEXT, holder_pid INTEGER NOT NULL, pid_start_time_ms INTEGER NOT NULL, holder_pgid INTEGER NOT NULL DEFAULT 0, pgid_start_time_ms INTEGER NOT NULL DEFAULT 0, jobs_granted INTEGER NOT NULL, mem_budget_mb INTEGER NOT NULL, acquired_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER NOT NULL, lease_mode TEXT NOT NULL DEFAULT 'pooled');
             \\DROP TABLE host_resource_allocations;
             \\CREATE TABLE host_resource_allocations (pool_name TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT NOT NULL, owner_token TEXT NOT NULL, allocated_at_ms INTEGER NOT NULL, PRIMARY KEY (pool_name, item_key));
         );
@@ -1365,8 +1417,15 @@ test "v2.0.2 read-only schema validation and serialized BEGIN IMMEDIATE migratio
     var sdb = try Db.openFile(sdb_z);
     defer sdb.close();
     try std.testing.expect(try sdb.hasTable("resource_locks"));
+    try std.testing.expect(try sdb.hasTable("steps"));
+    try std.testing.expect(try sdb.hasColumn("PRAGMA table_info(build_slot_leases);", "domain_id"));
+    try std.testing.expect(try sdb.hasColumn("PRAGMA table_info(resource_locks);", "domain_id"));
     try std.testing.expect(try sdb.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key"));
     try std.testing.expect(try sdb.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key"));
+    var rdb2 = try Db.openFile(rdb_z);
+    defer rdb2.close();
+    try std.testing.expect(try rdb2.hasColumn("PRAGMA table_info(build_slot_leases);", "domain_id"));
+    try std.testing.expect(try rdb2.hasColumn("PRAGMA table_info(resource_locks);", "domain_id"));
 }
 
 test "metafs-ro-wal: 0o555 uncheckpointed WAL without -shm, mid-open WAL unlink ENOENT, and fail-closed WAL symlinks / 0o000" {

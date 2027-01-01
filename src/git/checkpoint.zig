@@ -1,11 +1,14 @@
 //! Read-only tree SHA / diff inspection and mutating checkpoint creation (DESIGN.md §5.4).
 
+const builtin = @import("builtin");
 const std = @import("std");
 const base = @import("base.zig");
 const index_fast = @import("index_fast.zig");
 const refs = @import("refs.zig");
 const runner = @import("runner.zig");
+const worktree_fd = @import("worktree_fd.zig");
 const Io = std.Io;
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const max_argv_path_bytes: usize = 64 * 1024;
 
@@ -85,6 +88,161 @@ pub const CheckpointResult = struct {
     }
 };
 
+pub const FastStateDigest = struct {
+    state_digest: [40]u8,
+    cursor_tree_sha: [40]u8,
+    changed_since_cursor: u32,
+    is_clean_at_cursor: bool,
+};
+
+const DigestChange = struct { rel_path: []const u8, tag: u8 };
+
+fn collectNonIgnoredUntrackedFiles(allocator: std.mem.Allocator, io: Io, work_tree: []const u8, untracked: []const index_fast.UntrackedCandidate, ci: *const runner.CheckIgnoreBatchResult, out_files: ?*std.ArrayList([]const u8)) !bool {
+    for (ci.non_ignored) |ni| {
+        var is_dir = false;
+        for (untracked) |u| if (std.mem.eql(u8, u.rel_path, ni)) {
+            is_dir = u.is_dir;
+            break;
+        };
+        if (is_dir) {
+            if (!isWorkTreeSubDirEmpty(io, work_tree, ni)) return false;
+        } else if (out_files) |out| {
+            try out.append(allocator, ni);
+        } else return false;
+    }
+    return true;
+}
+
+fn filterScanUntracked(allocator: std.mem.Allocator, io: Io, env: runner.GitEnv, untracked: []const index_fast.UntrackedCandidate, out_files: ?*std.ArrayList([]const u8)) !bool {
+    if (untracked.len == 0) return true;
+    const cands = try buildIgnoreCandidates(allocator, untracked);
+    defer if (cands.len > 0) allocator.free(cands);
+    var ci = try runner.checkIgnoreBatch(allocator, io, env, cands);
+    defer ci.deinit(allocator);
+    return if (ci.all_ignored) true else collectNonIgnoredUntrackedFiles(allocator, io, env.work_tree, untracked, &ci, out_files);
+}
+
+fn hashCanonicalChange(hasher: *Sha256, io: Io, root_dir: ?Io.Dir, item: DigestChange) void {
+    var hdr: [5]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], @intCast(@min(item.rel_path.len, std.math.maxInt(u32))), .little);
+    hdr[4] = item.tag;
+    hasher.update(&hdr);
+    hasher.update(item.rel_path);
+    var meta: [28]u8 = .{0} ** 28;
+    if (item.tag != 'D') if (root_dir) |rd| if (worktree_fd.statRelAtRootNoFollow(io, rd, item.rel_path)) |st| {
+        const perm: u32 = if (comptime builtin.os.tag == .windows) 0 else @intCast(st.permissions.toMode());
+        const mode_kind_exec: u32 = switch (st.kind) {
+            .file => if ((perm & 0o100) != 0) 0o100755 else 0o100644,
+            .sym_link => 0o120000,
+            else => @as(u32, @intFromEnum(st.kind)) + 1,
+        };
+        std.mem.writeInt(u32, meta[0..4], mode_kind_exec, .little);
+        std.mem.writeInt(u64, meta[4..12], st.size, .little);
+        std.mem.writeInt(i128, meta[12..28], st.mtime.toNanoseconds(), .little);
+        hasher.update(&meta);
+        if (st.kind == .sym_link) if (worktree_fd.openParentDirNoFollow(io, rd, item.rel_path)) |ph_val| {
+            var ph = ph_val;
+            defer ph.deinit(io);
+            var link_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+            if (ph.dir.readLink(io, ph.leaf, &link_buf)) |n| hasher.update(link_buf[0..n]) else |_| {}
+        } else |_| {};
+        return;
+    };
+    hasher.update(&meta);
+}
+
+fn digestFromCanonicalChanges(io: Io, root_dir: ?Io.Dir, cursor_tree_sha: [40]u8, items: []DigestChange) FastStateDigest {
+    if (items.len == 0) return .{ .state_digest = cursor_tree_sha, .cursor_tree_sha = cursor_tree_sha, .changed_since_cursor = 0, .is_clean_at_cursor = true };
+    const Less = struct {
+        fn lt(_: void, a: DigestChange, b: DigestChange) bool {
+            const ord = std.mem.order(u8, a.rel_path, b.rel_path);
+            return if (ord == .eq) a.tag < b.tag else ord == .lt;
+        }
+    };
+    std.mem.sortUnstable(DigestChange, items, {}, Less.lt);
+    var hasher = Sha256.init(.{});
+    hasher.update(&cursor_tree_sha);
+    var unique_count: usize = 0;
+    for (items, 0..) |it, idx| {
+        if (idx > 0 and std.mem.eql(u8, items[idx - 1].rel_path, it.rel_path)) continue;
+        hashCanonicalChange(&hasher, io, root_dir, it);
+        unique_count += 1;
+    }
+    var raw: [32]u8 = undefined;
+    hasher.final(&raw);
+    const hex = std.fmt.bytesToHex(raw, .lower);
+    var out: [40]u8 = undefined;
+    @memcpy(out[0..6], "dirty:");
+    @memcpy(out[6..40], hex[0..34]);
+    return .{ .state_digest = out, .cursor_tree_sha = cursor_tree_sha, .changed_since_cursor = @intCast(@min(unique_count, std.math.maxInt(u32))), .is_clean_at_cursor = false };
+}
+
+/// Computes a ~2ms read-only workspace state digest with zero `.git/objects` writes and zero temp indexes.
+pub fn computeFastStateDigest(allocator: std.mem.Allocator, io: Io, env: runner.GitEnv, cursor_commit_sha: []const u8) !FastStateDigest {
+    return computeFastStateDigestMode(allocator, io, env, cursor_commit_sha, true);
+}
+
+pub fn computeFastStateDigestMode(allocator: std.mem.Allocator, io: Io, env: runner.GitEnv, cursor_commit_sha: []const u8, allow_fast: bool) !FastStateDigest {
+    const cursor_sha = runner.parseShaHex(cursor_commit_sha) orelse return error.InvalidSha;
+    const cursor_tree_sha = index_fast.resolveCommitTreeShaFast(allocator, io, env.git_dir, cursor_sha) orelse
+        try runner.resolveTreeSha(allocator, io, env.git_dir, cursor_sha, env.base_environ);
+    var root_dir = Io.Dir.cwd().openDir(io, env.work_tree, .{ .follow_symlinks = false }) catch null;
+    defer if (root_dir) |*rd| rd.close(io);
+
+    if (allow_fast) if (index_fast.parseIndex(allocator, io, env)) |parsed_val| {
+        var parsed = parsed_val;
+        defer parsed.deinit(allocator);
+        if (index_fast.verifyTrailer(&parsed)) {
+            var scan = try index_fast.scanWorkTree(allocator, io, env, &parsed);
+            defer scan.deinit(allocator);
+            if (!scan.needs_fallback and parsed.root_tree_sha != null and std.mem.eql(u8, &std.fmt.bytesToHex(parsed.root_tree_sha.?, .lower), &cursor_tree_sha)) {
+                var unignored: std.ArrayList([]const u8) = .empty;
+                defer unignored.deinit(allocator);
+                if (try filterScanUntracked(allocator, io, env, scan.untracked, &unignored)) {
+                    var changes: std.ArrayList(DigestChange) = .empty;
+                    defer changes.deinit(allocator);
+                    for (scan.dirty) |d| {
+                        const rel = parsed.entries[d.entry_idx].path;
+                        if (!runner.matchesAnyExcludePattern(rel, env.ephemeral_excludes)) try changes.append(allocator, .{ .rel_path = rel, .tag = if (d.kind == .deleted) 'D' else 'M' });
+                    }
+                    for (unignored.items) |up| {
+                        if (!runner.matchesAnyExcludePattern(up, env.ephemeral_excludes)) try changes.append(allocator, .{ .rel_path = up, .tag = 'U' });
+                    }
+                    return digestFromCanonicalChanges(io, root_dir, cursor_tree_sha, changes.items);
+                }
+            }
+        }
+    };
+
+    var st_res = try runner.runExtGit(allocator, io, env, &.{ "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all" }, true);
+    defer st_res.deinit(allocator);
+    if (st_res.exit_code != 0) return error.GitFailed;
+    var diff_res = try runner.runExtGit(allocator, io, env, &.{ "--no-optional-locks", "-c", "diff.autoRefreshIndex=false", "diff", "--no-renames", "--no-color", "--no-ext-diff", "--name-status", "-z", &cursor_sha, "--" }, true);
+    defer diff_res.deinit(allocator);
+    if (diff_res.exit_code != 0) return error.GitFailed;
+
+    var changes: std.ArrayList(DigestChange) = .empty;
+    defer changes.deinit(allocator);
+    var dit = std.mem.splitScalar(u8, diff_res.stdout, 0);
+    while (dit.next()) |code| {
+        if (code.len == 0) continue;
+        const rel = dit.next() orelse break;
+        const target_rel = if (code[0] == 'R' or code[0] == 'C') (dit.next() orelse rel) else rel;
+        if (runner.matchesAnyExcludePattern(target_rel, env.ephemeral_excludes)) continue;
+        const tag: u8 = if (code[0] == 'D') 'D' else if (code[0] == 'A') 'U' else 'M';
+        try changes.append(allocator, .{ .rel_path = target_rel, .tag = tag });
+    }
+    var sit = std.mem.splitScalar(u8, st_res.stdout, 0);
+    while (sit.next()) |rec| {
+        if (rec.len < 4) continue;
+        const xy = rec[0..2];
+        if (xy[0] == 'R' or xy[0] == 'C' or xy[1] == 'R' or xy[1] == 'C') _ = sit.next();
+        if (!std.mem.eql(u8, xy, "??") or runner.matchesAnyExcludePattern(rec[3..], env.ephemeral_excludes)) continue;
+        try changes.append(allocator, .{ .rel_path = rec[3..], .tag = 'U' });
+    }
+    return digestFromCanonicalChanges(io, root_dir, cursor_tree_sha, changes.items);
+}
+
 /// Computes the current workspace tree SHA without mutating `env.index_file`.
 /// When the index `TREE` cache is valid and the worktree has zero dirty or unignored
 /// untracked files, returns the cached root tree SHA directly (zero temp index copy,
@@ -102,17 +260,8 @@ pub fn currentWorkTreeSha(
             if (index_fast.verifyTrailer(&parsed)) {
                 var scan = try index_fast.scanWorkTree(allocator, io, env, &parsed);
                 defer scan.deinit(allocator);
-                if (!scan.needs_fallback and scan.dirty.len == 0) {
-                    if (scan.untracked.len == 0) {
-                        return std.fmt.bytesToHex(rts, .lower);
-                    }
-                    const cands = try buildIgnoreCandidates(allocator, scan.untracked);
-                    defer if (cands.len > 0) allocator.free(cands);
-                    var ci = try runner.checkIgnoreBatch(allocator, io, env, cands);
-                    defer ci.deinit(allocator);
-                    if (allNonIgnoredAreEmptyDirs(io, env.work_tree, scan.untracked, &ci)) {
-                        return std.fmt.bytesToHex(rts, .lower);
-                    }
+                if (!scan.needs_fallback and scan.dirty.len == 0 and try filterScanUntracked(allocator, io, env, scan.untracked, null)) {
+                    return std.fmt.bytesToHex(rts, .lower);
                 }
             }
         }
@@ -250,25 +399,8 @@ fn isWorkTreeSubDirEmpty(io: Io, work_tree: []const u8, rel_path: []const u8) bo
 
 /// Post-`check-ignore` filter: returns true iff every non-ignored untracked candidate is
 /// a genuinely empty directory (zero syscalls paid on `.gitignore`-excluded directories).
-fn allNonIgnoredAreEmptyDirs(
-    io: Io,
-    work_tree: []const u8,
-    untracked: []const index_fast.UntrackedCandidate,
-    ci: *const runner.CheckIgnoreBatchResult,
-) bool {
-    if (ci.all_ignored) return true;
-    for (ci.non_ignored) |ni| {
-        var is_dir = false;
-        for (untracked) |u| {
-            if (std.mem.eql(u8, u.rel_path, ni)) {
-                is_dir = u.is_dir;
-                break;
-            }
-        }
-        if (!is_dir) return false;
-        if (!isWorkTreeSubDirEmpty(io, work_tree, ni)) return false;
-    }
-    return true;
+fn allNonIgnoredAreEmptyDirs(io: Io, work_tree: []const u8, untracked: []const index_fast.UntrackedCandidate, ci: *const runner.CheckIgnoreBatchResult) bool {
+    return ci.all_ignored or (collectNonIgnoredUntrackedFiles(undefined, io, work_tree, untracked, ci, null) catch false);
 }
 
 fn buildIgnoreCandidates(
@@ -340,29 +472,11 @@ pub fn isWorkTreeCleanAgainst(
                 defer scan.deinit(allocator);
                 if (!scan.needs_fallback) {
                     if (scan.untracked.len > 0) {
-                        const cands = try buildIgnoreCandidates(allocator, scan.untracked);
-                        defer if (cands.len > 0) allocator.free(cands);
-                        var ci = try runner.checkIgnoreBatch(allocator, io, env, cands);
-                        defer ci.deinit(allocator);
-                        if (!allNonIgnoredAreEmptyDirs(io, env.work_tree, scan.untracked, &ci)) {
-                            var only_dirs = true;
-                            for (ci.non_ignored) |ni| {
-                                var matched_dir = false;
-                                for (scan.untracked) |u| {
-                                    if (std.mem.eql(u8, u.rel_path, ni)) {
-                                        matched_dir = u.is_dir;
-                                        break;
-                                    }
-                                }
-                                if (!matched_dir) {
-                                    only_dirs = false;
-                                    break;
-                                }
-                            }
-                            if (!only_dirs) return false;
-                            // Non-empty non-ignored directory candidates remain; fall through to `git ls-files --no-empty-directory`.
-                            break :fast_clean;
-                        }
+                        var files: std.ArrayList([]const u8) = .empty;
+                        defer files.deinit(allocator);
+                        const no_nonempty_dir = try filterScanUntracked(allocator, io, env, scan.untracked, &files);
+                        if (files.items.len > 0) return false;
+                        if (!no_nonempty_dir) break :fast_clean;
                     }
                     if (scan.dirty.len == 0) return true;
 
@@ -1507,20 +1621,8 @@ fn createCheckpointAtRefOnce(
                 defer non_ignored_files.deinit(allocator);
 
                 if (ci_result) |ci_res| {
-                    if (ci_res.non_ignored.len > 0) {
-                        var dir_set: std.StringHashMapUnmanaged(void) = .empty;
-                        defer dir_set.deinit(allocator);
-                        for (scan.untracked) |u| {
-                            if (u.is_dir) try dir_set.put(allocator, u.rel_path, {});
-                        }
-                        for (ci_res.non_ignored) |p| {
-                            if (dir_set.contains(p)) {
-                                if (isWorkTreeSubDirEmpty(io, env.work_tree, p)) continue;
-                                tier2_ok = false;
-                                break;
-                            }
-                            try non_ignored_files.append(allocator, p);
-                        }
+                    if (!ci_res.all_ignored) {
+                        tier2_ok = try collectNonIgnoredUntrackedFiles(allocator, io, env.work_tree, scan.untracked, &ci_res, &non_ignored_files);
                     }
                 }
 
