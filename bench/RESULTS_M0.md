@@ -3,7 +3,7 @@
 - **Run timestamp (UTC)**: `2026-12-26T08:45:37Z` (initial suite) + `2026-12-26T09:35:25Z` (`ccache 4.14.4` supplement via `--ccache-only`)
 - **Script**: [run_m0_bench.py](run_m0_bench.py) (stdlib-only Python 3.9.6, reproducible via `python3 bench/run_m0_bench.py`)
 - **Raw dataset**: [results_m0.json](results_m0.json)
-- **Design reference**: [DESIGN.md](../DESIGN.md) (§4, §5.1, §5.2, §6.2, §9.1, §9.2)
+- **Architecture reference**: [docs/internal/ARCHITECTURE.md](../docs/internal/ARCHITECTURE.md) (supersedes historical v0.2 `DESIGN.md` §4, §5.1, §5.2, §6.2, §9.1, §9.2)
 - **Temp workspace**: `/private/tmp/metafs-m0-bench` (same APFS volume `st_dev = 16777234` as `<repo_root>`; cleaned up on exit)
 
 > **Executive Summary (4 Critical Findings vs `DESIGN.md`)**
