@@ -1,10 +1,10 @@
-# Install MetaFS
+# Install MetaFS (`v2.1.1`)
 
-MetaFS is a sub-second Copy-on-Write (CoW) workspace manager built on top of Git — replacing `git worktree` whenever you need multiple parallel working directories or parallel coding agents in the same repository.
+MetaFS is a sub-second Copy-on-Write (CoW) workspace, shared build-cache, resource-lease, and execution-trajectory manager built on top of Git — replacing `git worktree` whenever you need multiple parallel working directories or parallel coding agents in the same repository.
 
 ## 1. Install on This Machine
 
-MetaFS ships prebuilt binaries for `aarch64-macos` (Apple Silicon macOS), `x86_64-linux-musl`, and `aarch64-linux-musl`. (Other architectures require building from source with Zig `0.16.0`.)
+MetaFS ships prebuilt SHA-256-verified binaries for `aarch64-macos` (Apple Silicon macOS), `x86_64-linux-musl`, and `aarch64-linux-musl`. (Other architectures require building from source with Zig `0.16.0`.)
 
 Run from any directory:
 
@@ -13,7 +13,7 @@ curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
 ```
 
 `--auto` verifies SHA-256 and installs:
-- Binary: `~/.local/bin/metafs`
+- Binary: `~/.local/bin/metafs` (`CLI v2` / `v2.1.1`)
 - Standalone skill: `~/.agents/skills/metafs/SKILL.md`
 - Plugins for detected harnesses: Antigravity, Claude Code, Codex
 
@@ -43,7 +43,7 @@ Use MetaFS in a project whenever a workflow calls for `git worktree`, multiple p
    ```sh
    cd <repo-dir> && metafs sys init
    ```
-3. Use MetaFS workspaces (`metafs create` / `metafs_prepare_worker`) instead of `git worktree`; the active plugin or skill guides execution (`metafs exec`), snapshots, diffing, export, and cleanup.
+3. Use MetaFS workspaces (`metafs create` / `metafs_prepare_worker`) instead of `git worktree`; the active plugin or skill guides execution (`metafs exec`), smart verification skip (`metafs status`), snapshots (`metafs snap`), diffing, clean branch export (`metafs export`), and cleanup (`metafs rm`).
 4. **Optional for Codex**: to enable project-local `SessionStart` / `PreToolUse` hooks in that repo (reviewed via `/hooks`), run:
    ```sh
    curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --init-codex-hooks <repo-dir>
@@ -56,5 +56,5 @@ Use MetaFS in a project whenever a workflow calls for `git worktree`, multiple p
   curl -fsSL https://raw.githubusercontent.com/metask-ai/metafs/main/install.sh | METAFS_BASE_URL=https://github.com/metask-ai/metafs/releases sh -s -- --auto
   ```
 - **Claude Code requests interactive confirmation**: run `/plugin install metafs --marketplace ~/.local/share/metafs/marketplace`.
-- **Upgrade later**: run `metafs update` (checks SHA-256 and syncs skill/plugins; supports `--check`, `--binary-only`, `--version <ver>`, `--dry-run`, `--json`).
+- **Upgrade later**: run `metafs update` (checks SHA-256 and updates the binary; supports `--check`, `--binary-only`, `--version <ver>`, `--dry-run`, `--json`, or re-run `install.sh --auto` to refresh harness plugins/skills).
 - **Uninstall**: `curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --uninstall`.
