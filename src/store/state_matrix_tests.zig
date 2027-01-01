@@ -504,3 +504,81 @@ test "Step ledger: Layer 1 RV, cross-fork snap verification (Bug 3), snapshot or
 
     try core.rv.expectAllHitSince(rv_before, &.{ .step_snap_verified_bridge, .step_lineage_cross_fork, .step_prune_preserves_green_and_origin });
 }
+
+test "Step verification: scoped cmd_id, lossy/colliding previews, unbiased cross-node order, snap-bridged revocation, and revoked-green prune GC" {
+    const gpa = std.testing.allocator;
+    const rv_before = core.rv.snapshot();
+    const st = store.steps;
+
+    const cid_off = st.computeScopedCommandId("off", &.{ "zig", "build", "test" });
+    const cid_ro = st.computeScopedCommandId("readonly", &.{ "zig", "build", "test" });
+    try std.testing.expect(!std.mem.eql(u8, &cid_off, &cid_ro));
+    const cid_split1 = st.computeScopedCommandId("off", &.{ "a b", "c" });
+    const cid_split2 = st.computeScopedCommandId("off", &.{ "a", "b c" });
+    try std.testing.expect(!std.mem.eql(u8, &cid_split1, &cid_split2));
+
+    try std.testing.expect(!st.isCommandPreviewLossy(&.{ "zig", "build", "test" }));
+    try std.testing.expect(st.isCommandPreviewLossy(&.{ "API_KEY=secret", "zig", "build" }));
+    try std.testing.expect(st.isCommandPreviewLossy(&.{ "env", "FOO=bar", "sh" }));
+    try std.testing.expect(st.isCommandPreviewLossy(&.{ "sh", "-c", "echo a\necho b" }));
+    try std.testing.expect(st.isCommandPreviewLossy(&.{"x" ** 241}));
+
+    var db = try Db.openMemory();
+    defer db.close();
+    const repo_id = try setupMatrixRepo(&db);
+    try insertWsInState(&db, &repo_id, "ws_v1", "v1", .ready, 0);
+    try insertWsInState(&db, &repo_id, "ws_v2", "v2", .ready, 1);
+
+    const seeds_a = "a" ** 64;
+    const seeds_b = "b" ** 64;
+    const dirty_d = "dirty:fedcba9876543210fedcba9876543210fe";
+    var vk_a_buf: [96]u8 = undefined;
+    var vk_b_buf: [96]u8 = undefined;
+    const vk_a = st.formatVerifyKeyBuf(&vk_a_buf, "off", .ok, seeds_a);
+    const vk_b = st.formatVerifyKeyBuf(&vk_b_buf, "off", .ok, seeds_b);
+
+    // 1. `ws_v1` passes on `dirty_d` (seeds_a) & `seeds_b`, then snaps `dirty_d -> sha_b`.
+    try store.recordCompletedStep(&db, .{ .step_id = "sv_green_a", .repo_id = &repo_id, .node_id = "ws_v1", .act = .exec, .before_digest = dirty_d, .after_digest = dirty_d, .cmd_id = &cid_off, .cmd_preview = "zig build test", .exit_code = 0, .verify_key = vk_a, .started_at_ms = 100, .ended_at_ms = 105 });
+    try store.recordCompletedStep(&db, .{ .step_id = "sv_green_b", .repo_id = &repo_id, .node_id = "ws_v1", .act = .exec, .before_digest = dirty_d, .after_digest = dirty_d, .cmd_id = &cid_off, .cmd_preview = "zig build test", .exit_code = 0, .verify_key = vk_b, .started_at_ms = 110, .ended_at_ms = 115 });
+    try store.recordCompletedStep(&db, .{ .step_id = "sv_snap", .repo_id = &repo_id, .node_id = "ws_v1", .act = .snap, .before_digest = dirty_d, .after_digest = sha_b, .snapshot_sha = sha_c, .started_at_ms = 120, .ended_at_ms = 122 });
+
+    // 2. `ws_v2` fails at `sha_b` (seeds_a) at t=200: unbiased ordering places `ws_v2`'s newer failure BEFORE `ws_v1`'s older greens!
+    try store.recordCompletedStep(&db, .{ .step_id = "sv_fail_v2", .repo_id = &repo_id, .node_id = "ws_v2", .act = .exec, .before_digest = sha_b, .after_digest = sha_b, .cmd_id = &cid_off, .cmd_preview = "zig build test", .exit_code = 1, .started_at_ms = 200, .ended_at_ms = 205 });
+    const obs = try store.listObservedStepsForDigest(gpa, &db, "ws_v1", sha_b);
+    defer store.freeRecords(store.StepRecord, gpa, obs);
+    try std.testing.expectEqual(@as(usize, 3), obs.len);
+    try std.testing.expectEqualStrings("sv_fail_v2", obs[0].step_id);
+
+    // 3. Snap-bridged revocation revokes `sv_green_a` (`:ok:` -> `:revoked:`), leaving `sv_green_b` (`seeds_b`) `:ok:`.
+    try st.revokeMatchingVerificationsOnFailure(&db, &repo_id, "ws_v2", &cid_off, "off", sha_b, seeds_a);
+    try core.rv.expectHitSince(rv_before, .verify_revoked_by_newer_failure);
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM steps WHERE step_id='sv_green_a' AND verify_key LIKE '%:revoked:%';"));
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM steps WHERE step_id='sv_green_b' AND verify_key LIKE '%:ok:%';"));
+
+    // 4. Colliding previews detected within same `git_shim`, while distinct `git_shim` (`readonly`) does NOT collide.
+    var vk_ro_buf: [96]u8 = undefined;
+    const vk_ro = st.formatVerifyKeyBuf(&vk_ro_buf, "readonly", .ok, seeds_a);
+    try store.recordCompletedStep(&db, .{ .step_id = "sv_ro_same_prev", .repo_id = &repo_id, .node_id = "ws_v1", .act = .exec, .before_digest = sha_b, .after_digest = sha_b, .cmd_id = &cid_ro, .cmd_preview = "zig build test", .exit_code = 0, .verify_key = vk_ro, .started_at_ms = 210, .ended_at_ms = 215 });
+    try store.recordCompletedStep(&db, .{ .step_id = "sv_col_1", .repo_id = &repo_id, .node_id = "ws_v1", .act = .exec, .before_digest = sha_b, .after_digest = sha_b, .cmd_id = &cid_split1, .cmd_preview = "a b c", .exit_code = 0, .verify_key = vk_a, .started_at_ms = 220, .ended_at_ms = 221 });
+    try store.recordCompletedStep(&db, .{ .step_id = "sv_col_2", .repo_id = &repo_id, .node_id = "ws_v1", .act = .exec, .before_digest = sha_b, .after_digest = sha_b, .cmd_id = &cid_split2, .cmd_preview = "a b c", .exit_code = 0, .verify_key = vk_a, .started_at_ms = 222, .ended_at_ms = 223 });
+
+    const cols = try st.listCollidingCommandPreviews(gpa, &db, &repo_id, "off");
+    defer {
+        for (cols) |c| gpa.free(c);
+        gpa.free(cols);
+    }
+    try std.testing.expectEqual(@as(usize, 1), cols.len);
+    try std.testing.expectEqualStrings("a b c", cols[0]);
+
+    // 5. `revokeCommandVerifications` revokes remaining `:ok:` for `cid_off` (`sv_green_b`), and `>500` prune drops `:revoked:` greens!
+    try st.revokeCommandVerifications(&db, &repo_id, &cid_off);
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM steps WHERE step_id='sv_green_b' AND verify_key LIKE '%:revoked:%';"));
+    for (0..505) |idx| {
+        var sbuf: [32]u8 = undefined;
+        const sid = try std.fmt.bufPrint(&sbuf, "sv_bulk_{d}", .{idx});
+        try store.recordCompletedStep(&db, .{ .step_id = sid, .repo_id = &repo_id, .node_id = "ws_v1", .act = .exec, .before_digest = sha_d, .after_digest = sha_d, .exit_code = 1, .started_at_ms = @intCast(1000 + idx), .ended_at_ms = @intCast(1001 + idx) });
+    }
+    _ = try store.pruneWorkspaceExecSteps(&db, "ws_v1", 500);
+    try std.testing.expectEqual(@as(i64, 0), try db.queryInt("SELECT COUNT(*) FROM steps WHERE step_id IN ('sv_green_a', 'sv_green_b');"));
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt("SELECT COUNT(*) FROM steps WHERE step_id='sv_col_2';"));
+}

@@ -82,6 +82,9 @@ pub const Probe = enum {
     step_zero_progress_retry,
     slot_foreign_domain_isolated,
     resource_lock_contended_or_reclaimed,
+    verify_reuse_qualified_hit,
+    verify_reuse_rejected_input_or_env,
+    verify_revoked_by_newer_failure,
 };
 
 pub const probe_count: usize = std.meta.fields(Probe).len;

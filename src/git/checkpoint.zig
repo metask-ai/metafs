@@ -22,6 +22,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const pm = core.policy_match;
 
 const max_argv_path_bytes: usize = 64 * 1024;
+const max_dirty_content_hash_bytes: u64 = 4 * 1024 * 1024;
 const gc_retry_delays_ms: []const u64 = &.{ 30, 60, 90, 120, 150, 180, 210, 240 };
 
 /// Pure Git diff output (no store/lifecycle `NodeState` leak; export freshness invariant).
@@ -116,6 +117,28 @@ fn resolveCommitTree(
     return runner.resolveTreeSha(allocator, io, git_dir, commit_sha, base_environ);
 }
 
+fn computeRegularFileSha256(io: Io, rd: Io.Dir, rel_path: []const u8) ?[32]u8 {
+    var ph = worktree_fd.openParentDirNoFollow(io, rd, rel_path) catch return null;
+    defer ph.deinit(io);
+    const f = ph.dir.openFile(io, ph.leaf, .{ .mode = .read_only, .follow_symlinks = false, .allow_directory = false }) catch return null;
+    defer f.close(io);
+    var h = Sha256.init(.{});
+    var rbuf: [8192]u8 = undefined;
+    var chunk: [8192]u8 = undefined;
+    var fr = f.reader(io, &rbuf);
+    var total: u64 = 0;
+    while (true) {
+        const n = fr.interface.readSliceShort(&chunk) catch return null;
+        if (n == 0) break;
+        total += n;
+        if (total > max_dirty_content_hash_bytes) return null;
+        h.update(chunk[0..n]);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
 fn hashCanonicalChange(hasher: *Sha256, io: Io, root_dir: ?Io.Dir, item: DigestChange) void {
     var hdr: [5]u8 = undefined;
     std.mem.writeInt(u32, hdr[0..4], @intCast(@min(item.rel_path.len, std.math.maxInt(u32))), .little);
@@ -132,6 +155,13 @@ fn hashCanonicalChange(hasher: *Sha256, io: Io, root_dir: ?Io.Dir, item: DigestC
         };
         std.mem.writeInt(u32, meta[0..4], mode_kind_exec, .little);
         std.mem.writeInt(u64, meta[4..12], st.size, .little);
+        if (st.kind == .file and st.size <= max_dirty_content_hash_bytes) {
+            if (computeRegularFileSha256(io, rd, item.rel_path)) |csha| {
+                hasher.update(&meta);
+                hasher.update(&csha);
+                return;
+            }
+        }
         std.mem.writeInt(i128, meta[12..28], st.mtime.toNanoseconds(), .little);
         hasher.update(&meta);
         if (st.kind == .sym_link) if (worktree_fd.openParentDirNoFollow(io, rd, item.rel_path)) |ph_val| {

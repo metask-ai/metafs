@@ -461,7 +461,7 @@ test "E2E Lineage 2: pin -> rm -> git gc -> recover (origin_step_id + verified),
     // Export snapshot directly from `pin:survive-1` (`export_snapshot`), and create `from-pin` after `rm + git gc`!
     try h.runCliOk(&.{ "metafs", "export", "pin:survive-1", "--branch", "metafs/pin-exp", "--onto", "head", "-m", "from pin", "--json" });
     {
-        const r = try h.runCli(&.{ "metafs", "create", "from-pin", "--from", "pin:survive-1", "--seeds", "none", "--json" });
+        const r = try h.runCli(&.{ "metafs", "create", "from-pin", "--from", "pin:survive-1", "--seeds", "host", "--json" });
         defer r.deinit(gpa);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
         var j = try parseJsonTree(gpa, r.stdout);

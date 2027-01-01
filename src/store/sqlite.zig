@@ -240,7 +240,7 @@ const steps_ddl: [:0]const u8 =
     \\    exit_code INTEGER, term_signal INTEGER, jobs_granted INTEGER,
     \\    wait_ms INTEGER, seed_ms INTEGER, run_ms INTEGER, cpu_ms INTEGER,
     \\    max_proc_rss_mb INTEGER, oom_kills_during INTEGER,
-    \\    seed_json TEXT, started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER
+    \\    seed_json TEXT, started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER, verify_key TEXT
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_steps_node_time ON steps(node_id, started_at_ms DESC);
     \\CREATE INDEX IF NOT EXISTS idx_steps_node_after ON steps(node_id, act, after_digest);
@@ -824,6 +824,8 @@ pub const Db = struct {
         if (uv != 0 and uv != 5) return error.UnsupportedLegacySchema;
         if (uv == 5 and (try self.hasAllTables(v202_tables)) and (try self.hasTable("resource_locks")) and
             (try self.hasTable("steps")) and
+            (try self.hasColumn("PRAGMA table_info(steps);", "verify_key")) and
+            !(try self.hasAnyTable(&.{ "verifications", "verifications_meta", "verify_stat_cache" })) and
             (try self.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key")) and
             (try self.hasColumn("PRAGMA table_info(host_resource_allocations);", "slot_key")) and
             (try self.hasColumn("PRAGMA table_info(build_slot_leases);", "domain_id")) and
@@ -838,6 +840,10 @@ pub const Db = struct {
         if (tx_uv == 5 and (try self.hasAllTables(v202_tables))) {
             if (!(try self.hasTable("resource_locks"))) try self.exec(resource_locks_schema_sql);
             if (!(try self.hasTable("steps"))) try self.exec(steps_schema_sql);
+            if (!(try self.hasColumn("PRAGMA table_info(steps);", "verify_key"))) {
+                try self.exec("ALTER TABLE steps ADD COLUMN verify_key TEXT;");
+            }
+            try self.exec("DROP TABLE IF EXISTS verifications; DROP TABLE IF EXISTS verifications_meta; DROP TABLE IF EXISTS verify_stat_cache;");
             if (!(try self.hasColumn("PRAGMA table_info(project_slot_allocations);", "slot_key"))) {
                 try self.exec("ALTER TABLE project_slot_allocations ADD COLUMN slot_key TEXT NOT NULL DEFAULT '';");
             }

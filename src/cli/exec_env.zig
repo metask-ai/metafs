@@ -577,6 +577,30 @@ pub fn loadEffectiveNodeState(allocator: std.mem.Allocator, io: Io, repo: *const
     return .{ .parsed_node_cfg = null, .parsed_host_cfg = parsed_host, .cfg = if (parsed_host) |p| p.value else .{} };
 }
 
+pub fn computeEffectiveSeedsDigest(allocator: std.mem.Allocator, io: Io, base_g_env: git.GitEnv, eff_opt: ?*const EffectiveNodeState) ?[64]u8 {
+    var merged: std.ArrayList([]const u8) = .empty;
+    defer merged.deinit(allocator);
+    merged.appendSlice(allocator, base_g_env.ephemeral_excludes) catch return null;
+    var seed_inc: []const []const u8 = &.{};
+    if (eff_opt) |eff| {
+        seed_inc = eff.cfg.paths.seed_include;
+        for (eff.cfg.warm_dirs) |wd| merged.append(allocator, wd.path) catch return null;
+        merged.appendSlice(allocator, eff.cfg.exclude_dirs) catch return null;
+        merged.appendSlice(allocator, eff.cfg.paths.ephemeral_exclude) catch return null;
+        if (eff.parsed_host_cfg) |ph| {
+            if (seed_inc.len == 0) seed_inc = ph.value.paths.seed_include;
+            merged.appendSlice(allocator, ph.value.exclude_dirs) catch return null;
+            merged.appendSlice(allocator, ph.value.paths.ephemeral_exclude) catch return null;
+        }
+    }
+    var s_env = base_g_env;
+    s_env.ephemeral_excludes = merged.items;
+    return switch (git.computeSeedsDigest(allocator, io, s_env, seed_inc) catch return null) {
+        .complete => |hex| hex,
+        .unavailable => null,
+    };
+}
+
 fn emitConfigLoadError(env: commands.ExecEnv, t_cmd: []const u8, dry_run: bool, err: anyerror) core.ExitCode {
     return switch (err) {
         error.LegacyAdaptersRemoved => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, dry_run, "CONFIG_V1_ADAPTERS_REMOVED", "adapters were removed in v2.0.0; declare warm_dirs / exclude_dirs instead", false, "update .metafs.json to version 2"),
@@ -1314,16 +1338,22 @@ fn runExecCore(env: commands.ExecEnv, ctx: *commands.RepoCtx, ws: *const store.W
     const pre_warm_fps: []warm_cache.WarmDirFingerprint = if (warm_enabled and !skip_auto_harvest) (warm_cache.captureWarmDirFingerprints(a, env.io, ws.work_path, eff.cfg.warm_dirs) catch &.{}) else &.{};
     defer if (pre_warm_fps.len > 0) a.free(pre_warm_fps);
 
+    const shim_str = eff_git_shim.asString();
+    const step_cmd_id = store.steps.computeScopedCommandId(shim_str, argv_slice);
     var step_eph_opt: ?commands.NodeEphemeralExcludes = if (track_step) (commands.loadNodeEphemeralExcludes(a, &ctx.db, ws.node_id) catch null) else null;
     defer if (step_eph_opt) |*se| se.deinit(a);
     const step_g_env: git.GitEnv = if (track_step) commands.makeGitEnv(ctx.repo.git_dir_path, ws.work_path, ws.index_path, env.environ_map, if (step_eph_opt) |se| se.patterns else &.{}) else undefined;
     const before_fd_opt: ?git.FastStateDigest = if (track_step) (git.computeFastStateDigest(a, env.io, step_g_env, ws.cursor_commit_sha) catch null) else null;
+    const before_seeds_opt: ?[64]u8 = if (track_step) computeEffectiveSeedsDigest(a, env.io, step_g_env, &eff) else null;
+    const has_shared = (if (eff.bindings_frozen) |fb| fb.shared.len > 0 else false) or (if (eff.cfg.bindings) |bc| bc.shared.map.count() > 0 else false);
+    const init_vk_st: store.steps.VerifyStatus = if (lock_specs.len > 0 or has_shared) .ineligible else if (store.steps.isCommandPreviewLossy(argv_slice)) .lossy else .ok;
+    var init_vk_buf: [96]u8 = undefined;
+    const init_vk_opt: ?[]const u8 = if (before_seeds_opt) |*bs| store.steps.formatVerifyKeyBuf(&init_vk_buf, shim_str, init_vk_st, bs) else null;
     const oom_before: ?u64 = if (track_step) store.probeContainerOomKills() else null;
     const step_id_opt: ?[]u8 = if (track_step) (store.generateId(a, "step", env.io) catch null) else null;
     defer if (step_id_opt) |sid| a.free(sid);
     const step_cmd_preview: ?[]u8 = if (track_step) (store.sanitizeCommandPreview(a, argv_slice) catch null) else null;
     defer if (step_cmd_preview) |sp| a.free(sp);
-    const step_cmd_id: [16]u8 = if (track_step) store.computeCommandId(argv_slice) else undefined;
     var step_begun = false;
     var run_t0_ms: i64 = commands.nowMs(env.io);
     var step_begin_ctx: ExecStepBeginCtx = undefined;
@@ -1350,6 +1380,7 @@ fn runExecCore(env: commands.ExecEnv, ctx: *commands.RepoCtx, ws: *const store.W
                     .seed_ms = warm_seed_rep.seed_ms,
                     .seed_json = warm_seed_rep.seed_json,
                     .started_at_ms = run_t0_ms,
+                    .verify_key = init_vk_opt,
                 },
             };
             step_begin_ptr = &step_begin_ctx;
@@ -1365,11 +1396,18 @@ fn runExecCore(env: commands.ExecEnv, ctx: *commands.RepoCtx, ws: *const store.W
     };
 
     const res = outcome.spawn;
+    const failed = res.exit_code != 0 or res.term_signal != null;
     if (track_step and step_begun) {
         if (step_id_opt) |sid| {
             const ended_ms = commands.nowMs(env.io);
             const oom_after = store.probeContainerOomKills();
             const after_fd_opt: ?git.FastStateDigest = git.computeFastStateDigest(a, env.io, step_g_env, ws.cursor_commit_sha) catch null;
+            const green_same_inputs = !failed and res.forwarded_signal == null and !outcome.lease_retained and
+                before_fd_opt != null and after_fd_opt != null and before_seeds_opt != null and
+                std.mem.eql(u8, &after_fd_opt.?.state_digest, &before_fd_opt.?.state_digest) and
+                if (computeEffectiveSeedsDigest(a, env.io, step_g_env, &eff)) |as| std.mem.eql(u8, &as, &before_seeds_opt.?) else false;
+            var ovk_buf: [96]u8 = undefined;
+            const ovk: ?[]const u8 = if (!green_same_inputs and before_seeds_opt != null) store.steps.formatVerifyKeyBuf(&ovk_buf, shim_str, .ineligible, &before_seeds_opt.?) else null;
             store.finishExecStep(&ctx.db, .{
                 .step_id = sid,
                 .status = .done,
@@ -1381,8 +1419,14 @@ fn runExecCore(env: commands.ExecEnv, ctx: *commands.RepoCtx, ws: *const store.W
                 .max_proc_rss_mb = res.max_proc_rss_mb,
                 .oom_kills_during = if (oom_before != null and oom_after != null) @as(i64, @intCast(oom_after.? -| oom_before.?)) else null,
                 .ended_at_ms = ended_ms,
+                .verify_key = ovk,
             }) catch {};
+            if (failed) {
+                store.steps.revokeMatchingVerificationsOnFailure(&ctx.db, ctx.repo.repo_id, ws.node_id, &step_cmd_id, shim_str, if (before_fd_opt) |*bfd| bfd.state_digest[0..] else null, if (before_seeds_opt) |*bs| bs[0..] else null) catch {};
+            }
         }
+    } else if (!dry_run_only and !track_step and failed) {
+        store.steps.revokeCommandVerifications(&ctx.db, ctx.repo.repo_id, &step_cmd_id) catch {};
     }
     if (warm_enabled and !skip_auto_harvest and res.exit_code == 0 and res.term_signal == null and res.forwarded_signal == null and !outcome.lease_retained) {
         warm_cache.autoHarvestWarmDirs(a, env.io, ctx.repo_store, ctx.locks_dir, ws.work_path, if (ws.cursor_commit_sha.len > 0) ws.cursor_commit_sha else null, eff.cfg.warm_dirs, pre_warm_fps, eff.cfg.build.warm_max_mb, cow_backend);

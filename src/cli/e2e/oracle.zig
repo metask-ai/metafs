@@ -375,9 +375,16 @@ pub const Harness = struct {
                 try std.testing.expect(std.mem.startsWith(u8, state_digest, "dirty:"));
             }
 
-            // Wave 4 active Markov push invariants on `here.{verified_commands, failed_at_digest, cost_priors}` & `warnings[]`.
+            // Wave 4 active Markov push invariants on `here.{seeds_digest, verified_commands, failed_at_digest, cost_priors}` & `warnings[]`.
+            if (here.get("seeds_digest")) |sd_v| {
+                if (sd_v == .string) {
+                    try std.testing.expect(sd_v.string.len == 64 and isHexLower(sd_v.string));
+                } else {
+                    try std.testing.expect(sd_v == .null);
+                }
+            }
             const vcmds = here.get("verified_commands").?.array.items;
-            if (vcmds.len > 0) try std.testing.expect(here.get("verified").?.bool);
+            try std.testing.expectEqual(vcmds.len > 0, here.get("verified").?.bool);
             for (vcmds) |vc| try std.testing.expect(vc == .string and vc.string.len > 0);
 
             const failed_cmds = here.get("failed_at_digest").?.array.items;

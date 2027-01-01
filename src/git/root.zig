@@ -120,6 +120,9 @@ pub const freeNestedGitDirs = base_mod.freeNestedGitDirs;
 pub const max_seed_hash_bytes = seeds_mod.max_seed_hash_bytes;
 pub const default_ephemeral_patterns = seeds_mod.default_ephemeral_patterns;
 pub const SeedEntry = seeds_mod.SeedEntry;
+pub const SeedsDigestOutcome = seeds_mod.SeedsDigestOutcome;
+pub const emptySeedsDigestHex = seeds_mod.emptySeedsDigestHex;
+pub const computeSeedsDigest = seeds_mod.computeSeedsDigest;
 pub const freeSeedEntries = seeds_mod.freeSeedEntries;
 pub const matchesPathPattern = seeds_mod.matchesPathPattern;
 pub const matchesAnyPattern = seeds_mod.matchesAnyPattern;
@@ -205,6 +208,7 @@ test "formatHiddenCheckpointRef and Gate 0 git contract structs" {
 test {
     _ = runner_mod;
     _ = refs_mod;
+    _ = seeds_mod;
     _ = index_reader;
     _ = rollback_mod;
     _ = @import("tests.zig");

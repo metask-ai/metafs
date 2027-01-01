@@ -73,6 +73,7 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
         src_content: []u8,
         last_snapped_content: []u8,
         origin_is_host: bool,
+        has_host_seeds: bool,
         has_untracked_scratch: bool,
         dirty_verified: bool,
         snaps: std.ArrayList(ModelSnap),
@@ -116,18 +117,30 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
     }
     // Repo-wide content-addressed set of `src.txt` contents whose clean Git tree SHA has been verified
     // (either via clean pooled `exec` exit 0 or via `dirty` green pooled `exec` followed by `snap`!).
-    var verified_clean_contents: std.StringHashMap(void) = .init(gpa);
+    var verified_clean_seeded: std.StringHashMap(void) = .init(gpa);
     defer {
-        var vit = verified_clean_contents.keyIterator();
+        var vit = verified_clean_seeded.keyIterator();
         while (vit.next()) |k| gpa.free(k.*);
-        verified_clean_contents.deinit();
+        verified_clean_seeded.deinit();
+    }
+    var verified_clean_unseeded: std.StringHashMap(void) = .init(gpa);
+    defer {
+        var vit = verified_clean_unseeded.keyIterator();
+        while (vit.next()) |k| gpa.free(k.*);
+        verified_clean_unseeded.deinit();
     }
     const markCleanContentVerified = struct {
-        fn call(map: *std.StringHashMap(void), a: std.mem.Allocator, content: []const u8) !void {
+        fn call(seeded_map: *std.StringHashMap(void), unseeded_map: *std.StringHashMap(void), has_seeds: bool, a: std.mem.Allocator, content: []const u8) !void {
+            const map = if (has_seeds) seeded_map else unseeded_map;
             if (map.contains(content)) return;
             const dup = try a.dupe(u8, content);
             errdefer a.free(dup);
             try map.put(dup, {});
+        }
+    }.call;
+    const isCleanContentVerified = struct {
+        fn call(seeded_map: *const std.StringHashMap(void), unseeded_map: *const std.StringHashMap(void), has_seeds: bool, content: []const u8) bool {
+            return if (has_seeds) seeded_map.contains(content) else unseeded_map.contains(content);
         }
     }.call;
 
@@ -242,6 +255,7 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
                 0;
 
             var src_content_owned: []u8 = undefined;
+            var has_host_seeds = true;
             var res: Harness.CliResult = undefined;
             if (from_mode == 0) {
                 src_content_owned = try gpa.dupe(u8, "v0\n");
@@ -250,6 +264,7 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
                 verify_touched_now = true;
                 const sidx = if (need_autosnap) dirty_unverified_idx.? else rng.intRangeLessThan(usize, 0, workspaces.items.len);
                 const src_ws = &workspaces.items[sidx];
+                has_host_seeds = src_ws.has_host_seeds;
                 if (src_ws.has_untracked_scratch) {
                     const sp = try Dir.path.join(gpa, &.{ src_ws.work_path, "scratch.tmp" });
                     defer gpa.free(sp);
@@ -271,7 +286,7 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
                             gpa.free(src_ws.last_snapped_content);
                             src_ws.last_snapped_content = try gpa.dupe(u8, src_ws.src_content);
                             if (was_dirty_verified) {
-                                try markCleanContentVerified(&verified_clean_contents, gpa, src_ws.src_content);
+                                try markCleanContentVerified(&verified_clean_seeded, &verified_clean_unseeded, src_ws.has_host_seeds, gpa, src_ws.src_content);
                             }
                             src_ws.dirty_verified = false;
                         }
@@ -284,6 +299,7 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
                 const from_z = try std.fmt.allocPrintSentinel(gpa, "pin:{s}", .{pin.name}, 0);
                 defer gpa.free(from_z);
                 const seed_arg: [:0]const u8 = if (rng.boolean()) "host" else "none";
+                has_host_seeds = std.mem.eql(u8, seed_arg, "host");
                 res = try h.runCli(&.{ "metafs", "create", name, "--from", from_z, "--seeds", seed_arg, "--json" });
             }
             defer res.deinit(gpa);
@@ -304,6 +320,7 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
                 .src_content = src_content_owned,
                 .last_snapped_content = try gpa.dupe(u8, src_content_owned),
                 .origin_is_host = (from_mode == 0),
+                .has_host_seeds = has_host_seeds,
                 .has_untracked_scratch = false,
                 .dirty_verified = false,
                 .snaps = snaps,
@@ -362,19 +379,19 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
                 try ws.snaps.append(gpa, .{ .seq = d.get("seq").?.integer, .content = try gpa.dupe(u8, ws.src_content) });
                 gpa.free(ws.last_snapped_content);
                 ws.last_snapped_content = try gpa.dupe(u8, ws.src_content);
-                try markCleanContentVerified(&verified_clean_contents, gpa, ws.src_content);
+                try markCleanContentVerified(&verified_clean_seeded, &verified_clean_unseeded, ws.has_host_seeds, gpa, ws.src_content);
                 ws.dirty_verified = false;
             }
         } else if (unhit_bridge and dirty_unverified_idx != null) {
             touched_ws_idx = dirty_unverified_idx.?;
             const ws = &workspaces.items[dirty_unverified_idx.?];
             const r = try h.runCli(&.{
-                "metafs", "exec", ws.name, "--jobs", "1", "--lock", "db", "--", "sh", "-c", "mkdir -p local-out && printf x > local-out/a.o",
+                "metafs", "exec", ws.name, "--jobs", "1", "--", "sh", "-c", "mkdir -p local-out && printf x > local-out/a.o",
             });
             defer r.deinit(gpa);
             try std.testing.expectEqual(core.ExitCode.ok, r.code);
             ws.dirty_verified = !ws.isClean();
-            if (ws.isClean()) try markCleanContentVerified(&verified_clean_contents, gpa, ws.src_content);
+            if (ws.isClean()) try markCleanContentVerified(&verified_clean_seeded, &verified_clean_unseeded, ws.has_host_seeds, gpa, ws.src_content);
         } else if (unhit_unpooled) {
             touched_ws_idx = 0;
             const ws = &workspaces.items[0];
@@ -421,17 +438,17 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
             const ws = &workspaces.items[idx];
             if (rng.intRangeLessThan(u8, 0, 4) < 3) {
                 const r = try h.runCli(&.{
-                    "metafs", "exec", ws.name, "--jobs", "1", "--lock", "db", "--", "sh", "-c", "mkdir -p local-out && printf ok > local-out/b.o",
+                    "metafs", "exec", ws.name, "--jobs", "1", "--", "sh", "-c", "mkdir -p local-out && printf ok > local-out/b.o",
                 });
                 defer r.deinit(gpa);
                 try std.testing.expectEqual(core.ExitCode.ok, r.code);
                 if (ws.isClean()) {
-                    try markCleanContentVerified(&verified_clean_contents, gpa, ws.src_content);
+                    try markCleanContentVerified(&verified_clean_seeded, &verified_clean_unseeded, ws.has_host_seeds, gpa, ws.src_content);
                 } else {
                     ws.dirty_verified = true;
                 }
             } else {
-                const rc = try h.runCliCode(&.{ "metafs", "exec", ws.name, "--jobs", "1", "--", "sh", "-c", "exit 7" });
+                const rc = try h.runCliCode(&.{ "metafs", "exec", ws.name, "--jobs", "1", "--lock", "db", "--", "sh", "-c", "exit 7" });
                 defer rc.deinit(gpa);
                 try std.testing.expectEqual(@as(u8, 7), rc.code);
             }
@@ -453,7 +470,7 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
                 gpa.free(ws.last_snapped_content);
                 ws.last_snapped_content = try gpa.dupe(u8, ws.src_content);
                 if (was_dirty_verified) {
-                    try markCleanContentVerified(&verified_clean_contents, gpa, ws.src_content);
+                    try markCleanContentVerified(&verified_clean_seeded, &verified_clean_unseeded, ws.has_host_seeds, gpa, ws.src_content);
                 }
                 ws.dirty_verified = false;
                 ws.has_untracked_scratch = false;
@@ -492,7 +509,7 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
                     if (ps == .integer and ps.integer > 0) {
                         try ws.snaps.append(gpa, .{ .seq = ps.integer, .content = try gpa.dupe(u8, ws.src_content) });
                         if (was_dirty_verified) {
-                            try markCleanContentVerified(&verified_clean_contents, gpa, ws.src_content);
+                            try markCleanContentVerified(&verified_clean_seeded, &verified_clean_unseeded, ws.has_host_seeds, gpa, ws.src_content);
                         }
                     }
                 }
@@ -579,7 +596,7 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
                     const ws = workspaces.items[ti];
                     const clean = ws.isClean();
                     const expected_verified = if (clean)
-                        verified_clean_contents.contains(ws.src_content)
+                        isCleanContentVerified(&verified_clean_seeded, &verified_clean_unseeded, ws.has_host_seeds, ws.src_content)
                     else
                         ws.dirty_verified;
                     try h.assertCausalTrajectory(ws.name, .{
@@ -593,7 +610,7 @@ test "E2E Synthesis 3: coverage-guided stateful PRNG model across Workspace + Le
             for (workspaces.items) |ws| {
                 const clean = ws.isClean();
                 const expected_verified = if (clean)
-                    verified_clean_contents.contains(ws.src_content)
+                    isCleanContentVerified(&verified_clean_seeded, &verified_clean_unseeded, ws.has_host_seeds, ws.src_content)
                 else
                     ws.dirty_verified;
                 try h.assertCausalTrajectory(ws.name, .{

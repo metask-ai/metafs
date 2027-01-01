@@ -8,6 +8,7 @@ const git = @import("git");
 const args_mod = @import("args.zig");
 const json_mod = @import("json.zig");
 const cmd_ctx = @import("cmd_ctx.zig");
+const exec_env = @import("exec_env.zig");
 
 const Io = std.Io;
 const ExecEnv = cmd_ctx.ExecEnv;
@@ -83,16 +84,6 @@ pub fn isStepDeterministicFailure(r: store.StepRecord) bool {
     return isNonMutatingDoneExec(r) and ((r.exit_code != null and r.exit_code.? != 0) or r.term_signal != null);
 }
 
-fn isObsRowNewer(rows: []const store.StepRecord, a_idx: usize, b_idx: usize) bool {
-    const a = rows[a_idx];
-    const b = rows[b_idx];
-    if (a.started_at_ms != b.started_at_ms) return a.started_at_ms > b.started_at_ms;
-    const a_end = a.ended_at_ms orelse a.started_at_ms;
-    const b_end = b.ended_at_ms orelse b.started_at_ms;
-    if (a_end != b_end) return a_end > b_end;
-    return a_idx < b_idx;
-}
-
 pub fn computeRecommendedMaxJobs(host_env: store.HostEnvelope, max_proc_rss_mb: i64) u32 {
     const global_max_jobs = @max(@as(u32, 1), store.computeGlobalMaxJobs(.{
         .total_cpus = host_env.effective_cpus,
@@ -148,6 +139,7 @@ pub const CostPriorJson = struct {
 
 pub const StatusHereJson = struct {
     state_digest: []const u8,
+    seeds_digest: ?[]const u8 = null,
     cursor_tree_sha: []const u8,
     changed_since_cursor: u32,
     is_clean_at_cursor: bool,
@@ -188,83 +180,106 @@ pub const DerivedDigestSignals = struct {
     }
 };
 
-pub fn deriveObservedDigestSignals(
-    allocator: std.mem.Allocator,
-    obs_rows: []const store.StepRecord,
-    ws_name: []const u8,
-    state_digest: []const u8,
-) !DerivedDigestSignals {
+pub const VerifyFilterOpts = struct {
+    require_verify_key: bool = false,
+    node_id: []const u8 = "",
+    git_shim: []const u8 = "off",
+    seeds_digest: ?[]const u8 = null,
+    colliding_previews: []const []const u8 = &.{},
+};
+
+pub fn deriveObservedDigestSignals(allocator: std.mem.Allocator, obs_rows: []const store.StepRecord, ws_name: []const u8, state_digest: []const u8, opts: VerifyFilterOpts) !DerivedDigestSignals {
     var out: DerivedDigestSignals = .{};
     errdefer out.deinit(allocator);
     if (obs_rows.len == 0) return out;
 
-    var seen_verified_cmds: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen_verified_cmds.deinit(allocator);
-    var vcmds: std.ArrayList([]const u8) = .empty;
-    errdefer vcmds.deinit(allocator);
+    const CmdState = struct {
+        outcome: enum { verified_ok, withheld_green, failed },
+        done_streak: bool = false,
+        cmd_preview: []const u8 = "",
+        fail_count: u32 = 0,
+        last_exit_code: ?i64 = null,
+        last_term_signal: ?i64 = null,
+        last_step_id: []const u8 = "",
+    };
+    var by_cmd: std.StringArrayHashMapUnmanaged(CmdState) = .empty;
+    defer by_cmd.deinit(allocator);
 
-    var newest_green_by_cid: std.StringHashMapUnmanaged(usize) = .empty;
-    defer newest_green_by_cid.deinit(allocator);
+    for (obs_rows) |r| {
+        const is_green = isStepDeterministicGreen(r);
+        const is_fail = isStepDeterministicFailure(r);
+        if (!is_green and !is_fail) continue;
+        const cid = r.cmd_id orelse "";
+        const cp = r.cmd_preview orelse "";
+        const pvk = if (r.verify_key) |vk| store.steps.parseVerifyKey(vk) else null;
 
-    for (obs_rows, 0..) |r, idx| {
-        if (!isStepDeterministicGreen(r)) continue;
-        out.verified = true;
-        if (r.cmd_preview) |cp| {
-            if (cp.len > 0 and !seen_verified_cmds.contains(cp)) {
-                try seen_verified_cmds.put(allocator, cp, {});
-                try vcmds.append(allocator, cp);
+        if (is_fail) {
+            if (cid.len == 0) continue;
+            if (opts.require_verify_key) {
+                if (pvk) |pk| {
+                    if (!std.mem.eql(u8, pk.git_shim, opts.git_shim)) continue;
+                    if (opts.seeds_digest) |sd| if (!std.mem.eql(u8, pk.seeds_digest, sd)) continue;
+                } else if (opts.node_id.len > 0 and !std.mem.eql(u8, r.node_id, opts.node_id)) continue;
             }
+            const gop = try by_cmd.getOrPut(allocator, cid);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = .{ .outcome = .failed, .cmd_preview = cp, .fail_count = 1, .last_exit_code = r.exit_code, .last_term_signal = r.term_signal, .last_step_id = r.step_id };
+            } else if (!gop.value_ptr.done_streak) {
+                gop.value_ptr.fail_count +|= 1;
+            }
+            continue;
         }
-        if (r.cmd_id) |cid| {
-            if (cid.len > 0) {
-                if (newest_green_by_cid.get(cid)) |prev_idx| {
-                    if (isObsRowNewer(obs_rows, idx, prev_idx)) {
-                        try newest_green_by_cid.put(allocator, cid, idx);
-                    }
-                } else {
-                    try newest_green_by_cid.put(allocator, cid, idx);
-                }
-            }
+
+        var qualifies = cp.len > 0;
+        if (opts.require_verify_key) {
+            var colliding = false;
+            for (opts.colliding_previews) |col| if (std.mem.eql(u8, col, cp)) {
+                colliding = true;
+            };
+            if (!colliding and cp.len > 0) for (obs_rows) |o2| {
+                const same_shim = if (o2.verify_key) |vk2| if (store.steps.parseVerifyKey(vk2)) |pk2| std.mem.eql(u8, pk2.git_shim, opts.git_shim) else false else true;
+                if (same_shim and o2.cmd_id != null and !std.mem.eql(u8, o2.cmd_id.?, cid) and std.mem.eql(u8, o2.cmd_preview orelse "", cp)) colliding = true;
+            };
+            const same_env = pvk != null and opts.seeds_digest != null and std.mem.eql(u8, pvk.?.git_shim, opts.git_shim) and std.mem.eql(u8, pvk.?.seeds_digest, opts.seeds_digest.?);
+            const same_local_unseeded = pvk == null and opts.seeds_digest == null and opts.node_id.len > 0 and std.mem.eql(u8, r.node_id, opts.node_id);
+            qualifies = cid.len > 0 and cp.len > 0 and !colliding and same_env and pvk.?.status == .ok;
+            if (pvk != null and pvk.?.status == .revoked) core.rv.hit(.verify_revoked_by_newer_failure) else if (!qualifies) core.rv.hit(.verify_reuse_rejected_input_or_env);
+            if (!same_env and !same_local_unseeded) continue;
+        }
+        const gop = try by_cmd.getOrPut(allocator, if (cid.len > 0) cid else if (cp.len > 0) cp else r.step_id);
+        if (!gop.found_existing) {
+            if (opts.require_verify_key and qualifies) core.rv.hit(.verify_reuse_qualified_hit);
+            gop.value_ptr.* = .{ .outcome = if (qualifies) .verified_ok else .withheld_green, .done_streak = true, .cmd_preview = cp };
+        } else if (!gop.value_ptr.done_streak) {
+            if (opts.require_verify_key and qualifies) core.rv.hit(.verify_revoked_by_newer_failure);
+            gop.value_ptr.done_streak = true;
         }
     }
 
-    var failed_idx_by_cid: std.StringHashMapUnmanaged(usize) = .empty;
-    defer failed_idx_by_cid.deinit(allocator);
-    var failed_best_row_idx: std.ArrayList(usize) = .empty;
-    defer failed_best_row_idx.deinit(allocator);
+    var vcmds: std.ArrayList([]const u8) = .empty;
+    errdefer vcmds.deinit(allocator);
     var failed_list: std.ArrayList(FailedDigestCmdJson) = .empty;
     errdefer failed_list.deinit(allocator);
-
-    for (obs_rows, 0..) |r, idx| {
-        if (!isStepDeterministicFailure(r)) continue;
-        const cid = r.cmd_id orelse continue;
-        if (cid.len == 0) continue;
-        if (newest_green_by_cid.get(cid)) |g_idx| {
-            // Skip any failure that has a newer (or tie-newer) green execution at this digest.
-            if (!isObsRowNewer(obs_rows, idx, g_idx)) continue;
+    var it = by_cmd.iterator();
+    while (it.next()) |kv| {
+        const st = kv.value_ptr.*;
+        if (st.outcome == .verified_ok and st.cmd_preview.len > 0) {
+            var dup = false;
+            for (vcmds.items) |p| if (std.mem.eql(u8, p, st.cmd_preview)) {
+                dup = true;
+            };
+            if (!dup) try vcmds.append(allocator, st.cmd_preview);
+        } else if (st.outcome == .failed) {
+            try failed_list.append(allocator, .{ .cmd_id = kv.key_ptr.*, .cmd_preview = st.cmd_preview, .fail_count = st.fail_count, .last_exit_code = st.last_exit_code, .last_term_signal = st.last_term_signal, .last_step_id = st.last_step_id });
         }
-        if (failed_idx_by_cid.get(cid)) |f_pos| {
-            failed_list.items[f_pos].fail_count +|= 1;
-            if (isObsRowNewer(obs_rows, idx, failed_best_row_idx.items[f_pos])) {
-                failed_list.items[f_pos].cmd_preview = r.cmd_preview orelse "";
-                failed_list.items[f_pos].last_exit_code = r.exit_code;
-                failed_list.items[f_pos].last_term_signal = r.term_signal;
-                failed_list.items[f_pos].last_step_id = r.step_id;
-                failed_best_row_idx.items[f_pos] = idx;
-            }
-        } else {
-            const f_pos = failed_list.items.len;
-            try failed_idx_by_cid.put(allocator, cid, f_pos);
-            try failed_best_row_idx.append(allocator, idx);
-            try failed_list.append(allocator, .{
-                .cmd_id = cid,
-                .cmd_preview = r.cmd_preview orelse "",
-                .fail_count = 1,
-                .last_exit_code = r.exit_code,
-                .last_term_signal = r.term_signal,
-                .last_step_id = r.step_id,
-            });
-        }
+    }
+    var vi: usize = 0;
+    while (vi < vcmds.items.len) {
+        var in_failed = false;
+        for (failed_list.items) |fc| if (std.mem.eql(u8, fc.cmd_preview, vcmds.items[vi])) {
+            in_failed = true;
+        };
+        if (in_failed) _ = vcmds.orderedRemove(vi) else vi += 1;
     }
 
     var warn_list: std.ArrayList([]u8) = .empty;
@@ -286,6 +301,7 @@ pub fn deriveObservedDigestSignals(
         }
     }
 
+    out.verified = vcmds.items.len > 0;
     if (vcmds.items.len > 0) out.verified_commands = try vcmds.toOwnedSlice(allocator);
     if (failed_list.items.len > 0) out.failed_at_digest = try failed_list.toOwnedSlice(allocator);
     if (warn_list.items.len > 0) out.warnings = try warn_list.toOwnedSlice(allocator);
@@ -294,6 +310,8 @@ pub fn deriveObservedDigestSignals(
 
 pub const StatusStepView = struct {
     fd: git.FastStateDigest,
+    seeds_digest_buf: [64]u8 = undefined,
+    has_seeds_digest: bool = false,
     obs_rows: []store.StepRecord = &.{},
     trail_rows: []store.StepRecord = &.{},
     cost_rows: []store.WorkloadCostRow = &.{},
@@ -309,6 +327,7 @@ pub const StatusStepView = struct {
     pub fn hereJson(self: *const StatusStepView) StatusHereJson {
         return .{
             .state_digest = self.fd.state_digest[0..],
+            .seeds_digest = if (self.has_seeds_digest) self.seeds_digest_buf[0..] else null,
             .cursor_tree_sha = self.fd.cursor_tree_sha[0..],
             .changed_since_cursor = self.fd.changed_since_cursor,
             .is_clean_at_cursor = self.fd.is_clean_at_cursor,
@@ -387,6 +406,7 @@ pub fn buildStatusStepView(
     allocator: std.mem.Allocator,
     io: Io,
     db: *store.Db,
+    repo: *const store.RepoRecord,
     ws: *const store.WorkspaceRecord,
     g_env: git.GitEnv,
     snaps: []const store.SnapshotCacheRecord,
@@ -396,9 +416,31 @@ pub fn buildStatusStepView(
     const snapshots = try buildStatusSnapshots(allocator, snaps, ws.cursor_commit_sha);
     errdefer if (snapshots.len > 0) allocator.free(snapshots);
 
+    var eff_opt: ?exec_env.EffectiveNodeState = exec_env.loadEffectiveNodeState(allocator, io, repo, ws) catch null;
+    defer if (eff_opt) |*e| e.deinit(allocator);
+    const seeds_digest_opt = exec_env.computeEffectiveSeedsDigest(allocator, io, g_env, if (eff_opt) |*e| e else null);
+    const active_shim: []const u8 = blk: {
+        if (g_env.base_environ) |em| if (em.get("METAFS_GIT_SHIM_MODE")) |raw| if (raw.len > 0) {
+            break :blk if (core.GitShimMode.fromString(raw)) |sm| sm.asString() else "invalid";
+        };
+        if (eff_opt) |*e| if (core.GitShimMode.fromString(e.cfg.git_shim)) |sm| break :blk sm.asString();
+        break :blk "off";
+    };
+
     const obs_rows: []store.StepRecord = store.listObservedStepsForDigest(allocator, db, ws.node_id, &fd.state_digest) catch &.{};
     errdefer if (obs_rows.len > 0) store.freeRecords(store.StepRecord, allocator, obs_rows);
-    var signals = try deriveObservedDigestSignals(allocator, obs_rows, ws.name, &fd.state_digest);
+    const colliding: [][]u8 = if (obs_rows.len > 0) (store.steps.listCollidingCommandPreviews(allocator, db, ws.repo_id, active_shim) catch &.{}) else &.{};
+    defer {
+        for (colliding) |c| allocator.free(c);
+        if (colliding.len > 0) allocator.free(colliding);
+    }
+    var signals = try deriveObservedDigestSignals(allocator, obs_rows, ws.name, &fd.state_digest, .{
+        .require_verify_key = true,
+        .node_id = ws.node_id,
+        .git_shim = active_shim,
+        .seeds_digest = if (seeds_digest_opt) |*sd| sd[0..] else null,
+        .colliding_previews = colliding,
+    });
     errdefer signals.deinit(allocator);
 
     const obs_cap = @min(obs_rows.len, 5);
@@ -454,6 +496,8 @@ pub fn buildStatusStepView(
     }
     return .{
         .fd = fd,
+        .seeds_digest_buf = if (seeds_digest_opt) |sd| sd else undefined,
+        .has_seeds_digest = seeds_digest_opt != null,
         .obs_rows = obs_rows,
         .trail_rows = trail_rows,
         .cost_rows = cost_rows,
@@ -893,7 +937,7 @@ test "computeRecommendedMaxJobs, deriveObservedDigestSignals, computeZeroProgres
         dummy.step("s_fmt1", .exec, dig, dig, "zig fmt --check src/", "cid_fmt", 0, null, 150),
         dummy.step("s_fixed_old_fail", .exec, dig, dig, "zig build", "cid_fixed", 1, null, 100),
     };
-    var sigs = try deriveObservedDigestSignals(gpa, &obs_rows, "my-ws", dig);
+    var sigs = try deriveObservedDigestSignals(gpa, &obs_rows, "my-ws", dig, .{});
     defer sigs.deinit(gpa);
 
     try std.testing.expect(sigs.verified);
@@ -950,4 +994,39 @@ test "computeRecommendedMaxJobs, deriveObservedDigestSignals, computeZeroProgres
     try std.testing.expect(std.mem.indexOf(u8, htxt, "failed_at_digest: \"cargo test\" (2x, exit=101)") != null);
     try std.testing.expect(std.mem.indexOf(u8, htxt, "peak_rss=2400MB -> recommend --jobs <=4") != null);
     try std.testing.expect(std.mem.indexOf(u8, htxt, "peak_rss=120MB") == null);
+
+    // Strict `require_verify_key` single-map Latest-Wins reducer:
+    const seeds_good = "a" ** 64;
+    const seeds_other = "b" ** 64;
+    var r_ok = dummy.step("v_ok", .exec, dig, dig, "zig build test", "cid_ok", 0, null, 400);
+    r_ok.verify_key = @constCast("off:ok:" ++ seeds_good);
+    var r_lossy = dummy.step("v_lossy", .exec, dig, dig, "KEY=*** sh", "cid_lossy", 0, null, 390);
+    r_lossy.verify_key = @constCast("off:lossy:" ++ seeds_good);
+    var r_revoked = dummy.step("v_rev", .exec, dig, dig, "pytest", "cid_rev", 0, null, 380);
+    r_revoked.verify_key = @constCast("off:revoked:" ++ seeds_good);
+    var r_col = dummy.step("v_col", .exec, dig, dig, "echo a  b", "cid_col1", 0, null, 370);
+    r_col.verify_key = @constCast("off:ok:" ++ seeds_good);
+    var r_other_fail = dummy.step("v_ofail", .exec, dig, dig, "zig build test", "cid_ok", 1, null, 500);
+    r_other_fail.node_id = @constCast("ws_other");
+    r_other_fail.verify_key = @constCast("off:ineligible:" ++ seeds_other);
+
+    const vk_rows = [_]store.StepRecord{ r_other_fail, r_ok, r_lossy, r_revoked, r_col };
+    const rv_vk = core.rv.snapshot();
+    var vk_sigs = try deriveObservedDigestSignals(gpa, &vk_rows, "my-ws", dig, .{
+        .require_verify_key = true,
+        .node_id = "ws_1",
+        .git_shim = "off",
+        .seeds_digest = seeds_good,
+        .colliding_previews = &.{"echo a  b"},
+    });
+    defer vk_sigs.deinit(gpa);
+    try std.testing.expect(vk_sigs.verified);
+    try std.testing.expectEqual(@as(usize, 1), vk_sigs.verified_commands.len);
+    try std.testing.expectEqualStrings("zig build test", vk_sigs.verified_commands[0]);
+    try std.testing.expectEqual(@as(usize, 0), vk_sigs.failed_at_digest.len);
+    try core.rv.expectAllHitSince(rv_vk, &.{ .verify_reuse_qualified_hit, .verify_reuse_rejected_input_or_env, .verify_revoked_by_newer_failure });
+
+    var null_seed_sigs = try deriveObservedDigestSignals(gpa, &vk_rows, "my-ws", dig, .{ .require_verify_key = true, .node_id = "ws_1", .git_shim = "off", .seeds_digest = null });
+    defer null_seed_sigs.deinit(gpa);
+    try std.testing.expect(!null_seed_sigs.verified and null_seed_sigs.verified_commands.len == 0);
 }
