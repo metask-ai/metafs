@@ -156,11 +156,11 @@ const JAIL_MARKER_RE = /\[metafs-jail v1\s+([^\]]+)\]/;
 const SAFE_WS_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const SAFE_NODE_ID_RE = /^[A-Za-z0-9._-]*$/;
 const READ_FILE_TOOLS = wordSet("read_file view_file view_file_outline view_code_item list_dir find_by_name grep_search");
-const WRITE_FILE_TOOLS = wordSet("edit_file write_file write_to_file replace_file_content multi_replace_file_content delete_file NotebookEdit notebook_edit");
+const WRITE_FILE_TOOLS = wordSet("edit_file write_file write_to_file replace_file_content multi_replace_file_content delete_file NotebookEdit notebook_edit Edit Write MultiEdit");
 const FILE_PATH_KEYS = ["Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchDirectory", "SearchPath", "File", "NotebookPath", "path", "file_path", "notebook_path"];
 const FILE_PATH_ARRAY_KEYS = ["SearchPaths", "Paths", "paths"];
-const SHELL_TOOLS = wordSet("run_command execute_command bash shell");
-const SHELL_CMD_KEYS = ["CommandLine", "command", "cmd"];
+const SHELL_TOOLS = wordSet("run_command execute_command bash Bash shell exec_command local_shell");
+const SHELL_CMD_KEYS = ["CommandLine", "command", "cmd", "script"];
 const ALLOWED_METAFS_GLOBAL_SUBCMDS = wordSet("diff show ls refs leases ops");
 const ALLOWED_METAFS_WS_SUBCMDS = wordSet("exec snap status env log");
 const ALLOWED_METAFS_INFO_FLAGS = wordSet("--version -V --help -h version help");
@@ -243,10 +243,50 @@ export function findHostRepoRootFromWorkspace(startDir, bindingsFile = process.e
   return metafsDir ? path.dirname(metafsDir) : findGitRoot(cur);
 }
 
-function computeJailRoots(jail) {
+export function inferWorkspaceFromCwd(cwd) {
+  if (!cwd) return null;
+  const res = resolveRealPathFollowingDangling(path.resolve(cwd));
+  if (!res.ok) return null;
+  const metafsDir = findEnclosingNodeWorkMetaDir(res.real);
+  if (!metafsDir || !pathExistsSafe(path.join(metafsDir, "state.db"))) return null;
+  let workReal = res.real;
+  while (path.dirname(path.dirname(path.dirname(workReal))) !== metafsDir) {
+    const parent = path.dirname(workReal);
+    if (parent === workReal) return null;
+    workReal = parent;
+  }
+  const hostRoot = path.dirname(metafsDir), nodeId = path.basename(path.dirname(workReal));
+  return { hostRoot, nodeId, ownWorkLex: path.join(hostRoot, ".metafs", "nodes", nodeId, "work"), ownWorkReal: workReal };
+}
+
+function findLexicalHostRoots(startDir, bindingsFile = process.env.METAFS_BINDINGS_FILE || "") {
+  const out = [];
+  if (typeof bindingsFile === "string" && bindingsFile.trim()) {
+    const runtimeDir = path.dirname(path.dirname(path.resolve(bindingsFile.trim()))), metafsDir = path.dirname(runtimeDir);
+    if (path.basename(runtimeDir) === "runtime" && path.basename(metafsDir) === ".metafs") out.push(path.dirname(metafsDir));
+  }
+  if (startDir) {
+    const metafsDir = findEnclosingNodeWorkMetaDir(path.resolve(startDir));
+    if (metafsDir) out.push(path.dirname(metafsDir));
+    const gitLex = findGitRoot(startDir);
+    if (gitLex) out.push(gitLex);
+  }
+  return [...new Set(out)];
+}
+
+const isMetafsDbFile = (p) => {
+  const b = path.basename(p);
+  return b === "state.db" || b.startsWith("state.db-") || b === "resources.db" || b.startsWith("resources.db-");
+};
+const isProtectedHomeDb = (lexAbs, realAbs, roots) =>
+  (isInsideResolved(lexAbs, roots.metafsHome) || isInsideResolved(realAbs, roots.metafsHomeReal)) &&
+  (isMetafsDbFile(lexAbs) || isMetafsDbFile(realAbs));
+
+function computeJailRoots(jail, { baseDir = "", bindingsFile = "" } = {}) {
   const hostRoot = path.resolve(jail.host), workRoot = path.resolve(jail.work);
   const hostReal = safeRealOrResolved(hostRoot), workReal = safeRealOrResolved(workRoot);
-  const hostMetafsRoot = path.join(hostRoot, ".metafs"), homeDir = process.env.HOME || os.homedir();
+  const hostMetafsRoot = path.join(hostRoot, ".metafs"), hostMetafsReal = safeRealOrResolved(hostMetafsRoot);
+  const homeDir = process.env.HOME || os.homedir();
   const metafsHome = path.resolve(process.env.METAFS_HOME || path.join(homeDir || os.homedir(), ".metafs"));
   let nodesDirReal = null, runtimeOwnRoot = null, runtimeOwnReal = null;
   for (const [wPath, isReal] of [[workRoot, false], [workReal, true]]) {
@@ -258,11 +298,26 @@ function computeJailRoots(jail) {
       if (isReal) runtimeOwnReal = rt; else runtimeOwnRoot = rt;
     }
   }
+  if (jail.node && SAFE_NODE_ID_RE.test(jail.node) && !jail.node.includes("..")) {
+    if (!runtimeOwnRoot) runtimeOwnRoot = path.join(hostMetafsRoot, "runtime", jail.node);
+    if (!runtimeOwnReal) runtimeOwnReal = path.join(hostMetafsReal, "runtime", jail.node);
+  }
+  const extraHostRoots = [...new Set([hostRoot, hostReal, ...findLexicalHostRoots(baseDir, bindingsFile)].map((p) => path.resolve(p)))];
+  const hasCustomWork = Boolean(process.env.METAFS_NODE_ID && process.env.METAFS_WORK_DIR?.trim());
+  const extraWorkRoots = [...new Set([
+    workRoot, workReal,
+    ...(!hasCustomWork && jail.node ? extraHostRoots.map((h) => path.join(h, ".metafs", "nodes", jail.node, "work")) : []),
+  ].filter(Boolean))];
+  const extraRuntimeRoots = [runtimeOwnRoot, runtimeOwnReal, ...(jail.node ? extraHostRoots.map((h) => path.join(h, ".metafs", "runtime", jail.node)) : [])];
+  if (typeof bindingsFile === "string" && bindingsFile.trim()) {
+    const bfDir = path.dirname(path.resolve(bindingsFile.trim()));
+    extraRuntimeRoots.push(bfDir, safeRealOrResolved(bfDir));
+  }
   return {
     hostRoot, hostReal, workRoot, workReal, hostGitRoot: path.join(hostRoot, ".git"), hostGitReal: path.join(hostReal, ".git"),
-    hostMetafsRoot, hostMetafsReal: safeRealOrResolved(hostMetafsRoot),
-    homeDir: homeDir ? path.resolve(homeDir) : "", homeReal: homeDir ? safeRealOrResolved(homeDir) : "",
+    hostMetafsRoot, hostMetafsReal, homeDir: homeDir ? path.resolve(homeDir) : "", homeReal: homeDir ? safeRealOrResolved(homeDir) : "",
     metafsHome, metafsHomeReal: safeRealOrResolved(metafsHome), nodesDirReal, runtimeOwnRoot, runtimeOwnReal,
+    extraHostRoots, extraWorkRoots, extraRuntimeRoots: [...new Set(extraRuntimeRoots.filter(Boolean))],
   };
 }
 
@@ -330,42 +385,57 @@ export function resolveConversationJail(conversationId, transcriptPath) {
   return null;
 }
 
-function evaluatePath(raw, jail, roots, { writeMode = false, baseDir = roots.hostRoot } = {}) {
+function evaluatePath(raw, jail, roots, { writeMode = false, baseDir = roots.hostRoot, remapHost = true, blockExternalWrites = true, toolLabel = "write" } = {}) {
   if (typeof raw !== "string" || !raw) return writeMode ? jailDeny(`empty write target path (fail-closed) — pass a path under \`${roots.workRoot}/\`.`) : { unchanged: true };
   if (raw.includes("\0")) return jailDeny(`NUL byte in path (fail-closed) — pass a valid UTF-8 path under \`${roots.workRoot}/\`.`);
   const lexicalCand = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseDir, raw);
-  if (isInsideResolved(lexicalCand, roots.hostGitRoot)) return jailDeny(`blocked direct access to host \`.git\` path \`${fmtSnippet(raw)}\` — use \`run_command\` (\`git status\`/\`git diff\`/\`git log\`) or \`metafs diff ${jail.ws}@base..${jail.ws}\` instead.`);
+  if (isInsideResolved(lexicalCand, roots.hostGitRoot) || roots.extraHostRoots.some((h) => isInsideResolved(lexicalCand, path.join(h, ".git")))) {
+    return jailDeny(`blocked direct access to host \`.git\` path \`${fmtSnippet(raw)}\` — use \`run_command\` (\`git status\`/\`git diff\`/\`git log\`) or \`metafs diff ${jail.ws}@base..${jail.ws}\` instead.`);
+  }
   const candRealRes = resolveRealPathFollowingDangling(lexicalCand);
   if (!candRealRes.ok) return { deny: candRealRes.deny };
   const candReal = candRealRes.real;
   if (isInsideResolved(candReal, roots.hostGitReal)) return jailDeny(`path \`${fmtSnippet(raw)}\` resolves into host \`.git\` (\`${fmtSnippet(candReal)}\`) — use \`run_command\` (\`git status\`/\`git diff\`/\`git log\`) instead.`);
-  if (isInsideResolved(lexicalCand, roots.workRoot)) {
-    return isInsideResolved(candReal, roots.workReal) ? { unchanged: true, effective: lexicalCand }
+  const inWorkLex = isInsideResolved(lexicalCand, roots.workRoot) || roots.extraWorkRoots.some((w) => isInsideResolved(lexicalCand, w));
+  const inWorkReal = isInsideResolved(candReal, roots.workReal);
+  const inHostMetafsLex = isInsideResolved(lexicalCand, roots.hostMetafsRoot) || roots.extraHostRoots.some((h) => isInsideResolved(lexicalCand, path.join(h, ".metafs")));
+  if (inWorkLex) {
+    return inWorkReal ? { unchanged: true, effective: lexicalCand }
       : jailDeny(`symlink \`${fmtSnippet(raw)}\` resolves to \`${fmtSnippet(candReal)}\` outside workspace \`${roots.workRoot}\` — operate directly on files inside \`${roots.workRoot}/\`.`);
   }
-  if (isInsideResolved(candReal, roots.workReal)) return { unchanged: true, effective: lexicalCand };
-  if ((roots.runtimeOwnRoot && isInsideResolved(lexicalCand, roots.runtimeOwnRoot)) || (roots.runtimeOwnReal && isInsideResolved(candReal, roots.runtimeOwnReal))) {
+  if (inWorkReal && !inHostMetafsLex) return { unchanged: true, effective: lexicalCand };
+  if (isProtectedHomeDb(lexicalCand, candReal, roots)) {
+    return jailDeny(`blocked ${writeMode ? `\`${toolLabel}\` on` : "direct read of"} MetaFS database \`${fmtSnippet(raw)}\` — query workspace state via \`metafs status ${jail.ws} --json\` instead.`);
+  }
+  const inRuntimeLex = roots.extraRuntimeRoots.some((rt) => isInsideResolved(lexicalCand, rt));
+  const inRuntimeReal = Boolean(roots.runtimeOwnReal && isInsideResolved(candReal, roots.runtimeOwnReal));
+  if (inRuntimeLex || inRuntimeReal) {
     if (writeMode) return jailDeny(`blocked write to read-only runtime bindings path \`${fmtSnippet(raw)}\` — \`bindings.json\` is read-only (\`0444\`); write files inside \`${roots.workRoot}/\` instead.`);
-    if (roots.runtimeOwnReal && !isInsideResolved(candReal, roots.runtimeOwnReal)) return jailDeny(`symlink \`${fmtSnippet(raw)}\` resolves outside workspace runtime directory — read \`bindings.json\` directly without symlinks.`);
+    if (roots.runtimeOwnReal && !inRuntimeReal) return jailDeny(`symlink \`${fmtSnippet(raw)}\` resolves outside workspace runtime directory — read \`bindings.json\` directly without symlinks.`);
     return { unchanged: true, effective: lexicalCand };
   }
-  if (isInsideResolved(lexicalCand, roots.hostMetafsRoot) || isInsideResolved(candReal, roots.hostMetafsReal)) {
+  if (inHostMetafsLex || isInsideResolved(candReal, roots.hostMetafsReal)) {
     return jailDeny(`blocked direct access to MetaFS internal path \`${fmtSnippet(raw)}\` — inspect state via \`metafs status ${jail.ws} --json\` and keep file operations under \`${roots.workRoot}/\`.`);
   }
-  if (isInsideResolved(lexicalCand, roots.hostRoot) || isInsideResolved(candReal, roots.hostReal)) {
-    const rel = isInsideResolved(lexicalCand, roots.hostRoot) ? path.relative(roots.hostRoot, lexicalCand) : path.relative(roots.hostReal, candReal);
-    const remapped = path.join(roots.workRoot, rel), remReal = resolveRealPathFollowingDangling(remapped);
+  const matchedLexHost = roots.extraHostRoots.find((h) => isInsideResolved(lexicalCand, h));
+  if (matchedLexHost || isInsideResolved(candReal, roots.hostReal)) {
+    const rel = matchedLexHost ? path.relative(matchedLexHost, lexicalCand) : path.relative(roots.hostReal, candReal);
+    const remapped = path.join(roots.workRoot, rel);
+    if (!remapHost) {
+      return { deny: `MetaFS workspace guardrail: blocked \`${toolLabel}\` on host path \`${fmtSnippet(raw)}\` outside your assigned workspace (${jail.ws}) — edit \`${remapped}\` instead.` };
+    }
+    const remReal = resolveRealPathFollowingDangling(remapped);
     if (!remReal.ok) return { deny: remReal.deny };
     return isInsideResolved(remReal.real, roots.workReal) ? { remapped, effective: remapped }
       : jailDeny(`remapped path \`${fmtSnippet(remapped)}\` resolves via symlink to \`${fmtSnippet(remReal.real)}\` outside \`${roots.workRoot}\` — edit files inside \`${roots.workRoot}/\` without escaping symlinks.`);
   }
-  if (writeMode) return jailDeny(`blocked write to external path \`${fmtSnippet(raw)}\` outside workspace \`${roots.workRoot}\` — write all project and temporary files inside \`${roots.workRoot}/\`.`);
-  if (roots.nodesDirReal && isInsideResolved(candReal, roots.nodesDirReal) && !isInsideResolved(candReal, roots.workReal)) {
-    return jailDeny(`blocked read of sibling workspace path \`${fmtSnippet(raw)}\` — stay strictly inside your assigned workspace \`${roots.workRoot}/\`.`);
+  if (writeMode) {
+    return blockExternalWrites
+      ? jailDeny(`blocked write to external path \`${fmtSnippet(raw)}\` outside workspace \`${roots.workRoot}\` — write all project and temporary files inside \`${roots.workRoot}/\`.`)
+      : { unchanged: true, effective: lexicalCand };
   }
-  const base = path.basename(candReal);
-  if (isInsideResolved(candReal, roots.metafsHomeReal) && (base === "state.db" || base.startsWith("state.db-") || base === "resources.db" || base.startsWith("resources.db-"))) {
-    return jailDeny(`blocked direct read of MetaFS database \`${fmtSnippet(raw)}\` — query workspace state via \`metafs status ${jail.ws} --json\` instead.`);
+  if (roots.nodesDirReal && isInsideResolved(candReal, roots.nodesDirReal) && !inWorkReal) {
+    return jailDeny(`blocked read of sibling workspace path \`${fmtSnippet(raw)}\` — stay strictly inside your assigned workspace \`${roots.workRoot}/\`.`);
   }
   return { unchanged: true, effective: lexicalCand };
 }
@@ -781,10 +851,15 @@ function isInsideMetafsWorkPath(candPath, hostRoots = []) {
 
 function findInitializedMetafsHostForPath(targetPath) {
   const norm = path.resolve(targetPath);
+  const homeDir = getEffectiveHomeDir();
+  const metafsHome = path.resolve(process.env.METAFS_HOME || (homeDir ? path.join(homeDir, ".metafs") : ".metafs"));
+  const isRepoHost = (dir) =>
+    pathExistsSafe(path.join(dir, ".git")) && !isMetafsBarrierDir(dir) &&
+    path.resolve(dir, ".metafs") !== metafsHome && pathExistsSafe(path.join(dir, ".metafs", "state.db"));
   for (const start of [norm, safeRealOrResolved(norm)]) {
     for (let cur = start, parent; ; cur = parent) {
-      if (path.basename(cur) === ".metafs" && pathExistsSafe(path.join(cur, "state.db"))) return path.dirname(cur);
-      if (pathExistsSafe(path.join(cur, ".metafs", "state.db"))) return cur;
+      if (path.basename(cur) === ".metafs" && isRepoHost(path.dirname(cur))) return path.dirname(cur);
+      if (isRepoHost(cur)) return cur;
       if ((parent = path.dirname(cur)) === cur) break;
     }
   }
@@ -866,10 +941,30 @@ function findGitCommandMatch(rawCmd, mode, opts = {}, depth = 0) {
 export const findGitInitMatch = (rawCmd, opts = {}, depth = 0) => findGitCommandMatch(rawCmd, "init", opts, depth);
 export const commandHasGitInit = (rawCmd, opts = {}) => Boolean(findGitInitMatch(rawCmd, opts));
 
+export function extractShellCommand(args) {
+  if (!args || typeof args !== "object") return "";
+  for (const key of SHELL_CMD_KEYS) {
+    if (typeof args[key] === "string" && args[key].trim()) return args[key];
+  }
+  return "";
+}
+
 export function detectWorktreeIntercept(toolName, args, baseCwd = "", preLex = null) {
   const name = String(toolName || ""), a = args && typeof args === "object" ? args : {};
+  if (name === "EnterWorktree") {
+    return {
+      kind: "enter_worktree",
+      reason: "MetaFS is initialized in this repository: blocked `EnterWorktree` (cold `git worktree`). Call MCP tool `metafs_prepare_worker` or run `metafs create <name> --from host --json` instead.",
+    };
+  }
+  if ((name === "Agent" || name === "Task") && String(a.isolation || "").toLowerCase() === "worktree") {
+    return {
+      kind: "agent_worktree",
+      reason: `MetaFS is initialized in this repository: blocked \`${name}(isolation: "worktree")\`. Provision a CoW workspace via \`metafs_prepare_worker\` (or \`metafs create <name> --from host --json\`) and point the subagent at its \`work_path\`.`,
+    };
+  }
   if (SHELL_TOOLS.has(name)) {
-    const rawCmd = String(a.CommandLine ?? a.command ?? a.cmd ?? "");
+    const rawCmd = extractShellCommand(a);
     if (!rawCmd) return null;
     const targetDirs = [], match = findGitCommandMatch(rawCmd, "worktree", { baseDir: baseCwd, targetDirs, preLex }, 0);
     return match ? { kind: "git_worktree_add", reason: formatWorktreeDenyReason(match), targetDirs } : null;
@@ -1269,12 +1364,12 @@ const findJailedShellPathDenyReason = (rawCmd, jail, roots, preLex = null) =>
   withRealPathCache(() => findForbiddenShellPathReason(rawCmd, roots, buildShellGuardConfig(roots, { wsLabel: jail.ws }), 0, undefined, preLex));
 
 export function findForbiddenWorkspaceShellPathReason(
-  rawCmd, { hostRoot, workRoot = "", initialCwd = "", node = "", extraHostRoots = [], extraWorkRoots = [], extraRuntimeRoots = [], preLex = null } = {}
+  rawCmd, { hostRoot, workRoot = "", initialCwd = "", node = "", extraHostRoots = [], extraWorkRoots = [], extraRuntimeRoots = [], preLex = null, preRoots = null } = {}
 ) {
-  if (typeof rawCmd !== "string" || !rawCmd || !hostRoot) return null;
+  if (typeof rawCmd !== "string" || !rawCmd || (!hostRoot && !preRoots)) return null;
   return withRealPathCache(() => {
-    const effectiveWork = workRoot || path.join(hostRoot, ".metafs", "nodes", node || "__unknown__", "work");
-    const roots = computeJailRoots({ ws: "workspace", node, shim: "readonly", host: hostRoot, work: effectiveWork });
+    const effectiveWork = workRoot || path.join(hostRoot || preRoots.hostRoot, ".metafs", "nodes", node || "__unknown__", "work");
+    const roots = preRoots || computeJailRoots({ ws: "workspace", node, shim: "readonly", host: hostRoot, work: effectiveWork });
     const guardCfg = buildShellGuardConfig(roots, { initialCwd, preserveInitialCwd: Boolean(initialCwd && (workRoot || node)), extraHostRoots, extraWorkRoots, extraRuntimeRoots, wsLabel: node });
     if (!workRoot && !node) {
       guardCfg.allowDirs = guardCfg.allowDirs.filter((p) => !p.includes("__unknown__"));
@@ -1551,4 +1646,250 @@ function evaluateJailToolCallUncached(toolName, args, jail, callerCwd = "") {
     return { decision: "allow", overwrite: { [cmdKey]: `${cdPrefix}metafs exec ${jail.ws}${noSlotFlag} --git-shim=${jail.shim} -- sh -c ${shellSingleQuote(rawCmd)}` } };
   }
   return { decision: "allow" };
+}
+
+// 8. Unified SessionStart, SubagentStart & PreToolUse Engines (AGY + Claude Code + Codex)
+function formatInsideWorkspaceContext(harness = "agy") {
+  const nodeId = process.env.METAFS_NODE_ID, slot = process.env.METAFS_SLOT || "null", ns = process.env.METAFS_NAMESPACE || "n/a";
+  const portBase = process.env.METAFS_PORT_BASE || "", portStride = process.env.METAFS_PORT_STRIDE || "", bindingsFile = process.env.METAFS_BINDINGS_FILE || "";
+  let portsSummary = "";
+  if (bindingsFile && pathExistsSafe(bindingsFile)) {
+    try {
+      const b = parseJsonSafe(fs.readFileSync(bindingsFile, "utf8"));
+      const entries = b?.ports && typeof b.ports === "object" ? Object.entries(b.ports) : [];
+      if (entries.length) portsSummary = ` ports=[${entries.map(([k, v]) => `${k}:${v?.value ?? v}`).join(",")}]`;
+    } catch { /* ignore */ }
+  }
+  const rangeStr = portBase && portStride ? ` port_range=${portBase}..${Number(portBase) + Number(portStride) - 1}` : "";
+  const ruleLine = harness === "claude"
+    ? "[metafs] Follow skill `metafs-workspace`: never run `git init` in work/, never touch `<repo>/.metafs/` internals, and prefer CLI/env binding overrides over editing tracked files."
+    : "[metafs] Load skill `metafs-workspace` before starting servers/builds or mutating files; never run `git init` in work/.";
+  return [
+    `[metafs] Active isolated workspace: node=${nodeId} slot=${slot} ns=${ns}${rangeStr}${portsSummary}`,
+    bindingsFile ? `[metafs] Bindings file (0444): ${bindingsFile}` : null,
+    ruleLine,
+  ].filter(Boolean).join("\n");
+}
+
+export function buildSessionContext(targetDir, { harness = "agy" } = {}) {
+  if (process.env.METAFS_NODE_ID) return formatInsideWorkspaceContext(harness);
+  if (!targetDir) return null;
+  const probe = isMetaFsRepoSync(targetDir);
+  if (!probe.initialized) return null;
+
+  const workspaces = Array.isArray(probe.lsRes?.json?.data?.workspaces) ? probe.lsRes.json.data.workspaces : [];
+  let activeLeasesCount = 0, activeLocksCount = 0, blockingOpsCount = 0;
+  if (workspaces.length > 0) {
+    const leasesRes = runMetafsJsonSync(["leases"], probe.gitRoot, 1500);
+    const opsRes = runMetafsJsonSync(["ops"], probe.gitRoot, 1500);
+    const isLive = (l) => l && (l.alive_status === "alive" || l.alive_status === "indeterminate");
+    const leases = Array.isArray(leasesRes.json?.data?.leases) ? leasesRes.json.data.leases : [];
+    const locks = Array.isArray(leasesRes.json?.data?.resource_locks) ? leasesRes.json.data.resource_locks : [];
+    const ops = Array.isArray(opsRes.json?.data?.ops) ? opsRes.json.data.ops : [];
+    activeLeasesCount = leases.filter(isLive).length;
+    activeLocksCount = locks.filter(isLive).length;
+    blockingOpsCount = ops.filter((o) => o && (o.status === "needs_doctor" || o.status === "in_progress" || o.status === "pending")).length;
+  }
+  const wsSummary = workspaces.length === 0
+    ? "none"
+    : workspaces.slice(0, 8).map((w) => `${w.name}(slot=${w.slot ?? "-"},state=${w.state})`).join(", ") +
+      (workspaces.length > 8 ? ` (+${workspaces.length - 8} more)` : "");
+  const swarmRule = harness === "claude"
+    ? "[metafs] Parallel workspace rule: NEVER use `git worktree add`, `EnterWorktree`, or `Agent(isolation: \"worktree\")`. Use MCP tool `metafs_prepare_worker` (or `metafs create <name> --from host`) and run builds via `metafs exec <ws> --git-shim=readonly -- <cmd>` (see skill `metafs-swarm`)."
+    : '[metafs] Parallel/swarm rule: NEVER use `git worktree add` or `swarm(workspace: "share"|"branch")`. Call `metafs_prepare_worker` + spawn with `workspace: "inherit"` (load skill `metafs-swarm`).';
+  return [
+    `[metafs] Repo initialized (${probe.gitRoot}): workspaces=${workspaces.length} [${wsSummary}], active_leases=${activeLeasesCount}, active_locks=${activeLocksCount}, blocking_ops=${blockingOpsCount}`,
+    blockingOpsCount > 0 ? `[metafs] WARNING: ${blockingOpsCount} blocking op(s) present; inspect via metafs_overview or run \`metafs sys doctor --repair\`.` : null,
+    swarmRule,
+  ].filter(Boolean).join("\n");
+}
+
+export function buildSubagentContext(targetDir) {
+  const childForkLine = "[metafs] You may fork helper child workspaces via `metafs create <child> --from <my-ws>` directly from work/ and remove them before finishing.";
+  if (process.env.METAFS_NODE_ID) return `${formatInsideWorkspaceContext("claude")}\n${childForkLine}`;
+  const dir = targetDir || process.cwd();
+  const inferredWs = inferWorkspaceFromCwd(dir);
+  if (inferredWs) {
+    return [
+      `[metafs] Active isolated workspace (inferred from cwd): node=${inferredWs.nodeId} work_path=${inferredWs.ownWorkReal}`,
+      "[metafs] Stay strictly inside your assigned `work_path`; never edit the host repo or sibling workspaces, never run `git init` in `work/`, run builds/tests via `metafs exec <ws> --git-shim=readonly -- <cmd>`, and checkpoint via `metafs snap <ws> -m \"<msg>\" --json`.",
+      childForkLine,
+    ].join("\n");
+  }
+  const probe = isMetaFsRepoSync(dir, { fast: true });
+  if (!probe.initialized) return null;
+  return [
+    `[metafs] Repo initialized (${probe.gitRoot}): stay strictly inside your assigned \`work_path\` (<repo>/.metafs/nodes/<id>/work); do not edit the host repo or sibling workspaces.`,
+    "[metafs] Never run `git init` in `work/` or use `git worktree` / `EnterWorktree`. Run builds/tests via `metafs exec <ws> --git-shim=readonly -- <cmd>` and checkpoint via `metafs snap <ws> -m \"<msg>\" --json`.",
+  ].join("\n");
+}
+
+function extractWriteTargetPaths(args) {
+  if (!args || typeof args !== "object") return [];
+  const targets = [];
+  for (const key of ["file_path", "path", "Path", "TargetFile", "AbsolutePath", "notebook_path", "NotebookPath"]) {
+    if (typeof args[key] === "string" && args[key].trim()) targets.push(args[key].trim());
+  }
+  if (Array.isArray(args.edits)) {
+    for (const edit of args.edits) {
+      if (edit && typeof edit === "object") {
+        for (const key of ["file_path", "path", "Path"]) {
+          if (typeof edit[key] === "string" && edit[key].trim()) targets.push(edit[key].trim());
+        }
+      }
+    }
+  }
+  return [...new Set(targets)];
+}
+
+function findEnclosingMetafsDir(targetPath) {
+  for (let cur = path.resolve(targetPath), parent; ; cur = parent) {
+    if (path.basename(cur) === ".metafs" && pathExistsSafe(path.join(cur, "state.db"))) return cur;
+    if ((parent = path.dirname(cur)) === cur) return null;
+  }
+}
+
+function isHostWritableMetafsRel(rel) {
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  if (rel === "config.json") return true;
+  const parts = rel.split(path.sep).filter(Boolean);
+  return parts.length >= 3 && parts[0] === "nodes" && parts[1] !== "." && parts[1] !== ".." && parts[2] === "work";
+}
+
+function resolveUnjailedWorkspaceRoots(baseDir, nodeId, inferredWs = null) {
+  const bindingsFile = process.env.METAFS_BINDINGS_FILE || "";
+  const hostRoot = inferredWs?.hostRoot || findHostRepoRootFromWorkspace(baseDir, bindingsFile);
+  if (!hostRoot) return null;
+  const envWork = process.env.METAFS_NODE_ID && process.env.METAFS_WORK_DIR ? process.env.METAFS_WORK_DIR.trim() : "";
+  const work = envWork ? path.resolve(envWork)
+    : inferredWs?.ownWorkLex || path.join(hostRoot, ".metafs", "nodes", nodeId || "__unknown__", "work");
+  return computeJailRoots({ ws: nodeId || "workspace", node: nodeId, shim: "readonly", host: hostRoot, work }, { baseDir, bindingsFile });
+}
+
+export function evaluatePreToolUse(
+  { harness = "agy", toolName = "", args = {}, cwd = "", workspacePaths = [], conversationId = "", transcriptPath = "" } = {},
+  metaOut = null
+) {
+  const setMeta = (m) => { if (metaOut && typeof metaOut === "object") Object.assign(metaOut, m); };
+  const name = String(toolName || "");
+  const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  const fallbackDir = Array.isArray(workspacePaths) && workspacePaths[0] ? workspacePaths[0] : "";
+  const targetDir = cwd || fallbackDir || (harness === "claude" ? process.cwd() : "");
+
+  if (harness === "agy") {
+    const jail = resolveConversationJail(conversationId, transcriptPath);
+    if (jail) {
+      let res;
+      try { res = evaluateJailToolCall(name, a, jail, targetDir); }
+      catch { res = { decision: "deny", reason: "MetaFS jail: internal guard error (fail-closed)." }; }
+      setMeta({ jailed: true, jailWs: jail.ws || "" });
+      return res;
+    }
+  }
+
+  return withRealPathCache(() => {
+    const inferredWs = process.env.METAFS_NODE_ID ? null : inferWorkspaceFromCwd(targetDir);
+    const inWorkspaceMode = Boolean(process.env.METAFS_NODE_ID || inferredWs);
+    const isShell = SHELL_TOOLS.has(name), isWrite = WRITE_FILE_TOOLS.has(name);
+    const rawCmd = isShell ? extractShellCommand(a) : "";
+    const preLex = rawCmd ? lexShellCommand(rawCmd) : null;
+
+    const intercept = detectWorktreeIntercept(name, a, targetDir, preLex);
+    if (intercept) {
+      const cands = [targetDir, ...(Array.isArray(intercept.targetDirs) ? intercept.targetDirs.map((d) => (targetDir ? path.resolve(targetDir, d) : path.resolve(d))) : [])].filter(Boolean);
+      const initialized = inWorkspaceMode || cands.some((d) => isMetaFsRepoSync(d, { fast: true }).initialized);
+      setMeta({ matched: intercept.kind, initialized });
+      if (initialized) return { decision: "deny", reason: intercept.reason };
+    } else {
+      setMeta({ matched: null, initialized: false });
+    }
+
+    if (inWorkspaceMode) {
+      const nodeId = process.env.METAFS_NODE_ID || inferredWs?.nodeId || "";
+      const baseDir = targetDir || process.cwd();
+      const wsRoots = resolveUnjailedWorkspaceRoots(baseDir, nodeId, inferredWs);
+      const hasKnownWork = Boolean((process.env.METAFS_NODE_ID && process.env.METAFS_WORK_DIR?.trim()) || inferredWs || nodeId);
+      const workDisplay = (hasKnownWork && (wsRoots?.workRoot || wsRoots?.workReal)) || baseDir;
+
+      if (isShell && rawCmd) {
+        const metafsHome = path.resolve(process.env.METAFS_HOME || path.join(os.homedir(), ".metafs"));
+        const forbiddenRoots = wsRoots
+          ? [wsRoots.hostRoot, wsRoots.hostReal, wsRoots.hostMetafsRoot, wsRoots.hostMetafsReal, ...(hasKnownWork ? [wsRoots.workRoot, wsRoots.workReal, ...wsRoots.extraWorkRoots] : []), ...wsRoots.extraHostRoots, metafsHome]
+          : [baseDir, metafsHome];
+        const gitInitMatch = findGitInitMatch(rawCmd, { baseDir, workDir: workDisplay, forbiddenRoots, preLex });
+        if (gitInitMatch) return { decision: "deny", reason: formatGitInitDenyReason(gitInitMatch, "<ws>") };
+        const outerWriteDeny = findOuterMetafsExecHostWriteReason(rawCmd, baseDir, preLex);
+        if (outerWriteDeny) return { decision: "deny", reason: outerWriteDeny };
+        if (wsRoots) {
+          const pathDeny = findForbiddenWorkspaceShellPathReason(rawCmd, {
+            hostRoot: wsRoots.hostRoot, workRoot: hasKnownWork ? workDisplay : "", initialCwd: baseDir, node: nodeId,
+            extraHostRoots: wsRoots.extraHostRoots, extraWorkRoots: hasKnownWork ? wsRoots.extraWorkRoots : [],
+            extraRuntimeRoots: wsRoots.extraRuntimeRoots, preLex, preRoots: hasKnownWork ? wsRoots : null,
+          });
+          if (pathDeny) return { decision: "deny", reason: pathDeny };
+        }
+      } else if (isWrite) {
+        const rawPaths = extractWriteTargetPaths(a);
+        const homeOnlyRoots = wsRoots || (() => {
+          const mh = path.resolve(process.env.METAFS_HOME || path.join(os.homedir(), ".metafs"));
+          return { metafsHome: mh, metafsHomeReal: safeRealOrResolved(mh) };
+        })();
+        for (const rawPath of rawPaths) {
+          if (!wsRoots) {
+            const lexAbs = path.resolve(baseDir, rawPath), absRes = resolveRealPathFollowingDangling(lexAbs);
+            if (!absRes.ok) return { decision: "deny", reason: absRes.deny };
+            if (isProtectedHomeDb(lexAbs, absRes.real, homeOnlyRoots)) {
+              return { decision: "deny", reason: `MetaFS workspace guardrail: blocked \`${name}\` on MetaFS database \`${fmtSnippet(rawPath)}\` — query workspace state via \`metafs status <ws> --json\` instead.` };
+            }
+            continue;
+          }
+          const ev = evaluatePath(rawPath, { ws: nodeId || "workspace", node: nodeId }, wsRoots, {
+            writeMode: true, baseDir, remapHost: false, blockExternalWrites: false, toolLabel: name,
+          });
+          if (ev.deny) return { decision: "deny", reason: ev.deny };
+        }
+      }
+      return { decision: "allow" };
+    }
+
+    if (isShell || isWrite) {
+      const probe = targetDir ? isMetaFsRepoSync(targetDir, { fast: true }) : { initialized: false, gitRoot: null };
+      const gitRoot = probe.initialized ? probe.gitRoot : null;
+      const baseDir = targetDir || gitRoot || process.cwd();
+      if (isShell && rawCmd) {
+        const hostRoots = gitRoot ? [gitRoot, safeRealOrResolved(gitRoot)] : [];
+        const gitInitMatch = findGitInitMatch(rawCmd, { hostOnlyWorkTargets: true, baseDir, hostRoots, preLex });
+        if (gitInitMatch) return { decision: "deny", reason: formatGitInitDenyReason(gitInitMatch, "<ws>") };
+        const outerWriteDeny = findOuterMetafsExecHostWriteReason(rawCmd, baseDir, preLex);
+        if (outerWriteDeny) {
+          setMeta({ matched: "outer_metafs_exec_host_write", initialized: true });
+          return { decision: "deny", reason: outerWriteDeny };
+        }
+      } else if (isWrite) {
+        const rawPaths = extractWriteTargetPaths(a);
+        if (rawPaths.length) {
+          const mh = path.resolve(process.env.METAFS_HOME || path.join(os.homedir(), ".metafs"));
+          const homeRoots = { metafsHome: mh, metafsHomeReal: safeRealOrResolved(mh) };
+          const hostReal = gitRoot ? safeRealOrResolved(gitRoot) : null;
+          for (const rawPath of rawPaths) {
+            const lexAbs = path.resolve(baseDir, rawPath), absRes = resolveRealPathFollowingDangling(lexAbs);
+            if (!absRes.ok) return { decision: "deny", reason: absRes.deny || `MetaFS guardrail: invalid target path \`${fmtSnippet(rawPath)}\` (fail-closed).` };
+            const absReal = absRes.real;
+            if (isProtectedHomeDb(lexAbs, absReal, homeRoots)) {
+              return { decision: "deny", reason: `MetaFS guardrail: blocked \`${name}\` on MetaFS database \`${fmtSnippet(rawPath)}\` — never modify \`state.db\`/\`resources.db\` directly; use \`metafs\` CLI subcommands (\`metafs ls\`, \`metafs sys doctor --repair\`).` };
+            }
+            const mLex = findEnclosingMetafsDir(lexAbs) || (gitRoot ? path.join(gitRoot, ".metafs") : null);
+            const mReal = findEnclosingMetafsDir(absReal) || (hostReal ? path.join(hostReal, ".metafs") : mLex ? safeRealOrResolved(mLex) : null);
+            const inLex = Boolean(mLex && isInsideResolved(lexAbs, mLex) && pathExistsSafe(path.join(mLex, "state.db")));
+            const inReal = Boolean(mReal && isInsideResolved(absReal, mReal) && pathExistsSafe(path.join(mReal, "state.db")));
+            if ((inLex && !isHostWritableMetafsRel(path.relative(mLex, lexAbs))) || (inReal && !isHostWritableMetafsRel(path.relative(mReal, absReal)))) {
+              const cfgHint = path.join(mLex || mReal, "config.json");
+              return { decision: "deny", reason: `MetaFS guardrail: blocked \`${name}\` on internal control-plane path \`${fmtSnippet(rawPath)}\` — only \`${cfgHint}\` or workspace \`nodes/<id>/work/...\` files may be edited directly; use \`metafs\` CLI subcommands to manage state.` };
+            }
+          }
+        }
+      }
+    }
+    return { decision: "allow" };
+  });
 }

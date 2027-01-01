@@ -1,25 +1,7 @@
 import fs from "node:fs";
-import path from "node:path";
-import {
-  detectWorktreeIntercept,
-  evaluateJailToolCall,
-  findOuterMetafsExecHostWriteReason,
-  isMetaFsRepoSync,
-  lexShellCommand,
-  resolveConversationJail,
-} from "./metafs-lib.mjs";
+import { evaluatePreToolUse } from "./metafs-lib.mjs";
 
-function readStdin() {
-  try {
-    return fs.readFileSync(0, "utf8");
-  } catch {
-    return "";
-  }
-}
-
-function emit(obj) {
-  process.stdout.write(`${JSON.stringify(obj)}\n`);
-}
+const emit = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
 function appendDebugLog(rec) {
   const logPath = process.env.METAFS_PLUGIN_HOOK_LOG;
@@ -31,112 +13,34 @@ function appendDebugLog(rec) {
   }
 }
 
-function main() {
-  const raw = readStdin();
-  let input = {};
-  try {
-    input = raw.trim() ? JSON.parse(raw) : {};
-  } catch {
-    emit({ decision: "allow" });
-    return;
-  }
-
+try {
+  const raw = fs.readFileSync(0, "utf8").trim();
+  const input = raw ? JSON.parse(raw) : {};
   const tc = input.toolCall && typeof input.toolCall === "object" ? input.toolCall : {};
   const toolName = String(tc.name || "");
   const args = tc.args && typeof tc.args === "object" ? tc.args : {};
-
-  const jail = resolveConversationJail(input.conversationId, input.transcriptPath);
-  if (jail) {
-    const workspacePaths = Array.isArray(input.workspacePaths) ? input.workspacePaths : [];
-    const callerCwd = input.cwd || workspacePaths[0] || "";
-    let result;
-    try {
-      result = evaluateJailToolCall(toolName, args, jail, callerCwd);
-    } catch {
-      result = {
-        decision: "deny",
-        reason: "MetaFS jail: internal guard error (fail-closed).",
-      };
-    }
-    appendDebugLog({
-      ts: Date.now(),
-      conv: input.conversationId || "",
-      tool: toolName,
-      jailed: true,
-      jailWs: jail.ws || "",
-      decision: result.decision,
-      overwritten: Boolean(result.overwrite),
-    });
-    emit(result);
-    return;
-  }
-
-  const workspacePaths = Array.isArray(input.workspacePaths) ? input.workspacePaths : [];
-  const targetDir = input.cwd || workspacePaths[0];
-  const isShellTool =
-    toolName === "run_command" || toolName === "execute_command" || toolName === "bash" || toolName === "shell";
-  const rawCmd = isShellTool ? String(args.CommandLine ?? args.command ?? args.cmd ?? "") : "";
-  const preLex = rawCmd ? lexShellCommand(rawCmd) : null;
-
-  const intercept = detectWorktreeIntercept(toolName, args, targetDir || "", preLex);
-  if (intercept) {
-    const candidateDirs = [
-      targetDir,
-      ...(Array.isArray(intercept.targetDirs)
-        ? intercept.targetDirs.map((d) => (targetDir ? path.resolve(targetDir, d) : path.resolve(d)))
-        : []),
-    ].filter(Boolean);
-    const initialized = candidateDirs.some((d) => isMetaFsRepoSync(d, { fast: true }).initialized);
-
-    if (initialized) {
-      appendDebugLog({
-        ts: Date.now(),
-        conv: input.conversationId || "",
-        tool: toolName,
-        matched: intercept.kind,
-        initialized: true,
-        decision: "deny",
-      });
-      emit({
-        decision: "deny",
-        reason: intercept.reason,
-      });
-      return;
-    }
-  }
-
-  if (rawCmd) {
-    const outerWriteDeny = findOuterMetafsExecHostWriteReason(rawCmd, targetDir || process.cwd(), preLex);
-    if (outerWriteDeny) {
-      appendDebugLog({
-        ts: Date.now(),
-        conv: input.conversationId || "",
-        tool: toolName,
-        matched: "outer_metafs_exec_host_write",
-        initialized: true,
-        decision: "deny",
-      });
-      emit({
-        decision: "deny",
-        reason: outerWriteDeny,
-      });
-      return;
-    }
-  }
-
+  const meta = {};
+  const result = evaluatePreToolUse(
+    {
+      harness: "agy",
+      toolName,
+      args,
+      cwd: input.cwd || "",
+      workspacePaths: input.workspacePaths,
+      conversationId: input.conversationId,
+      transcriptPath: input.transcriptPath,
+    },
+    meta
+  );
   appendDebugLog({
     ts: Date.now(),
     conv: input.conversationId || "",
     tool: toolName,
-    matched: intercept ? intercept.kind : null,
-    initialized: false,
-    decision: "allow",
+    ...(meta.jailed
+      ? { jailed: true, jailWs: meta.jailWs || "", decision: result.decision, overwritten: Boolean(result.overwrite) }
+      : { matched: meta.matched ?? null, initialized: Boolean(meta.initialized), decision: result.decision }),
   });
-  emit({ decision: "allow" });
-}
-
-try {
-  main();
+  emit(result);
 } catch {
   emit({ decision: "allow" });
 }
