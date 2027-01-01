@@ -3,16 +3,30 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLUGIN_SRC="$ROOT_DIR/plugins/metafs"
+SKILL_SRC="$ROOT_DIR/skills/metafs/SKILL.md"
 PLUGIN_DST="${METAFS_PLUGIN_DIR:-$HOME/.gemini/config/plugins/metafs}"
+SKILL_DST_DIR="${METAFS_SKILL_DIR:-$HOME/.agents/skills/metafs}"
 BIN_DIR="${METAFS_BIN_DIR:-$HOME/.local/bin}"
 SKIP_BUILD=0
+
+TMP_BIN=""
+STAGE_DIR=""
+TMP_SKILL=""
+cleanup() {
+  if [[ -n "$TMP_BIN" && -e "$TMP_BIN" ]]; then rm -f "$TMP_BIN"; fi
+  if [[ -n "$STAGE_DIR" && -e "$STAGE_DIR" ]]; then rm -rf "$STAGE_DIR"; fi
+  if [[ -n "$TMP_SKILL" && -e "$TMP_SKILL" ]]; then rm -f "$TMP_SKILL"; fi
+}
+trap cleanup EXIT
 
 for arg in "$@"; do
   case "$arg" in
     --skip-build) SKIP_BUILD=1 ;;
     -h|--help)
       echo "Usage: $0 [--skip-build]"
-      echo "Builds native ReleaseSafe metafs -> ~/.local/bin/metafs and installs plugins/metafs -> ~/.gemini/config/plugins/metafs"
+      echo "Builds native ReleaseSafe metafs -> ~/.local/bin/metafs, installs plugins/metafs -> ~/.gemini/config/plugins/metafs,"
+      echo "and syncs skills/metafs/SKILL.md -> ~/.agents/skills/metafs/SKILL.md (when ~/.agents exists or METAFS_SKILL_DIR is set)."
+      echo "Env overrides: METAFS_BIN_DIR, METAFS_PLUGIN_DIR, METAFS_SKILL_DIR"
       exit 0
       ;;
     *)
@@ -24,7 +38,7 @@ done
 
 # Verify single-source parity between standalone skills/metafs/SKILL.md and plugin metafs-workspace/SKILL.md.
 diff -u \
-  <(sed '2s/^name: metafs$/name: metafs-workspace/' "$ROOT_DIR/skills/metafs/SKILL.md") \
+  <(sed '2s/^name: metafs$/name: metafs-workspace/' "$SKILL_SRC") \
   "$PLUGIN_SRC/skills/metafs-workspace/SKILL.md" >/dev/null || {
   echo "ERROR: plugins/metafs/skills/metafs-workspace/SKILL.md drifted from skills/metafs/SKILL.md" >&2
   exit 1
@@ -37,6 +51,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   TMP_BIN="$BIN_DIR/.metafs.tmp.$$"
   install -m 0755 "$ROOT_DIR/zig-out/bin/metafs" "$TMP_BIN"
   mv -f "$TMP_BIN" "$BIN_DIR/metafs"
+  TMP_BIN=""
   echo "Installed binary: $BIN_DIR/metafs ($("$BIN_DIR/metafs" --version))"
 fi
 
@@ -55,10 +70,18 @@ done
 rm -f "$STAGE_DIR/scripts/test_plugin.mjs"
 if [[ ! -f "$STAGE_DIR/dist/studio.html" ]]; then
   echo "ERROR: missing plugins/metafs/dist/studio.html (rebuild from plugins/metafs/studio-ui first)" >&2
-  rm -rf "$STAGE_DIR"
   exit 1
 fi
 rm -rf "$PLUGIN_DST"
 mv "$STAGE_DIR" "$PLUGIN_DST"
-
+STAGE_DIR=""
 echo "Installed plugin: $PLUGIN_DST"
+
+if [[ -n "${METAFS_SKILL_DIR:-}" || -d "$HOME/.agents" ]]; then
+  mkdir -p "$SKILL_DST_DIR"
+  TMP_SKILL="$SKILL_DST_DIR/.SKILL.md.tmp.$$"
+  install -m 0644 "$SKILL_SRC" "$TMP_SKILL"
+  mv -f "$TMP_SKILL" "$SKILL_DST_DIR/SKILL.md"
+  TMP_SKILL=""
+  echo "Installed standalone skill: $SKILL_DST_DIR/SKILL.md"
+fi

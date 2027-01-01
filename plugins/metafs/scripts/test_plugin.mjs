@@ -162,7 +162,27 @@ function testBundleAndStudioParity() {
     assert.ok(!text.includes("@head") && !text.includes("ws@1") && !text.includes("ws@seq"), `${label} contains stale v1 selector`);
     assert.ok(text.includes("Message *") && text.includes("Commit message *"), `${label} missing required message markers`);
   }
-  console.log("PASS 1/5: plugin bundle schema (AGY/Claude/Codex), Studio UI v2 selectors, and SKILL.md parity");
+
+  const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, "README.md"), "utf8");
+  for (const staleRef of [
+    "MetaFSPreToolJail.tla",
+    "v2.0.0",
+    "DESIGN.md",
+    "JSON_SCHEMA_V1.md",
+    "RFC_V2_DOMAIN_MODEL.md",
+    "RFC_LOCAL_STORAGE_AND_SLOTS.md",
+  ]) {
+    assert.ok(!pluginReadme.includes(staleRef), `plugins/metafs/README.md contains broken/stale reference: ${staleRef}`);
+  }
+
+  const buildReleaseSh = fs.readFileSync(path.join(REPO_ROOT, "scripts", "build_release.sh"), "utf8");
+  for (const extDoc of ["docs/AGENT_INSTALL.md", "docs/JSON_SCHEMA_V2.md"]) {
+    assert.ok(buildReleaseSh.includes(extDoc), `scripts/build_release.sh missing external doc: ${extDoc}`);
+  }
+  for (const retiredDoc of ["DESIGN.md", "JSON_SCHEMA_V1.md", "RFC_V2_DOMAIN_MODEL.md", "RFC_LOCAL_STORAGE_AND_SLOTS.md", "ZIG_CONVENTIONS.md", "docs/internal"]) {
+    assert.ok(!buildReleaseSh.includes(retiredDoc), `scripts/build_release.sh must not package retired/internal doc: ${retiredDoc}`);
+  }
+  console.log("PASS 1/5: plugin bundle schema (AGY/Claude/Codex), Studio UI v2 selectors, doc hygiene, and SKILL.md parity");
 }
 
 function testInProcessUnifiedGuardrails(tmpRoot, metafsBin) {
@@ -834,8 +854,39 @@ function testInstallScript(tmpRoot) {
   fs.writeFileSync(path.join(pkgDir, ".claude-plugin", "marketplace.json"), '{"name":"metafs","plugins":[]}\n');
   fs.writeFileSync(path.join(pkgDir, ".agents", "plugins", "marketplace.json"), '{"name":"metafs","plugins":[]}\n');
 
+  const installPluginShPath = path.join(REPO_ROOT, "scripts", "install_plugin.sh");
+  const devHomeAgents = path.join(instTmp, "dev-home-agents"), devHomePlain = path.join(instTmp, "dev-home-plain");
+  fs.mkdirSync(path.join(devHomeAgents, ".agents", "skills", "metafs"), { recursive: true });
+  fs.writeFileSync(path.join(devHomeAgents, ".agents", "skills", "metafs", "SKILL.md"), "stale-skill\n");
+  fs.mkdirSync(devHomePlain, { recursive: true });
+
   const archiveName = `${pkgName}.tar.gz`, archivePath = path.join(r2Dir, "v9.9.9", archiveName);
-  runSubprocess("sh", ["-c", 'sh -n "$1" && tar -C "$2" -czf "$3" "$4"', "--", installShPath, stagePkgRoot, archivePath, pkgName], { stdio: "pipe" });
+  runSubprocess(
+    "sh",
+    [
+      "-c",
+      'sh -n "$1" && bash -n "$5" "$6" && tar -C "$2" -czf "$3" "$4" && ' +
+        'HOME="$7" METAFS_PLUGIN_DIR="$7/plugin" bash "$5" --skip-build >/dev/null && ' +
+        'HOME="$8" METAFS_PLUGIN_DIR="$8/plugin" bash "$5" --skip-build >/dev/null && ' +
+        'HOME="$8" METAFS_PLUGIN_DIR="$8/plugin2" METAFS_SKILL_DIR="$8/custom-skill" bash "$5" --skip-build >/dev/null',
+      "--",
+      installShPath,
+      stagePkgRoot,
+      archivePath,
+      pkgName,
+      installPluginShPath,
+      path.join(REPO_ROOT, "scripts", "build_release.sh"),
+      devHomeAgents,
+      devHomePlain,
+    ],
+    { env: cleanHostEnv(), stdio: "pipe" }
+  );
+  const expectedStandaloneSkill = fs.readFileSync(path.join(REPO_ROOT, "skills", "metafs", "SKILL.md"), "utf8");
+  assert.equal(fs.readFileSync(path.join(devHomeAgents, ".agents", "skills", "metafs", "SKILL.md"), "utf8"), expectedStandaloneSkill);
+  assert.ok(fs.existsSync(path.join(devHomeAgents, "plugin", "dist", "studio.html")));
+  assert.equal(fs.existsSync(path.join(devHomeAgents, "plugin", "scripts", "test_plugin.mjs")), false);
+  assert.equal(fs.existsSync(path.join(devHomePlain, ".agents")), false);
+  assert.equal(fs.readFileSync(path.join(devHomePlain, "custom-skill", "SKILL.md"), "utf8"), expectedStandaloneSkill);
   const digest = crypto.createHash("sha256").update(fs.readFileSync(archivePath)).digest("hex");
   fs.writeFileSync(path.join(r2Dir, "v9.9.9", "SHA256SUMS.txt"), `${digest}  ${archiveName}\n`);
   fs.writeFileSync(path.join(r2Dir, "latest", "VERSION"), "9.9.9\n");
