@@ -11,6 +11,7 @@ import {
   buildSubagentContext,
   buildWorkerBrief,
   computeCommandId,
+  computeScopedCommandId,
   containsForbiddenWorkspaceShellPath,
   detectWorktreeIntercept,
   evaluateJailToolCall,
@@ -511,6 +512,7 @@ function testInProcessUnifiedGuardrails(tmpRoot, metafsBin) {
     warmCache: [{ path: "target", status: "hit", reason: "seeded_from_warm" }],
     trajectory: {
       state_digest: "0123456789abcdef0123456789abcdef01234567",
+      seeds_digest: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
       verified_commands: ["zig fmt --check src/", "zig build test"],
       cost_priors: [
         { cmd_id: "c1", cmd_preview: "zig build -Doptimize=ReleaseSafe", runs: 2, max_proc_rss_mb: 2200, max_run_ms: 8000, recommended_max_jobs: 4 },
@@ -522,11 +524,16 @@ function testInProcessUnifiedGuardrails(tmpRoot, metafsBin) {
     mode: "subagent",
   });
   assert.ok(brief.includes("region=us-east") && brief.includes("server.ip=10.0.1.10") && brief.includes("- Warm cache: target=hit(seeded_from_warm)"));
-  assert.ok(brief.includes("- Verified at birth (`0123456789ab`): `zig fmt --check src/`, `zig build test` — SKIP re-running unless you mutate files."));
+  assert.ok(
+    brief.includes(
+      "- Verified at birth (state=`0123456789ab`, seeds=`fedcba987654`, shim=`readonly`): `zig fmt --check src/`, `zig build test` — skip ONLY exact matching command(s) while workspace files, local seeds, `--git-shim`, and OS env/toolchain remain unchanged (re-check `metafs status w-self --json` if anything changed; MetaFS does not fingerprint external env/PATH)."
+    )
+  );
   assert.ok(brief.includes("- Workload cost priors: `zig build -Doptimize=ReleaseSafe` (peak_rss=2200MB -> recommend `--jobs <=4`) (cap `--jobs` to avoid OOM/thrashing)."));
   assert.ok(!brief.includes("peak_rss=120MB"));
   assert.equal(sanitizeCommandPreview(["env", "SECRET_KEY=abc", "zig", "build"]), "env SECRET_KEY=*** zig build");
   assert.notEqual(computeCommandId(["a b", "c"]), computeCommandId(["a", "b c"]));
+  assert.notEqual(computeScopedCommandId("readonly", ["git", "status"]), computeScopedCommandId("off", ["git", "status"]));
 
   fs.rmSync(workDir, { recursive: true, force: true });
   withTestEnv(baseEnv, () => {
@@ -708,18 +715,31 @@ async function testMcpServerAndStudio(repoDir, testEnv, gitEnv) {
       done_criteria: "done",
     });
     assert.equal(childTraj.ok, true);
+    assert.ok(childTraj.trajectory && Object.hasOwn(childTraj.trajectory, "seeds_digest"));
+    assert.ok(childTraj.trajectory.seeds_digest === null || /^[0-9a-f]{64}$/.test(childTraj.trajectory.seeds_digest));
     assert.ok(Array.isArray(childTraj.trajectory?.verified_commands) && childTraj.trajectory.verified_commands.includes("sh -c true"));
-    assert.ok(childTraj.worker_brief.includes("`sh -c true` — SKIP re-running unless you mutate files."));
+    assert.ok(
+      childTraj.worker_brief.includes("`sh -c true` — skip ONLY exact matching command(s) while workspace files, local seeds, `--git-shim`, and OS env/toolchain remain unchanged") &&
+      childTraj.worker_brief.includes("seeds=`")
+    );
 
     const trajSt = JSON.parse(execFileSync(testEnv.METAFS_BIN, ["status", "w-traj", "--json"], { cwd: repoDir, env: cleanHostEnv(testEnv), encoding: "utf8" }));
     const trajNodeId = trajSt.data.node_id, trajWorkPath = trajSt.data.work_path;
     withTestEnv({ ...testEnv, METAFS_NODE_ID: trajNodeId, METAFS_WORK_DIR: trajWorkPath }, () => {
       const ss = buildSessionContext(trajWorkPath, { harness: "claude" }) || "";
-      assert.ok(ss.includes("skip re-running unless files change") && ss.includes("already failed at unchanged digest — mutate files/flags before retrying"));
+      assert.ok(
+        ss.includes("seeds_digest=") &&
+        ss.includes("skip ONLY exact matching command(s) while workspace files, local seeds, `--git-shim`, and OS env/toolchain remain unchanged") &&
+        ss.includes("already failed at unchanged digest — mutate files/flags before retrying")
+      );
     });
     withTestEnv(testEnv, () => {
       const sub = buildSubagentContext(trajWorkPath) || "";
-      assert.ok(sub.includes("skip re-running unless files change") && sub.includes("already failed at unchanged digest — mutate files/flags before retrying"));
+      assert.ok(
+        sub.includes("seeds_digest=") &&
+        sub.includes("skip ONLY exact matching command(s) while workspace files, local seeds, `--git-shim`, and OS env/toolchain remain unchanged") &&
+        sub.includes("already failed at unchanged digest — mutate files/flags before retrying")
+      );
       const advHost = evaluatePreToolUse({ harness: "claude", cwd: repoDir, toolName: "Bash", args: { command: 'metafs exec w-traj -- sh -c "exit 9"' } });
       assert.equal(advHost.decision, "allow");
       assert.match(advHost.advisory || "", /^\[metafs\] ZERO_PROGRESS_RETRY WARNING:.*sh -c exit 9.*2x/);

@@ -47,8 +47,8 @@ CoW（macOS APFS `clonefileat`、Linux `btrfs`/`xfs` `FICLONE`，零 FUSE）是�
 1. **Isolation（隔离）↔ `Workspace`（含 Snapshot DAG）** — Git 提交代数 + 原生 CoW 工作目录（`<repo>/.metafs/nodes/<id>/work`，零 `.git`）+ `0444 ro-gitdir` 单向只读屏障（`--git-shim=readonly`）。向内严格隔离（`create`/`fork`/`snap`/`restore`/`diff`/`rm`/`pin` + `exclude_dirs`），**唯独**通过 `export` 向宿主分支汇合（支持 stacked-fork 自动提权快进与 `--onto head` 三方无回退安全合并）。
 2. **Cache（缓存）↔ `WarmDir`** — 独立于 Git 版本真相之外（`.metafs/warm/dirs/<slug>/`），通过 CoW 跨分支单调向外流动（`warm_dirs` + `sys warm` + exit `0` 池化 `exec` 自动收割），支持有损 LRU 预算淘汰（`build.warm_max_mb`），绝不污染版本真相。
 3. **Resource（资源）↔ `Slot & Lease`（含 `HostEnvelope`）** — 短半衰期物理配额：每工作区 `slots`/端口互斥（`METAFS_SLOT_*`，安全端口段 `20000–29999`）、基于容器 `domain_id` 与 Linux cgroup v2 / OS `HostEnvelope` 动态内存断路器限流的池化构建 `Lease`，以及 `--lock` 稀缺资源互斥锁——在 `exec` 提交瞬间原子准入，或即时返回含实时容器/持有者上下文的 `SLOT_TIMEOUT` 拒绝回执。
-4. **Trajectory（轨迹）↔ `Step`** — 马尔可夫状态转移因果边（`before_digest -> act -> after_digest` + `cost`），将 `~2ms` 零对象写入 `FastStateDigest`、`WarmDir` 播种溯源与资源耗时/峰值内存（`wait_ms`、`run_ms`、`cpu_ms`、`max_proc_rss_mb`）折叠到离散因果边上（`status` / `log` / `sys doctor`），驱动 **主动马尔可夫闭环控制（Active Markov Control）**：
-   - **跳过冗余验证**：依据 `here.verified_commands`（跨 `snap` 桥接与 `fork` 谱系内容寻址继承），当前 `state_digest` 已通过的构建/测试无需重跑。
+4. **Trajectory（轨迹）↔ `Step`** — 马尔可夫状态转移因果边（`before_digest -> act -> after_digest` + `verify_key` + `cost`），将 `~2ms` 零对象写入 `FastStateDigest`、本地 `.gitignore` 种子指纹 `seeds_digest`（排除 `warm_dirs`/`exclude_dirs` 派生缓存）、`WarmDir` 播种溯源与资源耗时/峰值内存（`wait_ms`、`run_ms`、`cpu_ms`、`max_proc_rss_mb`）折叠到离散因果边上（`status` / `log` / `sys doctor`），驱动 **主动马尔可夫闭环控制（Active Markov Control）**：
+   - **跳过冗余验证**：依据 `here.verified_commands`——精确绑定 **`here.state_digest`（Git 树 + 未忽略未跟踪文件）+ `here.seeds_digest`（本地 `.gitignore` 种子文件/软链/目录，排除 `warm_dirs`/`exclude_dirs`）+ `(git_shim, exact argv)`** 等价域，跨 `snap` 桥接与 `fork` 谱系继承（`seeds_digest: null` 自动 fail-closed；任何后续失败即刻撤销历史绿标；`here.observed`/`log` 历史行绝不单独授权跳过）。
    - **阻断原地盲目重试（`ZERO_PROGRESS_RETRY`）**：`here.failed_at_digest` / `status.warnings` / `metafs log` 标记未改代码重复失败的确定性命令，引导先改文件/参数再重试。
    - **按历史峰值内存配置 `--jobs`**：`here.cost_priors` 结合实时 `HostEnvelope` 给出 `recommended_max_jobs`，防止重型链接/测试打爆内存。
 
@@ -227,11 +227,11 @@ MetaFS 提供 **28 个操作型 CLI 命令**（`8` 个写操作、`8` 个只读�
 
 ### 形式化验证
 
-**`3/3` 个收敛正交 TLA+ 规范（TLC 总耗时 `<11s`）、`0` 错误、`142/142`（`100%`）顶层动作覆盖、`38/38` 安全不变量、无死锁**（`./scripts/check_tla.sh`，锁定 `tla2tools.jar v1.8.0`），配合 **Layer 3 真实 SQLite 增量 Trace 验证**（`MetaFSResourcePlaneTrace.tla`，`./scripts/check_tla_trace.sh`，`18` 个提交后真实状态事件、`11/11` 不变量、`12/12` 动作 + `4/4` 红阶段变异在精确 `traceIdx` 处拦截）。完整规范到 Layer 1/2 运行时校验（`src/core/rv.zig`）及双黑盒预言机 E2E（`src/cli/e2e/oracle.zig`）的追溯矩阵见 [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md)。
+**`3/3` 个收敛正交 TLA+ 规范（TLC 总耗时 `<15s`）、`0` 错误、`144/144`（`100%`）顶层动作覆盖、`41/41` 安全不变量、无死锁**（`./scripts/check_tla.sh`，锁定 `tla2tools.jar v1.8.0`），配合 **Layer 3 真实 SQLite 增量 Trace 验证**（`MetaFSResourcePlaneTrace.tla`，`./scripts/check_tla_trace.sh`，`18` 个提交后真实状态事件、`11/11` 不变量、`12/12` 动作 + `4/4` 红阶段变异在精确 `traceIdx` 处拦截）。完整规范到 Layer 1/2 运行时校验（`src/core/rv.zig`）及黑盒预言机 E2E（`src/cli/e2e/{oracle.zig,verification_oracle_test.zig}`）的追溯矩阵见 [specs/tla/COVERAGE_MATRIX.md](specs/tla/COVERAGE_MATRIX.md)。
 
 | 规范文件 | 生成状态 | 去重状态 | 动作覆盖 | 不变量 | 验证的核心性质 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `MetaFSWorkspaceTrajectory.tla` | `224,163` | `79,203` | `60/60` | `19/19` | 4 状态 `Workspace` 生命周期、并发 `git gc` 下的 Git 存活根，以及马尔可夫 `Step` 因果账本（`snap` 验证桥接、分叉安全裁剪、谱系孤儿 GC） |
+| `MetaFSWorkspaceTrajectory.tla` | `304,339` | `107,883` | `62/62` | `22/22` | 4 状态 `Workspace` 生命周期、并发 `git gc` 下的 Git 存活根，以及马尔可夫 `Step` 因果账本（`(state_digest, seeds_digest)` 等价域、`EditSeeds`、失败撤销、`snap` 验证桥接、防复活分叉安全裁剪、谱系孤儿 GC） |
 | `MetaFSResourcePlane.tla` | `666,049` | `82,818` | `39/39` | `11/11` | 双平面 `.metafs/state.db` ↔ `~/.metafs/resources.db` 不透明 `owner_token` 零元数据隐私、`domain_id` 容器命名空间隔离、`pooled`/`unpooled` PGID 租约、`resource_locks`、`warm` vs `gc`（含 Layer 3 Trace 回放） |
 | `MetaFSGitSubstrate.tla` | `6,162` | `3,201` | `43/43` | `8/8` | 并发 `git pack-refs` / `git gc` 下的双层 `files` ref 后端（`looseRef` + `packedRef`）seqlock 扫描、`update-ref` CAS 与松散对象扇出重试 |
 
@@ -248,6 +248,7 @@ MetaFS 提供 **28 个操作型 CLI 命令**（`8` 个写操作、`8` 个只读�
 ### 诚实边界
 
 - **工作区防误操作护栏（`PreToolUse` 与 `ro-gitdir`），而非 OS 安全沙箱：** MetaFS 是面向可信协作 Agent 的 CoW 工作区管理器（`git worktree`++），不是 Landlock / Seatbelt / 容器沙箱。`PreToolUse` 负责路径自动纠偏与拦截常见工具误操作（不会对 `sh` 内动态脚本做 AST 检查；用户级钩子崩溃或超时会 fail-open；`/swarm` worker 不执行插件 `PreToolUse` 钩子）。同一 UID 下若蓄意绕过，仍可触达真实 `git` 与宿主文件；预先配置的 `.gitattributes` clean/smudge 过滤器也不在 shim 约束范围内。合入前仍以 `metafs_overview` / `git status` 核验为准，运行不可信代码请使用容器或虚拟机。
+- **验证等价域边界（`here.verified_commands`），而非 Bazel 密闭构建哈希：** `here.verified_commands`（`here.verified`）仅绑定 `here.state_digest`（Git 树 + 未忽略未跟踪文件）+ `here.seeds_digest`（本地 `.gitignore` 种子文件/软链/目录，排除 `warm_dirs`/`exclude_dirs` 派生缓存；超预算或越界软链自动 fail-closed 为 `seeds_digest: null`）+ `(git_shim, exact argv)`。MetaFS **不会**对外部 OS 环境变量、`PATH` 工具链、系统时钟或外部网络服务做指纹；携带 `--lock` 或 `shared` 绑定的运行不参与免跑资格，`here.observed`/`log` 历史记录绝不单独授权跳过，任何后续失败都会撤销先前的绿标资格。
 - **仅支持非交互式批处理 `exec`/`try`：** 无交互式 TTY 作业控制。收到 `SIGINT`/`SIGTERM` 时，`try` 会等子进程 PGID 退出后再恢复；`SIGKILL` 会保留 `pre_snap`，供手动执行 `metafs restore`。
 - **仅面向本机单机：** 不是云端或跨机器工作区同步引擎。
 - **逻辑分配与磁盘水位预检，而非硬性 OS 配额：** `slot`/端口分配只保证逻辑唯一性与建议性回环探测，不做内核级端口预留。`min_free_disk_mb`（默认 `512`）只是 `create`/`fork` 前的 `statfs` 预检，不是实时磁盘配额。

@@ -12,12 +12,12 @@ Coordinate parallel coding agents via MetaFS instead of `git worktree` (see `met
 - **Isolation (`Workspace` & Snapshot DAG)**: project-local `<repo>/.metafs/` (`mv <repo>` safe), two-layer `.git` barrier + `0444 ro-gitdir` one-way read-only view, zero `.git/worktrees/` or host branch pollution, strictly isolated inward (`create`/`fork`/`snap`/`restore`/`diff`/`rm`/`pin` + `exclude_dirs`), merging back to host ONLY via `export` (stacked-fork auto-promotion & 3-way `--onto head` non-revert merge).
 - **Cache (`WarmDir`)**: outside Git version truth under `.metafs/warm/dirs/<slug>/`, flowing outward across branches via CoW (`warm_dirs` + `sys warm` + exit-`0` pooled `exec` harvest) and lossily LRU-evictable (`build.warm_max_mb`).
 - **Resource (`Slot & Lease` + `HostEnvelope`)**: per-workspace `slots`/ports (`METAFS_SLOT_*`), container `domain_id`- & cgroup v2/OS `HostEnvelope`-throttled pooled build `Lease`, and dynamic `--lock <name>[:count]` (`resources`), atomically admitted at `exec` commit time or returning a fresh `SLOT_TIMEOUT` Rejection Receipt.
-- **Trajectory (`Step`)**: Markov state-transition edge (`before_digest -> act -> after_digest` + `cost`), folding ~2ms zero-object-write `FastStateDigest`, cache seed provenance, and resource telemetry (`wait_ms`, `run_ms`, `cpu_ms`, `max_proc_rss_mb`) onto causal edges (`status` / `log` / `sys doctor`).
+- **Trajectory (`Step`)**: Markov state-transition edge (`before_digest -> act -> after_digest` + `verify_key` + `cost`), folding ~2ms zero-object-write `FastStateDigest`, local `.gitignore`d `seeds_digest` (excluding `warm_dirs`/`exclude_dirs`), cache seed provenance, and resource telemetry (`wait_ms`, `run_ms`, `cpu_ms`, `max_proc_rss_mb`) onto causal edges (`status` / `log` / `sys doctor`).
 
 ## Active Markov Control Laws (Coordinator & Workers)
 
-1. **Skip redundant verification**: Check `status --json` (`here.verified_commands`, or birth `trajectory` in `worker_brief`); if the target test/build command already passed (`exit 0`) at the current `state_digest`, skip re-running it.
-2. **Never blind-retry unchanged state (`ZERO_PROGRESS_RETRY`)**: If `here.failed_at_digest` / `status.warnings` shows a command already failed deterministically at the current `state_digest`, mutate files/flags or inspect `metafs log <ws> --json` before retrying.
+1. **Skip redundant verification**: Check `status --json` (`here.verified_commands`, or birth `trajectory` in `worker_brief`, scoped to `here.state_digest` + `here.seeds_digest` + `(git_shim, exact argv)`; `seeds_digest: null` fails closed). Skip ONLY an exact command listed in `here.verified_commands` while workspace files, local seeds, `--git-shim`, and external OS env/`PATH` toolchain (not fingerprinted by MetaFS) stay unchanged; historical `here.observed`/`log` rows alone never authorize skipping, and any newer failure revokes prior green qualification.
+2. **Never blind-retry unchanged state (`ZERO_PROGRESS_RETRY`)**: If `here.failed_at_digest` / `status.warnings` shows a command already failed deterministically at the current `state_digest`, mutate files/seeds/flags or inspect `metafs log <ws> --json` before retrying.
 3. **Size `--jobs` from `here.cost_priors` & `leases.envelope`**: When `here.cost_priors` shows high peak RSS (`max_proc_rss_mb > 900`), pass `--jobs <= recommended_max_jobs`.
 
 ## Isolation Modes (Guardrails, Not an OS Sandbox)
@@ -40,7 +40,7 @@ Use a container/VM for untrusted code; always verify `metafs_overview` (`host_di
 
 ### Step 1: Provision Workers (NEVER `workspace: "share"` / `"branch"`)
 - For each writer, call `metafs_prepare_worker` (`name`, `from: "host"|<ws>|<ws>@<sel>`, `mode: "subagent"|"swarm"`, `owner_scope`, `done_criteria`, `git_shim: "readonly"|"off"`).
-- Inspect `warm_cache` (`hit` confirms CoW seeding only, not compiler cache reuse) and `trajectory` (`verified_commands` & heavy `cost_priors` are auto-injected into `worker_brief`).
+- Inspect `warm_cache` (`hit` confirms CoW seeding only, not compiler cache reuse) and `trajectory` (`state_digest`, `seeds_digest`, `verified_commands`, & heavy `cost_priors` are auto-injected into `worker_brief`).
 - Read-only investigators reuse `Workspace: "inherit"` without a new workspace.
 
 ### Step 2: Fan Out (`Workspace: "inherit"`)

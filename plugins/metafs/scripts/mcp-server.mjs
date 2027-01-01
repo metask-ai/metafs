@@ -65,7 +65,7 @@ const TOOLS = [
   {
     name: "metafs_prepare_worker",
     description:
-      'Provision an isolated MetaFS CoW workspace for a parallel agent or `/swarm` worker (replacing `git worktree` / `workspace: "share"`). Runs `metafs create <name> --from <from> --json` and returns `work_path`, `bindings`, `warm_cache`, `effects`, `recommended_subagent_call`, `recommended_swarm_call`, and a guardrail-marked `worker_brief`.',
+      'Provision an isolated MetaFS CoW workspace for a parallel agent or `/swarm` worker (replacing `git worktree` / `workspace: "share"`). Runs `metafs create <name> --from <from> --json` and returns `work_path`, `bindings`, `warm_cache`, `trajectory` (`state_digest`, `seeds_digest`, `verified_commands`, `cost_priors`), `effects`, `recommended_subagent_call`, `recommended_swarm_call`, and a guardrail-marked `worker_brief`.',
     inputSchema: objSchema(
       {
         name: strProp("Workspace name (match the swarm worker roster name, e.g. `parser-fix`)."),
@@ -482,7 +482,8 @@ async function handlePrepareWorker(args) {
   const data = res.json.data || {};
   const isDryRun = Boolean(res.json.dry_run);
   const statusRes = isDryRun ? null : await runMetafsJson(["status", name], ctx.gitRoot, 3000);
-  const trajectory = statusRes?.ok ? (statusRes.json?.data?.here ?? null) : null;
+  const rawHere = statusRes?.ok ? (statusRes.json?.data?.here ?? null) : null;
+  const trajectory = rawHere && typeof rawHere === "object" ? { seeds_digest: null, ...rawHere } : null;
   const workPath = data.work_path || `<dry-run:${name}/work>`;
   return toolJsonResult({
     ok: true,

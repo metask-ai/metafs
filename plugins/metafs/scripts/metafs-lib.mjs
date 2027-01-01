@@ -20,6 +20,8 @@ const fmtSnippet = (s, max = 96) => {
 };
 const shortStateDigest = (d) =>
   typeof d === "string" && d ? (d.startsWith("dirty:") ? d.slice(0, 18) : d.slice(0, 12)) : "unknown";
+const shortSeedsDigest = (d) =>
+  typeof d === "string" && d ? d.slice(0, 12) : "unavailable";
 const writeU64LE = (n) => {
   const b = Buffer.allocUnsafe(8);
   b.writeBigUInt64LE(BigInt(n), 0);
@@ -28,6 +30,21 @@ const writeU64LE = (n) => {
 
 export function computeCommandId(argv) {
   const h = crypto.createHash("sha256");
+  h.update(writeU64LE(argv.length));
+  for (const arg of argv) {
+    const ab = Buffer.from(String(arg), "utf8");
+    h.update(writeU64LE(ab.length));
+    h.update(ab);
+  }
+  return h.digest("hex").slice(0, 16);
+}
+
+export function computeScopedCommandId(gitShim, argv) {
+  const h = crypto.createHash("sha256");
+  h.update("metafs-cmd-v2");
+  const sb = Buffer.from(String(gitShim || "off"), "utf8");
+  h.update(writeU64LE(sb.length));
+  h.update(sb);
   h.update(writeU64LE(argv.length));
   for (const arg of argv) {
     const ab = Buffer.from(String(arg), "utf8");
@@ -173,9 +190,12 @@ export function buildWorkerBrief({
   if (Array.isArray(warmCache) && warmCache.length) bindingLines.push(`- Warm cache: ${warmCache.map((w) => `${w.path}=${w.status}(${w.reason})`).join(", ")}`);
   if (trajectory && typeof trajectory === "object") {
     const shortDigest = shortStateDigest(trajectory.state_digest);
+    const shortSeeds = shortSeedsDigest(trajectory.seeds_digest);
     if (Array.isArray(trajectory.verified_commands) && trajectory.verified_commands.length > 0) {
       const cmds = trajectory.verified_commands.map((c) => `\`${c}\``).join(", ");
-      bindingLines.push(`- Verified at birth (\`${shortDigest}\`): ${cmds} — SKIP re-running unless you mutate files.`);
+      bindingLines.push(
+        `- Verified at birth (state=\`${shortDigest}\`, seeds=\`${shortSeeds}\`, shim=\`${shimMode}\`): ${cmds} — skip ONLY exact matching command(s) while workspace files, local seeds, \`--git-shim\`, and OS env/toolchain remain unchanged (re-check \`${metafsBin} status ${name} --json\` if anything changed; MetaFS does not fingerprint external env/PATH).`
+      );
     }
     const heavyPriors = Array.isArray(trajectory.cost_priors)
       ? trajectory.cost_priors.filter((p) => p && Number(p.max_proc_rss_mb) > 900)
@@ -1719,9 +1739,12 @@ function formatWorkspaceTrajectoryLines(wsTarget, hostRoot) {
   const here = stRes.ok ? stRes.json?.data?.here : null;
   if (!here || typeof here !== "object") return [];
   const shortDig = shortStateDigest(here.state_digest);
+  const shortSeeds = shortSeedsDigest(here.seeds_digest);
   const lines = [];
   if (Array.isArray(here.verified_commands) && here.verified_commands.length > 0) {
-    lines.push(`[metafs] Verified at state_digest ${shortDig}: ${here.verified_commands.map((c) => `\`${c}\``).join(", ")} — skip re-running unless files change.`);
+    lines.push(
+      `[metafs] Verified at state_digest=${shortDig}, seeds_digest=${shortSeeds}: ${here.verified_commands.map((c) => `\`${c}\``).join(", ")} — skip ONLY exact matching command(s) while workspace files, local seeds, \`--git-shim\`, and OS env/toolchain remain unchanged (re-check \`metafs status\` if anything changed).`
+    );
   }
   if (Array.isArray(here.failed_at_digest) && here.failed_at_digest.length > 0) {
     const failed = here.failed_at_digest
@@ -1814,6 +1837,8 @@ function findZeroProgressRetryAdvisory(hostRoot, targets) {
     for (const argv of t.argvs) {
       if (!Array.isArray(argv) || !argv.length) continue;
       candIds.add(computeCommandId(argv));
+      candIds.add(computeScopedCommandId("off", argv));
+      candIds.add(computeScopedCommandId("readonly", argv));
       candPreviews.add(sanitizeCommandPreview(argv));
     }
     const hit = failedList.find((f) => f && ((f.cmd_id && candIds.has(f.cmd_id)) || (f.cmd_preview && candPreviews.has(f.cmd_preview))));
