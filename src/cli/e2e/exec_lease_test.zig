@@ -165,7 +165,7 @@ test "E2E Exec & Lease 1: subprocess pooled/--no-slot leases, SIGKILL PGID survi
     // 3. Real subprocess pooled (holder_pgid) & --no-slot block restore/rm, and SIGKILL wrapper retains grandchild lease (E2E 16, 18).
     {
         var child = try std.process.spawn(h.io, .{
-            .argv = &.{ test_bin, "exec", "exec-ws", "--jobs", "1", "--", "sh", "-c", "echo $$ > pg.pid; sleep 0.6" },
+            .argv = &.{ test_bin, "exec", "exec-ws", "--jobs", "1", "--", "sh", "-c", "echo $$ > pg.pid; while [ ! -f release.gate ]; do sleep 0.05; done" },
             .cwd = .{ .path = h.repo_root },
             .environ_map = &h.env_map,
             .stdin = .ignore,
@@ -174,6 +174,7 @@ test "E2E Exec & Lease 1: subprocess pooled/--no-slot leases, SIGKILL PGID survi
         });
         var waited = false;
         defer if (!waited) {
+            h.writeFile(ws_work, "release.gate", "1") catch {};
             _ = child.wait(h.io) catch {};
         };
         var tries: usize = 0;
@@ -195,6 +196,7 @@ test "E2E Exec & Lease 1: subprocess pooled/--no-slot leases, SIGKILL PGID survi
         defer rm_res.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 3), rm_res.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, rm_res.stdout, "ACTIVE_LEASE") != null);
+        try h.writeFile(ws_work, "release.gate", "1");
         try std.testing.expectEqual(@as(u8, 0), (try child.wait(h.io)).exited);
         waited = true;
     }
