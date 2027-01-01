@@ -62,13 +62,107 @@ fn resolveAndValidateInitWsRoot(
 
     const ws_base = if (isPathSameOrInside(cwd_canon, raw_repo_store)) host_root else cwd_canon;
     const proposed = resolveProposedPathCanonical(a, env.io, ws_base, raw_target) catch {
-        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "failed to resolve --ws-root path", false, "check --ws-root path") };
+        return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_PATH", "failed to resolve --ws-root path", false, "check --ws-root path") };
     };
     if (isPathSameOrInside(proposed, host_root) and !isPathSameOrInside(proposed, raw_repo_store)) {
         a.free(proposed);
-        return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path") };
+        return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path") };
     }
     return .{ .ok = proposed };
+}
+
+fn emitAlreadyInitialized(
+    a: std.mem.Allocator,
+    env: ExecEnv,
+    t_cmd: []const u8,
+    repo_store: []const u8,
+    host_root: []const u8,
+    git_dir: []const u8,
+    common_git_dir: []const u8,
+    existing: *const store.RepoRecord,
+    effects: *core.EffectsBuilder,
+) core.ExitCode {
+    const resolved_ws_root = store.resolveProjectPath(a, repo_store, existing.ws_root_path) catch return .general_error;
+    defer a.free(resolved_ws_root);
+    if (!env.dry_run) {
+        barrier.ensureLocalMetafsBarrierAndHygiene(a, env.io, common_git_dir, repo_store, resolved_ws_root) catch {};
+    }
+    const stored_excludes = exec_env.decodeStringListJson(a, existing.default_excludes_json) catch return .general_error;
+    defer exec_env.freeStringList(a, stored_excludes);
+    const data: InitData = .{
+        .repo_id = existing.repo_id,
+        .host_root_path = host_root,
+        .git_dir_path = git_dir,
+        .ws_root_path = resolved_ws_root,
+        .fs_type = existing.fs_type.dbName(),
+        .cow_capability = existing.cow_capability.dbName(),
+        .default_excludes = stored_excludes,
+        .already_initialized = true,
+    };
+    if (env.json) return json_mod.emitSuccess(env.stdout, true, t_cmd, null, env.dry_run, data, effects.build(), &.{});
+    env.stdout.print("already initialized: repo_id={s} ws_root={s} backend={s}\n", .{
+        data.repo_id, data.ws_root_path, data.cow_capability,
+    }) catch return .general_error;
+    return .ok;
+}
+
+fn validateInitRepoConfig(a: std.mem.Allocator, env: ExecEnv, t_cmd: []const u8, dry_run: bool, host_root: []const u8) ?core.ExitCode {
+    var parsed_cfg = exec_env.loadMetafsConfig(a, env.io, host_root, null) catch |err| switch (err) {
+        error.LegacyAdaptersRemoved => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, dry_run, "CONFIG_V1_ADAPTERS_REMOVED", "adapters were removed in v2.0.0; declare warm_dirs / exclude_dirs instead", false, "update .metafs.json to version 2"),
+        error.InvalidConfig => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, dry_run, "INVALID_CONFIG", "invalid .metafs.json / .metafs/config.json configuration", false, "fix syntax or unknown fields in .metafs.json or .metafs/config.json"),
+        else => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, dry_run, "CONFIG_READ_FAILED", "failed to read .metafs.json / .metafs/config.json", false, ""),
+    };
+    if (parsed_cfg) |*pc| pc.deinit();
+    return null;
+}
+
+const InitFsInfo = struct {
+    cross_fs: bool,
+    eff_cow: core.CowCapability,
+    fs_type: store.FsType,
+};
+
+fn probeInitFs(env: ExecEnv, t_cmd: []const u8, dry_run: bool, host_root: []const u8, probe_target: []const u8, allow_cross_fs_copy: bool) cmd_ctx.ResultOrExit(InitFsInfo) {
+    const probe = cow.nativeBackend().probeSameFs(host_root, probe_target) catch {
+        return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, dry_run, "FS_PROBE_FAILED", "failed to probe filesystem capabilities", false, "") };
+    };
+    if (!probe.same_fs and !allow_cross_fs_copy) {
+        return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .env_missing, t_cmd, dry_run, "EXDEV_CROSS_FS", "ws_root and repository are on different filesystems", false, "omit --ws-root to use <repo>/.metafs/nodes, or pass --allow-cross-fs-copy to opt into full copy fallback") };
+    }
+    const cross_fs = !probe.same_fs;
+    return .{ .ok = .{ .cross_fs = cross_fs, .eff_cow = if (cross_fs) .copy_fallback else probe.cow_capability, .fs_type = fsTypeFromProbe(probe) } };
+}
+
+fn emitInitOutcome(env: ExecEnv, t_cmd: []const u8, op_id: ?[]const u8, dry_run: bool, data: InitData, effects: core.Effects, warnings: []const []const u8) core.ExitCode {
+    if (env.json) return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id, dry_run, data, effects, warnings);
+    env.stdout.print("{s}: repo_id={s} ws_root={s} fs={s} cow={s}\n", .{ if (dry_run) "dry-run sys init" else "initialized", data.repo_id, data.ws_root_path, data.fs_type, data.cow_capability }) catch return .general_error;
+    for (warnings) |w| env.stderr.print("warning: {s}\n", .{w}) catch {};
+    return .ok;
+}
+
+fn appendInitWarningsAndEffects(
+    a: std.mem.Allocator,
+    cross_fs: bool,
+    eff_cow: core.CowCapability,
+    host_ledger_avail: bool,
+    ws_root: []const u8,
+    warnings: *std.ArrayList([]const u8),
+    effects: *core.EffectsBuilder,
+) void {
+    if (cross_fs) {
+        warnings.append(a, "cross-fs copy fallback enabled: ws_root is on a different volume than repository; workspaces will use full copy instead of CoW") catch {};
+        effects.addDegradation(a, .{ .code = "COPY_FALLBACK", .message = "cross-fs copy fallback enabled" }) catch {};
+    } else if (eff_cow == .copy_fallback) {
+        warnings.append(a, "copy_fallback active: filesystem does not support native block-level CoW") catch {};
+        effects.addDegradation(a, .{ .code = "COPY_FALLBACK", .message = "filesystem lacks native block-level CoW" }) catch {};
+    }
+    if (!host_ledger_avail) {
+        warnings.append(a, "host resource ledger unavailable; using project-local <repo>/.metafs/state.db fallback (LOCAL_RESOURCE_POOL_FALLBACK)") catch {};
+        effects.addDegradation(a, .{ .code = "LOCAL_RESOURCE_POOL_FALLBACK", .message = "using project-local resource pool fallback" }) catch {};
+    }
+    warnings.append(a, "note: tools that ignore .git/info/exclude (vitest/jest default excludes, broad tsconfig.json include, docker build without .dockerignore, Linux IDE inotify watchers) should explicitly ignore .metafs/") catch {};
+    effects.addFacet(a, .runtime) catch {};
+    effects.addRuntimePath(a, ws_root) catch {};
 }
 
 pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
@@ -101,10 +195,7 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
 
     const db_plain_probe = store.projectStateDbPath(a, raw_repo_store) catch return .general_error;
     defer a.free(db_plain_probe);
-    const store_db_exists = blk: {
-        _ = Dir.cwd().statFile(env.io, db_plain_probe, .{ .follow_symlinks = false }) catch break :blk false;
-        break :blk true;
-    };
+    const store_db_exists = (Dir.cwd().statFile(env.io, db_plain_probe, .{ .follow_symlinks = false }) catch null) != null;
     if (!store_db_exists and args.ws_root != null) {
         switch (resolveAndValidateInitWsRoot(a, env, t_cmd, host_root, raw_repo_store, cwd_canon, args.ws_root)) {
             .ok => |p_ws| a.free(p_ws),
@@ -117,7 +208,6 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     var owned_strs: std.ArrayList([]u8) = .empty;
     defer freeOwnedStrs(a, &owned_strs);
 
-    // Pure dry-run path: never create <repo>/.metafs/, state.db, $METAFS_HOME, or resources.db!
     if (env.dry_run) {
         if (store_db_exists) {
             const ro_db_z = a.dupeZ(u8, db_plain_probe) catch return .general_error;
@@ -130,37 +220,11 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
             if (store.getPrimaryRepo(a, &ro_open.db) catch null) |existing_val| {
                 var existing = existing_val;
                 defer existing.deinit(a);
-                const resolved_ws_root = store.resolveProjectPath(a, raw_repo_store, existing.ws_root_path) catch return .general_error;
-                defer a.free(resolved_ws_root);
-                const stored_excludes = exec_env.decodeStringListJson(a, existing.default_excludes_json) catch return .general_error;
-                defer exec_env.freeStringList(a, stored_excludes);
-                const data: InitData = .{
-                    .repo_id = existing.repo_id,
-                    .host_root_path = host_root,
-                    .git_dir_path = git_dir,
-                    .ws_root_path = resolved_ws_root,
-                    .fs_type = existing.fs_type.dbName(),
-                    .cow_capability = existing.cow_capability.dbName(),
-                    .default_excludes = stored_excludes,
-                    .already_initialized = true,
-                };
-                if (env.json) {
-                    return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, data, effects.build(), &.{});
-                }
-                env.stdout.print("already initialized: repo_id={s} ws_root={s} backend={s}\n", .{
-                    data.repo_id, data.ws_root_path, data.cow_capability,
-                }) catch return .general_error;
-                return .ok;
+                return emitAlreadyInitialized(a, env, t_cmd, raw_repo_store, host_root, git_dir, common_git_dir, &existing, &effects);
             }
         }
 
-        var parsed_cfg_dry = exec_env.loadMetafsConfig(a, env.io, host_root, null) catch |err| switch (err) {
-            error.LegacyAdaptersRemoved => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, true, "CONFIG_V1_ADAPTERS_REMOVED", "adapters were removed in v2.0.0; declare warm_dirs / exclude_dirs instead", false, "update .metafs.json to version 2"),
-            error.InvalidConfig => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, true, "INVALID_CONFIG", "invalid .metafs.json / .metafs/config.json configuration", false, "fix syntax or unknown fields in .metafs.json or .metafs/config.json"),
-            else => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, true, "CONFIG_READ_FAILED", "failed to read .metafs.json / .metafs/config.json", false, ""),
-        };
-        defer if (parsed_cfg_dry) |*pc| pc.deinit();
-
+        if (validateInitRepoConfig(a, env, t_cmd, true, host_root)) |code| return code;
         const repo_id_dry = store.generateId(a, "repo", env.io) catch return .general_error;
         defer a.free(repo_id_dry);
 
@@ -169,11 +233,7 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
             .exit_code => |code| return code,
         };
         defer a.free(ws_root_dry);
-        if (isPathSameOrInside(ws_root_dry, host_root) and !isPathSameOrInside(ws_root_dry, raw_repo_store)) {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, true, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path");
-        }
 
-        const backend_dry = cow.nativeBackend();
         const probe_target_dry = blk: {
             var cur: []const u8 = ws_root_dry;
             while (true) {
@@ -181,65 +241,17 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
                 cur = Dir.path.dirname(cur) orelse break :blk "/";
             }
         };
-        const probe_dry = backend_dry.probeSameFs(host_root, probe_target_dry) catch {
-            return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, true, "FS_PROBE_FAILED", "failed to probe filesystem capabilities", false, "");
+        const fs_dry = switch (probeInitFs(env, t_cmd, true, host_root, probe_target_dry, args.allow_cross_fs_copy)) {
+            .ok => |fi| fi,
+            .exit_code => |code| return code,
         };
-        var cross_fs_dry = false;
-        if (!probe_dry.same_fs) {
-            if (!args.allow_cross_fs_copy) {
-                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .env_missing, t_cmd, true, "EXDEV_CROSS_FS", "ws_root and repository are on different filesystems", false, "omit --ws-root to use <repo>/.metafs/nodes, or pass --allow-cross-fs-copy to opt into full copy fallback");
-            }
-            cross_fs_dry = true;
-        }
-        const eff_cow_dry: core.CowCapability = if (cross_fs_dry) .copy_fallback else probe_dry.cow_capability;
-        const fs_type_dry = fsTypeFromProbe(probe_dry);
-        const host_ledger_avail = cmd_ctx.isHostResourceLedgerAvailableReadOnly(a, env.io, env.environ_map);
-
         var warnings_dry: std.ArrayList([]const u8) = .empty;
         defer warnings_dry.deinit(a);
-        if (cross_fs_dry) {
-            warnings_dry.append(a, "cross-fs copy fallback enabled: ws_root is on a different volume than repository; workspaces will use full copy instead of CoW") catch {};
-            effects.addDegradation(a, .{ .code = "COPY_FALLBACK", .message = "cross-fs copy fallback enabled" }) catch {};
-        } else if (eff_cow_dry == .copy_fallback) {
-            warnings_dry.append(a, "copy_fallback active: filesystem does not support native block-level CoW") catch {};
-            effects.addDegradation(a, .{ .code = "COPY_FALLBACK", .message = "filesystem lacks native block-level CoW" }) catch {};
-        }
-        if (!host_ledger_avail) {
-            warnings_dry.append(a, "host resource ledger unavailable; using project-local <repo>/.metafs/state.db fallback (LOCAL_RESOURCE_POOL_FALLBACK)") catch {};
-            effects.addDegradation(a, .{ .code = "LOCAL_RESOURCE_POOL_FALLBACK", .message = "using project-local resource pool fallback" }) catch {};
-        }
-        warnings_dry.append(a, "note: tools that ignore .git/info/exclude (vitest/jest default excludes, broad tsconfig.json include, docker build without .dockerignore, Linux IDE inotify watchers) should explicitly ignore .metafs/") catch {};
-        effects.addFacet(a, .runtime) catch {};
-        effects.addRuntimePath(a, ws_root_dry) catch {};
-
-        const data_dry: InitData = .{
-            .repo_id = repo_id_dry,
-            .host_root_path = host_root,
-            .git_dir_path = git_dir,
-            .ws_root_path = ws_root_dry,
-            .fs_type = fs_type_dry.dbName(),
-            .cow_capability = eff_cow_dry.dbName(),
-            .default_excludes = args.excludes.slice(),
-            .already_initialized = false,
-        };
-        if (env.json) {
-            return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, data_dry, effects.build(), warnings_dry.items);
-        }
-        env.stdout.print("dry-run sys init: repo_id={s} ws_root={s} fs={s} cow={s}\n", .{
-            data_dry.repo_id,
-            data_dry.ws_root_path,
-            data_dry.fs_type,
-            data_dry.cow_capability,
-        }) catch return .general_error;
-        for (warnings_dry.items) |w| {
-            env.stderr.print("warning: {s}\n", .{w}) catch {};
-        }
-        return .ok;
+        appendInitWarningsAndEffects(a, fs_dry.cross_fs, fs_dry.eff_cow, cmd_ctx.isHostResourceLedgerAvailableReadOnly(a, env.io, env.environ_map), ws_root_dry, &warnings_dry, &effects);
+        return emitInitOutcome(env, t_cmd, null, true, .{ .repo_id = repo_id_dry, .host_root_path = host_root, .git_dir_path = git_dir, .ws_root_path = ws_root_dry, .fs_type = fs_dry.fs_type.dbName(), .cow_capability = fs_dry.eff_cow.dbName(), .default_excludes = args.excludes.slice(), .already_initialized = false }, effects.build(), warnings_dry.items);
     }
 
-    var p = openProjectStoreAndDb(a, env.io, raw_repo_store) catch |err| {
-        return emitOpenHomeDbError(env, t_cmd, err);
-    };
+    var p = openProjectStoreAndDb(a, env.io, raw_repo_store) catch |err| return emitOpenHomeDbError(env, t_cmd, err);
     defer {
         p.db.close();
         a.free(p.db_path);
@@ -250,43 +262,12 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     if (store.getPrimaryRepo(a, &p.db) catch null) |existing_val| {
         var existing = existing_val;
         defer existing.deinit(a);
-        const resolved_ws_root = store.resolveProjectPath(a, p.repo_store, existing.ws_root_path) catch return .general_error;
-        defer a.free(resolved_ws_root);
-        if (!env.dry_run) {
-            barrier.ensureLocalMetafsBarrierAndHygiene(a, env.io, common_git_dir, p.repo_store, resolved_ws_root) catch {};
-        }
-        const stored_excludes = exec_env.decodeStringListJson(a, existing.default_excludes_json) catch return .general_error;
-        defer exec_env.freeStringList(a, stored_excludes);
-        const data: InitData = .{
-            .repo_id = existing.repo_id,
-            .host_root_path = host_root,
-            .git_dir_path = git_dir,
-            .ws_root_path = resolved_ws_root,
-            .fs_type = existing.fs_type.dbName(),
-            .cow_capability = existing.cow_capability.dbName(),
-            .default_excludes = stored_excludes,
-            .already_initialized = true,
-        };
-        if (env.json) {
-            return json_mod.emitSuccess(env.stdout, true, t_cmd, null, env.dry_run, data, effects.build(), &.{});
-        }
-        env.stdout.print("already initialized: repo_id={s} ws_root={s} backend={s}\n", .{
-            data.repo_id, data.ws_root_path, data.cow_capability,
-        }) catch return .general_error;
-        return .ok;
+        return emitAlreadyInitialized(a, env, t_cmd, p.repo_store, host_root, git_dir, common_git_dir, &existing, &effects);
     }
-
-    var parsed_cfg = exec_env.loadMetafsConfig(a, env.io, host_root, null) catch |err| switch (err) {
-        error.LegacyAdaptersRemoved => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "CONFIG_V1_ADAPTERS_REMOVED", "adapters were removed in v2.0.0; declare warm_dirs / exclude_dirs instead", false, "update .metafs.json to version 2"),
-        error.InvalidConfig => return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_CONFIG", "invalid .metafs.json / .metafs/config.json configuration", false, "fix syntax or unknown fields in .metafs.json or .metafs/config.json"),
-        else => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "CONFIG_READ_FAILED", "failed to read .metafs.json / .metafs/config.json", false, ""),
-    };
-    defer if (parsed_cfg) |*pc| pc.deinit();
+    if (validateInitRepoConfig(a, env, t_cmd, false, host_root)) |code| return code;
 
     const excludes_json = exec_env.encodeStringListJson(a, args.excludes.slice()) catch return .general_error;
     defer a.free(excludes_json);
-
-    // Random stable repo_id (decoupled from absolute host_root_path for `mv <repo>`!).
     const repo_id_owned = store.generateId(a, "repo", env.io) catch return .general_error;
     defer a.free(repo_id_owned);
 
@@ -296,26 +277,12 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
     };
     defer a.free(proposed_ws_root);
 
-    const backend = cow.nativeBackend();
-    const probe_target = if (env.dry_run) blk: {
-        var cur: []const u8 = proposed_ws_root;
-        while (true) {
-            if (Dir.cwd().statFile(env.io, cur, .{ .follow_symlinks = true })) |_| break :blk cur else |_| {}
-            cur = Dir.path.dirname(cur) orelse break :blk "/";
-        }
-    } else blk: {
-        Dir.cwd().createDirPath(env.io, proposed_ws_root) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create ws_root directory", false, "check permissions or --ws-root path");
-        };
-        break :blk proposed_ws_root;
+    Dir.cwd().createDirPath(env.io, proposed_ws_root) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "MKDIR_FAILED", "failed to create ws_root directory", false, "check permissions or --ws-root path");
     };
-
-    const ws_root = if (env.dry_run)
-        a.dupe(u8, proposed_ws_root) catch return .general_error
-    else
-        realPathOwned(a, env.io, proposed_ws_root) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve ws_root path", false, "");
-        };
+    const ws_root = realPathOwned(a, env.io, proposed_ws_root) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REALPATH_FAILED", "failed to resolve ws_root path", false, "");
+    };
     defer a.free(ws_root);
     if (isPathSameOrInside(ws_root, host_root) and !isPathSameOrInside(ws_root, p.repo_store)) {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_PATH", "ws_root inside the repository must live under <repo>/.metafs/", false, "omit --ws-root (defaults to <repo>/.metafs/nodes) or choose an external volume path");
@@ -323,20 +290,10 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
 
     const stored_ws_root = store.toRelProjectPath(a, p.repo_store, ws_root) catch return .general_error;
     defer a.free(stored_ws_root);
-
-    const probe = backend.probeSameFs(host_root, probe_target) catch {
-        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "FS_PROBE_FAILED", "failed to probe filesystem capabilities", false, "");
+    const fs_live = switch (probeInitFs(env, t_cmd, false, host_root, proposed_ws_root, args.allow_cross_fs_copy)) {
+        .ok => |fi| fi,
+        .exit_code => |code| return code,
     };
-    var cross_fs_copy = false;
-    if (!probe.same_fs) {
-        if (!args.allow_cross_fs_copy) {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .env_missing, t_cmd, "EXDEV_CROSS_FS", "ws_root and repository are on different filesystems", false, "omit --ws-root to use <repo>/.metafs/nodes, or pass --allow-cross-fs-copy to opt into full copy fallback");
-        }
-        cross_fs_copy = true;
-    }
-
-    const effective_cow_cap: core.CowCapability = if (cross_fs_copy) .copy_fallback else probe.cow_capability;
-    const fs_type = fsTypeFromProbe(probe);
 
     var hl_init = openHostResourceLedger(a, env.io, env.environ_map, p.repo_store, p.locks, p.db_path, false) catch null;
     defer if (hl_init) |*hli| {
@@ -349,144 +306,48 @@ pub fn cmdInit(env: ExecEnv, args: args_mod.InitArgs) core.ExitCode {
 
     var warnings: std.ArrayList([]const u8) = .empty;
     defer warnings.deinit(a);
-    if (cross_fs_copy) {
-        warnings.append(a, "cross-fs copy fallback enabled: ws_root is on a different volume than repository; workspaces will use full copy instead of CoW") catch {};
-        effects.addDegradation(a, .{ .code = "COPY_FALLBACK", .message = "cross-fs copy fallback enabled" }) catch {};
-    } else if (effective_cow_cap == .copy_fallback) {
-        warnings.append(a, "copy_fallback active: filesystem does not support native block-level CoW") catch {};
-        effects.addDegradation(a, .{ .code = "COPY_FALLBACK", .message = "filesystem lacks native block-level CoW" }) catch {};
-    }
-    if (hl_init == null or hl_init.?.fallback_local) {
-        warnings.append(a, "host resource ledger unavailable; using project-local <repo>/.metafs/state.db fallback (LOCAL_RESOURCE_POOL_FALLBACK)") catch {};
-        effects.addDegradation(a, .{ .code = "LOCAL_RESOURCE_POOL_FALLBACK", .message = "using project-local resource pool fallback" }) catch {};
-    }
-    warnings.append(a, "note: tools that ignore .git/info/exclude (vitest/jest default excludes, broad tsconfig.json include, docker build without .dockerignore, Linux IDE inotify watchers) should explicitly ignore .metafs/") catch {};
-    effects.addFacet(a, .runtime) catch {};
-    effects.addRuntimePath(a, ws_root) catch {};
+    appendInitWarningsAndEffects(a, fs_live.cross_fs, fs_live.eff_cow, hl_init != null and !hl_init.?.fallback_local, ws_root, &warnings, &effects);
 
-    var op_id_owned: ?[]u8 = null;
-    defer if (op_id_owned) |o| a.free(o);
+    barrier.ensureLocalMetafsBarrierAndHygiene(a, env.io, common_git_dir, p.repo_store, ws_root) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "BARRIER_FAILED", "failed to install two-layer Git barrier under <repo>/.metafs/", false, "check permissions on repository and .git/info/exclude");
+    };
+    const now = nowMs(env.io);
+    const oid = store.generateId(a, "op", env.io) catch return .general_error;
+    defer a.free(oid);
 
-    if (!env.dry_run) {
-        barrier.ensureLocalMetafsBarrierAndHygiene(a, env.io, common_git_dir, p.repo_store, ws_root) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "BARRIER_FAILED", "failed to install two-layer Git barrier under <repo>/.metafs/", false, "check permissions on repository and .git/info/exclude");
-        };
-        const now = nowMs(env.io);
-        const oid = store.generateId(a, "op", env.io) catch return .general_error;
-        op_id_owned = oid;
+    p.db.beginImmediate() catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to start database transaction", true, "retry");
+    };
+    errdefer p.db.rollback();
 
-        p.db.beginImmediate() catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_TX_FAILED", "failed to start database transaction", true, "retry");
-        };
-        errdefer p.db.rollback();
-
-        store.insertRepo(&p.db, .{
-            .repo_id = repo_id_owned,
-            .host_root_path = host_root,
-            .git_dir_path = git_dir,
-            .ws_root_path = stored_ws_root,
-            .fs_type = fs_type,
-            .cow_capability = effective_cow_cap,
-            .default_adapters_json = "[]",
-            .default_excludes_json = excludes_json,
-            .created_at_ms = now,
-            .updated_at_ms = now,
-        }) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert repo record", false, "");
-        };
-        store.beginOp(&p.db, oid, repo_id_owned, null, .init, .register_repo, "{}", currentPid(), now) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record init op", true, "retry");
-        };
-        store.finishOp(&p.db, oid, .committed, null, now) catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to finalize init op", true, "retry");
-        };
-        p.db.commit() catch {
-            return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit init transaction", true, "retry");
-        };
-    }
-
-    const data: InitData = .{
+    store.insertRepo(&p.db, .{
         .repo_id = repo_id_owned,
         .host_root_path = host_root,
         .git_dir_path = git_dir,
-        .ws_root_path = ws_root,
-        .fs_type = fs_type.dbName(),
-        .cow_capability = effective_cow_cap.dbName(),
-        .default_excludes = args.excludes.slice(),
-        .already_initialized = false,
+        .ws_root_path = stored_ws_root,
+        .fs_type = fs_live.fs_type,
+        .cow_capability = fs_live.eff_cow,
+        .default_adapters_json = "[]",
+        .default_excludes_json = excludes_json,
+        .created_at_ms = now,
+        .updated_at_ms = now,
+    }) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_INSERT_FAILED", "failed to insert repo record", false, "");
     };
-    if (env.json) {
-        return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id_owned, env.dry_run, data, effects.build(), warnings.items);
-    }
-    env.stdout.print("{s}repo_id={s} ws_root={s} fs={s} cow={s}\n", .{
-        if (env.dry_run) "dry-run sys init: " else "initialized: ",
-        data.repo_id,
-        data.ws_root_path,
-        data.fs_type,
-        data.cow_capability,
-    }) catch return .general_error;
-    for (warnings.items) |w| {
-        env.stderr.print("warning: {s}\n", .{w}) catch {};
-    }
-    return .ok;
-}
+    store.beginOp(&p.db, oid, repo_id_owned, null, .init, .register_repo, "{}", currentPid(), now) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to record init op", true, "retry");
+    };
+    store.finishOp(&p.db, oid, .committed, null, now) catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "JOURNAL_FAILED", "failed to finalize init op", true, "retry");
+    };
+    p.db.commit() catch {
+        return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_COMMIT_FAILED", "failed to commit init transaction", true, "retry");
+    };
 
-// ---------------------------------------------------------------------------
-// Internal shared snap primitive (used by `snap`, `create`, `restore`, `try`)
-// ---------------------------------------------------------------------------
+    return emitInitOutcome(env, t_cmd, oid, false, .{ .repo_id = repo_id_owned, .host_root_path = host_root, .git_dir_path = git_dir, .ws_root_path = ws_root, .fs_type = fs_live.fs_type.dbName(), .cow_capability = fs_live.eff_cow.dbName(), .default_excludes = args.excludes.slice(), .already_initialized = false }, effects.build(), warnings.items);
+}
 
 const default_op_retention_ms: i64 = 30 * 24 * 60 * 60 * 1000;
-const orphan_root_tmp_min_age_ms: i64 = 3_600_000;
-
-fn scanAndCleanTempDirs(
-    allocator: std.mem.Allocator,
-    io: Io,
-    canon_ws_root: []const u8,
-    locks_dir: []const u8,
-    now_ms: i64,
-    dry_run: bool,
-) usize {
-    var removed: usize = 0;
-    var root_dir = Dir.cwd().openDir(io, canon_ws_root, .{ .iterate = true, .follow_symlinks = false }) catch return 0;
-    defer root_dir.close(io);
-
-    var root_it = root_dir.iterate();
-    while (root_it.next(io) catch null) |entry| {
-        if (std.mem.startsWith(u8, entry.name, ".work.tmp.")) {
-            const st = root_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
-            const mtime_ms = st.mtime.toMilliseconds();
-            // Skip unknown/future mtimes or staging dirs younger than 1 hour.
-            if (mtime_ms > now_ms or (now_ms -| mtime_ms) < orphan_root_tmp_min_age_ms) continue;
-            if (!dry_run) cow.removeSubtree(canon_ws_root, entry.name) catch continue;
-            removed += 1;
-            continue;
-        }
-        if (entry.kind != .directory) continue;
-        var sub_dir = root_dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
-        defer sub_dir.close(io);
-        var node_lock_opt: ?store.NodeLock = null;
-        defer if (node_lock_opt) |*l| l.release();
-        var checked_ro_lock = false;
-        var sub_it = sub_dir.iterate();
-        while (sub_it.next(io) catch null) |sub_entry| {
-            if (!std.mem.startsWith(u8, sub_entry.name, ".work.tmp.")) continue;
-            if (dry_run) {
-                if (!checked_ro_lock) {
-                    if (store.NodeLock.isLockedByAnotherReadOnly(io, locks_dir, entry.name)) break;
-                    checked_ro_lock = true;
-                }
-            } else if (node_lock_opt == null) {
-                const locked = (store.NodeLock.tryAcquire(io, locks_dir, entry.name) catch break) orelse break;
-                node_lock_opt = locked;
-            }
-            const rel = std.fmt.allocPrint(allocator, "{s}/{s}", .{ entry.name, sub_entry.name }) catch continue;
-            defer allocator.free(rel);
-            if (!dry_run) cow.removeSubtree(canon_ws_root, rel) catch continue;
-            removed += 1;
-        }
-    }
-    return removed;
-}
 
 fn purgeWarmCaches(
     allocator: std.mem.Allocator,
@@ -499,67 +360,17 @@ fn purgeWarmCaches(
     const repo_locks_dir = ctx.locks_dir;
     const buckets = [_][]const u8{ "dirs", "rust-warm-target", "zig-warm-cache" };
 
-    var any_exists = false;
     const warm_top = try Dir.path.join(allocator, &.{ repo_store, "warm" });
     defer allocator.free(warm_top);
-    if (Dir.cwd().statFile(io, warm_top, .{ .follow_symlinks = false })) |_| {
-        any_exists = true;
-    } else |err| switch (err) {
-        error.FileNotFound => {},
+    _ = Dir.cwd().statFile(io, warm_top, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return 0,
         else => return err,
-    }
-    if (!any_exists) return 0;
+    };
 
-    // Check peer ledger before holding primary BuildSlotsLock (zero lock nesting),
-    // and release BuildSlotsLock BEFORE scanning/deleting any directories.
-    const peer_active = try cmd_ctx.hasActivePeerBuildLeases(allocator, io, ctx, null, !dry_run);
-    var has_active_lease = peer_active;
-    if (dry_run) {
-        const db = ctx.resDb();
-        if (store.listActiveBuildSlotsReadOnly(allocator, db) catch null) |leases| {
-            defer store.freeRecords(store.BuildSlotLeaseRecord, allocator, leases);
-            for (leases) |s| {
-                if (store.isLeaseRecordAlive(s.holder_pid, s.pid_start_time_ms, s.holder_pgid, s.pgid_start_time_ms)) {
-                    has_active_lease = true;
-                    break;
-                }
-            }
-        }
-        if (!has_active_lease) {
-            if (store.listActiveResourceLocksReadOnly(allocator, db) catch null) |lrows| {
-                defer store.freeRecords(store.ResourceLockRecord, allocator, lrows);
-                for (lrows) |lr| {
-                    if (store.isLeaseRecordAlive(lr.holder_pid, lr.pid_start_time_ms, lr.holder_pgid, lr.pgid_start_time_ms)) {
-                        has_active_lease = true;
-                        break;
-                    }
-                }
-            }
-        }
-    } else {
-        var slock = try store.BuildSlotsLock.acquire(io, ctx.res_locks_dir);
-        defer slock.release();
-        const db = ctx.resDb();
-        try db.beginImmediate();
-        var tx_done = false;
-        defer if (!tx_done) db.rollback();
-        _ = store.reclaimDeadBuildSlots(allocator, db) catch {};
-        _ = store.reclaimDeadResourceLocks(allocator, db) catch {};
-        const leases = try store.listActiveBuildSlots(allocator, db);
-        defer store.freeRecords(store.BuildSlotLeaseRecord, allocator, leases);
-        if (leases.len > 0) {
-            has_active_lease = true;
-        } else if (store.listActiveResourceLocks(allocator, db) catch null) |lrows| {
-            defer store.freeRecords(store.ResourceLockRecord, allocator, lrows);
-            if (lrows.len > 0) has_active_lease = true;
-        }
-        try db.commit();
-        tx_done = true;
-    }
+    const has_active_lease = try cmd_ctx.hasActiveBuildLeasesComposite(allocator, io, ctx, null, !dry_run);
 
     var purged: usize = 0;
 
-    // Clean top-level `.metafs/warm/.tmp-stage-*` entries (skip live embedded PIDs).
     if (Dir.cwd().openDir(io, warm_top, .{ .iterate = true, .follow_symlinks = false })) |top_dir_val| {
         var top_dir = top_dir_val;
         defer top_dir.close(io);
@@ -721,7 +532,8 @@ pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
     var tmp_removed: usize = 0;
     if (realPathOwned(a, env.io, ctx.repo.ws_root_path)) |canon_ws| {
         defer a.free(canon_ws);
-        tmp_removed = scanAndCleanTempDirs(a, env.io, canon_ws, ctx.locks_dir, now_gc, env.dry_run);
+        const tr = cmd_fs.scanOrCleanWorkTempDirs(a, env.io, canon_ws, ctx.locks_dir, now_gc, !env.dry_run, null, null);
+        tmp_removed = if (env.dry_run) tr.found else tr.removed;
     } else |_| {}
 
     const cutoff_ms = now_gc - default_op_retention_ms;
@@ -759,9 +571,7 @@ pub fn cmdGc(env: ExecEnv, args: args_mod.GcArgs) core.ExitCode {
     env.stdout.print("sys gc (dry_run={}): tmp_removed={d} old_ops_pruned={d} warm_caches_purged={d}\n", .{
         env.dry_run, tmp_removed, old_ops_pruned, warm_caches_purged,
     }) catch return .general_error;
-    for (gc_warnings.items) |w| {
-        env.stderr.print("warning: {s}\n", .{w}) catch {};
-    }
+    for (gc_warnings.items) |w| env.stderr.print("warning: {s}\n", .{w}) catch {};
     return .ok;
 }
 
@@ -797,11 +607,7 @@ pub fn cmdSysResourcesLs(env: ExecEnv) core.ExitCode {
     };
 
     if (!exists) {
-        if (env.json) {
-            return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
-                .allocations = &[_]AllocJson{},
-            }, &.{});
-        }
+        if (env.json) return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{ .allocations = &[_]AllocJson{} }, &.{});
         env.stdout.writeAll("(no host resource allocations)\n") catch return .general_error;
         return .ok;
     }
@@ -813,13 +619,12 @@ pub fn cmdSysResourcesLs(env: ExecEnv) core.ExitCode {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_OPEN_FAILED", "failed to open resources.db read-only", false, "check permissions on $METAFS_HOME/resources.db");
     };
     defer ro_open.db.close();
-    const immutable_warning = ro_open.degraded_immutable;
 
     const rows = store.listHostAllocations(a, &ro_open.db) catch {
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
     };
     defer store.freeRecords(store.HostAllocationRecord, a, rows);
-    const warn_slice: []const []const u8 = if (immutable_warning) &.{imm_warn_msg} else &.{};
+    const warn_slice: []const []const u8 = if (ro_open.degraded_immutable) &.{imm_warn_msg} else &.{};
 
     const items = a.alloc(AllocJson, rows.len) catch return .general_error;
     defer a.free(items);
@@ -833,14 +638,8 @@ pub fn cmdSysResourcesLs(env: ExecEnv) core.ExitCode {
         };
     }
 
-    if (env.json) {
-        return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{
-            .allocations = items,
-        }, warn_slice);
-    }
-    if (immutable_warning) {
-        env.stderr.print("warning: {s}\n", .{imm_warn_msg}) catch return .general_error;
-    }
+    if (env.json) return json_mod.emitReadOnly(env.stdout, true, t_cmd, .{ .allocations = items }, warn_slice);
+    if (ro_open.degraded_immutable) env.stderr.print("warning: {s}\n", .{imm_warn_msg}) catch return .general_error;
     if (items.len == 0) {
         env.stdout.writeAll("(no host resource allocations)\n") catch return .general_error;
         return .ok;
@@ -903,17 +702,12 @@ pub fn cmdSysResourcesRelease(env: ExecEnv, args: args_mod.ResourcesReleaseArgs)
                 return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, true, "DB_QUERY_FAILED", "failed to list host resource allocations", false, "");
             };
             defer store.freeRecords(store.HostAllocationRecord, a, rows);
-            for (rows) |r| {
-                if (std.mem.eql(u8, r.owner_token, args.owner_token)) count += 1;
-            }
+            for (rows) |r| if (std.mem.eql(u8, r.owner_token, args.owner_token)) {
+                count += 1;
+            };
         }
         effects.addFacet(a, .runtime) catch {};
-        if (env.json) {
-            return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
-                .owner_token = args.owner_token,
-                .released_count = count,
-            }, effects.build(), &.{});
-        }
+        if (env.json) return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{ .owner_token = args.owner_token, .released_count = count }, effects.build(), &.{});
         env.stdout.print("dry-run release owner={s} count={d}\n", .{ args.owner_token, count }) catch return .general_error;
         return .ok;
     }
@@ -952,12 +746,7 @@ pub fn cmdSysResourcesRelease(env: ExecEnv, args: args_mod.ResourcesReleaseArgs)
     committed = true;
 
     effects.addFacet(a, .runtime) catch {};
-    if (env.json) {
-        return json_mod.emitSuccess(env.stdout, true, t_cmd, null, false, .{
-            .owner_token = args.owner_token,
-            .released_count = released,
-        }, effects.build(), &.{});
-    }
+    if (env.json) return json_mod.emitSuccess(env.stdout, true, t_cmd, null, false, .{ .owner_token = args.owner_token, .released_count = released }, effects.build(), &.{});
     env.stdout.print("released owner={s} count={d}\n", .{ args.owner_token, released }) catch return .general_error;
     return .ok;
 }

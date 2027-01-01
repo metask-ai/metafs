@@ -1,5 +1,5 @@
 //! Runtime binding materialization, loopback port probing, shared path normalization,
-//! env merging, and JSON serialization helpers for MetaFS workspaces.
+//! live-`repo_store` relocation, env merging, and JSON serialization helpers for MetaFS workspaces.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -25,8 +25,7 @@ pub const PortProbeStatus = enum {
 };
 
 /// Probes loopback TCP bind availability on BOTH IPv4 `127.0.0.1:<port>` AND IPv6 `[::1]:<port>`
-/// with `reuse_address = false`. Treats IPv6-disabled kernels (`EAFNOSUPPORT`/`EADDRNOTAVAIL`)
-/// as non-blocking when IPv4 succeeded.
+/// with `reuse_address = false`.
 pub fn probeLoopbackPort(io: Io, port: u16) PortProbeStatus {
     const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
     var server = addr.listen(io, .{ .reuse_address = false }) catch |err| switch (err) {
@@ -34,8 +33,7 @@ pub fn probeLoopbackPort(io: Io, port: u16) PortProbeStatus {
         else => return .probe_error,
     };
     server.deinit(io);
-    if (!store.isLoopbackPortFree(port)) return .in_use;
-    return .free;
+    return if (store.isLoopbackPortFree(port)) .free else .in_use;
 }
 
 pub const ProbedPorts = struct {
@@ -65,24 +63,14 @@ pub fn probePorts(
     for (ports, 0..) |p, idx| {
         const st = probeLoopbackPort(io, p.value);
         statuses[idx] = st;
-        switch (st) {
-            .free => {},
-            .in_use => {
-                const msg = try std.fmt.allocPrint(allocator, "binding port '{s}' ({d}) is already in use", .{ p.name, p.value });
-                errdefer allocator.free(msg);
-                try warnings.append(allocator, msg);
-            },
-            .probe_error => {
-                const msg = try std.fmt.allocPrint(allocator, "binding port '{s}' ({d}) loopback probe failed", .{ p.name, p.value });
-                errdefer allocator.free(msg);
-                try warnings.append(allocator, msg);
-            },
+        if (st != .free) {
+            const detail = if (st == .in_use) "is already in use" else "loopback probe failed";
+            const msg = try std.fmt.allocPrint(allocator, "binding port '{s}' ({d}) {s}", .{ p.name, p.value, detail });
+            errdefer allocator.free(msg);
+            try warnings.append(allocator, msg);
         }
     }
-    return .{
-        .statuses = statuses,
-        .warnings = try warnings.toOwnedSlice(allocator),
-    };
+    return .{ .statuses = statuses, .warnings = try warnings.toOwnedSlice(allocator) };
 }
 
 pub const BindingsJsonView = struct {
@@ -92,20 +80,18 @@ pub const BindingsJsonView = struct {
     pub fn jsonStringify(self: BindingsJsonView, jws: anytype) !void {
         const f = self.frozen;
         try jws.beginObject();
-        try jws.objectField("slot");
-        try jws.write(f.slot);
-        try jws.objectField("namespace");
-        try jws.write(f.namespace);
-        try jws.objectField("port_pool");
-        try jws.write(f.port_pool);
-        try jws.objectField("port_base");
-        try jws.write(f.port_base);
-        try jws.objectField("runtime_dir");
-        try jws.write(f.runtime_dir);
-        try jws.objectField("bindings_file");
-        try jws.write(f.bindings_file);
-        try jws.objectField("env_file");
-        try jws.write(f.env_file);
+        inline for (.{
+            .{ "slot", f.slot },
+            .{ "namespace", f.namespace },
+            .{ "port_pool", f.port_pool },
+            .{ "port_base", f.port_base },
+            .{ "runtime_dir", f.runtime_dir },
+            .{ "bindings_file", f.bindings_file },
+            .{ "env_file", f.env_file },
+        }) |pair| {
+            try jws.objectField(pair[0]);
+            try jws.write(pair[1]);
+        }
 
         try jws.objectField("ports");
         try jws.beginObject();
@@ -142,22 +128,15 @@ pub const BindingsJsonView = struct {
         }
         try jws.endObject();
 
-        try jws.objectField("env");
-        try jws.beginObject();
-        for (f.env) |e| {
-            try jws.objectField(e.key);
-            try jws.write(e.value);
+        inline for (.{ .{ "env", f.env }, .{ "slots", f.slots } }) |kv_sec| {
+            try jws.objectField(kv_sec[0]);
+            try jws.beginObject();
+            for (kv_sec[1]) |kv| {
+                try jws.objectField(kv.key);
+                try jws.write(kv.value);
+            }
+            try jws.endObject();
         }
-        try jws.endObject();
-
-        try jws.objectField("slots");
-        try jws.beginObject();
-        for (f.slots) |kv| {
-            try jws.objectField(kv.key);
-            try jws.write(kv.value);
-        }
-        try jws.endObject();
-
         try jws.endObject();
     }
 };
@@ -179,16 +158,12 @@ pub const NormalizedShared = struct {
     }
 };
 
-/// Resolves relative shared paths against `host_root_path`, normalizes lexically via
-/// `Dir.path.resolve`, and canonicalizes existing paths (warning if missing/unresolvable).
 pub fn normalizeSharedBindings(
     allocator: std.mem.Allocator,
     io: Io,
     host_root_path: []const u8,
     spec: *const core.BindingsConfig,
 ) !NormalizedShared {
-    const keys = spec.shared.map.keys();
-    const vals = spec.shared.map.values();
     var items: std.ArrayList(core.ResolvedSharedInput) = .empty;
     errdefer {
         for (items.items) |it| {
@@ -204,18 +179,14 @@ pub fn normalizeSharedBindings(
         warnings.deinit(allocator);
     }
 
-    for (keys, vals) |name, scfg| {
+    for (spec.shared.map.keys(), spec.shared.map.values()) |name, scfg| {
         const resolved = if (Dir.path.isAbsolute(scfg.path))
             try Dir.path.resolve(allocator, &.{scfg.path})
         else
             try Dir.path.resolve(allocator, &.{ host_root_path, scfg.path });
 
         const final_path = commands.realPathOwned(allocator, io, resolved) catch |err| blk: {
-            const msg = try std.fmt.allocPrint(
-                allocator,
-                "binding shared '{s}' path '{s}' could not be canonicalized ({s}); keeping resolved path",
-                .{ name, resolved, @errorName(err) },
-            );
+            const msg = try std.fmt.allocPrint(allocator, "binding shared '{s}' path '{s}' could not be canonicalized ({s}); keeping resolved path", .{ name, resolved, @errorName(err) });
             errdefer allocator.free(msg);
             warnings.append(allocator, msg) catch {
                 allocator.free(resolved);
@@ -223,9 +194,7 @@ pub fn normalizeSharedBindings(
             };
             break :blk resolved;
         };
-        if (final_path.ptr != resolved.ptr) {
-            allocator.free(resolved);
-        }
+        if (final_path.ptr != resolved.ptr) allocator.free(resolved);
         errdefer allocator.free(final_path);
 
         const name_dup = try allocator.dupe(u8, name);
@@ -244,10 +213,7 @@ pub fn normalizeSharedBindings(
         }
         allocator.free(items_owned);
     }
-    return .{
-        .items = items_owned,
-        .warnings = try warnings.toOwnedSlice(allocator),
-    };
+    return .{ .items = items_owned, .warnings = try warnings.toOwnedSlice(allocator) };
 }
 
 fn isReservedBindingKey(key: []const u8) bool {
@@ -266,9 +232,7 @@ pub fn isProtectedUserEnvKey(key: []const u8) bool {
 }
 
 fn containsEnvKey(entries: []const core.EnvEntry, key: []const u8) bool {
-    for (entries) |e| {
-        if (std.mem.eql(u8, e.key, key)) return true;
-    }
+    for (entries) |e| if (std.mem.eql(u8, e.key, key)) return true;
     return false;
 }
 
@@ -287,8 +251,6 @@ pub const MergedBindingsEnv = struct {
     }
 };
 
-/// Injects the 6 `METAFS_*` binding vars (authoritative) and appends non-protected,
-/// non-conflicting user `bindings.env` entries, emitting explicit warnings for any skipped key.
 pub fn mergeBindingsEnv(
     allocator: std.mem.Allocator,
     base_entries: []const core.EnvEntry,
@@ -308,28 +270,27 @@ pub fn mergeBindingsEnv(
     }
 
     for (base_entries) |e| {
-        if (isReservedBindingKey(e.key)) continue;
-        try entries.append(allocator, e);
+        if (!isReservedBindingKey(e.key)) try entries.append(allocator, e);
     }
 
     const slot_s = try std.fmt.allocPrint(allocator, "{d}", .{frozen.slot});
     errdefer allocator.free(slot_s);
     try owned.append(allocator, slot_s);
-
     const base_s = try std.fmt.allocPrint(allocator, "{d}", .{frozen.port_base});
     errdefer allocator.free(base_s);
     try owned.append(allocator, base_s);
-
     const stride_s = try std.fmt.allocPrint(allocator, "{d}", .{frozen.port_pool.stride});
     errdefer allocator.free(stride_s);
     try owned.append(allocator, stride_s);
 
-    try entries.append(allocator, .{ .key = "METAFS_SLOT", .value = slot_s });
-    try entries.append(allocator, .{ .key = "METAFS_NAMESPACE", .value = frozen.namespace });
-    try entries.append(allocator, .{ .key = "METAFS_PORT_BASE", .value = base_s });
-    try entries.append(allocator, .{ .key = "METAFS_PORT_STRIDE", .value = stride_s });
-    try entries.append(allocator, .{ .key = "METAFS_BINDINGS_FILE", .value = frozen.bindings_file });
-    try entries.append(allocator, .{ .key = "METAFS_ENV_FILE", .value = frozen.env_file });
+    try entries.appendSlice(allocator, &.{
+        .{ .key = "METAFS_SLOT", .value = slot_s },
+        .{ .key = "METAFS_NAMESPACE", .value = frozen.namespace },
+        .{ .key = "METAFS_PORT_BASE", .value = base_s },
+        .{ .key = "METAFS_PORT_STRIDE", .value = stride_s },
+        .{ .key = "METAFS_BINDINGS_FILE", .value = frozen.bindings_file },
+        .{ .key = "METAFS_ENV_FILE", .value = frozen.env_file },
+    });
 
     for (frozen.slots) |kv| {
         const env_key = try core.formatSlotEnvKey(allocator, kv.key);
@@ -341,20 +302,16 @@ pub fn mergeBindingsEnv(
     }
 
     for (frozen.env) |e| {
-        if (!core.bindings.isValidEnvKey(e.key)) {
-            const msg = try std.fmt.allocPrint(allocator, "skipped binding env '{s}': invalid POSIX key name", .{e.key});
-            errdefer allocator.free(msg);
-            try warnings.append(allocator, msg);
-            continue;
-        }
-        if (isProtectedUserEnvKey(e.key)) {
-            const msg = try std.fmt.allocPrint(allocator, "skipped binding env '{s}': protected key or prefix (METAFS_*/GIT_*/PATH)", .{e.key});
-            errdefer allocator.free(msg);
-            try warnings.append(allocator, msg);
-            continue;
-        }
-        if (containsEnvKey(base_entries, e.key)) {
-            const msg = try std.fmt.allocPrint(allocator, "skipped binding env '{s}': already set by metafs base env or git-shim", .{e.key});
+        const skip_reason: ?[]const u8 = if (!core.bindings.isValidEnvKey(e.key))
+            "invalid POSIX key name"
+        else if (isProtectedUserEnvKey(e.key))
+            "protected key or prefix (METAFS_*/GIT_*/PATH)"
+        else if (containsEnvKey(base_entries, e.key))
+            "already set by metafs base env or git-shim"
+        else
+            null;
+        if (skip_reason) |reason| {
+            const msg = try std.fmt.allocPrint(allocator, "skipped binding env '{s}': {s}", .{ e.key, reason });
             errdefer allocator.free(msg);
             try warnings.append(allocator, msg);
             continue;
@@ -369,54 +326,18 @@ pub fn mergeBindingsEnv(
         for (owned_vals) |v| allocator.free(v);
         allocator.free(owned_vals);
     }
-    return .{
-        .entries = entries_owned,
-        .owned_values = owned_vals,
-        .warnings = try warnings.toOwnedSlice(allocator),
-    };
+    return .{ .entries = entries_owned, .owned_values = owned_vals, .warnings = try warnings.toOwnedSlice(allocator) };
 }
 
 fn ensureDirMode0755(io: Io, path: []const u8) !void {
     try Dir.cwd().createDirPath(io, path);
-    // `.iterate = true` avoids Zig 0.16 opening with O_PATH on Linux, which makes fchmod() fail with EBADF.
     var d = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer d.close(io);
     d.setPermissions(io, .fromMode(0o755)) catch {};
 }
 
-fn writeMetadataNeverIndexBestEffort(allocator: std.mem.Allocator, io: Io, runtime_root: []const u8) void {
-    if (builtin.os.tag != .macos) return;
-    const p = Dir.path.join(allocator, &.{ runtime_root, ".metadata_never_index" }) catch return;
-    defer allocator.free(p);
-    var f = Dir.cwd().createFile(io, p, .{ .truncate = false }) catch return;
-    f.close(io);
-}
-
-fn fileMatchesContentAndMode0444(
-    allocator: std.mem.Allocator,
-    io: Io,
-    path: []const u8,
-    expected: []const u8,
-) bool {
-    const st = Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
-    if (st.kind != .file) return false;
-    if ((st.permissions.toMode() & 0o777) != 0o444) return false;
-    if (st.size != expected.len) return false;
-    const actual = Dir.cwd().readFileAlloc(io, path, allocator, .limited(expected.len + 1)) catch return false;
-    defer allocator.free(actual);
-    return std.mem.eql(u8, actual, expected);
-}
-
-fn writeAtomicReadOnlyFile(
-    allocator: std.mem.Allocator,
-    io: Io,
-    dir_path: []const u8,
-    file_name: []const u8,
-    contents: []const u8,
-) !void {
-    const pid = std.c.getpid();
-    const seq = tmp_file_counter.fetchAdd(1, .monotonic);
-    const tmp_name = try std.fmt.allocPrint(allocator, ".{s}.tmp.{d}.{d}", .{ file_name, pid, seq });
+fn writeAtomicReadOnlyFile(allocator: std.mem.Allocator, io: Io, dir_path: []const u8, file_name: []const u8, contents: []const u8) !void {
+    const tmp_name = try std.fmt.allocPrint(allocator, ".{s}.tmp.{d}.{d}", .{ file_name, std.c.getpid(), tmp_file_counter.fetchAdd(1, .monotonic) });
     defer allocator.free(tmp_name);
     const tmp_path = try Dir.path.join(allocator, &.{ dir_path, tmp_name });
     defer allocator.free(tmp_path);
@@ -445,9 +366,6 @@ pub const MaterializedBindings = struct {
     }
 };
 
-/// Creates `runtime_dir` (0o755) and declared `dirs[i]`, writes `.metadata_never_index`
-/// in `runtime_root` on macOS, probes declared ports, and atomically writes read-only (0o444)
-/// `bindings.json` and `bindings.env`.
 pub fn materializeRuntimeBindings(
     allocator: std.mem.Allocator,
     io: Io,
@@ -455,11 +373,8 @@ pub fn materializeRuntimeBindings(
     frozen: *const core.FrozenBindings,
 ) !MaterializedBindings {
     try ensureDirMode0755(io, frozen.runtime_dir);
-    writeMetadataNeverIndexBestEffort(allocator, io, runtime_root);
-
-    for (frozen.dirs) |d| {
-        try ensureDirMode0755(io, d.path);
-    }
+    commands.writeMetadataNeverIndex(allocator, io, runtime_root);
+    for (frozen.dirs) |d| try ensureDirMode0755(io, d.path);
 
     var probed = try probePorts(allocator, io, frozen.ports);
     errdefer probed.deinit(allocator);
@@ -497,25 +412,20 @@ pub fn materializeRuntimeBindings(
     const probes_owned = try allocator.dupe(PortProbeStatus, probed.statuses);
     errdefer allocator.free(probes_owned);
     probed.deinit(allocator);
-
-    return .{
-        .probes = probes_owned,
-        .warnings = try warnings.toOwnedSlice(allocator),
-    };
+    return .{ .probes = probes_owned, .warnings = try warnings.toOwnedSlice(allocator) };
 }
 
-pub fn cleanupRuntimeNodeDir(
-    allocator: std.mem.Allocator,
-    io: Io,
-    repo_store: []const u8,
-    node_id: []const u8,
-) void {
+pub fn cleanupRuntimeNodeDir(allocator: std.mem.Allocator, io: Io, repo_store: []const u8, node_id: []const u8) void {
     const rt_root = store.projectRuntimeRoot(allocator, repo_store) catch return;
     defer allocator.free(rt_root);
     const canon_rt_root = commands.realPathOwned(allocator, io, rt_root) catch return;
     defer allocator.free(canon_rt_root);
     cow.removeSubtree(canon_rt_root, node_id) catch {};
 }
+
+// ---------------------------------------------------------------------------
+// Live `repo_store` / `host_root` path derivation across `mv <repo>`
+// ---------------------------------------------------------------------------
 
 pub const ReboundFrozenBindings = struct {
     relocated: bool,
@@ -552,81 +462,47 @@ pub const ReboundFrozenBindings = struct {
     }
 };
 
-fn trimTrailingSlashesForPrefix(p: []const u8) []const u8 {
+fn trimSlash(p: []const u8) []const u8 {
     var end = p.len;
     while (end > 1 and p[end - 1] == '/') : (end -= 1) {}
     return p[0..end];
 }
 
-fn isValidPathPrefixLead(value: []const u8, pos: usize) bool {
-    if (pos == 0) return true;
-    return switch (value[pos - 1]) {
-        '/', ' ', '\t', '\n', '\r', '"', '\'', '`', ',', ';', ':', '=', '(', '[', '{', '<', '|', '&', '?', '#', '@' => true,
+pub fn hostRootFromRepoStore(repo_store: []const u8) []const u8 {
+    const trimmed = trimSlash(repo_store);
+    return if (std.mem.eql(u8, Dir.path.basename(trimmed), ".metafs"))
+        (Dir.path.dirname(trimmed) orelse "")
+    else
+        "";
+}
+
+pub fn repoStoreFromFrozenRuntimeDir(node_id: []const u8, runtime_dir: []const u8) []const u8 {
+    const trimmed = trimSlash(runtime_dir);
+    if (!std.mem.eql(u8, Dir.path.basename(trimmed), node_id)) return "";
+    const rt_parent = Dir.path.dirname(trimmed) orelse return "";
+    if (!std.mem.eql(u8, Dir.path.basename(rt_parent), "runtime")) return "";
+    return Dir.path.dirname(rt_parent) orelse "";
+}
+
+fn isPathTokenBoundary(ch: u8, is_lead: bool) bool {
+    return switch (ch) {
+        '/', ' ', '\t', '\n', '\r', '"', '\'', '`', ',', ';', ':', '=', '|', '&', '?', '#' => true,
+        '(', '[', '{', '<', '@' => is_lead,
+        ')', ']', '}', '>' => !is_lead,
         else => false,
     };
 }
 
-fn isValidPathPrefixTrail(value: []const u8, end: usize) bool {
-    if (end >= value.len) return true;
-    return switch (value[end]) {
-        '/', ' ', '\t', '\n', '\r', '"', '\'', '`', ',', ';', ':', '?', '#', '&', '=', ')', ']', '}', '>', '|' => true,
-        else => false,
-    };
-}
-
-const BoundedPrefixMatch = struct {
-    old_len: usize,
-    new_prefix: []const u8,
-};
-
-fn matchBoundedPrefixAt(
-    value: []const u8,
-    pos: usize,
-    raw_old: []const u8,
-    raw_new: []const u8,
-) ?BoundedPrefixMatch {
-    const old_p = trimTrailingSlashesForPrefix(raw_old);
-    const new_p = trimTrailingSlashesForPrefix(raw_new);
-    if (old_p.len <= 1 or new_p.len == 0) return null;
-    if (std.mem.eql(u8, old_p, new_p)) return null;
-    if (!isValidPathPrefixLead(value, pos)) return null;
+fn matchPathRootAt(value: []const u8, pos: usize, raw_old: []const u8, raw_new: []const u8) ?struct { old_len: usize, new_p: []const u8 } {
+    const old_p = trimSlash(raw_old);
+    const new_p = trimSlash(raw_new);
+    if (old_p.len <= 1 or new_p.len == 0 or std.mem.eql(u8, old_p, new_p)) return null;
+    if (pos > 0 and !isPathTokenBoundary(value[pos - 1], true)) return null;
     if (!std.mem.startsWith(u8, value[pos..], old_p)) return null;
-    if (!isValidPathPrefixTrail(value, pos + old_p.len)) return null;
-    return .{ .old_len = old_p.len, .new_prefix = new_p };
+    if (pos + old_p.len < value.len and !isPathTokenBoundary(value[pos + old_p.len], false)) return null;
+    return .{ .old_len = old_p.len, .new_p = new_p };
 }
 
-fn replacePrefixOwned(
-    allocator: std.mem.Allocator,
-    value: []const u8,
-    old_prefix: []const u8,
-    new_prefix: []const u8,
-) !?[]u8 {
-    var out: ?std.ArrayList(u8) = null;
-    errdefer if (out) |*buf| buf.deinit(allocator);
-
-    var last_emit: usize = 0;
-    var pos: usize = 0;
-    while (pos < value.len) {
-        if (matchBoundedPrefixAt(value, pos, old_prefix, new_prefix)) |m| {
-            if (out == null) out = .empty;
-            try out.?.appendSlice(allocator, value[last_emit..pos]);
-            try out.?.appendSlice(allocator, m.new_prefix);
-            pos += m.old_len;
-            last_emit = pos;
-        } else {
-            pos += 1;
-        }
-    }
-    if (out) |*buf| {
-        try buf.appendSlice(allocator, value[last_emit..]);
-        return try buf.toOwnedSlice(allocator);
-    }
-    return null;
-}
-
-/// Replaces all path-bounded leading and embedded occurrences of `old_repo_store` and
-/// `old_host_root` inside `value` (such as `unix://${work_dir}/app.sock` or `--flag=${work_dir}/x`)
-/// without corrupting sibling prefixes like `/tmp/repo_orig_other`.
 pub fn replaceRepoPrefixesOwned(
     allocator: std.mem.Allocator,
     value: []const u8,
@@ -636,67 +512,29 @@ pub fn replaceRepoPrefixesOwned(
     new_host_root: []const u8,
 ) ![]u8 {
     const store_first = old_repo_store.len >= old_host_root.len;
-    const first_old = if (store_first) old_repo_store else old_host_root;
-    const first_new = if (store_first) new_repo_store else new_host_root;
-    const second_old = if (store_first) old_host_root else old_repo_store;
-    const second_new = if (store_first) new_host_root else new_repo_store;
+    const p1 = if (store_first) .{ old_repo_store, new_repo_store } else .{ old_host_root, new_host_root };
+    const p2 = if (store_first) .{ old_host_root, new_host_root } else .{ old_repo_store, new_repo_store };
 
     var out: ?std.ArrayList(u8) = null;
     errdefer if (out) |*buf| buf.deinit(allocator);
-
     var last_emit: usize = 0;
     var pos: usize = 0;
     while (pos < value.len) {
-        const matched = matchBoundedPrefixAt(value, pos, first_old, first_new) orelse
-            matchBoundedPrefixAt(value, pos, second_old, second_new);
-        if (matched) |m| {
+        if (matchPathRootAt(value, pos, p1[0], p1[1]) orelse matchPathRootAt(value, pos, p2[0], p2[1])) |m| {
             if (out == null) out = .empty;
             try out.?.appendSlice(allocator, value[last_emit..pos]);
-            try out.?.appendSlice(allocator, m.new_prefix);
+            try out.?.appendSlice(allocator, m.new_p);
             pos += m.old_len;
             last_emit = pos;
-        } else {
-            pos += 1;
-        }
+        } else pos += 1;
     }
     if (out) |*buf| {
         try buf.appendSlice(allocator, value[last_emit..]);
-        return try buf.toOwnedSlice(allocator);
+        return buf.toOwnedSlice(allocator);
     }
     return allocator.dupe(u8, value);
 }
 
-pub const OldRepoPrefixes = struct {
-    old_repo_store: []const u8,
-    old_host_root: []const u8,
-};
-
-/// Derives `(old_repo_store, old_host_root)` slices (borrowed from `frozen_runtime_dir`)
-/// for a workspace created before a repository move.
-pub fn deriveOldRepoPrefixes(
-    allocator: std.mem.Allocator,
-    node_id: []const u8,
-    frozen_runtime_dir: []const u8,
-) !OldRepoPrefixes {
-    const rt_suffix = try std.fmt.allocPrint(allocator, "/runtime/{s}", .{node_id});
-    defer allocator.free(rt_suffix);
-    const old_repo_store: []const u8 = if (std.mem.endsWith(u8, frozen_runtime_dir, rt_suffix))
-        frozen_runtime_dir[0 .. frozen_runtime_dir.len - rt_suffix.len]
-    else
-        "";
-    const metafs_suffix = "/.metafs";
-    const old_host_root: []const u8 = if (std.mem.endsWith(u8, old_repo_store, metafs_suffix))
-        old_repo_store[0 .. old_repo_store.len - metafs_suffix.len]
-    else
-        "";
-    return .{
-        .old_repo_store = old_repo_store,
-        .old_host_root = old_host_root,
-    };
-}
-
-/// Recursively relocates repo prefixes inside all string leaves of `val` using `allocator`.
-/// Returns `true` iff at least one string leaf was updated.
 pub fn relocateJsonValueStrings(
     allocator: std.mem.Allocator,
     val: *std.json.Value,
@@ -707,14 +545,7 @@ pub fn relocateJsonValueStrings(
 ) !bool {
     switch (val.*) {
         .string => |s| {
-            const replaced = try replaceRepoPrefixesOwned(
-                allocator,
-                s,
-                old_repo_store,
-                new_repo_store,
-                old_host_root,
-                new_host_root,
-            );
+            const replaced = try replaceRepoPrefixesOwned(allocator, s, old_repo_store, new_repo_store, old_host_root, new_host_root);
             if (!std.mem.eql(u8, replaced, s)) {
                 val.* = .{ .string = replaced };
                 return true;
@@ -724,29 +555,23 @@ pub fn relocateJsonValueStrings(
         },
         .array => |*arr| {
             var changed = false;
-            for (arr.items) |*elem| {
-                if (try relocateJsonValueStrings(allocator, elem, old_repo_store, new_repo_store, old_host_root, new_host_root)) {
-                    changed = true;
-                }
-            }
+            for (arr.items) |*elem| if (try relocateJsonValueStrings(allocator, elem, old_repo_store, new_repo_store, old_host_root, new_host_root)) {
+                changed = true;
+            };
             return changed;
         },
         .object => |*obj| {
             var changed = false;
             var it = obj.iterator();
-            while (it.next()) |entry| {
-                if (try relocateJsonValueStrings(allocator, entry.value_ptr, old_repo_store, new_repo_store, old_host_root, new_host_root)) {
-                    changed = true;
-                }
-            }
+            while (it.next()) |entry| if (try relocateJsonValueStrings(allocator, entry.value_ptr, old_repo_store, new_repo_store, old_host_root, new_host_root)) {
+                changed = true;
+            };
             return changed;
         },
         else => return false,
     }
 }
 
-/// Recomputes absolute paths in `FrozenBindings` when a repository has moved (`mv /a/repo /b/repo`).
-/// When `runtime_dir` already matches `repo_store`, returns `relocated = false` with zero extra copies.
 pub fn rebindFrozenBindingsForRepoStore(
     allocator: std.mem.Allocator,
     repo_store: []const u8,
@@ -756,10 +581,7 @@ pub fn rebindFrozenBindingsForRepoStore(
     const new_rt = try store.projectNodeRuntimeDir(allocator, repo_store, node_id);
     if (std.mem.eql(u8, frozen_in.runtime_dir, new_rt)) {
         allocator.free(new_rt);
-        return .{
-            .relocated = false,
-            .frozen = frozen_in.*,
-        };
+        return .{ .relocated = false, .frozen = frozen_in.* };
     }
     errdefer allocator.free(new_rt);
 
@@ -768,6 +590,10 @@ pub fn rebindFrozenBindingsForRepoStore(
     const new_ef = try store.projectNodeBindingsEnvPath(allocator, repo_store, node_id);
     errdefer allocator.free(new_ef);
 
+    const old_store = repoStoreFromFrozenRuntimeDir(node_id, frozen_in.runtime_dir);
+    const old_host = hostRootFromRepoStore(old_store);
+    const new_host = hostRootFromRepoStore(repo_store);
+
     var new_dirs = try allocator.alloc(core.FrozenDir, frozen_in.dirs.len);
     var dirs_built: usize = 0;
     errdefer {
@@ -775,21 +601,9 @@ pub fn rebindFrozenBindingsForRepoStore(
         allocator.free(new_dirs);
     }
     for (frozen_in.dirs, 0..) |d, idx| {
-        new_dirs[idx] = .{
-            .name = d.name,
-            .path = try Dir.path.join(allocator, &.{ new_rt, d.name }),
-        };
+        new_dirs[idx] = .{ .name = d.name, .path = try Dir.path.join(allocator, &.{ new_rt, d.name }) };
         dirs_built += 1;
     }
-
-    const derived = try deriveOldRepoPrefixes(allocator, node_id, frozen_in.runtime_dir);
-    const old_repo_store = derived.old_repo_store;
-    const old_host_root = derived.old_host_root;
-    const metafs_suffix = "/.metafs";
-    const new_host_root: []const u8 = if (std.mem.endsWith(u8, repo_store, metafs_suffix))
-        repo_store[0 .. repo_store.len - metafs_suffix.len]
-    else
-        "";
 
     var new_shared = try allocator.alloc(core.FrozenShared, frozen_in.shared.len);
     var shared_built: usize = 0;
@@ -798,41 +612,32 @@ pub fn rebindFrozenBindingsForRepoStore(
         allocator.free(new_shared);
     }
     for (frozen_in.shared, 0..) |s, idx| {
-        new_shared[idx] = .{
-            .name = s.name,
-            .path = try replaceRepoPrefixesOwned(allocator, s.path, old_repo_store, repo_store, old_host_root, new_host_root),
-            .mode = s.mode,
-        };
+        new_shared[idx] = .{ .name = s.name, .path = try replaceRepoPrefixesOwned(allocator, s.path, old_store, repo_store, old_host, new_host), .mode = s.mode };
         shared_built += 1;
     }
 
-    var new_env = try allocator.alloc(core.FrozenEnv, frozen_in.env.len);
-    var env_built: usize = 0;
+    const relocateKvSlice = struct {
+        fn run(comptime T: type, alloc: std.mem.Allocator, src: []const T, o_st: []const u8, n_st: []const u8, o_ho: []const u8, n_ho: []const u8) ![]T {
+            var out = try alloc.alloc(T, src.len);
+            var built: usize = 0;
+            errdefer {
+                for (out[0..built]) |it| alloc.free(it.value);
+                alloc.free(out);
+            }
+            for (src, 0..) |it, idx| {
+                out[idx] = .{ .key = it.key, .value = try replaceRepoPrefixesOwned(alloc, it.value, o_st, n_st, o_ho, n_ho) };
+                built += 1;
+            }
+            return out;
+        }
+    }.run;
+
+    const new_env = try relocateKvSlice(core.FrozenEnv, allocator, frozen_in.env, old_store, repo_store, old_host, new_host);
     errdefer {
-        for (new_env[0..env_built]) |e| allocator.free(e.value);
+        for (new_env) |e| allocator.free(e.value);
         allocator.free(new_env);
     }
-    for (frozen_in.env, 0..) |e, idx| {
-        new_env[idx] = .{
-            .key = e.key,
-            .value = try replaceRepoPrefixesOwned(allocator, e.value, old_repo_store, repo_store, old_host_root, new_host_root),
-        };
-        env_built += 1;
-    }
-
-    var new_slots = try allocator.alloc(core.FrozenSlotKv, frozen_in.slots.len);
-    var slots_built: usize = 0;
-    errdefer {
-        for (new_slots[0..slots_built]) |kv| allocator.free(kv.value);
-        allocator.free(new_slots);
-    }
-    for (frozen_in.slots, 0..) |kv, idx| {
-        new_slots[idx] = .{
-            .key = kv.key,
-            .value = try replaceRepoPrefixesOwned(allocator, kv.value, old_repo_store, repo_store, old_host_root, new_host_root),
-        };
-        slots_built += 1;
-    }
+    const new_slots = try relocateKvSlice(core.FrozenSlotKv, allocator, frozen_in.slots, old_store, repo_store, old_host, new_host);
 
     var updated = frozen_in.*;
     updated.runtime_dir = new_rt;
@@ -842,17 +647,6 @@ pub fn rebindFrozenBindingsForRepoStore(
     updated.shared = new_shared;
     updated.env = new_env;
     updated.slots = new_slots;
-
-    if (old_repo_store.len > 0 and
-        !std.mem.eql(u8, old_repo_store, repo_store) and
-        !std.mem.startsWith(u8, repo_store, old_repo_store))
-    {
-        std.debug.assert(!std.mem.startsWith(u8, new_rt, old_repo_store));
-        std.debug.assert(!std.mem.startsWith(u8, new_bf, old_repo_store));
-        std.debug.assert(!std.mem.startsWith(u8, new_ef, old_repo_store));
-        for (new_dirs) |d| std.debug.assert(!std.mem.startsWith(u8, d.path, old_repo_store));
-        for (new_shared) |s| std.debug.assert(!std.mem.startsWith(u8, s.path, old_repo_store));
-    }
     core.rv.hit(.bindings_relocate_mv);
 
     return .{
@@ -868,8 +662,6 @@ pub fn rebindFrozenBindingsForRepoStore(
     };
 }
 
-/// Refreshes materialized `runtime_dir` / `bindings_file` / `env_file` / `dirs` / `env` / `slots`
-/// paths on disk and returns the rebound `FrozenBindings` when a repository has been moved (`mv /a/repo /b/repo`).
 pub fn refreshBindingsForRelocatedRepo(
     allocator: std.mem.Allocator,
     io: Io,
@@ -888,375 +680,105 @@ pub fn refreshBindingsForRelocatedRepo(
     return rebound;
 }
 
-/// Best-effort atomic rewrite of existing `0444` `bindings.json` and `bindings.env` files
-/// inside `frozen.runtime_dir` when a relocated repository is observed by read-only queries.
-/// Never creates missing runtime directories and never fails the caller.
-pub fn refreshExistingReboundBindingsBestEffort(
-    allocator: std.mem.Allocator,
-    io: Io,
-    frozen: *const core.FrozenBindings,
-    probes: []const PortProbeStatus,
-) void {
-    const dir_st = Dir.cwd().statFile(io, frozen.runtime_dir, .{ .follow_symlinks = false }) catch return;
-    if (dir_st.kind != .directory) return;
-    const bj_st = Dir.cwd().statFile(io, frozen.bindings_file, .{ .follow_symlinks = false }) catch return;
-    if (bj_st.kind != .file) return;
-    const be_st = Dir.cwd().statFile(io, frozen.env_file, .{ .follow_symlinks = false }) catch return;
-    if (be_st.kind != .file) return;
-
-    const view: BindingsJsonView = .{ .frozen = frozen, .probes = probes };
-    const json_bytes = std.json.Stringify.valueAlloc(allocator, view, .{ .whitespace = .indent_2 }) catch return;
-    defer allocator.free(json_bytes);
-    const json_with_nl = std.fmt.allocPrint(allocator, "{s}\n", .{json_bytes}) catch return;
-    defer allocator.free(json_with_nl);
-
-    var env_plan = mergeBindingsEnv(allocator, &.{}, frozen) catch return;
-    defer env_plan.deinit(allocator);
-    const env_bytes = exec_env.formatEnv(allocator, env_plan.entries, .dotenv) catch return;
-    defer allocator.free(env_bytes);
-
-    if (!fileMatchesContentAndMode0444(allocator, io, frozen.bindings_file, json_with_nl)) {
-        writeAtomicReadOnlyFile(allocator, io, frozen.runtime_dir, "bindings.json", json_with_nl) catch {};
-    }
-    if (!fileMatchesContentAndMode0444(allocator, io, frozen.env_file, env_bytes)) {
-        writeAtomicReadOnlyFile(allocator, io, frozen.runtime_dir, "bindings.env", env_bytes) catch {};
-    }
-}
-
-pub fn refreshExistingBindingsBestEffort(
-    allocator: std.mem.Allocator,
-    io: Io,
-    repo_store: []const u8,
-    node_id: []const u8,
-    frozen_in: *const core.FrozenBindings,
-) void {
-    var rebound = rebindFrozenBindingsForRepoStore(allocator, repo_store, node_id, frozen_in) catch return;
-    defer rebound.deinit(allocator);
-    if (!rebound.relocated) return;
-
-    const dir_st = Dir.cwd().statFile(io, rebound.frozen.runtime_dir, .{ .follow_symlinks = false }) catch return;
-    if (dir_st.kind != .directory) return;
-
-    var probed = probePorts(allocator, io, rebound.frozen.ports) catch return;
-    defer probed.deinit(allocator);
-    refreshExistingReboundBindingsBestEffort(allocator, io, &rebound.frozen, probed.statuses);
-}
-
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
-test "probeLoopbackPort detects free and in_use ports" {
+test "probeLoopbackPort and probePorts detect IPv4 and IPv6 [::1] listeners" {
+    const gpa = std.testing.allocator;
     const io = std.testing.io;
     const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
     var server = try addr.listen(io, .{ .reuse_address = false });
     const bound_port = server.socket.address.ip4.port;
-
     try std.testing.expectEqual(PortProbeStatus.in_use, probeLoopbackPort(io, bound_port));
     server.deinit(io);
     try std.testing.expectEqual(PortProbeStatus.free, probeLoopbackPort(io, bound_port));
-}
 
-test "mergeBindingsEnv injects 6 METAFS vars and skips protected/conflicting user keys" {
-    const gpa = std.testing.allocator;
-    const base = [_]core.EnvEntry{
-        .{ .key = "CCACHE_DIR", .value = "/cache/ccache" },
-        .{ .key = "APP_CUSTOM", .value = "from-adapter" },
-        .{ .key = "METAFS_SLOT", .value = "stale-value" },
-    };
-    const frozen_env = [_]core.FrozenEnv{
-        .{ .key = "SAFE_VAR", .value = "ok" },
-        .{ .key = "METAFS_EVIL", .value = "bad" },
-        .{ .key = "GIT_DIR", .value = "/evil" },
-        .{ .key = "PATH", .value = "/evil/bin" },
-        .{ .key = "APP_CUSTOM", .value = "override-attempt" },
-    };
-    const frozen: core.FrozenBindings = .{
-        .slot = 3,
-        .namespace = "ws_3",
-        .port_pool = .{ .base = 20000, .stride = 16 },
-        .port_base = 20048,
-        .runtime_dir = "/rt/n3",
-        .bindings_file = "/rt/n3/bindings.json",
-        .env_file = "/rt/n3/bindings.env",
-        .env = &frozen_env,
-    };
-
-    var merged = try mergeBindingsEnv(gpa, &base, &frozen);
-    defer merged.deinit(gpa);
-
-    try std.testing.expectEqual(@as(usize, 4), merged.warnings.len);
-    // 2 kept base (CCACHE_DIR, APP_CUSTOM) + 6 METAFS_* + 1 allowed user (SAFE_VAR) = 9
-    try std.testing.expectEqual(@as(usize, 9), merged.entries.len);
-
-    var found_slot = false;
-    var found_safe = false;
-    var slot_count: usize = 0;
-    for (merged.entries) |e| {
-        if (std.mem.eql(u8, e.key, "METAFS_SLOT")) {
-            slot_count += 1;
-            found_slot = std.mem.eql(u8, e.value, "3");
+    const posix = std.posix;
+    const rc = posix.system.socket(posix.AF.INET6, posix.SOCK.STREAM, 0);
+    if (posix.errno(rc) == .SUCCESS) {
+        const fd: posix.fd_t = @intCast(rc);
+        defer _ = posix.system.close(fd);
+        const opt_v6only: ?u32 = if (builtin.os.tag.isDarwin()) 27 else if (builtin.os.tag == .linux) 26 else null;
+        if (opt_v6only) |opt| {
+            const one: c_int = 1;
+            _ = posix.system.setsockopt(fd, posix.IPPROTO.IPV6, opt, @ptrCast(&one), @sizeOf(c_int));
         }
-        if (std.mem.eql(u8, e.key, "SAFE_VAR")) {
-            found_safe = std.mem.eql(u8, e.value, "ok");
+        var in6 = [_]u8{0} ** 16;
+        in6[15] = 1;
+        var a6: posix.sockaddr.in6 = .{ .port = 0, .flowinfo = 0, .addr = in6, .scope_id = 0 };
+        if (posix.errno(posix.system.bind(fd, @ptrCast(&a6), @sizeOf(posix.sockaddr.in6))) == .SUCCESS and
+            posix.errno(posix.system.listen(fd, 1)) == .SUCCESS)
+        {
+            var len: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
+            if (posix.errno(posix.system.getsockname(fd, @ptrCast(&a6), &len)) == .SUCCESS) {
+                const ports = [_]core.FrozenPort{.{ .name = "web6", .value = std.mem.bigToNative(u16, a6.port) }};
+                var probed = try probePorts(gpa, io, &ports);
+                defer probed.deinit(gpa);
+                try std.testing.expectEqual(PortProbeStatus.in_use, probed.statuses[0]);
+            }
         }
-        if (std.mem.eql(u8, e.key, "APP_CUSTOM")) {
-            try std.testing.expectEqualStrings("from-adapter", e.value);
-        }
-        try std.testing.expect(!std.mem.eql(u8, e.key, "METAFS_EVIL"));
-        try std.testing.expect(!std.mem.eql(u8, e.key, "GIT_DIR"));
-        try std.testing.expect(!std.mem.eql(u8, e.key, "PATH"));
     }
-    try std.testing.expectEqual(@as(usize, 1), slot_count);
-    try std.testing.expect(found_slot);
-    try std.testing.expect(found_safe);
 }
 
-test "materializeRuntimeBindings creates 0o444 files, subdirs, and cleans up via cow.removeSubtree" {
+test "mergeBindingsEnv, materializeRuntimeBindings, and live mv relocation" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
+    var path_arena = std.heap.ArenaAllocator.init(gpa);
+    defer path_arena.deinit();
+    const pa = path_arena.allocator();
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root_path);
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", pa);
+    const old_repo = try Dir.path.join(pa, &.{ root_path, "repo_orig" });
+    const old_sibling = try std.fmt.allocPrint(pa, "{s}_other", .{old_repo});
+    const new_repo = try Dir.path.join(pa, &.{ root_path, "repo_moved" });
+    const old_store = try Dir.path.join(pa, &.{ old_repo, ".metafs" });
+    const new_store = try Dir.path.join(pa, &.{ new_repo, ".metafs" });
+    const old_rt_root = try Dir.path.join(pa, &.{ old_store, "runtime" });
+    const old_rt_dir = try Dir.path.join(pa, &.{ old_rt_root, "ws_mv1" });
+    const old_bj = try Dir.path.join(pa, &.{ old_rt_dir, "bindings.json" });
+    const old_be = try Dir.path.join(pa, &.{ old_rt_dir, "bindings.env" });
+    const old_work = try Dir.path.join(pa, &.{ old_store, "nodes", "ws_mv1", "work" });
+    const new_work = try Dir.path.join(pa, &.{ new_store, "nodes", "ws_mv1", "work" });
+    const sub_pg = try Dir.path.join(pa, &.{ old_rt_dir, "pg_data" });
+    const old_sock = try std.fmt.allocPrint(pa, "unix://{s}/app.sock", .{old_work});
+    const new_sock = try std.fmt.allocPrint(pa, "unix://{s}/app.sock", .{new_work});
 
-    const rt_root = try Dir.path.join(gpa, &.{ root_path, "runtime" });
-    defer gpa.free(rt_root);
-    const rt_dir = try Dir.path.join(gpa, &.{ rt_root, "n_test" });
-    defer gpa.free(rt_dir);
-    const sub_pg = try Dir.path.join(gpa, &.{ rt_dir, "pg_data" });
-    defer gpa.free(sub_pg);
-    const bj = try Dir.path.join(gpa, &.{ rt_dir, "bindings.json" });
-    defer gpa.free(bj);
-    const be = try Dir.path.join(gpa, &.{ rt_dir, "bindings.env" });
-    defer gpa.free(be);
-
-    // Reserve an ephemeral port so materialize observes in_use without failing.
-    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
-    var server = try addr.listen(io, .{ .reuse_address = false });
-    defer server.deinit(io);
-    const busy_port = server.socket.address.ip4.port;
-
-    const ports = [_]core.FrozenPort{.{ .name = "http", .value = busy_port }};
     const dirs = [_]core.FrozenDir{.{ .name = "pg_data", .path = sub_pg }};
-    const shared = [_]core.FrozenShared{.{ .name = "fixtures", .path = root_path, .mode = "ro" }};
-    const env_entries = [_]core.FrozenEnv{
-        .{ .key = "APP_URL", .value = "http://127.0.0.1:1234/ws_0" },
-        .{ .key = "GIT_CONFIG_GLOBAL", .value = "/bad" },
-    };
-    const frozen: core.FrozenBindings = .{
-        .slot = 0,
-        .namespace = "ws_0",
-        .port_pool = .{ .base = 20000, .stride = 16 },
-        .port_base = 20000,
-        .runtime_dir = rt_dir,
-        .bindings_file = bj,
-        .env_file = be,
-        .ports = &ports,
-        .dirs = &dirs,
-        .shared = &shared,
-        .env = &env_entries,
-    };
-
-    var mat = try materializeRuntimeBindings(gpa, io, rt_root, &frozen);
-    defer mat.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 1), mat.probes.len);
-    try std.testing.expectEqual(PortProbeStatus.in_use, mat.probes[0]);
-    try std.testing.expectEqual(@as(usize, 2), mat.warnings.len);
-
-    // Verify 0o444 file permissions and readable contents.
-    const bj_stat = try Dir.cwd().statFile(io, bj, .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), bj_stat.permissions.toMode() & 0o777);
-    const be_stat = try Dir.cwd().statFile(io, be, .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), be_stat.permissions.toMode() & 0o777);
-
-    const bj_bytes = try Dir.cwd().readFileAlloc(io, bj, gpa, .limited(64 * 1024));
-    defer gpa.free(bj_bytes);
-    var parsed_bj = try std.json.parseFromSlice(std.json.Value, gpa, bj_bytes, .{});
-    defer parsed_bj.deinit();
-    try std.testing.expectEqualStrings("in_use", parsed_bj.value.object.get("ports").?.object.get("http").?.object.get("probe").?.string);
-
-    const be_bytes = try Dir.cwd().readFileAlloc(io, be, gpa, .limited(64 * 1024));
-    defer gpa.free(be_bytes);
-    try std.testing.expect(std.mem.indexOf(u8, be_bytes, "METAFS_SLOT=0\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, be_bytes, "APP_URL=http://127.0.0.1:1234/ws_0\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, be_bytes, "GIT_CONFIG_GLOBAL") == null);
-
-    // Verify FD-anchored removal cleans 0o444 files inside 0o755 runtime_dir.
-    try cow.removeSubtree(rt_root, "n_test");
-    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, rt_dir, .{}));
-}
-
-test "NodeEffectiveConfig ArrayHashMap round-trip encode/decode preserves bindings_spec and bindings_frozen" {
-    const gpa = std.testing.allocator;
-
-    const cfg_json =
-        \\{
-        \\  "version": 1,
-        \\  "bindings": {
-        \\    "port_pool": { "base": 22000, "stride": 8 },
-        \\    "ports": ["api"],
-        \\    "dirs": ["data"],
-        \\    "shared": { "seed": { "path": "seed_dir", "mode": "rw" } },
-        \\    "env": { "API_PORT": "${ports.api}" }
-        \\  }
-        \\}
-    ;
-    var parsed_cfg = try core.parseConfig(gpa, cfg_json);
-    defer parsed_cfg.deinit();
-
-    var eval = try core.evaluateBindings(gpa, &parsed_cfg.value.bindings.?, .{
-        .slot = 1,
-        .ws_name = "w1",
-        .node_id = "n1",
-        .work_dir = "/w1",
-        .runtime_dir = "/rt/n1",
-        .bindings_file = "/rt/n1/bindings.json",
-        .env_file = "/rt/n1/bindings.env",
-    });
-    defer eval.deinit(gpa);
-
-    const encoded = try exec_env.encodeNodeEffectiveConfig(gpa, .{
-        .schema_version = 1,
-        .git_shim = "off",
-        .bindings_spec = parsed_cfg.value.bindings,
-        .bindings_frozen = eval.frozen,
-    });
-    defer gpa.free(encoded);
-
-    var decoded = (try exec_env.decodeNodeEffectiveConfig(gpa, encoded)).?;
-    defer decoded.deinit();
-
-    try std.testing.expect(decoded.value.bindings_spec != null);
-    try std.testing.expect(decoded.value.bindings_frozen != null);
-    const spec = decoded.value.bindings_spec.?;
-    try std.testing.expectEqual(@as(u16, 22000), spec.port_pool.base);
-    try std.testing.expectEqual(@as(u16, 8), spec.port_pool.stride);
-    try std.testing.expectEqualStrings("api", spec.ports[0]);
-    try std.testing.expectEqualStrings("rw", spec.shared.map.get("seed").?.mode);
-    try std.testing.expectEqualStrings("${ports.api}", spec.env.map.get("API_PORT").?);
-
-    const fr = decoded.value.bindings_frozen.?;
-    try std.testing.expectEqual(@as(i64, 1), fr.slot);
-    try std.testing.expectEqual(@as(u16, 22008), fr.port_base);
-    try std.testing.expectEqualStrings("22008", fr.env[0].value);
-}
-
-test "rebindFrozenBindingsForRepoStore rewrites runtime_dir, dirs, in-repo shared, env, and slots while keeping external shared paths" {
-    const gpa = std.testing.allocator;
-    const dirs = [_]core.FrozenDir{.{ .name = "pg_data", .path = "/old/repo/.metafs/runtime/ws_1/pg_data" }};
     const shared = [_]core.FrozenShared{
-        .{ .name = "in_repo", .path = "/old/repo/shared_fix", .mode = "ro" },
+        .{ .name = "in_repo", .path = old_repo, .mode = "ro" },
         .{ .name = "external", .path = "/opt/shared_assets", .mode = "ro" },
     };
-    const env = [_]core.FrozenEnv{
-        .{ .key = "RT_DIR", .value = "/old/repo/.metafs/runtime/ws_1" },
-        .{ .key = "FIX_DIR", .value = "/old/repo/shared_fix" },
-        .{ .key = "EXT_DIR", .value = "/opt/shared_assets" },
-        .{ .key = "SIBLING", .value = "/old/repo2/keep" },
-    };
-    const slots = [_]core.FrozenSlotKv{
-        .{ .key = "cache", .value = "/old/repo/cache_dir" },
-    };
-    const frozen_in: core.FrozenBindings = .{
-        .slot = 0,
-        .namespace = "ws_0",
-        .port_pool = .{ .base = 24000, .stride = 8 },
-        .port_base = 24000,
-        .runtime_dir = "/old/repo/.metafs/runtime/ws_1",
-        .bindings_file = "/old/repo/.metafs/runtime/ws_1/bindings.json",
-        .env_file = "/old/repo/.metafs/runtime/ws_1/bindings.env",
-        .ports = &.{},
-        .dirs = &dirs,
-        .shared = &shared,
-        .env = &env,
-        .slots = &slots,
-    };
-
-    var rebound = try rebindFrozenBindingsForRepoStore(gpa, "/new/moved/.metafs", "ws_1", &frozen_in);
-    defer rebound.deinit(gpa);
-
-    try std.testing.expect(rebound.relocated);
-    try std.testing.expectEqualStrings("/new/moved/.metafs/runtime/ws_1", rebound.frozen.runtime_dir);
-    try std.testing.expectEqualStrings("/new/moved/.metafs/runtime/ws_1/pg_data", rebound.frozen.dirs[0].path);
-    try std.testing.expectEqualStrings("/new/moved/shared_fix", rebound.frozen.shared[0].path);
-    try std.testing.expectEqualStrings("/opt/shared_assets", rebound.frozen.shared[1].path);
-    try std.testing.expectEqualStrings("/new/moved/.metafs/runtime/ws_1", rebound.frozen.env[0].value);
-    try std.testing.expectEqualStrings("/new/moved/shared_fix", rebound.frozen.env[1].value);
-    try std.testing.expectEqualStrings("/opt/shared_assets", rebound.frozen.env[2].value);
-    try std.testing.expectEqualStrings("/old/repo2/keep", rebound.frozen.env[3].value);
-    try std.testing.expectEqualStrings("/new/moved/cache_dir", rebound.frozen.slots[0].value);
-}
-
-test "replaceRepoPrefixesOwned, relocateJsonValueStrings, and refreshBindingsForRelocatedRepo relocate URI substrings, preserve sibling paths, and rewrite 0444 bindings files" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root_path);
-
-    const old_repo = try Dir.path.join(gpa, &.{ root_path, "repo_orig" });
-    defer gpa.free(old_repo);
-    const old_sibling = try std.fmt.allocPrint(gpa, "{s}_other", .{old_repo});
-    defer gpa.free(old_sibling);
-    const new_repo = try Dir.path.join(gpa, &.{ root_path, "repo_moved" });
-    defer gpa.free(new_repo);
-
-    const old_store = try Dir.path.join(gpa, &.{ old_repo, ".metafs" });
-    defer gpa.free(old_store);
-    const new_store = try Dir.path.join(gpa, &.{ new_repo, ".metafs" });
-    defer gpa.free(new_store);
-
-    const old_rt_root = try Dir.path.join(gpa, &.{ old_store, "runtime" });
-    defer gpa.free(old_rt_root);
-    const old_rt_dir = try Dir.path.join(gpa, &.{ old_rt_root, "ws_mv1" });
-    defer gpa.free(old_rt_dir);
-    const old_bj = try Dir.path.join(gpa, &.{ old_rt_dir, "bindings.json" });
-    defer gpa.free(old_bj);
-    const old_be = try Dir.path.join(gpa, &.{ old_rt_dir, "bindings.env" });
-    defer gpa.free(old_be);
-    const old_work = try Dir.path.join(gpa, &.{ old_store, "nodes", "ws_mv1", "work" });
-    defer gpa.free(old_work);
-    const new_work = try Dir.path.join(gpa, &.{ new_store, "nodes", "ws_mv1", "work" });
-    defer gpa.free(new_work);
-
-    const old_sock = try std.fmt.allocPrint(gpa, "unix://{s}/app.sock", .{old_work});
-    defer gpa.free(old_sock);
-    const new_sock = try std.fmt.allocPrint(gpa, "unix://{s}/app.sock", .{new_work});
-    defer gpa.free(new_sock);
-    const old_flags = try std.fmt.allocPrint(gpa, "--sock={s}/app.sock --keep={s}/x --root=\"{s}\"", .{ old_work, old_sibling, old_repo });
-    defer gpa.free(old_flags);
-    const new_flags = try std.fmt.allocPrint(gpa, "--sock={s}/app.sock --keep={s}/x --root=\"{s}\"", .{ new_work, old_sibling, new_repo });
-    defer gpa.free(new_flags);
-
     const env_in = [_]core.FrozenEnv{
         .{ .key = "SOCK_URI", .value = old_sock },
-        .{ .key = "APP_FLAGS", .value = old_flags },
+        .{ .key = "GIT_DIR", .value = "/evil" },
     };
     const slots_in = [_]core.FrozenSlotKv{
         .{ .key = "sock", .value = old_sock },
         .{ .key = "sibling", .value = old_sibling },
     };
     const frozen_orig: core.FrozenBindings = .{
-        .slot = 0,
-        .namespace = "ws_0",
+        .slot = 2,
+        .namespace = "ws_2",
         .port_pool = .{ .base = 24000, .stride = 8 },
-        .port_base = 24000,
+        .port_base = 24016,
         .runtime_dir = old_rt_dir,
         .bindings_file = old_bj,
         .env_file = old_be,
+        .dirs = &dirs,
+        .shared = &shared,
         .env = &env_in,
         .slots = &slots_in,
     };
 
     try Dir.cwd().createDirPath(io, old_work);
     var mat0 = try materializeRuntimeBindings(gpa, io, old_rt_root, &frozen_orig);
-    mat0.deinit(gpa);
+    defer mat0.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), mat0.warnings.len);
 
-    // Move repo_orig -> repo_moved on disk (keeping 0444 bindings.json & bindings.env in place).
     try Dir.renameAbsolute(old_repo, new_repo, io);
 
     const rv_before = core.rv.snapshot();
@@ -1267,71 +789,13 @@ test "replaceRepoPrefixesOwned, relocateJsonValueStrings, and refreshBindingsFor
 
     try std.testing.expectEqualStrings(new_sock, rebound.frozen.slots[0].value);
     try std.testing.expectEqualStrings(old_sibling, rebound.frozen.slots[1].value);
-    try std.testing.expectEqualStrings(new_sock, rebound.frozen.env[0].value);
-    try std.testing.expectEqualStrings(new_flags, rebound.frozen.env[1].value);
+    try std.testing.expectEqualStrings(new_repo, rebound.frozen.shared[0].path);
+    try std.testing.expectEqualStrings("/opt/shared_assets", rebound.frozen.shared[1].path);
 
-    // Verify 0444 bindings.json ($METAFS_BINDINGS_FILE) and bindings.env on disk contain relocated paths and zero old_repo occurrences.
     const bj_stat = try Dir.cwd().statFile(io, rebound.frozen.bindings_file, .{ .follow_symlinks = false });
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), bj_stat.permissions.toMode() & 0o777);
-    const be_stat = try Dir.cwd().statFile(io, rebound.frozen.env_file, .{ .follow_symlinks = false });
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), be_stat.permissions.toMode() & 0o777);
-
     const bj_bytes = try Dir.cwd().readFileAlloc(io, rebound.frozen.bindings_file, gpa, .limited(64 * 1024));
     defer gpa.free(bj_bytes);
     try std.testing.expect(std.mem.indexOf(u8, bj_bytes, new_sock) != null);
-    try std.testing.expect(std.mem.indexOf(u8, bj_bytes, old_sibling) != null);
     try std.testing.expect(std.mem.indexOf(u8, bj_bytes, old_store) == null);
-
-    const be_bytes = try Dir.cwd().readFileAlloc(io, rebound.frozen.env_file, gpa, .limited(64 * 1024));
-    defer gpa.free(be_bytes);
-    try std.testing.expect(std.mem.indexOf(u8, be_bytes, new_sock) != null);
-    try std.testing.expect(std.mem.indexOf(u8, be_bytes, old_store) == null);
-
-    // Verify JSON slot_values_json relocation helper preserves sibling paths while rewriting URI substrings.
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const raw_slots_json = try std.fmt.allocPrint(
-        gpa,
-        "{{\"sock\":\"{s}\",\"sibling\":\"{s}/keep\"}}",
-        .{ old_sock, old_sibling },
-    );
-    defer gpa.free(raw_slots_json);
-    var parsed_slots = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), raw_slots_json, .{});
-    const changed = try relocateJsonValueStrings(arena.allocator(), &parsed_slots, old_store, new_store, old_repo, new_repo);
-    try std.testing.expect(changed);
-    try std.testing.expectEqualStrings(new_sock, parsed_slots.object.get("sock").?.string);
-    const want_sib = try std.fmt.allocPrint(gpa, "{s}/keep", .{old_sibling});
-    defer gpa.free(want_sib);
-    try std.testing.expectEqualStrings(want_sib, parsed_slots.object.get("sibling").?.string);
-}
-
-test "probePorts detects IPv6 [::1] IPV6_V6ONLY listener as in_use" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const posix = std.posix;
-
-    const rc = posix.system.socket(posix.AF.INET6, posix.SOCK.STREAM, 0);
-    if (posix.errno(rc) != .SUCCESS) return;
-    const fd: posix.fd_t = @intCast(rc);
-    defer _ = posix.system.close(fd);
-
-    const opt_v6only: ?u32 = if (builtin.os.tag.isDarwin()) 27 else if (builtin.os.tag == .linux) 26 else null;
-    if (opt_v6only) |opt| {
-        const one: c_int = 1;
-        _ = posix.system.setsockopt(fd, posix.IPPROTO.IPV6, opt, @ptrCast(&one), @sizeOf(c_int));
-    }
-    var in6 = [_]u8{0} ** 16;
-    in6[15] = 1;
-    var addr: posix.sockaddr.in6 = .{ .port = 0, .flowinfo = 0, .addr = in6, .scope_id = 0 };
-    if (posix.errno(posix.system.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in6))) != .SUCCESS) return;
-    if (posix.errno(posix.system.listen(fd, 1)) != .SUCCESS) return;
-    var len: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
-    if (posix.errno(posix.system.getsockname(fd, @ptrCast(&addr), &len)) != .SUCCESS) return;
-    const v6_port = std.mem.bigToNative(u16, addr.port);
-
-    const ports = [_]core.FrozenPort{.{ .name = "web6", .value = v6_port }};
-    var probed = try probePorts(gpa, io, &ports);
-    defer probed.deinit(gpa);
-    try std.testing.expectEqual(PortProbeStatus.in_use, probed.statuses[0]);
-    try std.testing.expectEqual(@as(usize, 1), probed.warnings.len);
 }

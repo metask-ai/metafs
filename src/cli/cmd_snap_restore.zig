@@ -40,9 +40,22 @@ const clampFutureArtifactMtimes = cmd_fs.clampFutureArtifactMtimes;
 const relPathMatchesAnyTreeFile = cmd_fs.relPathMatchesAnyTreeFile;
 const scanMaxArtifactMtimeNs = cmd_fs.scanMaxArtifactMtimeNs;
 
+fn recordRefWrite(a: std.mem.Allocator, effects: *core.EffectsBuilder, owned: *std.ArrayList([]u8), ref: []const u8, old_opt: ?[]const u8, new_sha: []const u8) void {
+    effects.addRefWritten(a, .{
+        .ref = ownStr(a, owned, ref) catch "",
+        .old_sha = if (old_opt) |os| (ownStr(a, owned, os) catch null) else null,
+        .new_sha = ownStr(a, owned, new_sha) catch "",
+    }) catch {};
+}
+
+fn recordRefDelete(a: std.mem.Allocator, effects: *core.EffectsBuilder, owned: *std.ArrayList([]u8), ref: []const u8, old_sha: []const u8) void {
+    effects.addRefDeleted(a, .{ .ref = ownStr(a, owned, ref) catch "", .old_sha = ownStr(a, owned, old_sha) catch "" }) catch {};
+}
+
 pub const SnapOutcome = struct {
     seq: u64,
     sha: [40]u8,
+    tree_sha: [40]u8 = git.zero_sha,
     unchanged: bool,
     git_ref: []u8,
     branch_ref_written: ?[]u8 = null,
@@ -97,6 +110,7 @@ pub fn snapWorkspaceLocked(
     owned_strings: *std.ArrayList([]u8),
     warnings: *std.ArrayList([]u8),
 ) SnapResult {
+    const t_start = nowMs(env.io);
     if (ws.state != .ready) {
         return .{ .exit_code = cmd_ctx.emitWorkspaceNotReadyError(allocator, env, cmd_label, env.dry_run, "workspace", ws.name, ws.state) };
     }
@@ -151,15 +165,9 @@ pub fn snapWorkspaceLocked(
     defer allocator.free(payload);
 
     store.beginOp(&ctx.db, oid, ctx.repo.repo_id, ws.node_id, .snap, .write_snap, payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
-        error.PendingOpExists => {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "NODE_BUSY", "another operation is pending on this workspace", true, "retry shortly") };
-        },
-        error.InvalidStateTransition, error.InvariantViolation => {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "snap op state machine rejected beginOp", false, "") };
-        },
-        else => {
-            return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "JOURNAL_FAILED", "failed to record snap op", true, "retry") };
-        },
+        error.PendingOpExists => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "NODE_BUSY", "another operation is pending on this workspace", true, "retry shortly") },
+        error.InvalidStateTransition, error.InvariantViolation => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "snap op state machine rejected beginOp", false, "") },
+        else => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "JOURNAL_FAILED", "failed to record snap op", true, "retry") },
     };
     var op_done = false;
     var ref_published = false;
@@ -207,12 +215,17 @@ pub fn snapWorkspaceLocked(
             oid_transferred = true;
         }
         const cur_seq = findSeqForSha(allocator, env.io, ctx, ws.node_id, parent_sha, env.environ_map);
+        const unchanged_tree = if (!git.isZeroSha(res.tree_sha))
+            res.tree_sha
+        else
+            (git.readCommitTreeSha(allocator, env.io, ctx.repo.git_dir_path, parent_sha, env.environ_map) catch git.zero_sha);
         const ro_opt = refreshRoGitDirLocked(allocator, env.io, ctx, ws, env.environ_map, effects, owned_strings, warnings);
         if (ro_opt) |ro| allocator.free(ro);
         const ref_dup = allocator.dupe(u8, head_ref) catch return .{ .exit_code = .general_error };
         return .{ .ok = .{
             .seq = cur_seq,
             .sha = parent_sha,
+            .tree_sha = unchanged_tree,
             .unchanged = true,
             .git_ref = ref_dup,
             .files_changed = 0,
@@ -286,6 +299,7 @@ pub fn snapWorkspaceLocked(
         .before_digest = if (before_fd_opt) |*bfd| bfd.state_digest[0..] else null,
         .after_digest = &res.tree_sha,
         .snapshot_sha = &res.commit_sha,
+        .started_at_ms = t_start,
     });
     if (branch_ref_owned != null) {
         core.rv.hit(.snap_divergent_branch_ref);
@@ -297,40 +311,22 @@ pub fn snapWorkspaceLocked(
         oid_transferred = true;
     }
 
-    // Update in-memory workspace cursor & next_seq.
     allocator.free(ws.cursor_commit_sha);
     ws.cursor_commit_sha = allocator.dupe(u8, &res.commit_sha) catch return .{ .exit_code = .general_error };
     ws.next_seq = @max(ws.next_seq, reserved_seq + 1);
 
-    // Clear redundant cursor ref now that head covers the new snap commit.
     if (git.readRefIfExists(allocator, env.io, ctx.repo.git_dir_path, cursor_ref, env.environ_map) catch null) |csha| {
         if (git.deleteRefCas(allocator, env.io, ctx.repo.git_dir_path, cursor_ref, csha, env.environ_map)) |_| {
-            const cr_s = ownStr(allocator, owned_strings, cursor_ref) catch cursor_ref;
-            const cs_s = ownStr(allocator, owned_strings, &csha) catch "";
-            effects.addRefDeleted(allocator, .{ .ref = cr_s, .old_sha = cs_s }) catch {};
+            recordRefDelete(allocator, effects, owned_strings, cursor_ref, &csha);
         } else |_| {}
     }
 
-    // Record Effects.
     const sha_s = ownStr(allocator, owned_strings, &res.commit_sha) catch "";
     const nid_s = ownStr(allocator, owned_strings, ws.node_id) catch ws.node_id;
     const name_s = ownStr(allocator, owned_strings, ws.name) catch ws.name;
-    const hr_s = ownStr(allocator, owned_strings, head_ref) catch head_ref;
-    const old_head_s: ?[]const u8 = if (head_sha_opt) |hs| (ownStr(allocator, owned_strings, &hs) catch null) else null;
-
-    effects.addSnapshotCreated(allocator, .{
-        .sha = sha_s,
-        .node_id = nid_s,
-        .seq = next_seq_u64,
-        .kind = .snap,
-        .reason = reason,
-    }) catch {};
-    if (branch_ref_owned) |br| {
-        const br_s = ownStr(allocator, owned_strings, br) catch br;
-        const ps_s = ownStr(allocator, owned_strings, &pin_sha_opt.?) catch "";
-        effects.addRefWritten(allocator, .{ .ref = br_s, .old_sha = null, .new_sha = ps_s }) catch {};
-    }
-    effects.addRefWritten(allocator, .{ .ref = hr_s, .old_sha = old_head_s, .new_sha = sha_s }) catch {};
+    effects.addSnapshotCreated(allocator, .{ .sha = sha_s, .node_id = nid_s, .seq = next_seq_u64, .kind = .snap, .reason = reason }) catch {};
+    if (branch_ref_owned) |br| recordRefWrite(allocator, effects, owned_strings, br, null, &pin_sha_opt.?);
+    recordRefWrite(allocator, effects, owned_strings, head_ref, if (head_sha_opt) |*hs| hs[0..] else null, &res.commit_sha);
     effects.addWorkspaceMutated(allocator, .{ .node_id = nid_s, .name = name_s, .action = .snapped }) catch {};
     effects.addFacet(allocator, .git_refs) catch {};
 
@@ -343,6 +339,7 @@ pub fn snapWorkspaceLocked(
     return .{ .ok = .{
         .seq = next_seq_u64,
         .sha = res.commit_sha,
+        .tree_sha = res.tree_sha,
         .unchanged = false,
         .git_ref = ref_dup,
         .branch_ref_written = br_dup,
@@ -354,6 +351,60 @@ pub fn snapWorkspaceLocked(
 // ---------------------------------------------------------------------------
 // Command: snap
 // ---------------------------------------------------------------------------
+
+fn deleteRefCasOrWarn(
+    allocator: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    ref_name: []const u8,
+    expected_sha: [40]u8,
+    env_map: *const std.process.Environ.Map,
+    label: []const u8,
+    deg_code: []const u8,
+    effects: *core.EffectsBuilder,
+    owned_strings: *std.ArrayList([]u8),
+    warnings: *std.ArrayList([]u8),
+) void {
+    if (git.deleteRefCas(allocator, io, git_dir, ref_name, expected_sha, env_map)) |_| {
+        recordRefDelete(allocator, effects, owned_strings, ref_name, &expected_sha);
+    } else |err| {
+        const msg = std.fmt.allocPrint(allocator, "failed to delete {s} ({s}); run `metafs sys doctor --repair`", .{ label, @errorName(err) }) catch null;
+        if (msg) |m| warnings.append(allocator, m) catch allocator.free(m);
+        const deg_msg = ownStr(allocator, owned_strings, if (warnings.items.len > 0) warnings.items[warnings.items.len - 1] else "failed to delete cursor ref") catch "failed to delete cursor ref";
+        effects.addDegradation(allocator, .{ .code = deg_code, .message = deg_msg }) catch {};
+    }
+}
+
+fn emitSnapOutcome(
+    env: ExecEnv,
+    t_cmd: []const u8,
+    op_id: ?[]const u8,
+    dry_run: bool,
+    ws: *const store.WorkspaceRecord,
+    seq: u64,
+    sha: []const u8,
+    git_ref: []const u8,
+    branch_ref_written: ?[]const u8,
+    files_changed: u64,
+    unchanged: bool,
+    next_seq: i64,
+    tier: []const u8,
+    effects: core.Effects,
+    warnings: []const []const u8,
+) core.ExitCode {
+    if (env.json) {
+        return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id, dry_run, .{ .node_id = ws.node_id, .name = ws.name, .seq = seq, .git_commit_sha = sha, .git_ref = git_ref, .branch_ref_written = branch_ref_written, .files_changed = files_changed, .unchanged = unchanged, .next_seq = next_seq, .tier = tier }, effects, warnings);
+    }
+    if (dry_run) {
+        env.stdout.print("dry-run snap {s}: unchanged={} seq={d}\n", .{ ws.name, unchanged, seq }) catch return .general_error;
+    } else if (unchanged) {
+        env.stdout.print("unchanged (cursor={s})\n", .{sha}) catch return .general_error;
+    } else {
+        env.stdout.print("snap ckpt-{d} ({s}) files_changed={d}\n", .{ seq, sha, files_changed }) catch return .general_error;
+    }
+    for (warnings) |w| env.stderr.print("warning: {s}\n", .{w}) catch {};
+    return .ok;
+}
 
 pub fn cmdSnap(env: ExecEnv, args: args_mod.SnapArgs) core.ExitCode {
     const a = env.allocator;
@@ -375,10 +426,7 @@ pub fn cmdSnap(env: ExecEnv, args: args_mod.SnapArgs) core.ExitCode {
     var owned_strs: std.ArrayList([]u8) = .empty;
     defer freeOwnedStrs(a, &owned_strs);
     var warnings: std.ArrayList([]u8) = .empty;
-    defer {
-        for (warnings.items) |w| a.free(w);
-        warnings.deinit(a);
-    }
+    defer freeOwnedStrs(a, &warnings);
 
     if (env.dry_run) {
         if (ws.state != .ready) {
@@ -409,23 +457,11 @@ pub fn cmdSnap(env: ExecEnv, args: args_mod.SnapArgs) core.ExitCode {
                 if (!std.mem.eql(u8, &hsha, &cur_sha)) {
                     const old_seq = findSeqForSha(a, env.io, &ctx, ws.node_id, hsha, env.environ_map);
                     branch_ref_pred = git.formatBranchRef(a, ws.node_id, old_seq) catch null;
-                    if (branch_ref_pred) |br| {
-                        effects.addRefWritten(a, .{ .ref = ownStr(a, &owned_strs, br) catch "", .old_sha = null, .new_sha = ownStr(a, &owned_strs, &hsha) catch "" }) catch {};
-                    }
+                    if (branch_ref_pred) |br| recordRefWrite(a, &effects, &owned_strs, br, null, &hsha);
                 }
             }
-            effects.addSnapshotCreated(a, .{
-                .sha = ownStr(a, &owned_strs, &cur_sha) catch "",
-                .node_id = ownStr(a, &owned_strs, ws.node_id) catch "",
-                .seq = pred_seq,
-                .kind = .snap,
-                .reason = .explicit,
-            }) catch {};
-            effects.addRefWritten(a, .{
-                .ref = ownStr(a, &owned_strs, head_ref) catch "",
-                .old_sha = if (head_sha_opt) |hs| (ownStr(a, &owned_strs, &hs) catch null) else null,
-                .new_sha = ownStr(a, &owned_strs, &cur_sha) catch "",
-            }) catch {};
+            effects.addSnapshotCreated(a, .{ .sha = ownStr(a, &owned_strs, &cur_sha) catch "", .node_id = ownStr(a, &owned_strs, ws.node_id) catch "", .seq = pred_seq, .kind = .snap, .reason = .explicit }) catch {};
+            recordRefWrite(a, &effects, &owned_strs, head_ref, if (head_sha_opt) |*hs| hs[0..] else null, &cur_sha);
             effects.addWorkspaceMutated(a, .{
                 .node_id = ownStr(a, &owned_strs, ws.node_id) catch "",
                 .name = ownStr(a, &owned_strs, ws.name) catch "",
@@ -441,22 +477,7 @@ pub fn cmdSnap(env: ExecEnv, args: args_mod.SnapArgs) core.ExitCode {
             a.free(ro_pred);
         }
         const next_seq_pred: i64 = if (clean) ws.next_seq else @max(ws.next_seq, @as(i64, @intCast(pred_seq + 1)));
-        if (env.json) {
-            return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
-                .node_id = ws.node_id,
-                .name = ws.name,
-                .seq = pred_seq,
-                .git_commit_sha = cur_sha[0..],
-                .git_ref = head_ref,
-                .branch_ref_written = branch_ref_pred,
-                .files_changed = @as(u64, 0),
-                .unchanged = clean,
-                .next_seq = next_seq_pred,
-                .tier = "tier0_clean",
-            }, effects.build(), warnings.items);
-        }
-        env.stdout.print("dry-run snap {s}: unchanged={} seq={d}\n", .{ ws.name, clean, pred_seq }) catch return .general_error;
-        return .ok;
+        return emitSnapOutcome(env, t_cmd, null, true, &ws, pred_seq, cur_sha[0..], head_ref, branch_ref_pred, 0, clean, next_seq_pred, "tier0_clean", effects.build(), warnings.items);
     }
 
     var nlock = store.NodeLock.acquire(env.io, ctx.locks_dir, ws.node_id) catch {
@@ -478,30 +499,7 @@ pub fn cmdSnap(env: ExecEnv, args: args_mod.SnapArgs) core.ExitCode {
         .exit_code => |code| return code,
     };
     defer out.deinit(a);
-
-    if (env.json) {
-        return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id_owned, false, .{
-            .node_id = ws.node_id,
-            .name = ws.name,
-            .seq = out.seq,
-            .git_commit_sha = out.sha[0..],
-            .git_ref = out.git_ref,
-            .branch_ref_written = out.branch_ref_written,
-            .files_changed = out.files_changed,
-            .unchanged = out.unchanged,
-            .next_seq = ws.next_seq,
-            .tier = @tagName(out.tier),
-        }, effects.build(), warnings.items);
-    }
-    if (out.unchanged) {
-        env.stdout.print("unchanged (cursor={s})\n", .{out.sha[0..]}) catch return .general_error;
-    } else {
-        env.stdout.print("snap ckpt-{d} ({s}) files_changed={d}\n", .{ out.seq, out.sha[0..], out.files_changed }) catch return .general_error;
-    }
-    for (warnings.items) |w| {
-        env.stderr.print("warning: {s}\n", .{w}) catch {};
-    }
-    return .ok;
+    return emitSnapOutcome(env, t_cmd, op_id_owned, false, &ws, out.seq, out.sha[0..], out.git_ref, out.branch_ref_written, out.files_changed, out.unchanged, ws.next_seq, @tagName(out.tier), effects.build(), warnings.items);
 }
 
 // ---------------------------------------------------------------------------
@@ -583,57 +581,41 @@ fn emitFormattedRestoreError(
 ) RestoreResult {
     defer if (msg_owned) |m| allocator.free(m);
     defer if (hint_owned) |h| allocator.free(h);
-    return .{
-        .exit_code = json_mod.emitErrorDry(
-            env.stdout,
-            env.stderr,
-            env.json,
-            exit_code,
-            cmd_label,
-            dry_run,
-            err_code,
-            msg_owned orelse msg_fallback,
-            false,
-            hint_owned orelse hint_fallback,
-        ),
+    return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, exit_code, cmd_label, dry_run, err_code, msg_owned orelse msg_fallback, false, hint_owned orelse hint_fallback) };
+}
+
+fn handleRollbackError(
+    a: std.mem.Allocator,
+    env: ExecEnv,
+    cmd_label: []const u8,
+    dry_run: bool,
+    ws: *const store.WorkspaceRecord,
+    target_sha: [40]u8,
+    target_sel: []const u8,
+    cp: ?[]const u8,
+    err: anyerror,
+) RestoreResult {
+    return switch (err) {
+        error.SymlinkEscape => emitFormattedRestoreError(a, env, .usage_or_config, cmd_label, dry_run, "SYMLINK_ESCAPE", if (cp) |p| std.fmt.allocPrint(a, "restore aborted: symlink '{s}' inside work/ replaces an expected directory or escapes workspace root", .{p}) catch null else null, "restore aborted: a symlink inside work/ replaces an expected directory or escapes workspace root", if (cp) |p| std.fmt.allocPrint(a, "remove or replace symlink '{s}' inside '{s}', then retry 'metafs restore {s} {s}'", .{ p, ws.work_path, ws.name, target_sel }) catch null else std.fmt.allocPrint(a, "remove or replace unexpected symlinks inside '{s}', then retry 'metafs restore {s} {s}'", .{ ws.work_path, ws.name, target_sel }) catch null, "remove or replace unexpected symlinks inside the workspace work/ tree before retrying restore"),
+        error.PreservedSeedConflict => emitFormattedRestoreError(a, env, .git_conflict, cmd_label, dry_run, "GIT_FAILED", if (cp) |p| std.fmt.allocPrint(a, "restore refused: target snapshot tracks '{s}' which would overwrite a preserved workspace seed file", .{p}) catch null else null, "restore refused: target snapshot tracks a path that would overwrite a preserved workspace seed file", if (cp) |p| std.fmt.allocPrint(a, "move or back up '{s}' out of '{s}', then retry 'metafs restore {s} {s}'", .{ p, ws.work_path, ws.name, target_sel }) catch null else std.fmt.allocPrint(a, "move or back up the conflicting seed file (e.g. .env) out of '{s}', then retry 'metafs restore {s} {s}'", .{ ws.work_path, ws.name, target_sel }) catch null, "move or back up the conflicting seed file (e.g. .env) out of work/ before restoring to a snapshot that tracks that path"),
+        error.PreservedIgnoredConflict => emitFormattedRestoreError(a, env, .git_conflict, cmd_label, dry_run, "GIT_FAILED", if (cp) |p| std.fmt.allocPrint(a, "restore refused: target snapshot tracks '{s}' which would overwrite a preserved gitignored file", .{p}) catch null else null, "restore refused: target snapshot tracks a path that would overwrite a preserved gitignored file", if (cp) |p| std.fmt.allocPrint(a, "run 'metafs restore {s} {s} --clean-ignored' to replace gitignored files, or move '{s}' out of work/", .{ ws.name, target_sel, p }) catch null else std.fmt.allocPrint(a, "run 'metafs restore {s} {s} --clean-ignored' to replace gitignored files, or move the conflicting file out of work/", .{ ws.name, target_sel }) catch null, "pass --clean-ignored to allow replacing post-clone gitignored files, or move the conflicting file out of work/"),
+        error.PreservedBuildConflict => emitFormattedRestoreError(a, env, .git_conflict, cmd_label, dry_run, "GIT_FAILED", if (cp) |p| std.fmt.allocPrint(a, "restore refused: target snapshot tracks '{s}' which would overwrite a preserved ephemeral build file", .{p}) catch null else null, "restore refused: target snapshot tracks a path that would overwrite a preserved ephemeral build file", if (cp) |p| std.fmt.allocPrint(a, "run 'metafs restore {s} {s} --clean-build' to replace excluded build files, or move '{s}' out of work/", .{ ws.name, target_sel, p }) catch null else std.fmt.allocPrint(a, "run 'metafs restore {s} {s} --clean-build' to replace excluded build files, or move the conflicting file out of work/", .{ ws.name, target_sel }) catch null, "pass --clean-build to allow replacing ephemeral build files, or move the conflicting file out of work/"),
+        error.UnrepresentableTargetTree => emitFormattedRestoreError(a, env, .git_conflict, cmd_label, dry_run, "GIT_FAILED", if (cp) |p| std.fmt.allocPrint(a, "restore refused: target snapshot contains case- or Unicode-colliding paths ({s}) that cannot coexist on this filesystem", .{p}) catch null else null, "restore refused: target snapshot contains case- or Unicode-colliding paths that cannot coexist on this filesystem", if (cp) |p| std.fmt.allocPrint(a, "rename one of the colliding paths ({s}) on a case-sensitive filesystem before retrying 'metafs restore {s} {s}'", .{ p, ws.name, target_sel }) catch null else std.fmt.allocPrint(a, "rename the colliding paths on a case-sensitive filesystem before retrying 'metafs restore {s} {s}'", .{ ws.name, target_sel }) catch null, "rename the colliding paths on a case-sensitive filesystem before restoring on case-insensitive or APFS volumes"),
+        error.UnexpectedDirectory => emitFormattedRestoreError(a, env, .git_conflict, cmd_label, dry_run, "GIT_FAILED", if (cp) |p| std.fmt.allocPrint(a, "restore blocked by an on-disk directory at '{s}' where target snapshot expects a file (directory contains preserved seed, gitignored, or build-cache files)", .{p}) catch null else null, "restore blocked by an on-disk directory where target snapshot expects a file (directory contains preserved seed, gitignored, or build-cache files)", if (cp) |p| std.fmt.allocPrint(a, "run 'metafs restore {s} {s} --clean-ignored' (for gitignored files) or 'metafs restore {s} {s} --clean-build' (for excluded build dirs), or move '{s}' out of work/", .{ ws.name, target_sel, ws.name, target_sel, p }) catch null else null, "pass --clean-ignored (for gitignored files) or --clean-build (for excluded build dirs), or move preserved seed files out of the blocking directory"),
+        error.NotDir => emitFormattedRestoreError(a, env, .git_conflict, cmd_label, dry_run, "GIT_FAILED", if (cp) |p| std.fmt.allocPrint(a, "restore blocked by a preserved non-directory file '{s}' where target snapshot expects a parent directory", .{p}) catch null else null, "restore blocked by a preserved non-directory file where target snapshot expects a parent directory", if (cp) |p| std.fmt.allocPrint(a, "run 'metafs restore {s} {s} --clean-ignored' or 'metafs restore {s} {s} --clean-build' if '{s}' is gitignored/build output, or move '{s}' out of work/", .{ ws.name, target_sel, ws.name, target_sel, p, p }) catch null else null, "pass --clean-ignored or --clean-build if a gitignored/build file blocks the directory path, or remove the conflicting seed file"),
+        error.InvalidSha => .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, cmd_label, dry_run, "OBJECT_PRUNED", "restore target commit or tree object is missing from git object store", false, "verify snapshot refs with `metafs refs` and pin external commits with `metafs pin` before running host `git gc`") },
+        error.RestoreTreeMismatch => .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, cmd_label, dry_run, "GIT_FAILED", "restore invariant failed: post-update index tree SHA did not match target snapshot tree", true, "ensure no background process is modifying work/, then run `metafs status <ws>` and `metafs sys doctor --repair` before retrying restore") },
+        error.RestoreWorktreeMismatch => .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, cmd_label, dry_run, "GIT_FAILED", "restore invariant failed: checked-out worktree entries or inode links did not match target snapshot tree", true, "ensure no background process is modifying work/, then run `metafs status <ws>` and `metafs sys doctor --repair` before retrying restore") },
+        else => blk: {
+            const msg = std.fmt.allocPrint(a, "failed to restore workspace to {s} ({s})", .{ target_sha[0..12], @errorName(err) }) catch "failed to restore workspace";
+            defer if (!std.mem.eql(u8, msg, "failed to restore workspace")) a.free(msg);
+            break :blk .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, cmd_label, dry_run, "GIT_FAILED", msg, false, "run `metafs status <ws>` and `metafs sys doctor` to inspect workspace and repository health") };
+        },
     };
 }
 
-pub fn restoreWorkspaceInternal(
-    allocator: std.mem.Allocator,
-    env: ExecEnv,
-    ctx: *RepoCtx,
-    ws_in: *store.WorkspaceRecord,
-    target_sha: [40]u8,
-    discard_changes: bool,
-    snap_first: bool,
-    clean_ignored: bool,
-    clean_build: bool,
-    cmd_label: []const u8,
-    dry_run: bool,
-    op_id_out: *?[]u8,
-    effects: *core.EffectsBuilder,
-    owned_strings: *std.ArrayList([]u8),
-    warnings: *std.ArrayList([]u8),
-) RestoreResult {
-    return restoreWorkspaceWithSelector(
-        allocator,
-        env,
-        ctx,
-        ws_in,
-        target_sha,
-        null,
-        discard_changes,
-        snap_first,
-        clean_ignored,
-        clean_build,
-        cmd_label,
-        dry_run,
-        op_id_out,
-        effects,
-        owned_strings,
-        warnings,
-    );
+pub fn restoreWorkspaceInternal(allocator: std.mem.Allocator, env: ExecEnv, ctx: *RepoCtx, ws_in: *store.WorkspaceRecord, target_sha: [40]u8, discard_changes: bool, snap_first: bool, clean_ignored: bool, clean_build: bool, cmd_label: []const u8, dry_run: bool, op_id_out: *?[]u8, effects: *core.EffectsBuilder, owned_strings: *std.ArrayList([]u8), warnings: *std.ArrayList([]u8)) RestoreResult {
+    return restoreWorkspaceWithSelector(allocator, env, ctx, ws_in, target_sha, null, discard_changes, snap_first, clean_ignored, clean_build, cmd_label, dry_run, op_id_out, effects, owned_strings, warnings);
 }
 
 fn restoreWorkspaceWithSelector(
@@ -654,6 +636,7 @@ fn restoreWorkspaceWithSelector(
     owned_strings: *std.ArrayList([]u8),
     warnings: *std.ArrayList([]u8),
 ) RestoreResult {
+    var restore_started_ms = nowMs(env.io);
     var ws_local: ?store.WorkspaceRecord = null;
     defer if (ws_local) |*w| w.deinit(allocator);
     var ws: *store.WorkspaceRecord = ws_in;
@@ -680,7 +663,6 @@ fn restoreWorkspaceWithSelector(
     }
 
     const ws_token: []const u8 = ws.host_alloc_token orelse ws.node_id;
-    // Lock hierarchy check for active leases (pure host ledger) / pending ops (project DB).
     if (!dry_run) {
         if (store.hasRecoverableOpForNode(&ctx.db, ws.node_id) catch {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_QUERY_FAILED", "failed to check recoverable ops", false, "") };
@@ -696,7 +678,6 @@ fn restoreWorkspaceWithSelector(
         return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, dry_run, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit before restoring") };
     }
 
-    // Dirty worktree gate (tracked + index + untracked non-ephemeral).
     var eph_excl = loadNodeEphemeralExcludes(allocator, &ctx.db, ws.node_id) catch {
         return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "DB_QUERY_FAILED", "failed to load ephemeral excludes", false, "") };
     };
@@ -711,6 +692,7 @@ fn restoreWorkspaceWithSelector(
 
     var pre_snap_sha: ?[40]u8 = null;
     var pre_snap_seq: ?u64 = null;
+    var pre_snap_tree_sha: ?[40]u8 = null;
     if (!is_clean) {
         if (!discard_changes and !snap_first) {
             return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, dry_run, "DIRTY_WORKTREE", "workspace has uncommitted or untracked changes", false, "pass --snap-first to save them or --discard-changes to discard them") };
@@ -722,18 +704,8 @@ fn restoreWorkspaceWithSelector(
                 pre_snap_seq = pred_seq;
                 const hr = git.formatHeadRef(allocator, ws.node_id) catch return .{ .exit_code = .general_error };
                 defer allocator.free(hr);
-                effects.addSnapshotCreated(allocator, .{
-                    .sha = ownStr(allocator, owned_strings, &cur_sha) catch "",
-                    .node_id = ownStr(allocator, owned_strings, ws.node_id) catch "",
-                    .seq = pred_seq,
-                    .kind = .snap,
-                    .reason = .snap_first,
-                }) catch {};
-                effects.addRefWritten(allocator, .{
-                    .ref = ownStr(allocator, owned_strings, hr) catch "",
-                    .old_sha = null,
-                    .new_sha = ownStr(allocator, owned_strings, &cur_sha) catch "",
-                }) catch {};
+                effects.addSnapshotCreated(allocator, .{ .sha = ownStr(allocator, owned_strings, &cur_sha) catch "", .node_id = ownStr(allocator, owned_strings, ws.node_id) catch "", .seq = pred_seq, .kind = .snap, .reason = .snap_first }) catch {};
+                recordRefWrite(allocator, effects, owned_strings, hr, null, &cur_sha);
             } else {
                 const msg = std.fmt.allocPrint(allocator, "pre-restore snapshot for {s}", .{ws.name}) catch return .{ .exit_code = .general_error };
                 defer allocator.free(msg);
@@ -744,6 +716,8 @@ fn restoreWorkspaceWithSelector(
                 defer snap_out.deinit(allocator);
                 pre_snap_sha = snap_out.sha;
                 pre_snap_seq = snap_out.seq;
+                if (!git.isZeroSha(snap_out.tree_sha)) pre_snap_tree_sha = snap_out.tree_sha;
+                restore_started_ms = nowMs(env.io);
             }
         }
     }
@@ -754,7 +728,6 @@ fn restoreWorkspaceWithSelector(
     const cursor_next_ref = git.formatCursorNextRef(allocator, ws.node_id) catch return .{ .exit_code = .general_error };
     defer allocator.free(cursor_next_ref);
 
-    // Re-verify external target reachability & closure before touching anything.
     if (external_snapshot) {
         const ok_reach = git.verifyCommitReachableAndClosed(allocator, env.io, ctx.repo.git_dir_path, target_sha, env.environ_map) catch false;
         if (!ok_reach) {
@@ -786,21 +759,24 @@ fn restoreWorkspaceWithSelector(
         store.finishOp(&ctx.db, op_id_owned.?, status, msg, nowMs(env.io)) catch {};
     };
 
+    var restore_payload_owned: ?[]u8 = null;
+    defer if (restore_payload_owned) |rp| allocator.free(rp);
+
     if (!dry_run) {
         const oid = store.generateId(allocator, "op", env.io) catch return .{ .exit_code = .general_error };
         op_id_owned = oid;
-        const old_sha_s: ?[]const u8 = if (existing_cursor) |*ec| ec[0..] else &git.zero_sha;
+        const old_sha_s: []const u8 = if (existing_cursor) |*ec| ec[0..] else &git.zero_sha;
         const payload = serializeRestoreOp(allocator, .{
             .cursor_ref = cursor_ref,
             .cursor_next_ref = cursor_next_ref,
-            .old_sha = old_sha_s.?,
+            .old_sha = old_sha_s,
             .new_sha = &target_sha,
             .external = external_snapshot,
         }) catch |err| switch (err) {
             error.InvariantViolation => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "restore op payload violated runtime invariant", false, "") },
             else => return .{ .exit_code = .general_error },
         };
-        defer allocator.free(payload);
+        restore_payload_owned = payload;
 
         if (hasActiveBuildLeasesComposite(allocator, env.io, ctx, ws_token, true) catch false) {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "ACTIVE_LEASE", "workspace has active build slot leases", true, "wait for running builds to exit") };
@@ -814,35 +790,23 @@ fn restoreWorkspaceWithSelector(
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "NODE_BUSY", "workspace has a pending or needs_doctor op", true, "run `metafs sys doctor --repair`") };
         }
         store.beginOp(&ctx.db, oid, ctx.repo.repo_id, ws.node_id, .restore, if (external_snapshot) .pin_cursor else .checkout, payload, currentPid(), nowMs(env.io)) catch |err| switch (err) {
-            error.PendingOpExists => {
-                return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "NODE_BUSY", "another op is pending on this workspace", true, "retry") };
-            },
-            error.InvalidStateTransition, error.InvariantViolation => {
-                return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "restore op state machine rejected beginOp", false, "") };
-            },
-            else => {
-                return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "JOURNAL_FAILED", "failed to record restore op", true, "retry") };
-            },
+            error.PendingOpExists => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, cmd_label, "NODE_BUSY", "another op is pending on this workspace", true, "retry") },
+            error.InvalidStateTransition, error.InvariantViolation => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "restore op state machine rejected beginOp", false, "") },
+            else => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "JOURNAL_FAILED", "failed to record restore op", true, "retry") },
         };
         ctx.db.commit() catch {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_COMMIT_FAILED", "failed to commit restore reservation", true, "retry") };
         };
         tx_ok = true;
 
-        // Step 1 (external): pin cursor (when absent) or cursor-next (when cursor exists), then re-verify reachability.
         if (external_snapshot) {
             const ref_written = if (existing_cursor == null) cursor_ref else cursor_next_ref;
-            if (existing_cursor == null) {
-                git.updateRefCas(allocator, env.io, ctx.repo.git_dir_path, cursor_ref, target_sha, git.zero_sha, env.environ_map) catch {
-                    return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, cmd_label, dry_run, "REF_CAS_CONFLICT", "failed to pin cursor ref for external restore", true, "retry") };
-                };
-                pinned_direct = true;
-            } else {
-                git.updateRefCas(allocator, env.io, ctx.repo.git_dir_path, cursor_next_ref, target_sha, git.zero_sha, env.environ_map) catch {
-                    return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, cmd_label, dry_run, "REF_CAS_CONFLICT", "failed to pin cursor-next ref for external restore", true, "retry or run `metafs sys doctor --repair`") };
-                };
-                pinned_next = true;
-            }
+            const pin_hint = if (existing_cursor == null) "retry" else "retry or run `metafs sys doctor --repair`";
+            const pin_msg = if (existing_cursor == null) "failed to pin cursor ref for external restore" else "failed to pin cursor-next ref for external restore";
+            git.updateRefCas(allocator, env.io, ctx.repo.git_dir_path, ref_written, target_sha, git.zero_sha, env.environ_map) catch {
+                return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, cmd_label, dry_run, "REF_CAS_CONFLICT", pin_msg, true, pin_hint) };
+            };
+            if (existing_cursor == null) pinned_direct = true else pinned_next = true;
             const post_pin_ok = git.verifyCommitReachableAndClosed(allocator, env.io, ctx.repo.git_dir_path, target_sha, env.environ_map) catch false;
             if (!post_pin_ok) {
                 var cas_del_ok = true;
@@ -852,31 +816,12 @@ fn restoreWorkspaceWithSelector(
                 if (cas_del_ok) {
                     if (pinned_next) pinned_next = false else pinned_direct = false;
                 }
-                return .{ .exit_code = json_mod.emitErrorDry(
-                    env.stdout,
-                    env.stderr,
-                    env.json,
-                    .git_conflict,
-                    cmd_label,
-                    dry_run,
-                    "OBJECT_PRUNED",
-                    if (cas_del_ok) "external target commit vanished after restore pin; rolled back ref" else "external target commit vanished after restore pin and ref rollback failed",
-                    false,
-                    if (cas_del_ok) "pin commits before host git gc" else "run `metafs sys doctor --repair`",
-                ) };
+                return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, cmd_label, dry_run, "OBJECT_PRUNED", if (cas_del_ok) "external target commit vanished after restore pin; rolled back ref" else "external target commit vanished after restore pin and ref rollback failed", false, if (cas_del_ok) "pin commits before host git gc" else "run `metafs sys doctor --repair`") };
             }
-            effects.addRefWritten(allocator, .{
-                .ref = ownStr(allocator, owned_strings, ref_written) catch "",
-                .old_sha = null,
-                .new_sha = ownStr(allocator, owned_strings, &target_sha) catch "",
-            }) catch {};
+            recordRefWrite(allocator, effects, owned_strings, ref_written, null, &target_sha);
             store.updateOpStep(&ctx.db, oid, if (pinned_next) .cursor_next_pinned else .cursor_pinned_direct, payload, nowMs(env.io)) catch |err| switch (err) {
-                error.InvalidStateTransition, error.InvariantViolation => {
-                    return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "INTERNAL_INVARIANT_VIOLATION", "restore op state machine rejected cursor pin step", false, "") };
-                },
-                else => {
-                    return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "JOURNAL_FAILED", "failed to update restore op step after pinning ref", true, "run `metafs sys doctor --repair`") };
-                },
+                error.InvalidStateTransition, error.InvariantViolation => return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "INTERNAL_INVARIANT_VIOLATION", "restore op state machine rejected cursor pin step", false, "") },
+                else => return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "JOURNAL_FAILED", "failed to update restore op step after pinning ref", true, "run `metafs sys doctor --repair`") },
             };
             if (comptime builtin.is_test) {
                 if (commands.test_failpoint == .restore_after_cursor_next_pinned) {
@@ -888,35 +833,16 @@ fn restoreWorkspaceWithSelector(
         }
     } else if (external_snapshot) {
         if (existing_cursor == null) {
-            effects.addRefWritten(allocator, .{
-                .ref = ownStr(allocator, owned_strings, cursor_ref) catch "",
-                .old_sha = null,
-                .new_sha = ownStr(allocator, owned_strings, &target_sha) catch "",
-            }) catch {};
+            recordRefWrite(allocator, effects, owned_strings, cursor_ref, null, &target_sha);
         } else {
-            effects.addRefWritten(allocator, .{
-                .ref = ownStr(allocator, owned_strings, cursor_next_ref) catch "",
-                .old_sha = null,
-                .new_sha = ownStr(allocator, owned_strings, &target_sha) catch "",
-            }) catch {};
-            effects.addRefWritten(allocator, .{
-                .ref = ownStr(allocator, owned_strings, cursor_ref) catch "",
-                .old_sha = ownStr(allocator, owned_strings, &existing_cursor.?) catch null,
-                .new_sha = ownStr(allocator, owned_strings, &target_sha) catch "",
-            }) catch {};
-            effects.addRefDeleted(allocator, .{
-                .ref = ownStr(allocator, owned_strings, cursor_next_ref) catch "",
-                .old_sha = ownStr(allocator, owned_strings, &target_sha) catch "",
-            }) catch {};
+            recordRefWrite(allocator, effects, owned_strings, cursor_next_ref, null, &target_sha);
+            recordRefWrite(allocator, effects, owned_strings, cursor_ref, &existing_cursor.?, &target_sha);
+            recordRefDelete(allocator, effects, owned_strings, cursor_next_ref, &target_sha);
         }
     } else if (existing_cursor) |ec| {
-        effects.addRefDeleted(allocator, .{
-            .ref = ownStr(allocator, owned_strings, cursor_ref) catch "",
-            .old_sha = ownStr(allocator, owned_strings, &ec) catch "",
-        }) catch {};
+        recordRefDelete(allocator, effects, owned_strings, cursor_ref, &ec);
     }
 
-    // Prepare seeds & ephemeral list for rollbackWorkspace.
     const seeds = store.listSeedEntries(allocator, &ctx.db, ws.node_id) catch return .{ .exit_code = .general_error };
     defer store.freeRecords(store.SeedEntryRecord, allocator, seeds);
     const pols = store.listPolicyEntries(allocator, &ctx.db, ws.node_id) catch return .{ .exit_code = .general_error };
@@ -973,8 +899,7 @@ fn restoreWorkspaceWithSelector(
         }
     }
 
-    // Step 2: rollbackWorkspace checkout (never pass ephemeral_excludes; rollback classifies directly).
-    const before_fd_opt: ?git.FastStateDigest = if (!dry_run) blk: {
+    const before_fd_opt: ?git.FastStateDigest = if (!dry_run and pre_snap_tree_sha == null) blk: {
         const g_env_dig = makeGitEnv(ctx.repo.git_dir_path, ws.work_path, ws.index_path, env.environ_map, eph_list.items);
         break :blk git.computeFastStateDigest(allocator, env.io, g_env_dig, ws.cursor_commit_sha) catch null;
     } else null;
@@ -998,219 +923,8 @@ fn restoreWorkspaceWithSelector(
         },
         seed_paths,
         cleanable_eph_list.items,
-    ) catch |err| switch (err) {
-        error.SymlinkEscape => {
-            const msg = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "restore aborted: symlink '{s}' inside work/ replaces an expected directory or escapes workspace root", .{cp}) catch null
-            else
-                null;
-            const hint = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "remove or replace symlink '{s}' inside '{s}', then retry 'metafs restore {s} {s}'", .{ cp, ws.work_path, ws.name, target_sel }) catch null
-            else
-                std.fmt.allocPrint(allocator, "remove or replace unexpected symlinks inside '{s}', then retry 'metafs restore {s} {s}'", .{ ws.work_path, ws.name, target_sel }) catch null;
-            return emitFormattedRestoreError(
-                allocator,
-                env,
-                .usage_or_config,
-                cmd_label,
-                dry_run,
-                "SYMLINK_ESCAPE",
-                msg,
-                "restore aborted: a symlink inside work/ replaces an expected directory or escapes workspace root",
-                hint,
-                "remove or replace unexpected symlinks inside the workspace work/ tree before retrying restore",
-            );
-        },
-        error.PreservedSeedConflict => {
-            const msg = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "restore refused: target snapshot tracks '{s}' which would overwrite a preserved workspace seed file", .{cp}) catch null
-            else
-                null;
-            const hint = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "move or back up '{s}' out of '{s}', then retry 'metafs restore {s} {s}'", .{ cp, ws.work_path, ws.name, target_sel }) catch null
-            else
-                std.fmt.allocPrint(allocator, "move or back up the conflicting seed file (e.g. .env) out of '{s}', then retry 'metafs restore {s} {s}'", .{ ws.work_path, ws.name, target_sel }) catch null;
-            return emitFormattedRestoreError(
-                allocator,
-                env,
-                .git_conflict,
-                cmd_label,
-                dry_run,
-                "GIT_FAILED",
-                msg,
-                "restore refused: target snapshot tracks a path that would overwrite a preserved workspace seed file",
-                hint,
-                "move or back up the conflicting seed file (e.g. .env) out of work/ before restoring to a snapshot that tracks that path",
-            );
-        },
-        error.PreservedIgnoredConflict => {
-            const msg = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "restore refused: target snapshot tracks '{s}' which would overwrite a preserved gitignored file", .{cp}) catch null
-            else
-                null;
-            const hint = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "run 'metafs restore {s} {s} --clean-ignored' to replace gitignored files, or move '{s}' out of work/", .{ ws.name, target_sel, cp }) catch null
-            else
-                std.fmt.allocPrint(allocator, "run 'metafs restore {s} {s} --clean-ignored' to replace gitignored files, or move the conflicting file out of work/", .{ ws.name, target_sel }) catch null;
-            return emitFormattedRestoreError(
-                allocator,
-                env,
-                .git_conflict,
-                cmd_label,
-                dry_run,
-                "GIT_FAILED",
-                msg,
-                "restore refused: target snapshot tracks a path that would overwrite a preserved gitignored file",
-                hint,
-                "pass --clean-ignored to allow replacing post-clone gitignored files, or move the conflicting file out of work/",
-            );
-        },
-        error.PreservedBuildConflict => {
-            const msg = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "restore refused: target snapshot tracks '{s}' which would overwrite a preserved ephemeral build file", .{cp}) catch null
-            else
-                null;
-            const hint = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "run 'metafs restore {s} {s} --clean-build' to replace excluded build files, or move '{s}' out of work/", .{ ws.name, target_sel, cp }) catch null
-            else
-                std.fmt.allocPrint(allocator, "run 'metafs restore {s} {s} --clean-build' to replace excluded build files, or move the conflicting file out of work/", .{ ws.name, target_sel }) catch null;
-            return emitFormattedRestoreError(
-                allocator,
-                env,
-                .git_conflict,
-                cmd_label,
-                dry_run,
-                "GIT_FAILED",
-                msg,
-                "restore refused: target snapshot tracks a path that would overwrite a preserved ephemeral build file",
-                hint,
-                "pass --clean-build to allow replacing ephemeral build files, or move the conflicting file out of work/",
-            );
-        },
-        error.UnrepresentableTargetTree => {
-            const msg = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "restore refused: target snapshot contains case- or Unicode-colliding paths ({s}) that cannot coexist on this filesystem", .{cp}) catch null
-            else
-                null;
-            const hint = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "rename one of the colliding paths ({s}) on a case-sensitive filesystem before retrying 'metafs restore {s} {s}'", .{ cp, ws.name, target_sel }) catch null
-            else
-                std.fmt.allocPrint(allocator, "rename the colliding paths on a case-sensitive filesystem before retrying 'metafs restore {s} {s}'", .{ ws.name, target_sel }) catch null;
-            return emitFormattedRestoreError(
-                allocator,
-                env,
-                .git_conflict,
-                cmd_label,
-                dry_run,
-                "GIT_FAILED",
-                msg,
-                "restore refused: target snapshot contains case- or Unicode-colliding paths that cannot coexist on this filesystem",
-                hint,
-                "rename the colliding paths on a case-sensitive filesystem before restoring on case-insensitive or APFS volumes",
-            );
-        },
-        error.UnexpectedDirectory => {
-            const msg = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "restore blocked by an on-disk directory at '{s}' where target snapshot expects a file (directory contains preserved seed, gitignored, or build-cache files)", .{cp}) catch null
-            else
-                null;
-            const hint = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "run 'metafs restore {s} {s} --clean-ignored' (for gitignored files) or 'metafs restore {s} {s} --clean-build' (for excluded build dirs), or move '{s}' out of work/", .{ ws.name, target_sel, ws.name, target_sel, cp }) catch null
-            else
-                null;
-            return emitFormattedRestoreError(
-                allocator,
-                env,
-                .git_conflict,
-                cmd_label,
-                dry_run,
-                "GIT_FAILED",
-                msg,
-                "restore blocked by an on-disk directory where target snapshot expects a file (directory contains preserved seed, gitignored, or build-cache files)",
-                hint,
-                "pass --clean-ignored (for gitignored files) or --clean-build (for excluded build dirs), or move preserved seed files out of the blocking directory",
-            );
-        },
-        error.NotDir => {
-            const msg = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "restore blocked by a preserved non-directory file '{s}' where target snapshot expects a parent directory", .{cp}) catch null
-            else
-                null;
-            const hint = if (conflict_path) |cp|
-                std.fmt.allocPrint(allocator, "run 'metafs restore {s} {s} --clean-ignored' or 'metafs restore {s} {s} --clean-build' if '{s}' is gitignored/build output, or move '{s}' out of work/", .{ ws.name, target_sel, ws.name, target_sel, cp, cp }) catch null
-            else
-                null;
-            return emitFormattedRestoreError(
-                allocator,
-                env,
-                .git_conflict,
-                cmd_label,
-                dry_run,
-                "GIT_FAILED",
-                msg,
-                "restore blocked by a preserved non-directory file where target snapshot expects a parent directory",
-                hint,
-                "pass --clean-ignored or --clean-build if a gitignored/build file blocks the directory path, or remove the conflicting seed file",
-            );
-        },
-        error.InvalidSha => {
-            return .{ .exit_code = json_mod.emitErrorDry(
-                env.stdout,
-                env.stderr,
-                env.json,
-                .git_conflict,
-                cmd_label,
-                dry_run,
-                "OBJECT_PRUNED",
-                "restore target commit or tree object is missing from git object store",
-                false,
-                "verify snapshot refs with `metafs refs` and pin external commits with `metafs pin` before running host `git gc`",
-            ) };
-        },
-        error.RestoreTreeMismatch => {
-            return .{ .exit_code = json_mod.emitErrorDry(
-                env.stdout,
-                env.stderr,
-                env.json,
-                .git_conflict,
-                cmd_label,
-                dry_run,
-                "GIT_FAILED",
-                "restore invariant failed: post-update index tree SHA did not match target snapshot tree",
-                true,
-                "ensure no background process is modifying work/, then run `metafs status <ws>` and `metafs sys doctor --repair` before retrying restore",
-            ) };
-        },
-        error.RestoreWorktreeMismatch => {
-            return .{ .exit_code = json_mod.emitErrorDry(
-                env.stdout,
-                env.stderr,
-                env.json,
-                .git_conflict,
-                cmd_label,
-                dry_run,
-                "GIT_FAILED",
-                "restore invariant failed: checked-out worktree entries or inode links did not match target snapshot tree",
-                true,
-                "ensure no background process is modifying work/, then run `metafs status <ws>` and `metafs sys doctor --repair` before retrying restore",
-            ) };
-        },
-        else => {
-            const msg = std.fmt.allocPrint(allocator, "failed to restore workspace to {s} ({s})", .{ target_sha[0..12], @errorName(err) }) catch "failed to restore workspace";
-            defer if (!std.mem.eql(u8, msg, "failed to restore workspace")) allocator.free(msg);
-            return .{ .exit_code = json_mod.emitErrorDry(
-                env.stdout,
-                env.stderr,
-                env.json,
-                .git_conflict,
-                cmd_label,
-                dry_run,
-                "GIT_FAILED",
-                msg,
-                false,
-                "run `metafs status <ws>` and `metafs sys doctor` to inspect workspace and repository health",
-            ) };
-        },
+    ) catch |err| {
+        return handleRollbackError(allocator, env, cmd_label, dry_run, ws, target_sha, target_sel, conflict_path, err);
     };
     defer rb_report.deinit(allocator);
 
@@ -1224,28 +938,11 @@ fn restoreWorkspaceWithSelector(
             for (cleanable_eph_list.items) |rel| {
                 const full_rel = std.fmt.allocPrint(allocator, "{s}/work/{s}", .{ ws.node_id, std.mem.trimEnd(u8, rel, "/") }) catch continue;
                 defer allocator.free(full_rel);
-                cow.removeSubtree(canon_ws_root, full_rel) catch |err| switch (err) {
-                    error.NotFound => {},
-                    else => {},
-                };
+                cow.removeSubtree(canon_ws_root, full_rel) catch {};
             }
         }
 
-        // Step 3: Commit SQLite cursor_commit_sha = B, build_generation += 1, op step = "cursor_committed".
         const now = nowMs(env.io);
-        const old_sha_s: ?[]const u8 = if (existing_cursor) |*ec| ec[0..] else &git.zero_sha;
-        const step3_payload = serializeRestoreOp(allocator, .{
-            .cursor_ref = cursor_ref,
-            .cursor_next_ref = cursor_next_ref,
-            .old_sha = old_sha_s.?,
-            .new_sha = &target_sha,
-            .external = external_snapshot,
-        }) catch |err| switch (err) {
-            error.InvariantViolation => return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "INTERNAL_INVARIANT_VIOLATION", "restore cursor_committed payload violated runtime invariant", false, "") },
-            else => return .{ .exit_code = .general_error },
-        };
-        defer allocator.free(step3_payload);
-
         ctx.db.beginImmediate() catch {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_TX_FAILED", "failed to commit restore cursor", true, "retry") };
         };
@@ -1255,13 +952,9 @@ fn restoreWorkspaceWithSelector(
         store.updateWorkspaceCursor(&ctx.db, ws.node_id, &target_sha, true, now) catch {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_QUERY_FAILED", "failed to update cursor_commit_sha", false, "") };
         };
-        store.updateOpStep(&ctx.db, op_id_owned.?, .cursor_committed, step3_payload, now) catch |err| switch (err) {
-            error.InvalidStateTransition, error.InvariantViolation => {
-                return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "INTERNAL_INVARIANT_VIOLATION", "restore op state machine rejected cursor_committed step", false, "") };
-            },
-            else => {
-                return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "JOURNAL_FAILED", "failed to update restore op step to cursor_committed", true, "run `metafs sys doctor --repair`") };
-            },
+        store.updateOpStep(&ctx.db, op_id_owned.?, .cursor_committed, restore_payload_owned.?, now) catch |err| switch (err) {
+            error.InvalidStateTransition, error.InvariantViolation => return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "INTERNAL_INVARIANT_VIOLATION", "restore op state machine rejected cursor_committed step", false, "") },
+            else => return .{ .exit_code = json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, cmd_label, dry_run, "JOURNAL_FAILED", "failed to update restore op step to cursor_committed", true, "run `metafs sys doctor --repair`") },
         };
         ctx.db.commit() catch {
             return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, cmd_label, "DB_COMMIT_FAILED", "failed to commit restore tx", true, "retry") };
@@ -1281,7 +974,6 @@ fn restoreWorkspaceWithSelector(
         ws.cursor_commit_sha = allocator.dupe(u8, &target_sha) catch return .{ .exit_code = .general_error };
         ws.build_generation = new_gen;
 
-        // Step 4: CAS promote cursor: A -> B (when cursor existed and differed).
         if (external_snapshot and pinned_next) {
             const old_a = existing_cursor.?;
             if (!std.mem.eql(u8, &old_a, &target_sha)) {
@@ -1290,64 +982,32 @@ fn restoreWorkspaceWithSelector(
                     defer if (!std.mem.eql(u8, msg, "cursor promotion failed")) allocator.free(msg);
                     return .{ .exit_code = json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, cmd_label, "REF_CAS_CONFLICT", msg, true, "run `metafs sys doctor --repair`") };
                 };
-                effects.addRefWritten(allocator, .{
-                    .ref = ownStr(allocator, owned_strings, cursor_ref) catch "",
-                    .old_sha = ownStr(allocator, owned_strings, &old_a) catch null,
-                    .new_sha = ownStr(allocator, owned_strings, &target_sha) catch "",
-                }) catch {};
+                recordRefWrite(allocator, effects, owned_strings, cursor_ref, &old_a, &target_sha);
                 core.rv.hit(.restore_external_cursor_next_promote);
             }
-            // Step 5: CAS delete cursor-next: B.
-            if (git.deleteRefCas(allocator, env.io, ctx.repo.git_dir_path, cursor_next_ref, target_sha, env.environ_map)) |_| {
-                effects.addRefDeleted(allocator, .{
-                    .ref = ownStr(allocator, owned_strings, cursor_next_ref) catch "",
-                    .old_sha = ownStr(allocator, owned_strings, &target_sha) catch "",
-                }) catch {};
-            } else |err| {
-                const msg = std.fmt.allocPrint(allocator, "failed to delete cursor-next ref ({s}); run `metafs sys doctor --repair`", .{@errorName(err)}) catch null;
-                if (msg) |m| warnings.append(allocator, m) catch allocator.free(m);
-                const deg_msg = ownStr(allocator, owned_strings, if (warnings.items.len > 0) warnings.items[warnings.items.len - 1] else "failed to delete cursor-next ref; run `metafs sys doctor --repair`") catch "failed to delete cursor-next ref";
-                effects.addDegradation(allocator, .{ .code = "CURSOR_NEXT_CLEANUP_FAILED", .message = deg_msg }) catch {};
-            }
+            deleteRefCasOrWarn(allocator, env.io, ctx.repo.git_dir_path, cursor_next_ref, target_sha, env.environ_map, "cursor-next ref", "CURSOR_NEXT_CLEANUP_FAILED", effects, owned_strings, warnings);
         } else if (!external_snapshot) {
-            // Internal restore clears redundant cursor and any stale cursor-next.
-            if (existing_cursor) |ec| {
-                if (git.deleteRefCas(allocator, env.io, ctx.repo.git_dir_path, cursor_ref, ec, env.environ_map)) |_| {
-                    effects.addRefDeleted(allocator, .{
-                        .ref = ownStr(allocator, owned_strings, cursor_ref) catch "",
-                        .old_sha = ownStr(allocator, owned_strings, &ec) catch "",
-                    }) catch {};
-                } else |err| {
-                    const msg = std.fmt.allocPrint(allocator, "failed to delete redundant cursor ref ({s}); run `metafs sys doctor --repair`", .{@errorName(err)}) catch null;
-                    if (msg) |m| warnings.append(allocator, m) catch allocator.free(m);
-                    const deg_msg = ownStr(allocator, owned_strings, if (warnings.items.len > 0) warnings.items[warnings.items.len - 1] else "failed to delete redundant cursor ref; run `metafs sys doctor --repair`") catch "failed to delete redundant cursor ref";
-                    effects.addDegradation(allocator, .{ .code = "CURSOR_CLEANUP_FAILED", .message = deg_msg }) catch {};
-                }
-            }
+            if (existing_cursor) |ec| deleteRefCasOrWarn(allocator, env.io, ctx.repo.git_dir_path, cursor_ref, ec, env.environ_map, "redundant cursor ref", "CURSOR_CLEANUP_FAILED", effects, owned_strings, warnings);
             if (git.readRefIfExists(allocator, env.io, ctx.repo.git_dir_path, cursor_next_ref, env.environ_map) catch null) |cn| {
-                if (git.deleteRefCas(allocator, env.io, ctx.repo.git_dir_path, cursor_next_ref, cn, env.environ_map)) |_| {
-                    effects.addRefDeleted(allocator, .{
-                        .ref = ownStr(allocator, owned_strings, cursor_next_ref) catch "",
-                        .old_sha = ownStr(allocator, owned_strings, &cn) catch "",
-                    }) catch {};
-                } else |err| {
-                    const msg = std.fmt.allocPrint(allocator, "failed to delete stale cursor-next ref ({s}); run `metafs sys doctor --repair`", .{@errorName(err)}) catch null;
-                    if (msg) |m| warnings.append(allocator, m) catch allocator.free(m);
-                    const deg_msg = ownStr(allocator, owned_strings, if (warnings.items.len > 0) warnings.items[warnings.items.len - 1] else "failed to delete stale cursor-next ref; run `metafs sys doctor --repair`") catch "failed to delete stale cursor-next ref";
-                    effects.addDegradation(allocator, .{ .code = "CURSOR_NEXT_CLEANUP_FAILED", .message = deg_msg }) catch {};
-                }
+                deleteRefCasOrWarn(allocator, env.io, ctx.repo.git_dir_path, cursor_next_ref, cn, env.environ_map, "stale cursor-next ref", "CURSOR_NEXT_CLEANUP_FAILED", effects, owned_strings, warnings);
             }
         }
 
-        // Step 6: finishOp committed.
         store.finishOp(&ctx.db, op_id_owned.?, .committed, null, nowMs(env.io)) catch {};
         op_done = true;
         {
-            const target_tree_opt: ?[40]u8 = git.resolveTreeSha(allocator, env.io, ctx.repo.git_dir_path, target_sha, env.environ_map) catch null;
+            const target_tree_opt: ?[40]u8 = git.readCommitTreeSha(allocator, env.io, ctx.repo.git_dir_path, target_sha, env.environ_map) catch null;
+            const before_dig: ?[]const u8 = if (pre_snap_tree_sha) |*pst|
+                pst[0..]
+            else if (before_fd_opt) |*bfd|
+                bfd.state_digest[0..]
+            else
+                null;
             cmd_step_log.recordLifecycleStepBestEffort(allocator, env.io, &ctx.db, ctx.repo.repo_id, ws.node_id, .restore, .{
-                .before_digest = if (before_fd_opt) |*bfd| bfd.state_digest[0..] else null,
+                .before_digest = before_dig,
                 .after_digest = if (target_tree_opt) |*tt| tt[0..] else null,
                 .snapshot_sha = &target_sha,
+                .started_at_ms = restore_started_ms,
             });
         }
         if (!external_snapshot) {
@@ -1429,31 +1089,11 @@ pub fn cmdRestore(env: ExecEnv, args: args_mod.RestoreArgs) core.ExitCode {
     var owned_strs: std.ArrayList([]u8) = .empty;
     defer freeOwnedStrs(a, &owned_strs);
     var warnings: std.ArrayList([]u8) = .empty;
-    defer {
-        for (warnings.items) |w| a.free(w);
-        warnings.deinit(a);
-    }
+    defer freeOwnedStrs(a, &warnings);
     var op_id_owned: ?[]u8 = null;
     defer if (op_id_owned) |o| a.free(o);
 
-    var out = switch (restoreWorkspaceWithSelector(
-        a,
-        env,
-        &ctx,
-        &ws,
-        snap_res.sha,
-        args.snapshot,
-        args.discard_changes,
-        args.snap_first,
-        args.clean_ignored,
-        args.clean_build,
-        t_cmd,
-        env.dry_run,
-        &op_id_owned,
-        &effects,
-        &owned_strs,
-        &warnings,
-    )) {
+    var out = switch (restoreWorkspaceWithSelector(a, env, &ctx, &ws, snap_res.sha, args.snapshot, args.discard_changes, args.snap_first, args.clean_ignored, args.clean_build, t_cmd, env.dry_run, &op_id_owned, &effects, &owned_strs, &warnings)) {
         .ok => |r| r,
         .exit_code => |code| return code,
     };
@@ -1495,17 +1135,16 @@ test "cmdRestore conflict diagnostics report exact conflicting relative path and
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
+    var path_arena = std.heap.ArenaAllocator.init(gpa);
+    defer path_arena.deinit();
+    const pa = path_arena.allocator();
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root_path = try Dir.realPathFileAlloc(tmp.dir, io, ".", gpa);
-    defer gpa.free(root_path);
-
-    const repo_dir = try Dir.path.join(gpa, &.{ root_path, "repo" });
-    defer gpa.free(repo_dir);
-    const home_dir = try Dir.path.join(gpa, &.{ root_path, "home" });
-    defer gpa.free(home_dir);
-    const outside_dir = try Dir.path.join(gpa, &.{ root_path, "outside" });
-    defer gpa.free(outside_dir);
+    const root_path = try Dir.realPathFileAlloc(tmp.dir, io, ".", pa);
+    const repo_dir = try Dir.path.join(pa, &.{ root_path, "repo" });
+    const home_dir = try Dir.path.join(pa, &.{ root_path, "home" });
+    const outside_dir = try Dir.path.join(pa, &.{ root_path, "outside" });
     try Dir.cwd().createDirPath(io, repo_dir);
     try Dir.cwd().createDirPath(io, home_dir);
     try Dir.cwd().createDirPath(io, outside_dir);
@@ -1527,13 +1166,8 @@ test "cmdRestore conflict diagnostics report exact conflicting relative path and
             if (Dir.path.dirname(full)) |p| try Dir.cwd().createDirPath(io_h, p);
             try Dir.cwd().writeFile(io_h, .{ .sub_path = full, .data = data });
         }
-
         fn runGit(alloc: std.mem.Allocator, io_h: Io, cwd: []const u8, em: *const std.process.Environ.Map, argv: []const []const u8) !void {
-            const res = try std.process.run(alloc, io_h, .{
-                .argv = argv,
-                .cwd = .{ .path = cwd },
-                .environ_map = em,
-            });
+            const res = try std.process.run(alloc, io_h, .{ .argv = argv, .cwd = .{ .path = cwd }, .environ_map = em });
             defer alloc.free(res.stdout);
             defer alloc.free(res.stderr);
             switch (res.term) {
@@ -1541,21 +1175,13 @@ test "cmdRestore conflict diagnostics report exact conflicting relative path and
                 else => return error.GitFailed,
             }
         }
-
-        fn runCliJson(
-            alloc: std.mem.Allocator,
-            io_h: Io,
-            em: *const std.process.Environ.Map,
-            cwd: []const u8,
-            argv: []const [:0]const u8,
-        ) !struct { code: core.ExitCode, out: []u8 } {
+        fn runCliJson(alloc: std.mem.Allocator, io_h: Io, em: *const std.process.Environ.Map, cwd: []const u8, argv: []const [:0]const u8) !struct { code: core.ExitCode, out: []u8 } {
             var out_w: Io.Writer.Allocating = .init(alloc);
             errdefer out_w.deinit();
             var err_w: Io.Writer.Allocating = .init(alloc);
             defer err_w.deinit();
             const code = cli_root.runWithEnv(alloc, io_h, em, cwd, argv, &out_w.writer, &err_w.writer);
-            const slice = try out_w.toOwnedSlice();
-            return .{ .code = code, .out = slice };
+            return .{ .code = code, .out = try out_w.toOwnedSlice() };
         }
     };
 
@@ -1566,12 +1192,9 @@ test "cmdRestore conflict diagnostics report exact conflicting relative path and
     try H.writeRel(gpa, io, repo_dir, "sub/mod.zig", "pub const m = 1;\n");
     try H.runGit(gpa, io, repo_dir, &env_map, &.{ "git", "add", ".gitignore", ".metafs.json", "app.zig", "sub/mod.zig" });
     try H.runGit(gpa, io, repo_dir, &env_map, &.{ "git", "commit", "-m", "base" });
-    // Inherited workspace seed on host before `metafs create`.
     try H.writeRel(gpa, io, repo_dir, "config/local.json", "{\"seed\":true}\n");
 
-    const git_dir = try Dir.path.join(gpa, &.{ repo_dir, ".git" });
-    defer gpa.free(git_dir);
-
+    const git_dir = try Dir.path.join(pa, &.{ repo_dir, ".git" });
     {
         const r = try H.runCliJson(gpa, io, &env_map, repo_dir, &.{ "metafs", "sys", "init", "--json" });
         defer gpa.free(r.out);
@@ -1582,26 +1205,15 @@ test "cmdRestore conflict diagnostics report exact conflicting relative path and
         const r = try H.runCliJson(gpa, io, &env_map, repo_dir, &.{ "metafs", "create", "diag-ws", "--from", "host", "--json" });
         defer gpa.free(r.out);
         try std.testing.expectEqual(core.ExitCode.ok, r.code);
-        var j = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, r.out, " \t\r\n"), .{});
-        defer j.deinit();
-        work_dir = try gpa.dupe(u8, j.value.object.get("data").?.object.get("work_path").?.string);
+        const j = try std.json.parseFromSliceLeaky(std.json.Value, pa, std.mem.trimEnd(u8, r.out, " \t\r\n"), .{ .allocate = .alloc_always });
+        work_dir = try pa.dupe(u8, j.object.get("data").?.object.get("work_path").?.string);
     }
-    defer gpa.free(work_dir);
 
-    // Populate post-clone gitignored and ephemeral build files inside `diag-ws`.
     try H.writeRel(gpa, io, work_dir, "notes/draft.ign", "keep-ignored\n");
     try H.writeRel(gpa, io, work_dir, "dist/app.js", "built-bundle\n");
 
-    // Helper to synthesize an external commit tracking a custom path on top of HEAD.
     const makeExtCommit = struct {
-        fn build(
-            alloc: std.mem.Allocator,
-            io_h: Io,
-            gd: []const u8,
-            em: *const std.process.Environ.Map,
-            extra_paths: []const [2][]const u8,
-            branch_name: []const u8,
-        ) ![:0]u8 {
+        fn build(alloc: std.mem.Allocator, io_h: Io, gd: []const u8, em: *const std.process.Environ.Map, extra_paths: []const [2][]const u8, branch_name: []const u8) ![:0]u8 {
             var rev = try git.runBareGit(alloc, io_h, gd, &.{ "rev-parse", "HEAD" }, true, em);
             defer rev.deinit(alloc);
             const parent = git.parseShaHex(rev.stdout).?;
@@ -1611,10 +1223,8 @@ test "cmdRestore conflict diagnostics report exact conflicting relative path and
             Dir.cwd().deleteFile(io_h, tmp_idx) catch {};
             defer Dir.cwd().deleteFile(io_h, tmp_idx) catch {};
             const tenv: git.GitEnv = .{ .git_dir = gd, .work_tree = gd, .index_file = tmp_idx, .base_environ = em };
-            {
-                var rt = try git.runExtGit(alloc, io_h, tenv, &.{ "read-tree", &parent }, false);
-                defer rt.deinit(alloc);
-            }
+            var rt = try git.runExtGit(alloc, io_h, tenv, &.{ "read-tree", &parent }, false);
+            rt.deinit(alloc);
             var info_buf: std.ArrayList(u8) = .empty;
             defer info_buf.deinit(alloc);
             for (extra_paths) |pair| {
@@ -1623,10 +1233,8 @@ test "cmdRestore conflict diagnostics report exact conflicting relative path and
                 const bsha = git.parseShaHex(ho.stdout).?;
                 try info_buf.print(alloc, "100644 blob {s}\t{s}\x00", .{ &bsha, pair[0] });
             }
-            {
-                var ui = try git.runExtGitWithStdin(alloc, io_h, tenv, &.{ "update-index", "-z", "--index-info" }, info_buf.items, false);
-                defer ui.deinit(alloc);
-            }
+            var ui = try git.runExtGitWithStdin(alloc, io_h, tenv, &.{ "update-index", "-z", "--index-info" }, info_buf.items, false);
+            ui.deinit(alloc);
             var wt = try git.runExtGit(alloc, io_h, tenv, &.{"write-tree"}, true);
             defer wt.deinit(alloc);
             const tsha = git.parseShaHex(wt.stdout).?;
@@ -1636,102 +1244,48 @@ test "cmdRestore conflict diagnostics report exact conflicting relative path and
             const ref_full = try std.fmt.allocPrint(alloc, "refs/heads/{s}", .{branch_name});
             defer alloc.free(ref_full);
             try git.updateRefCas(alloc, io_h, gd, ref_full, csha, git.zero_sha, em);
-            return alloc.dupeZ(u8, branch_name);
+            return std.fmt.allocPrintSentinel(alloc, "host@{s}", .{branch_name}, 0);
         }
     }.build;
 
-    const br_seed = try makeExtCommit(gpa, io, git_dir, &env_map, &.{.{ "config/local.json", "clobber" }}, "ext-seed");
-    defer gpa.free(br_seed);
-    const br_ign = try makeExtCommit(gpa, io, git_dir, &env_map, &.{.{ "notes/draft.ign", "tracked-ign" }}, "ext-ign");
-    defer gpa.free(br_ign);
-    const br_bld = try makeExtCommit(gpa, io, git_dir, &env_map, &.{.{ "dist/app.js", "tracked-dist" }}, "ext-bld");
-    defer gpa.free(br_bld);
+    const br_seed = try makeExtCommit(pa, io, git_dir, &env_map, &.{.{ "config/local.json", "clobber" }}, "ext-seed");
+    const br_ign = try makeExtCommit(pa, io, git_dir, &env_map, &.{.{ "notes/draft.ign", "tracked-ign" }}, "ext-ign");
+    const br_bld = try makeExtCommit(pa, io, git_dir, &env_map, &.{.{ "dist/app.js", "tracked-dist" }}, "ext-bld");
 
-    // 1. PreservedSeedConflict names 'config/local.json' and exact retry command.
-    {
-        const r = try H.runCliJson(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", br_seed, "--json" });
-        defer gpa.free(r.out);
-        try std.testing.expectEqual(core.ExitCode.git_conflict, r.code);
-        var j = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, r.out, " \t\r\n"), .{});
-        defer j.deinit();
-        const e = j.value.object.get("error").?.object;
-        try std.testing.expect(std.mem.indexOf(u8, e.get("message").?.string, "'config/local.json'") != null);
-        try std.testing.expect(std.mem.indexOf(u8, e.get("hint").?.string, "'metafs restore diag-ws ext-seed'") != null);
-    }
+    const expectErr = struct {
+        fn check(alloc: std.mem.Allocator, io_h: Io, em: *const std.process.Environ.Map, cwd: []const u8, argv: []const [:0]const u8, exp_code: core.ExitCode, exp_err_code: ?[]const u8, msg_sub: []const u8, hint_sub: []const u8) !void {
+            const r = try H.runCliJson(alloc, io_h, em, cwd, argv);
+            defer alloc.free(r.out);
+            try std.testing.expectEqual(exp_code, r.code);
+            var j = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, r.out, " \t\r\n"), .{});
+            defer j.deinit();
+            const e = j.value.object.get("error").?.object;
+            if (exp_err_code) |ec| try std.testing.expectEqualStrings(ec, e.get("code").?.string);
+            try std.testing.expect(std.mem.indexOf(u8, e.get("message").?.string, msg_sub) != null);
+            try std.testing.expect(std.mem.indexOf(u8, e.get("hint").?.string, hint_sub) != null);
+        }
+    }.check;
 
-    // 2. PreservedIgnoredConflict names 'notes/draft.ign' and 'metafs restore diag-ws ext-ign --clean-ignored'.
-    {
-        const r = try H.runCliJson(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", br_ign, "--json" });
-        defer gpa.free(r.out);
-        try std.testing.expectEqual(core.ExitCode.git_conflict, r.code);
-        var j = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, r.out, " \t\r\n"), .{});
-        defer j.deinit();
-        const e = j.value.object.get("error").?.object;
-        try std.testing.expect(std.mem.indexOf(u8, e.get("message").?.string, "'notes/draft.ign'") != null);
-        try std.testing.expect(std.mem.indexOf(u8, e.get("hint").?.string, "'metafs restore diag-ws ext-ign --clean-ignored'") != null);
-    }
-
-    // 3. PreservedBuildConflict names 'dist/app.js' and 'metafs restore diag-ws ext-bld --clean-build'.
-    {
-        const r = try H.runCliJson(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", br_bld, "--json" });
-        defer gpa.free(r.out);
-        try std.testing.expectEqual(core.ExitCode.git_conflict, r.code);
-        var j = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, r.out, " \t\r\n"), .{});
-        defer j.deinit();
-        const e = j.value.object.get("error").?.object;
-        try std.testing.expect(std.mem.indexOf(u8, e.get("message").?.string, "'dist/app.js'") != null);
-        try std.testing.expect(std.mem.indexOf(u8, e.get("hint").?.string, "'metafs restore diag-ws ext-bld --clean-build'") != null);
-    }
-
-    // 4. Colliding target tree on case-insensitive / APFS names '(Foo.txt vs foo.txt)'.
+    try expectErr(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", br_seed, "--json" }, .git_conflict, null, "'config/local.json'", "'metafs restore diag-ws host@ext-seed'");
+    try expectErr(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", br_ign, "--json" }, .git_conflict, null, "'notes/draft.ign'", "'metafs restore diag-ws host@ext-ign --clean-ignored'");
+    try expectErr(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", br_bld, "--json" }, .git_conflict, null, "'dist/app.js'", "'metafs restore diag-ws host@ext-bld --clean-build'");
     if (git.runner.probeWorkTreeIgnoreCase(io, work_dir)) {
-        const br_col = try makeExtCommit(gpa, io, git_dir, &env_map, &.{ .{ "Foo.txt", "a" }, .{ "foo.txt", "b" } }, "ext-collide");
-        defer gpa.free(br_col);
-        const r = try H.runCliJson(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", br_col, "--json" });
-        defer gpa.free(r.out);
-        try std.testing.expectEqual(core.ExitCode.git_conflict, r.code);
-        var j = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, r.out, " \t\r\n"), .{});
-        defer j.deinit();
-        const e = j.value.object.get("error").?.object;
-        try std.testing.expect(std.mem.indexOf(u8, e.get("message").?.string, "(Foo.txt vs foo.txt)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, e.get("hint").?.string, "'metafs restore diag-ws ext-collide'") != null);
+        const br_col = try makeExtCommit(pa, io, git_dir, &env_map, &.{ .{ "Foo.txt", "a" }, .{ "foo.txt", "b" } }, "ext-collide");
+        try expectErr(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", br_col, "--json" }, .git_conflict, null, "(Foo.txt vs foo.txt)", "'metafs restore diag-ws host@ext-collide'");
     }
-
-    // 5. UnexpectedDirectory (`app.zig/keep.ign` blocking file `app.zig`) names 'app.zig/keep.ign'.
     {
-        const app_abs = try Dir.path.join(gpa, &.{ work_dir, "app.zig" });
-        defer gpa.free(app_abs);
-        try Dir.cwd().deleteFile(io, app_abs);
+        try Dir.cwd().deleteFile(io, try Dir.path.join(pa, &.{ work_dir, "app.zig" }));
         try H.writeRel(gpa, io, work_dir, "app.zig/keep.ign", "blocking-ignored\n");
-        const r = try H.runCliJson(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", "diag-ws@base", "--discard-changes", "--json" });
-        defer gpa.free(r.out);
-        try std.testing.expectEqual(core.ExitCode.git_conflict, r.code);
-        var j = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, r.out, " \t\r\n"), .{});
-        defer j.deinit();
-        const e = j.value.object.get("error").?.object;
-        try std.testing.expect(std.mem.indexOf(u8, e.get("message").?.string, "'app.zig/keep.ign'") != null);
-        try std.testing.expect(std.mem.indexOf(u8, e.get("hint").?.string, "'metafs restore diag-ws diag-ws@base --clean-ignored'") != null);
+        try expectErr(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", "diag-ws@base", "--discard-changes", "--json" }, .git_conflict, null, "'app.zig/keep.ign'", "'metafs restore diag-ws diag-ws@base --clean-ignored'");
 
-        // Following the hint (`--clean-ignored`) resolves the block cleanly!
         const r_ok = try H.runCliJson(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", "diag-ws@base", "--discard-changes", "--clean-ignored", "--json" });
         defer gpa.free(r_ok.out);
         try std.testing.expectEqual(core.ExitCode.ok, r_ok.code);
     }
-
-    // 6. SymlinkEscape (`sub` replaced by symlink to outside_dir) names 'sub'.
     {
-        const sub_abs = try Dir.path.join(gpa, &.{ work_dir, "sub" });
-        defer gpa.free(sub_abs);
+        const sub_abs = try Dir.path.join(pa, &.{ work_dir, "sub" });
         try Dir.cwd().deleteTree(io, sub_abs);
         try Dir.cwd().symLink(io, outside_dir, sub_abs, .{});
-        const r = try H.runCliJson(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", "diag-ws@base", "--discard-changes", "--json" });
-        defer gpa.free(r.out);
-        try std.testing.expectEqual(core.ExitCode.usage_or_config, r.code);
-        var j = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trimEnd(u8, r.out, " \t\r\n"), .{});
-        defer j.deinit();
-        const e = j.value.object.get("error").?.object;
-        try std.testing.expectEqualStrings("SYMLINK_ESCAPE", e.get("code").?.string);
-        try std.testing.expect(std.mem.indexOf(u8, e.get("message").?.string, "'sub'") != null);
-        try std.testing.expect(std.mem.indexOf(u8, e.get("hint").?.string, "'metafs restore diag-ws diag-ws@base'") != null);
+        try expectErr(gpa, io, &env_map, repo_dir, &.{ "metafs", "restore", "diag-ws", "diag-ws@base", "--discard-changes", "--json" }, .usage_or_config, "SYMLINK_ESCAPE", "'sub'", "'metafs restore diag-ws diag-ws@base'");
     }
 }

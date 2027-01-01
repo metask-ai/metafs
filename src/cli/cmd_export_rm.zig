@@ -69,18 +69,236 @@ fn resolveDirtySnapshotBaseSha(
 
         var pmeta = git.readCommitTrailers(a, io, git_dir, cur, environ_map) catch return .missing;
         defer pmeta.deinit(a);
-        if (!pmeta.has_metafs_node_trailer) {
-            return .{ .ok = cur };
-        }
+        if (!pmeta.has_metafs_node_trailer) return .{ .ok = cur };
         if (pmeta.node_id != null and start_meta.node_id != null and !std.mem.eql(u8, pmeta.node_id.?, start_meta.node_id.?)) {
             return .fork_forbidden;
         }
-        if (pmeta.kind != null and std.mem.eql(u8, pmeta.kind.?, "base")) {
-            return .{ .ok = cur };
-        }
+        if (pmeta.kind != null and std.mem.eql(u8, pmeta.kind.?, "base")) return .{ .ok = cur };
         cur_opt = if (pmeta.parent_shas.len > 0) pmeta.parent_shas[0] else null;
     }
     return .missing;
+}
+
+fn findOriginExportSha(
+    a: std.mem.Allocator,
+    db: *store.Db,
+    repo_id: []const u8,
+    origin_node_id_opt: ?[]const u8,
+) ?[40]u8 {
+    const orig_nid = origin_node_id_opt orelse return null;
+    if (store.getWorkspaceById(a, db, orig_nid) catch null) |orig_val| {
+        var orig = orig_val;
+        defer orig.deinit(a);
+        if (orig.last_export_sha) |esha| return git.parseShaHex(esha);
+        return null;
+    }
+    if (store.listDeletedWorkspaces(a, db, repo_id) catch null) |del_list| {
+        defer store.freeRecords(store.DeletedWorkspaceRecord, a, del_list);
+        for (del_list) |dw| {
+            if (std.mem.eql(u8, dw.node_id, orig_nid)) {
+                if (dw.last_export_sha) |esha| return git.parseShaHex(esha);
+                break;
+            }
+        }
+    }
+    return null;
+}
+
+fn isCommitAncestor(
+    a: std.mem.Allocator,
+    io: Io,
+    git_dir: []const u8,
+    anc_sha: [40]u8,
+    desc_sha: [40]u8,
+    env_map: *const std.process.Environ.Map,
+) bool {
+    if (git.isZeroSha(anc_sha) or git.isZeroSha(desc_sha)) return false;
+    if (std.mem.eql(u8, &anc_sha, &desc_sha)) return true;
+    var mb = git.runBareGit(a, io, git_dir, &.{ "merge-base", "--is-ancestor", &anc_sha, &desc_sha }, true, env_map) catch return false;
+    defer mb.deinit(a);
+    return mb.exit_code == 0;
+}
+
+fn isWorkspaceForked(ws: *const store.WorkspaceRecord) bool {
+    const is_private_origin = (ws.origin_kind == .snapshot or ws.origin_kind == .pin) and
+        (ws.public_base_sha == null or !std.mem.eql(u8, ws.public_base_sha.?, ws.base_commit_sha));
+    return ws.origin_kind == .workspace or is_private_origin;
+}
+
+fn emitExportMergeConflictError(
+    a: std.mem.Allocator,
+    env: ExecEnv,
+    t_cmd: []const u8,
+    target: []const u8,
+    branch: []const u8,
+    detail: []const u8,
+    is_forked: bool,
+    dirty_requires_onto: bool,
+) core.ExitCode {
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(a);
+    var lines = std.mem.splitScalar(u8, detail, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (!std.mem.startsWith(u8, line, "CONFLICT ")) continue;
+        const cand: ?[]const u8 = if (std.mem.indexOf(u8, line, "Merge conflict in ")) |idx|
+            std.mem.trim(u8, line[idx + "Merge conflict in ".len ..], " \t\r")
+        else if (std.mem.indexOf(u8, line, "): ")) |idx| blk: {
+            const after = line[idx + 3 ..];
+            if (std.mem.indexOf(u8, after, " deleted in ")) |d_idx| break :blk std.mem.trim(u8, after[0..d_idx], " \t\r");
+            break :blk std.mem.trim(u8, after, " \t\r");
+        } else null;
+        if (cand) |p| {
+            if (p.len == 0) continue;
+            var dup = false;
+            for (paths.items) |existing| {
+                if (std.mem.eql(u8, existing, p)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) paths.append(a, p) catch {};
+        }
+    }
+
+    var msg_aw: Io.Writer.Allocating = .init(a);
+    defer msg_aw.deinit();
+    if (paths.items.len > 0) {
+        msg_aw.writer.writeAll("3-way merge onto live HEAD conflicted in: ") catch {};
+        for (paths.items, 0..) |p, idx| {
+            if (idx > 0) msg_aw.writer.writeAll(", ") catch {};
+            msg_aw.writer.writeAll(p) catch {};
+        }
+    } else {
+        msg_aw.writer.print("3-way merge onto live HEAD conflicted: {s}", .{detail}) catch {};
+    }
+    const msg_owned = msg_aw.toOwnedSlice() catch null;
+    defer if (msg_owned) |m| a.free(m);
+
+    const hint_owned = if (dirty_requires_onto)
+        std.fmt.allocPrint(a, "run 'metafs export {s} --branch {s} --onto base -m ...' to export workspace delta without merging onto live HEAD, or resolve conflicting paths first", .{ target, branch }) catch null
+    else if (!is_forked)
+        std.fmt.allocPrint(a, "run 'metafs export {s} --branch {s} --onto base -m ...' (or omit '--onto head') to export onto birth base commit without merging onto live HEAD, or resolve conflicting paths first", .{ target, branch }) catch null
+    else
+        std.fmt.allocPrint(a, "run 'metafs export {s} --branch {s} -m ...' without '--onto head' to export onto birth public_base_sha, or resolve conflicting paths first", .{ target, branch }) catch null;
+    defer if (hint_owned) |h| a.free(h);
+
+    return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "EXPORT_MERGE_CONFLICT", msg_owned orelse "3-way merge onto live HEAD conflicted", false, hint_owned orelse "pass `--onto base` or omit `--onto head` to export onto birth base commit");
+}
+
+fn maybeMergeOntoLiveHead(
+    a: std.mem.Allocator,
+    env: ExecEnv,
+    git_dir: []const u8,
+    t_cmd: []const u8,
+    target_label: []const u8,
+    branch: []const u8,
+    explicit_onto: ?core.ExportOnto,
+    has_known_pub: bool,
+    is_forked: bool,
+    includes_dirty_or_snap_dirty: bool,
+    dirty_non_fork: bool,
+    host_head: ?[40]u8,
+    parent_preview_sha: [40]u8,
+    origin_export_sha: ?[40]u8,
+    raw_tree_sha: [40]u8,
+    export_tree_sha: *[40]u8,
+    export_pub_base: *[40]u8,
+    export_base_sha: *[40]u8,
+    export_depth: *u32,
+) ?core.ExitCode {
+    if (explicit_onto != .head or !has_known_pub or host_head == null or git.isZeroSha(host_head.?) or
+        git.isZeroSha(export_pub_base.*) or std.mem.eql(u8, &parent_preview_sha, &host_head.?)) return null;
+
+    var merge_base = export_pub_base.*;
+    var merged_flattens_fork = is_forked;
+    if (is_forked) {
+        if (origin_export_sha) |oexp| {
+            const bt = git.readCommitTreeSha(a, env.io, git_dir, export_base_sha.*, env.environ_map) catch null;
+            const ot = git.readCommitTreeSha(a, env.io, git_dir, oexp, env.environ_map) catch null;
+            if (bt != null and ot != null and std.mem.eql(u8, &bt.?, &ot.?) and
+                isCommitAncestor(a, env.io, git_dir, oexp, host_head.?, env.environ_map))
+            {
+                merge_base = oexp;
+                merged_flattens_fork = false;
+            }
+        }
+    } else if (!includes_dirty_or_snap_dirty and !git.isZeroSha(export_base_sha.*)) {
+        merge_base = export_base_sha.*;
+    }
+    var outcome = git.mergeTreeOntoParent(a, env.io, git_dir, merge_base, host_head.?, raw_tree_sha, env.environ_map) catch |err| {
+        return emitExportError(env, t_cmd, err);
+    };
+    defer outcome.deinit(a);
+    switch (outcome) {
+        .clean => |merged_tree| {
+            export_tree_sha.* = merged_tree;
+            export_pub_base.* = host_head.?;
+            export_base_sha.* = host_head.?;
+            export_depth.* = if (merged_flattens_fork) 2 else 1;
+            return null;
+        },
+        .conflict => |detail| return emitExportMergeConflictError(a, env, t_cmd, target_label, branch, detail, is_forked, dirty_non_fork),
+    }
+}
+
+fn emitExportOutcome(
+    a: std.mem.Allocator,
+    env: ExecEnv,
+    t_cmd: []const u8,
+    op_id: ?[]const u8,
+    dry_run: bool,
+    source_kind: []const u8,
+    node_id: ?[]const u8,
+    ws_name_opt: ?[]const u8,
+    source_commit_sha: []const u8,
+    branch_ref: []const u8,
+    old_ref_sha: ?[40]u8,
+    effect_new_sha: []const u8,
+    eff_onto: core.ExportOnto,
+    res_opt: ?*const git.ExportResult,
+    flattened_fork: bool,
+    includes_host_dirty: bool,
+    overwrote_ref: bool,
+    effects: *core.EffectsBuilder,
+    owned_strs: *std.ArrayList([]u8),
+) core.ExitCode {
+    effects.addRefWritten(a, .{
+        .ref = ownStr(a, owned_strs, branch_ref) catch "",
+        .old_sha = if (old_ref_sha) |ps| (ownStr(a, owned_strs, &ps) catch null) else null,
+        .new_sha = ownStr(a, owned_strs, effect_new_sha) catch "",
+    }) catch {};
+    if (ws_name_opt) |wname| {
+        effects.addWorkspaceMutated(a, .{ .node_id = ownStr(a, owned_strs, node_id.?) catch "", .name = ownStr(a, owned_strs, wname) catch "", .action = .exported }) catch {};
+    }
+    effects.addFacet(a, .git_refs) catch {};
+    if (env.json) {
+        return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id, dry_run, .{
+            .source_kind = source_kind,
+            .node_id = node_id,
+            .source_commit_sha = source_commit_sha,
+            .branch_ref = branch_ref,
+            .onto = eff_onto.asString(),
+            .commit_sha = if (res_opt) |r| @as(?[]const u8, r.commit_sha[0..]) else null,
+            .tree_sha = if (res_opt) |r| @as(?[]const u8, r.tree_sha[0..]) else null,
+            .parent_sha = if (res_opt) |r| @as(?[]const u8, r.parent_sha[0..]) else null,
+            .flattened_fork = flattened_fork,
+            .includes_host_dirty = includes_host_dirty,
+            .overwrote_ref = overwrote_ref,
+        }, effects.build(), &.{});
+    }
+    if (ws_name_opt) |wname| {
+        if (dry_run) {
+            env.stdout.print("dry-run export {s} -> {s} (onto={s}, flattened_fork={})\n", .{ wname, branch_ref, eff_onto.asString(), flattened_fork }) catch return .general_error;
+        } else {
+            env.stdout.print("exported {s} -> {s} ({s}) [flattened_fork={}, includes_host_dirty={}]\n", .{ wname, branch_ref, res_opt.?.commit_sha[0..], flattened_fork, includes_host_dirty }) catch return .general_error;
+        }
+    } else if (dry_run) {
+        env.stdout.print("dry-run export snapshot {s} -> {s}\n", .{ source_commit_sha[0..12], branch_ref }) catch return .general_error;
+    } else {
+        env.stdout.print("exported snapshot {s} -> {s} ({s})\n", .{ source_commit_sha[0..12], branch_ref, res_opt.?.commit_sha[0..] }) catch return .general_error;
+    }
+    return .ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -90,6 +308,7 @@ fn resolveDirtySnapshotBaseSha(
 pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
     const a = env.allocator;
     const t_cmd = "export";
+    const t_start = nowMs(env.io);
     var ctx = switch (openRepoContextWithMode(env, t_cmd, .local_only)) {
         .ok => |c| c,
         .exit_code => |code| return code,
@@ -144,18 +363,29 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
             }
 
             const snap_is_dirty = if (src_ws_opt) |*sw| sw.host_dirty_state != .clean else meta.host_dirty;
+            const base_cand_opt: ?[40]u8 = if (src_ws_opt) |*sw|
+                git.parseShaHex(sw.base_commit_sha)
+            else if (meta.origin_sha) |o|
+                o
+            else if (meta.host_dirty) switch (resolveDirtySnapshotBaseSha(a, env.io, ctx.repo.git_dir_path, sr.sha, &meta, env.environ_map)) {
+                .ok => |sha| sha,
+                .fork_forbidden => if (eff_onto == .base)
+                    return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "FORK_ONTO_BASE_FORBIDDEN", "forked snapshots must flatten onto public_base_sha; --onto base is forbidden", false, "pass --onto head")
+                else
+                    null,
+                .missing => null,
+            } else meta.public_base_sha;
+
             var resolved_base_sha: [40]u8 = git.zero_sha;
             var pub_base: [40]u8 = host_head orelse git.zero_sha;
+            var has_known_pub = false;
+
             if (eff_onto == .base) {
-                const base_cand_opt: ?[40]u8 = if (src_ws_opt) |*sw|
-                    git.parseShaHex(sw.base_commit_sha)
-                else if (meta.origin_sha) |o|
-                    o
-                else if (meta.host_dirty) switch (resolveDirtySnapshotBaseSha(a, env.io, ctx.repo.git_dir_path, sr.sha, &meta, env.environ_map)) {
-                    .ok => |sha| sha,
-                    .fork_forbidden => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "FORK_ONTO_BASE_FORBIDDEN", "forked snapshots must flatten onto public_base_sha; --onto base is forbidden", false, "pass --onto head"),
-                    .missing => null,
-                } else meta.public_base_sha;
+                if (src_ws_opt) |*sw| {
+                    if (isWorkspaceForked(sw)) {
+                        return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "FORK_ONTO_BASE_FORBIDDEN", "forked snapshots must flatten onto public_base_sha; --onto base is forbidden", false, "pass --onto head");
+                    }
+                }
                 const base_cand = base_cand_opt orelse {
                     return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "MISSING_BASE", "cannot determine base commit for snapshot export", false, "use --onto head or export from live workspace");
                 };
@@ -183,38 +413,38 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
                         return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "OBJECT_PRUNED", "source public_base_sha is missing or unreachable", false, "pin commits before host git gc");
                     };
                     pub_base = kp;
+                    has_known_pub = true;
                 }
+                resolved_base_sha = base_cand_opt orelse pub_base;
             }
+
+            const snap_is_forked = if (src_ws_opt) |*sw|
+                isWorkspaceForked(sw)
+            else
+                has_known_pub and !git.isZeroSha(resolved_base_sha) and !std.mem.eql(u8, &pub_base, &resolved_base_sha) and !snap_is_dirty;
+            const node_depth: u32 = if (snap_is_forked) 2 else 1;
+            const origin_export_sha = findOriginExportSha(a, &ctx.db, ctx.repo.repo_id, if (src_ws_opt) |*sw| sw.origin_source_node_id else null);
+            const parent_preview = git.resolveExportParent(a, env.io, ctx.repo.git_dir_path, .{
+                .onto = eff_onto,
+                .node_depth = node_depth,
+                .public_base_sha = pub_base,
+                .base_commit_sha = resolved_base_sha,
+                .live_head_sha = host_head,
+                .origin_export_sha = origin_export_sha,
+            }, env.environ_map) catch |err| return emitExportError(env, t_cmd, err);
 
             if (env.dry_run) {
-                effects.addRefWritten(a, .{
-                    .ref = ownStr(a, &owned_strs, norm_branch_ref) catch "",
-                    .old_sha = if (existing_branch_sha) |ebs| (ownStr(a, &owned_strs, &ebs) catch null) else null,
-                    .new_sha = ownStr(a, &owned_strs, &sr.sha) catch "",
-                }) catch {};
-                effects.addFacet(a, .git_refs) catch {};
-                if (env.json) {
-                    return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
-                        .source_kind = "snapshot",
-                        .node_id = sr.source_node_id,
-                        .source_commit_sha = sr.sha[0..],
-                        .branch_ref = norm_branch_ref,
-                        .onto = eff_onto.asString(),
-                        .commit_sha = @as(?[]const u8, null),
-                        .tree_sha = @as(?[]const u8, null),
-                        .parent_sha = @as(?[]const u8, null),
-                        .flattened_fork = false,
-                        .includes_host_dirty = snap_is_dirty and eff_onto == .head,
-                        .overwrote_ref = existing_branch_sha != null and args.overwrite_ref,
-                    }, effects.build(), &.{});
-                }
-                env.stdout.print("dry-run export snapshot {s} -> {s}\n", .{ sr.sha[0..12], norm_branch_ref }) catch return .general_error;
-                return .ok;
+                return emitExportOutcome(a, env, t_cmd, null, true, "snapshot", sr.source_node_id, null, sr.sha[0..], norm_branch_ref, existing_branch_sha, &sr.sha, eff_onto, null, parent_preview.flattened_fork, snap_is_dirty and eff_onto == .head, existing_branch_sha != null and args.overwrite_ref, &effects, &owned_strs);
             }
 
-            const op_id = store.generateId(a, "op", env.io) catch {
-                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "OOM", "failed to generate op id", false, "");
-            };
+            const raw_snap_tree = git.readCommitTreeSha(a, env.io, ctx.repo.git_dir_path, sr.sha, env.environ_map) catch |err| return emitExportError(env, t_cmd, err);
+            var export_tree_sha = raw_snap_tree;
+            var export_pub_base = pub_base;
+            var export_base_sha = resolved_base_sha;
+            var export_depth = node_depth;
+            if (maybeMergeOntoLiveHead(a, env, ctx.repo.git_dir_path, t_cmd, args.target, args.branch, args.onto, has_known_pub, snap_is_forked, snap_is_dirty, snap_is_dirty and !snap_is_forked, host_head, parent_preview.parent_sha, origin_export_sha, raw_snap_tree, &export_tree_sha, &export_pub_base, &export_base_sha, &export_depth)) |code| return code;
+
+            const op_id = store.generateId(a, "op", env.io) catch return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "OOM", "failed to generate op id", false, "");
             defer a.free(op_id);
             const payload = serializeExportSnapshot(a, .{ .git_ref = norm_branch_ref, .proposed_sha = &sr.sha, .message = args.message }) catch |err| switch (err) {
                 error.InvariantViolation => return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "INTERNAL_INVARIANT_VIOLATION", "export snapshot payload violated runtime invariant", false, ""),
@@ -228,51 +458,13 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
             var op_done = false;
             defer if (!op_done) store.finishOp(&ctx.db, op_id, .aborted, "export failed", nowMs(env.io)) catch {};
 
-            const g_env: git.GitEnv = .{
-                .git_dir = ctx.repo.git_dir_path,
-                .work_tree = ctx.repo.host_root_path,
-                .index_file = "",
-                .base_environ = env.environ_map,
-            };
-            var res = git.exportBranch(a, env.io, g_env, .{
-                .onto = eff_onto,
-                .branch = args.branch,
-                .message = args.message,
-                .overwrite_ref = args.overwrite_ref,
-                .allow_branch_namespace = args.allow_branch_namespace,
-                .source_commit_sha = sr.sha,
-            }, 1, pub_base, resolved_base_sha) catch |err| {
-                return emitExportError(env, t_cmd, err);
-            };
+            const g_env: git.GitEnv = .{ .git_dir = ctx.repo.git_dir_path, .work_tree = ctx.repo.host_root_path, .index_file = "", .base_environ = env.environ_map };
+            var res = git.exportBranch(a, env.io, g_env, .{ .onto = eff_onto, .branch = args.branch, .message = args.message, .overwrite_ref = args.overwrite_ref, .allow_branch_namespace = args.allow_branch_namespace, .source_tree_sha = export_tree_sha, .live_head_sha = host_head, .origin_export_sha = origin_export_sha }, export_depth, export_pub_base, export_base_sha) catch |err| return emitExportError(env, t_cmd, err);
             defer res.deinit(a);
             store.finishOp(&ctx.db, op_id, .committed, null, nowMs(env.io)) catch {};
             op_done = true;
             core.rv.hit(.export_snapshot);
-
-            effects.addRefWritten(a, .{
-                .ref = ownStr(a, &owned_strs, res.branch_ref) catch "",
-                .old_sha = if (res.previous_sha) |ps| (ownStr(a, &owned_strs, &ps) catch null) else null,
-                .new_sha = ownStr(a, &owned_strs, &res.commit_sha) catch "",
-            }) catch {};
-            effects.addFacet(a, .git_refs) catch {};
-
-            if (env.json) {
-                return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id, false, .{
-                    .source_kind = "snapshot",
-                    .node_id = sr.source_node_id,
-                    .source_commit_sha = sr.sha[0..],
-                    .branch_ref = res.branch_ref,
-                    .onto = eff_onto.asString(),
-                    .commit_sha = res.commit_sha[0..],
-                    .tree_sha = res.tree_sha[0..],
-                    .parent_sha = res.parent_sha[0..],
-                    .flattened_fork = res.flattened_fork,
-                    .includes_host_dirty = snap_is_dirty and eff_onto == .head,
-                    .overwrote_ref = res.previous_sha != null,
-                }, effects.build(), &.{});
-            }
-            env.stdout.print("exported snapshot {s} -> {s} ({s})\n", .{ sr.sha[0..12], res.branch_ref, res.commit_sha[0..] }) catch return .general_error;
-            return .ok;
+            return emitExportOutcome(a, env, t_cmd, op_id, false, "snapshot", sr.source_node_id, null, sr.sha[0..], res.branch_ref, res.previous_sha, &res.commit_sha, eff_onto, &res, res.flattened_fork, snap_is_dirty and eff_onto == .head, res.previous_sha != null, &effects, &owned_strs);
         },
         .tree => |tref| {
             var resolved = switch (resolveParsedTreeOrErr(a, env, &ctx, t_cmd, tref, false)) {
@@ -315,57 +507,50 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
                 return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "FORK_ONTO_BASE_FORBIDDEN", "forked workspaces must flatten onto public_base_sha; --onto base is forbidden", false, "pass --onto head");
             }
 
+            const host_head = git.readHeadSha(a, env.io, ctx.repo.host_root_path, ctx.repo.git_dir_path, env.environ_map) catch {
+                return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "GIT_FAILED", "failed to read host git HEAD", false, "");
+            };
             const eff_onto: core.ExportOnto = args.onto orelse .head;
             const includes_host_dirty = ws.host_dirty_state != .clean and (is_forked or eff_onto == .head);
             const public_base_sha: [40]u8 = if (ws.public_base_sha) |s|
                 (git.parseShaHex(s) orelse return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "GIT_FAILED", "invalid public_base_sha", false, ""))
             else
-                git.zero_sha;
+                (host_head orelse git.zero_sha);
             const base_commit_sha: [40]u8 = git.parseShaHex(ws.base_commit_sha) orelse {
                 return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, env.dry_run, "MISSING_BASE", "workspace lacks valid base_commit_sha", false, "");
             };
+            const node_depth: u32 = if (is_forked) 2 else 1;
+            const origin_export_sha = findOriginExportSha(a, &ctx.db, ctx.repo.repo_id, ws.origin_source_node_id);
+            const parent_preview = git.resolveExportParent(a, env.io, ctx.repo.git_dir_path, .{
+                .onto = eff_onto,
+                .node_depth = node_depth,
+                .public_base_sha = public_base_sha,
+                .base_commit_sha = base_commit_sha,
+                .live_head_sha = host_head,
+                .origin_export_sha = origin_export_sha,
+            }, env.environ_map) catch |err| return emitExportError(env, t_cmd, err);
 
             if (env.dry_run) {
-                effects.addRefWritten(a, .{
-                    .ref = ownStr(a, &owned_strs, norm_branch_ref) catch "",
-                    .old_sha = if (existing_branch_sha) |ebs| (ownStr(a, &owned_strs, &ebs) catch null) else null,
-                    .new_sha = ownStr(a, &owned_strs, ws.cursor_commit_sha) catch "",
-                }) catch {};
-                effects.addWorkspaceMutated(a, .{
-                    .node_id = ownStr(a, &owned_strs, ws.node_id) catch "",
-                    .name = ownStr(a, &owned_strs, ws.name) catch "",
-                    .action = .exported,
-                }) catch {};
-                effects.addFacet(a, .git_refs) catch {};
-                if (env.json) {
-                    return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
-                        .source_kind = "workspace",
-                        .node_id = ws.node_id,
-                        .source_commit_sha = ws.cursor_commit_sha,
-                        .branch_ref = norm_branch_ref,
-                        .onto = eff_onto.asString(),
-                        .commit_sha = @as(?[]const u8, null),
-                        .tree_sha = @as(?[]const u8, null),
-                        .parent_sha = @as(?[]const u8, null),
-                        .flattened_fork = is_forked,
-                        .includes_host_dirty = includes_host_dirty,
-                        .overwrote_ref = existing_branch_sha != null and args.overwrite_ref,
-                    }, effects.build(), &.{});
-                }
-                env.stdout.print("dry-run export {s} -> {s} (onto={s}, flattened_fork={})\n", .{ ws.name, norm_branch_ref, eff_onto.asString(), is_forked }) catch return .general_error;
-                return .ok;
+                return emitExportOutcome(a, env, t_cmd, null, true, "workspace", ws.node_id, ws.name, ws.cursor_commit_sha, norm_branch_ref, existing_branch_sha, ws.cursor_commit_sha, eff_onto, null, parent_preview.flattened_fork, includes_host_dirty, existing_branch_sha != null and args.overwrite_ref, &effects, &owned_strs);
             }
 
             if (store.hasRecoverableOpForNode(&ctx.db, ws.node_id) catch return .general_error) {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .state_conflict, t_cmd, "NODE_BUSY", "workspace has a pending or needs_doctor op", true, "run `metafs sys doctor --repair`");
             }
+
+            var eph = loadNodeEphemeralExcludes(a, &ctx.db, ws.node_id) catch return .general_error;
+            defer eph.deinit(a);
+            const g_env = makeGitEnv(ctx.repo.git_dir_path, ws.work_path, ws.index_path, env.environ_map, eph.patterns);
+            const raw_ws_tree_sha = git.currentWorkTreeSha(a, env.io, g_env) catch |err| return emitExportError(env, t_cmd, err);
+            var export_tree_sha = raw_ws_tree_sha;
+            var export_pub_base = public_base_sha;
+            var export_base_sha = base_commit_sha;
+            var export_depth = node_depth;
+            if (maybeMergeOntoLiveHead(a, env, ctx.repo.git_dir_path, t_cmd, ws.name, args.branch, args.onto, true, is_forked, includes_host_dirty, ws.host_dirty_state != .clean and !is_forked, host_head, parent_preview.parent_sha, origin_export_sha, raw_ws_tree_sha, &export_tree_sha, &export_pub_base, &export_base_sha, &export_depth)) |code| return code;
+
             const op_id = store.generateId(a, "op", env.io) catch return .general_error;
             defer a.free(op_id);
-            const payload = serializeExportBranch(a, .{
-                .git_ref = norm_branch_ref,
-                .expected_old_sha = ws.last_export_sha orelse &git.zero_sha,
-                .message = args.message,
-            }) catch |err| switch (err) {
+            const payload = serializeExportBranch(a, .{ .git_ref = norm_branch_ref, .expected_old_sha = ws.last_export_sha orelse &git.zero_sha, .message = args.message }) catch |err| switch (err) {
                 error.InvariantViolation => return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "INTERNAL_INVARIANT_VIOLATION", "export branch payload violated runtime invariant", false, ""),
                 else => return .general_error,
             };
@@ -380,88 +565,70 @@ pub fn cmdExport(env: ExecEnv, args: args_mod.ExportArgs) core.ExitCode {
                 store.finishOp(&ctx.db, op_id, if (ref_published) .needs_doctor else .aborted, if (ref_published) "export ref published but DB finalize failed" else "export failed", nowMs(env.io)) catch {};
             };
 
-            var eph = loadNodeEphemeralExcludes(a, &ctx.db, ws.node_id) catch return .general_error;
-            defer eph.deinit(a);
-            const g_env = makeGitEnv(ctx.repo.git_dir_path, ws.work_path, ws.index_path, env.environ_map, eph.patterns);
-            var res = git.exportBranch(a, env.io, g_env, .{
-                .onto = eff_onto,
-                .branch = args.branch,
-                .message = args.message,
-                .overwrite_ref = args.overwrite_ref,
-                .allow_branch_namespace = args.allow_branch_namespace,
-                .expected_last_export_sha = ws.last_export_sha,
-            }, if (is_forked) 2 else 1, public_base_sha, base_commit_sha) catch |err| {
-                return emitExportError(env, t_cmd, err);
-            };
+            var res = git.exportBranch(a, env.io, g_env, .{ .onto = eff_onto, .branch = args.branch, .message = args.message, .overwrite_ref = args.overwrite_ref, .allow_branch_namespace = args.allow_branch_namespace, .expected_last_export_sha = ws.last_export_sha, .source_tree_sha = export_tree_sha, .live_head_sha = host_head, .origin_export_sha = origin_export_sha }, export_depth, export_pub_base, export_base_sha) catch |err| return emitExportError(env, t_cmd, err);
             defer res.deinit(a);
             ref_published = true;
 
             const now = nowMs(env.io);
-            store.updateWorkspaceExport(&ctx.db, ws.node_id, res.branch_ref, &res.commit_sha, &res.tree_sha, now) catch {
+            store.updateWorkspaceExport(&ctx.db, ws.node_id, res.branch_ref, &res.commit_sha, &raw_ws_tree_sha, now) catch {
                 return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "DB_QUERY_FAILED", "failed to update export metadata", false, "");
             };
             store.finishOp(&ctx.db, op_id, .committed, null, now) catch {};
             op_done = true;
-            cmd_step_log.recordLifecycleStepBestEffort(a, env.io, &ctx.db, ctx.repo.repo_id, ws.node_id, .@"export", .{
-                .before_digest = &res.tree_sha,
-                .after_digest = &res.tree_sha,
-                .snapshot_sha = &res.commit_sha,
-            });
+            const cur_fd_opt: ?git.FastStateDigest = git.computeFastStateDigest(a, env.io, g_env, ws.cursor_commit_sha) catch null;
+            const step_digest: []const u8 = if (cur_fd_opt) |*fd| fd.state_digest[0..] else &raw_ws_tree_sha;
+            cmd_step_log.recordLifecycleStepBestEffort(a, env.io, &ctx.db, ctx.repo.repo_id, ws.node_id, .@"export", .{ .before_digest = step_digest, .after_digest = step_digest, .snapshot_sha = &res.commit_sha, .started_at_ms = t_start });
             core.rv.hit(.export_workspace);
-
-            effects.addRefWritten(a, .{
-                .ref = ownStr(a, &owned_strs, res.branch_ref) catch "",
-                .old_sha = if (res.previous_sha) |ps| (ownStr(a, &owned_strs, &ps) catch null) else null,
-                .new_sha = ownStr(a, &owned_strs, &res.commit_sha) catch "",
-            }) catch {};
-            effects.addWorkspaceMutated(a, .{
-                .node_id = ownStr(a, &owned_strs, ws.node_id) catch "",
-                .name = ownStr(a, &owned_strs, ws.name) catch "",
-                .action = .exported,
-            }) catch {};
-            effects.addFacet(a, .git_refs) catch {};
-
-            if (env.json) {
-                return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id, false, .{
-                    .source_kind = "workspace",
-                    .node_id = ws.node_id,
-                    .source_commit_sha = ws.cursor_commit_sha,
-                    .branch_ref = res.branch_ref,
-                    .onto = eff_onto.asString(),
-                    .commit_sha = res.commit_sha[0..],
-                    .tree_sha = res.tree_sha[0..],
-                    .parent_sha = res.parent_sha[0..],
-                    .flattened_fork = res.flattened_fork,
-                    .includes_host_dirty = includes_host_dirty,
-                    .overwrote_ref = res.previous_sha != null,
-                }, effects.build(), &.{});
-            }
-            env.stdout.print("exported {s} -> {s} ({s}) [flattened_fork={}, includes_host_dirty={}]\n", .{
-                ws.name, res.branch_ref, res.commit_sha[0..], res.flattened_fork, includes_host_dirty,
-            }) catch return .general_error;
-            return .ok;
+            return emitExportOutcome(a, env, t_cmd, op_id, false, "workspace", ws.node_id, ws.name, ws.cursor_commit_sha, res.branch_ref, res.previous_sha, &res.commit_sha, eff_onto, &res, res.flattened_fork, includes_host_dirty, res.previous_sha != null, &effects, &owned_strs);
         },
     }
 }
 
 fn emitExportError(env: ExecEnv, t_cmd: []const u8, err: anyerror) core.ExitCode {
     return switch (err) {
-        error.ForkOntoBaseForbidden => json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "FORK_ONTO_BASE_FORBIDDEN", "forked workspaces must flatten onto public_base_sha", false, "pass --onto head"),
-        error.InvalidExportNamespace => json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "INVALID_EXPORT_NAMESPACE", "export branch must be under refs/heads/metafs/*", false, "use metafs/<task> or pass --allow-branch-namespace"),
-        error.SymbolicRefForbidden => json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "SYMBOLIC_REF_FORBIDDEN", "target ref is a symbolic ref and cannot be overwritten", false, "choose a regular branch name"),
-        error.CannotOverwriteCheckedOutBranch => json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CHECKED_OUT_BRANCH_CONFLICT", "target branch is checked out in a linked git worktree", false, "choose a different branch name"),
-        error.CannotOverwriteHostHead => json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "CANNOT_OVERWRITE_HOST_HEAD", "cannot export onto the host repository's checked-out branch", false, "choose a different branch name"),
-        error.RefNotFastForward => json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_NOT_FAST_FORWARD", "target branch already exists with divergent history", false, "choose a new branch name or pass --overwrite-ref"),
-        error.CasMismatch => json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "REF_CAS_CONFLICT", "target branch moved concurrently during export", true, "retry or pass --overwrite-ref"),
-        error.InvalidRef => json_mod.emitError(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, "INVALID_REF", "invalid branch ref name", false, ""),
-        error.NoHostHead => json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "NO_HOST_HEAD", "repository has no HEAD commit", false, "create an initial commit first"),
-        else => json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to export branch", false, ""),
+        error.ForkOntoBaseForbidden => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "FORK_ONTO_BASE_FORBIDDEN", "forked workspaces must flatten onto public_base_sha", false, "pass --onto head"),
+        error.InvalidExportNamespace => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "INVALID_EXPORT_NAMESPACE", "export branch must be under refs/heads/metafs/*", false, "use metafs/<task> or pass --allow-branch-namespace"),
+        error.SymbolicRefForbidden => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "SYMBOLIC_REF_FORBIDDEN", "target ref is a symbolic ref and cannot be overwritten", false, "choose a regular branch name"),
+        error.CannotOverwriteCheckedOutBranch => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "CHECKED_OUT_BRANCH_CONFLICT", "target branch is checked out in a linked git worktree", false, "choose a different branch name"),
+        error.CannotOverwriteHostHead => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "CANNOT_OVERWRITE_HOST_HEAD", "cannot export onto the host repository's checked-out branch", false, "choose a different branch name"),
+        error.RefNotFastForward => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "REF_NOT_FAST_FORWARD", "target branch already exists with divergent history", false, "choose a new branch name or pass --overwrite-ref"),
+        error.CasMismatch => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "REF_CAS_CONFLICT", "target branch moved concurrently during export", true, "retry or pass --overwrite-ref"),
+        error.InvalidRef => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .usage_or_config, t_cmd, env.dry_run, "INVALID_REF", "invalid branch ref name", false, ""),
+        error.NoHostHead => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "NO_HOST_HEAD", "repository has no HEAD commit", false, "create an initial commit first"),
+        error.ObjectPruned => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "OBJECT_PRUNED", "referenced commit or tree object was pruned from git object store", false, "pin commits before host git gc"),
+        error.ExportMergeConflict => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "EXPORT_MERGE_CONFLICT", "3-way merge onto live HEAD conflicted", false, "omit `--onto head` to export onto birth base commit, or resolve conflicting paths first"),
+        else => json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "GIT_FAILED", "failed to export branch", false, ""),
     };
 }
 
 // ---------------------------------------------------------------------------
 // Command: rm (O(1) single-lock deletion -> absent + deleted_workspaces audit)
 // ---------------------------------------------------------------------------
+
+fn emitRmOutcome(
+    a: std.mem.Allocator,
+    env: ExecEnv,
+    t_cmd: []const u8,
+    op_id: ?[]const u8,
+    dry_run: bool,
+    ws: *const store.WorkspaceRecord,
+    discarded_unexported: bool,
+    deleted_refs: []const git.RefEntry,
+    deleted_at: ?i64,
+    effects: *core.EffectsBuilder,
+    owned_strs: *std.ArrayList([]u8),
+) core.ExitCode {
+    for (deleted_refs) |r| effects.addRefDeleted(a, .{ .ref = ownStr(a, owned_strs, r.name) catch "", .old_sha = ownStr(a, owned_strs, &r.sha) catch "" }) catch {};
+    effects.addWorkspaceMutated(a, .{ .node_id = ownStr(a, owned_strs, ws.node_id) catch "", .name = ownStr(a, owned_strs, ws.name) catch "", .action = .deleted }) catch {};
+    effects.addFacet(a, .versioned) catch {};
+    effects.addFacet(a, .runtime) catch {};
+    effects.addFacet(a, .git_refs) catch {};
+    if (env.json) {
+        return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id, dry_run, .{ .node_id = ws.node_id, .name = ws.name, .state = "absent", .discarded_unexported = discarded_unexported, .slot_released = ws.slot, .refs_deleted_count = deleted_refs.len, .deleted_at_ms = deleted_at }, effects.build(), &.{});
+    }
+    env.stdout.print("{s} {s} ({s}) [refs_deleted={d}]\n", .{ if (dry_run) "dry-run rm" else "removed", ws.name, ws.node_id, deleted_refs.len }) catch return .general_error;
+    return .ok;
+}
 
 pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
     const a = env.allocator;
@@ -534,34 +701,7 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
     if (env.dry_run) {
         const refs_opt: ?[]git.RefEntry = git.listMetafsRefs(a, env.io, ctx.repo.git_dir_path, ref_prefix, env.environ_map) catch null;
         defer if (refs_opt) |rs| git.freeRefEntries(a, rs);
-        const refs: []const git.RefEntry = refs_opt orelse &.{};
-        for (refs) |r| {
-            effects.addRefDeleted(a, .{
-                .ref = ownStr(a, &owned_strs, r.name) catch "",
-                .old_sha = ownStr(a, &owned_strs, &r.sha) catch "",
-            }) catch {};
-        }
-        effects.addWorkspaceMutated(a, .{
-            .node_id = ownStr(a, &owned_strs, ws.node_id) catch "",
-            .name = ownStr(a, &owned_strs, ws.name) catch "",
-            .action = .deleted,
-        }) catch {};
-        effects.addFacet(a, .versioned) catch {};
-        effects.addFacet(a, .runtime) catch {};
-        effects.addFacet(a, .git_refs) catch {};
-        if (env.json) {
-            return json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
-                .node_id = ws.node_id,
-                .name = ws.name,
-                .state = "absent",
-                .discarded_unexported = discarded_unexported,
-                .slot_released = ws.slot,
-                .refs_deleted_count = refs.len,
-                .deleted_at_ms = @as(?i64, null),
-            }, effects.build(), &.{});
-        }
-        env.stdout.print("dry-run rm {s} ({s}) [refs_deleted={d}]\n", .{ ws.name, ws.node_id, refs.len }) catch return .general_error;
-        return .ok;
+        return emitRmOutcome(a, env, t_cmd, null, true, &ws, discarded_unexported, refs_opt orelse &.{}, null, &effects, &owned_strs);
     }
 
     const start_state = ws.state;
@@ -575,7 +715,6 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
     };
     defer a.free(rm_payload);
 
-    // Pre-check zero live build leases across primary + peer ledgers (never dual-tx!).
     if (hasActiveBuildLeasesComposite(a, env.io, &ctx, ws_token, true) catch {
         return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to check active build slot leases", false, "");
     }) {
@@ -674,27 +813,18 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         }
     }
 
-    // Remove directories (`work/`, `ephemeral/<id>/`, `runtime/<id>/`, `index`, `ro-gitdir/`, `nodes/<id>/`).
     removeWorkspaceDirs(a, env.io, &ctx, ws.node_id, &effects, &owned_strs) catch {
         store.transitionWorkspaceState(&ctx.db, ws.node_id, .deleting, .corrupted, nowMs(env.io)) catch {};
         store.finishOp(&ctx.db, op_id, .needs_doctor, "failed to remove workspace directories", nowMs(env.io)) catch {};
         return json_mod.emitError(env.stdout, env.stderr, env.json, .general_error, t_cmd, "REMOVE_FAILED", "failed to safely delete workspace directories", true, "run `metafs sys doctor --repair`");
     };
 
-    // Atomically delete ALL private refs (`base`, `head`, `branch/*`, `cursor`, `cursor-next`).
     const deleted_refs = git.deleteNodeRefsAtomic(a, env.io, ctx.repo.git_dir_path, ws.node_id, env.environ_map) catch {
         store.transitionWorkspaceState(&ctx.db, ws.node_id, .deleting, .corrupted, nowMs(env.io)) catch {};
         store.finishOp(&ctx.db, op_id, .needs_doctor, "failed to atomically delete node git refs", nowMs(env.io)) catch {};
         return json_mod.emitError(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, "GIT_FAILED", "failed to delete workspace refs", true, "run `metafs sys doctor --repair`");
     };
     defer git.freeRefEntries(a, deleted_refs);
-
-    for (deleted_refs) |r| {
-        effects.addRefDeleted(a, .{
-            .ref = ownStr(a, &owned_strs, r.name) catch "",
-            .old_sha = ownStr(a, &owned_strs, &r.sha) catch "",
-        }) catch {};
-    }
 
     const deleted_at = nowMs(env.io);
     {
@@ -704,25 +834,7 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         var committed = false;
         defer if (!committed) ctx.db.rollback();
 
-        store.completeWorkspaceDeletion(&ctx.db, .{
-            .node_id = ws.node_id,
-            .repo_id = ctx.repo.repo_id,
-            .name = ws.name,
-            .origin_commit_sha = ws.origin_commit_sha,
-            .origin_kind = ws.origin_kind,
-            .origin_source_node_id = ws.origin_source_node_id,
-            .origin_source_name = ws.origin_source_name,
-            .base_commit_sha = ws.base_commit_sha,
-            .last_cursor_commit_sha = if (ws.cursor_commit_sha.len > 0) ws.cursor_commit_sha else null,
-            .last_export_ref = ws.last_export_ref,
-            .last_export_sha = ws.last_export_sha,
-            .born_dirty = ws.born_dirty,
-            .discarded_unexported = discarded_unexported,
-            .slot_released = ws.slot,
-            .created_at_ms = ws.created_at_ms,
-            .deleted_at_ms = deleted_at,
-            .deleted_by_op_id = op_id,
-        }) catch {
+        cmd_ctx.completeWorkspaceDeletionFromRecord(&ctx.db, &ws, ctx.repo.repo_id, discarded_unexported, deleted_at, op_id) catch {
             return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "DB_QUERY_FAILED", "failed to complete workspace deletion", false, "");
         };
         _ = store.releaseProjectAllocationsForNode(&ctx.db, ws.node_id) catch {};
@@ -738,29 +850,7 @@ pub fn cmdRm(env: ExecEnv, args: args_mod.RmArgs) core.ExitCode {
         }
     }
     core.rv.hit(.rm_complete_o1);
-
-    effects.addWorkspaceMutated(a, .{
-        .node_id = ownStr(a, &owned_strs, ws.node_id) catch "",
-        .name = ownStr(a, &owned_strs, ws.name) catch "",
-        .action = .deleted,
-    }) catch {};
-    effects.addFacet(a, .versioned) catch {};
-    effects.addFacet(a, .runtime) catch {};
-    effects.addFacet(a, .git_refs) catch {};
-
-    if (env.json) {
-        return json_mod.emitSuccess(env.stdout, true, t_cmd, op_id, false, .{
-            .node_id = ws.node_id,
-            .name = ws.name,
-            .state = "absent",
-            .discarded_unexported = discarded_unexported,
-            .slot_released = ws.slot,
-            .refs_deleted_count = deleted_refs.len,
-            .deleted_at_ms = deleted_at,
-        }, effects.build(), &.{});
-    }
-    env.stdout.print("removed {s} ({s}) [refs_deleted={d}]\n", .{ ws.name, ws.node_id, deleted_refs.len }) catch return .general_error;
-    return .ok;
+    return emitRmOutcome(a, env, t_cmd, op_id, false, &ws, discarded_unexported, deleted_refs, deleted_at, &effects, &owned_strs);
 }
 
 // ---------------------------------------------------------------------------
@@ -813,15 +903,7 @@ pub fn cmdPin(env: ExecEnv, args: args_mod.PinArgs) core.ExitCode {
         core.rv.hit(.pin_create_or_overwrite);
     }
 
-    if (env.json) {
-        return json_mod.emitSuccess(env.stdout, true, t_cmd, null, env.dry_run, .{
-            .pin_name = args.name,
-            .pin_ref = pin_ref,
-            .target_commit_sha = sr.sha[0..],
-            .old_commit_sha = old_s,
-            .overwrote_ref = existing_opt != null,
-        }, effects.build(), &.{});
-    }
+    if (env.json) return json_mod.emitSuccess(env.stdout, true, t_cmd, null, env.dry_run, .{ .pin_name = args.name, .pin_ref = pin_ref, .target_commit_sha = sr.sha[0..], .old_commit_sha = old_s, .overwrote_ref = existing_opt != null }, effects.build(), &.{});
     env.stdout.print("{s}pin {s} -> {s}\n", .{ if (env.dry_run) "dry-run " else "", pin_ref, sr.sha[0..] }) catch return .general_error;
     return .ok;
 }
@@ -862,13 +944,7 @@ pub fn cmdUnpin(env: ExecEnv, args: args_mod.UnpinArgs) core.ExitCode {
         core.rv.hit(.unpin_delete);
     }
 
-    if (env.json) {
-        return json_mod.emitSuccess(env.stdout, true, t_cmd, null, env.dry_run, .{
-            .pin_name = args.name,
-            .pin_ref = pin_ref,
-            .deleted_commit_sha = existing[0..],
-        }, effects.build(), &.{});
-    }
+    if (env.json) return json_mod.emitSuccess(env.stdout, true, t_cmd, null, env.dry_run, .{ .pin_name = args.name, .pin_ref = pin_ref, .deleted_commit_sha = existing[0..] }, effects.build(), &.{});
     env.stdout.print("{s}unpin {s} ({s})\n", .{ if (env.dry_run) "dry-run " else "", pin_ref, existing[0..] }) catch return .general_error;
     return .ok;
 }
@@ -878,31 +954,14 @@ pub fn treeMatchesBaseOrExport(
     base_tree_opt: ?[40]u8,
     export_tree_opt: ?[40]u8,
 ) bool {
-    if (base_tree_opt) |bt| {
-        if (std.mem.eql(u8, &tree_sha, &bt)) return true;
-    }
-    if (export_tree_opt) |et| {
-        if (std.mem.eql(u8, &tree_sha, &et)) return true;
-    }
+    if (base_tree_opt) |bt| if (std.mem.eql(u8, &tree_sha, &bt)) return true;
+    if (export_tree_opt) |et| if (std.mem.eql(u8, &tree_sha, &et)) return true;
     return false;
 }
 
 pub fn isDbQueryError(err: anyerror) bool {
     return switch (err) {
-        error.OpenFailed,
-        error.PragmaInitFailed,
-        error.ExecFailed,
-        error.PrepareFailed,
-        error.BindFailed,
-        error.StepFailed,
-        error.Busy,
-        error.ConstraintViolation,
-        error.StateConflict,
-        error.NotFound,
-        error.InvalidEnum,
-        error.InvalidStateTransition,
-        error.InvalidInput,
-        => true,
+        error.OpenFailed, error.PragmaInitFailed, error.ExecFailed, error.PrepareFailed, error.BindFailed, error.StepFailed, error.Busy, error.ConstraintViolation, error.StateConflict, error.NotFound, error.InvalidEnum, error.InvalidStateTransition, error.InvalidInput => true,
         else => false,
     };
 }
@@ -915,6 +974,151 @@ pub fn emitExportFreshProbeError(env: ExecEnv, t_cmd: []const u8, err: anyerror)
         return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .general_error, t_cmd, env.dry_run, "OOM", "out of memory while checking unexported changes", false, "");
     }
     return json_mod.emitErrorDry(env.stdout, env.stderr, env.json, .git_conflict, t_cmd, env.dry_run, "GIT_FAILED", "failed to verify whether workspace has unexported changes", false, "inspect workspace git state or pass --discard-unexported");
+}
+
+fn existsNoFollow(io: Io, root_dir: Io.Dir, rel_path: []const u8) bool {
+    const leaf = Io.Dir.path.basename(rel_path);
+    var pdir = root_dir;
+    var owned = false;
+    if (Io.Dir.path.dirname(rel_path)) |d| {
+        pdir = cmd_fs.openSubdirNoFollow(io, root_dir, d) catch return false;
+        owned = true;
+    }
+    defer if (owned) pdir.close(io);
+    _ = pdir.statFile(io, leaf, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
+fn verifyEntryOnDiskReadOnly(
+    allocator: std.mem.Allocator,
+    io: Io,
+    g_env: git.GitEnv,
+    root_dir: Io.Dir,
+    rel_path: []const u8,
+    mode: []const u8,
+    expected_sha: [40]u8,
+) bool {
+    const leaf = Io.Dir.path.basename(rel_path);
+    var parent_dir = root_dir;
+    var parent_owned = false;
+    if (Io.Dir.path.dirname(rel_path)) |d| {
+        parent_dir = cmd_fs.openSubdirNoFollow(io, root_dir, d) catch return false;
+        parent_owned = true;
+    }
+    defer if (parent_owned) parent_dir.close(io);
+
+    const st = parent_dir.statFile(io, leaf, .{ .follow_symlinks = false }) catch return false;
+    if (std.mem.eql(u8, mode, "120000")) {
+        if (st.kind != .sym_link) return false;
+        var lbuf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const n = parent_dir.readLink(io, leaf, &lbuf) catch return false;
+        var h = std.crypto.hash.Sha1.init(.{});
+        var hdr_buf: [32]u8 = undefined;
+        h.update(std.fmt.bufPrint(&hdr_buf, "blob {d}\x00", .{n}) catch unreachable);
+        h.update(lbuf[0..n]);
+        var dig: [20]u8 = undefined;
+        h.final(&dig);
+        return std.mem.eql(u8, &std.fmt.bytesToHex(dig, .lower), &expected_sha);
+    }
+    if (!std.mem.eql(u8, mode, "100644") and !std.mem.eql(u8, mode, "100755")) return false;
+    if (st.kind != .file) return false;
+    if (comptime builtin.os.tag != .windows) {
+        if (((st.permissions.toMode() & 0o100) != 0) != std.mem.eql(u8, mode, "100755")) return false;
+    }
+    const f = parent_dir.openFile(io, leaf, .{ .mode = .read_only, .follow_symlinks = false, .allow_directory = false }) catch return false;
+    defer f.close(io);
+    var h = std.crypto.hash.Sha1.init(.{});
+    var hdr_buf: [32]u8 = undefined;
+    h.update(std.fmt.bufPrint(&hdr_buf, "blob {d}\x00", .{st.size}) catch unreachable);
+    var rbuf: [16384]u8 = undefined;
+    var fr = f.reader(io, &rbuf);
+    var chunk: [16384]u8 = undefined;
+    var total: u64 = 0;
+    while (true) {
+        const n = fr.interface.readSliceShort(&chunk) catch return false;
+        if (n == 0) break;
+        total += n;
+        if (total > st.size) return false;
+        h.update(chunk[0..n]);
+    }
+    if (total == st.size) {
+        var dig: [20]u8 = undefined;
+        h.final(&dig);
+        if (std.mem.eql(u8, &std.fmt.bytesToHex(dig, .lower), &expected_sha)) return true;
+    }
+    const full = Io.Dir.path.join(allocator, &.{ g_env.work_tree, rel_path }) catch return false;
+    defer allocator.free(full);
+    var ho = git.runExtGit(allocator, io, g_env, &.{ "--no-optional-locks", "hash-object", "--path", rel_path, "--", full }, true) catch return false;
+    defer ho.deinit(allocator);
+    if (ho.exit_code != 0) return false;
+    const filtered_sha = git.parseShaHex(ho.stdout) orelse return false;
+    return std.mem.eql(u8, &filtered_sha, &expected_sha);
+}
+
+fn isWorkTreeMatchingTreeReadOnly(
+    allocator: std.mem.Allocator,
+    io: Io,
+    g_env: git.GitEnv,
+    target_tree_sha: [40]u8,
+) !bool {
+    var lt = try git.runBareGit(allocator, io, g_env.git_dir, &.{ "--no-optional-locks", "ls-tree", "-r", "-z", &target_tree_sha }, true, g_env.base_environ);
+    defer lt.deinit(allocator);
+    if (lt.exit_code != 0) return false;
+
+    const Spec = struct { mode: []const u8, sha: [40]u8 };
+    var tree_map = std.StringHashMap(Spec).init(allocator);
+    defer tree_map.deinit();
+
+    var tit = std.mem.splitScalar(u8, lt.stdout, 0);
+    while (tit.next()) |rec| {
+        if (rec.len == 0) continue;
+        const tab = std.mem.indexOfScalar(u8, rec, '\t') orelse return false;
+        const path = rec[tab + 1 ..];
+        var hdr = std.mem.splitScalar(u8, rec[0..tab], ' ');
+        const mode = hdr.next() orelse return false;
+        const obj_type = hdr.next() orelse return false;
+        const sha_s = hdr.next() orelse return false;
+        if (!std.mem.eql(u8, obj_type, "blob")) return false;
+        const sha = git.parseShaHex(sha_s) orelse return false;
+        try tree_map.put(path, .{ .mode = mode, .sha = sha });
+    }
+
+    var tracked = try git.runExtGit(allocator, io, g_env, &.{ "--no-optional-locks", "ls-files", "-z" }, true);
+    defer tracked.deinit(allocator);
+    if (tracked.exit_code != 0) return false;
+    var untracked = try git.runExtGit(allocator, io, g_env, &.{ "--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z" }, true);
+    defer untracked.deinit(allocator);
+    if (untracked.exit_code != 0) return false;
+
+    var root_dir = Io.Dir.cwd().openDir(io, g_env.work_tree, .{ .follow_symlinks = false }) catch return false;
+    defer root_dir.close(io);
+
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+
+    var tr_it = std.mem.splitScalar(u8, tracked.stdout, 0);
+    while (tr_it.next()) |raw_p| {
+        if (raw_p.len == 0) continue;
+        const norm = git.runner.normalizeRelPath(raw_p);
+        if (norm.len == 0 or !existsNoFollow(io, root_dir, norm)) continue;
+        const kv = tree_map.getEntry(norm) orelse return false;
+        try seen.put(kv.key_ptr.*, {});
+    }
+    var un_it = std.mem.splitScalar(u8, untracked.stdout, 0);
+    while (un_it.next()) |raw_u| {
+        if (raw_u.len == 0 or git.matchesAnyPattern(raw_u, g_env.ephemeral_excludes)) continue;
+        const norm = git.runner.normalizeRelPath(raw_u);
+        if (norm.len == 0 or !existsNoFollow(io, root_dir, norm)) continue;
+        const kv = tree_map.getEntry(norm) orelse return false;
+        try seen.put(kv.key_ptr.*, {});
+    }
+    if (seen.count() != tree_map.count()) return false;
+
+    var mit = tree_map.iterator();
+    while (mit.next()) |entry| {
+        if (!verifyEntryOnDiskReadOnly(allocator, io, g_env, root_dir, entry.key_ptr.*, entry.value_ptr.mode, entry.value_ptr.sha)) return false;
+    }
+    return true;
 }
 
 pub fn computeWorkspaceExportFresh(
@@ -934,11 +1138,11 @@ pub fn computeWorkspaceExportFresh(
 
     const export_tree_opt: ?[40]u8 = if (ws.last_export_tree_sha) |et|
         (git.parseShaHex(et) orelse return error.InvalidSha)
+    else if (ws.last_export_sha) |esha|
+        if (git.parseShaHex(esha)) |ep| (git.resolveTreeSha(allocator, io, ctx.repo.git_dir_path, ep, env_map) catch null) else null
     else
         null;
 
-    // 1. Check live worktree for ready nodes using 100% read-only `isWorkTreeCleanAgainst`
-    //    first (zero temp index copies, zero `git add`/`write-tree` `.git/objects` mutations!).
     if (ws.state == .ready and ws.index_path.len > 0 and ws.base_commit_sha.len > 0) {
         var eph = try loadNodeEphemeralExcludes(allocator, &ctx.db, ws.node_id);
         defer eph.deinit(allocator);
@@ -959,38 +1163,26 @@ pub fn computeWorkspaceExportFresh(
             if (try git.isWorkTreeCleanAgainst(allocator, io, g_env, ws.base_commit_sha)) {
                 live_matches = true;
                 checked_exclusively = true;
+            } else if (export_tree_opt) |et| {
+                if (git.isWorkTreeCleanAgainst(allocator, io, g_env, &et) catch false) {
+                    live_matches = true;
+                    checked_exclusively = true;
+                } else if (allow_object_writes) {
+                    const cur_tree = try git.currentWorkTreeSha(allocator, io, g_env);
+                    live_matches = treeMatchesBaseOrExport(cur_tree, base_tree_opt, export_tree_opt);
+                    checked_exclusively = true;
+                } else {
+                    live_matches = isWorkTreeMatchingTreeReadOnly(allocator, io, g_env, et) catch false;
+                    checked_exclusively = true;
+                }
             } else {
-                if (ws.last_export_sha) |esha| {
-                    if (git.isWorkTreeCleanAgainst(allocator, io, g_env, esha)) |clean_exp| {
-                        live_matches = clean_exp;
-                        checked_exclusively = true;
-                    } else |_| {}
-                }
-                if (!checked_exclusively) {
-                    if (export_tree_opt) |et| {
-                        if (git.isWorkTreeCleanAgainst(allocator, io, g_env, &et)) |clean_et| {
-                            live_matches = clean_et;
-                            checked_exclusively = true;
-                        } else |_| {}
-                    } else {
-                        live_matches = false;
-                        checked_exclusively = true;
-                    }
-                }
-            }
-        }
-        if (!checked_exclusively) {
-            if (!allow_object_writes) {
                 live_matches = false;
-            } else {
-                const cur_tree = try git.currentWorkTreeSha(allocator, io, g_env);
-                live_matches = treeMatchesBaseOrExport(cur_tree, base_tree_opt, export_tree_opt);
+                checked_exclusively = true;
             }
         }
         if (!live_matches) return false;
     }
 
-    // 2. Check all head and branch/* private refs for both ready and corrupted nodes.
     const ref_prefix = try std.fmt.allocPrint(allocator, "refs/metafs/nodes/{s}/", .{ws.node_id});
     defer allocator.free(ref_prefix);
     const refs = try git.listMetafsRefs(allocator, io, ctx.repo.git_dir_path, ref_prefix, env_map);
