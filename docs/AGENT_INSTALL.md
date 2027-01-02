@@ -1,4 +1,4 @@
-# Install MetaFS (`v2.1.1`)
+# Install MetaFS (`v2.1.2`)
 
 MetaFS is a sub-second Copy-on-Write (CoW) workspace, shared build-cache, resource-lease, and execution-trajectory manager built on top of Git — replacing `git worktree` whenever you need multiple parallel working directories or parallel coding agents in the same repository.
 
@@ -13,7 +13,7 @@ curl -fsSL https://metafs.metask.ai/install.sh | sh -s -- --auto
 ```
 
 `--auto` verifies SHA-256 and installs:
-- Binary: `~/.local/bin/metafs` (`CLI v2` / `v2.1.1`)
+- Binary: `~/.local/bin/metafs` (`CLI v2` / `v2.1.2`)
 - Standalone skill: `~/.agents/skills/metafs/SKILL.md`
 - Plugins for detected harnesses: Antigravity, Claude Code, Codex
 

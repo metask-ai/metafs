@@ -1,6 +1,6 @@
 # Contributing to MetaFS
 
-Thank you for contributing to MetaFS (`v2.1.1` / `CLI v2` / `JSON_SCHEMA_V2`). Before modifying
+Thank you for contributing to MetaFS (`v2.1.2` / `CLI v2` / `JSON_SCHEMA_V2`). Before modifying
 `src/`, `build.zig`, or `specs/tla/`, read the authoritative internal manuals and contracts:
 
 - [`docs/internal/ARCHITECTURE.md`](docs/internal/ARCHITECTURE.md) — 4D orthogonal domain model,

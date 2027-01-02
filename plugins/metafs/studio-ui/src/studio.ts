@@ -226,7 +226,7 @@ type ToolResultLike = {
   isError?: boolean;
 };
 
-const app = new App({ name: "MetaFS Studio", version: "2.1.1" }, {});
+const app = new App({ name: "MetaFS Studio", version: "2.1.2" }, {});
 
 let state: StudioState | null = null;
 let lastCwd: string | undefined;

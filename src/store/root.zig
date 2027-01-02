@@ -291,7 +291,7 @@ test "sqlite compile options and v2 version constants" {
     try std.testing.expect(isLoadExtensionOmitted());
     try std.testing.expect(!isFts5Enabled());
     try std.testing.expectEqual(@as(u32, 2), core.schema_version);
-    try std.testing.expectEqualStrings("2.1.1", core.app_version);
+    try std.testing.expectEqualStrings("2.1.2", core.app_version);
 }
 
 test "Db.openFileReadOnlyImmutable reads WAL DB without creating -shm" {

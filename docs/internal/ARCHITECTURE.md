@@ -1,6 +1,6 @@
-# MetaFS Internal Architecture (`v2.1.1`)
+# MetaFS Internal Architecture (`v2.1.2`)
 
-Single source of truth for MetaFS `v2.1.1` (`CLI v2` / `JSON_SCHEMA_V2`) internals.
+Single source of truth for MetaFS `v2.1.2` (`CLI v2` / `JSON_SCHEMA_V2`) internals.
 Pair this manual with:
 - [`ENGINEERING_DISCIPLINE.md`](ENGINEERING_DISCIPLINE.md) — 7 anti-bloat rules & Zig `0.16.0` safety idioms
 - [`../JSON_SCHEMA_V2.md`](../JSON_SCHEMA_V2.md) — frozen `schema_version: 2` CLI wire contract & exit codes

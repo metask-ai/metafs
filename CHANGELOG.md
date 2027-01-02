@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.1.2 (2027-01-02)
+
+Performance, concurrency, and agent-guidance release eliminating solo pooled build under-utilization (`#6`), detaching exit-`0` `warm_dirs` auto-harvest into a non-blocking Seqlock background worker (`#7`), and documenting zero-bloat review-branch parking & in-place `--clean-build` dehydration (`#5`) while keeping `CLI v2` / `JSON_SCHEMA_V2` (`schema_version = 2`), `state.db` (`user_version = 5`), and `resources.db` (`user_version = 1`) unchanged.
+
+### Performance & Fixed
+- **RAM-safe idle pooled build burst (`src/store/slots.zig`, `src/cli/exec_env.zig`, `#6`)**: added `PlannedJobs { reserved, effective }` and `computePlannedJobs`. When the pooled build ledger is uncontended (`used_pooled == 0`), `!low_mem_throttled`, and no explicit `--jobs` or `build.max_jobs_per_ws` cap is configured, `exec`, `exec --dry-run`, and `sys warm` export RAM-safe `effective_jobs` up to `global_max_jobs` (bounded by both static `70%` total-RAM headroom minus peer reserve and live `avail_ram_mb` to prevent container OOMs) while recording `defaultPooledJobsCap` (`reserved`) in `build_slot_leases.jobs_granted` so arriving concurrent peers never starve, and recording true `effective_jobs` in `steps.jobs_granted`.
+- **Non-blocking detached `__warm-harvest` with 64-bit `meta_hash` Seqlock & cold-bucket sync (`src/cli/warm_cache.zig`, `src/cli/exec_env.zig`, `src/main.zig`, `#7`)**: removed the foreground pre-`exec` `captureWarmDirFingerprints` walk and detached exit-`0` `autoHarvestWarmDirs` (`METAFS_WARM_HARVEST_MODE=async|sync|off`, default `async`) via a pipe-EOF-clean double-fork `metafs __warm-harvest` worker (`setsid`, `chdir("/")`, `/dev/null` stdio, `close_range` / FD sweep). Added pre-fork / pre-walk `warm-dir-<slug>.lock` checks to prevent `lstat` storms, `warm_dirs[].exclude`-filtered directory walks with commutative 64-bit `Wyhash` `meta_hash` persisted in `WarmDirManifest` for same-domain VFS deduplication and pre/post-`cloneTree` torn-cache Seqlock rejection, and cold-bucket in-flight lock synchronization in `seedSingleWarmDir`.
+- **Review-branch parking & in-place `--clean-build` dehydration guidance (`skills/metafs/SKILL.md`, `plugins/metafs/skills/metafs-{workspace,swarm}/SKILL.md`, `plugins/metafs/scripts/metafs-lib.mjs`, `#5`)**: documented idiomatic CoW branch parking (`export`/`pin` + `rm`, `<50ms` `create --from` on resume) and in-place build-directory dehydration keeping live ports/slots and seeds (`metafs snap <ws> -m "<msg>" && metafs restore <ws> <ws>@cursor --clean-build`).
+
 ## v2.1.1 (2027-01-01)
 
 Soundness & last-mile wiring patch for `Trajectory ↔ Step` verification equivalence, monotonic failure revocation, `--git-shim=readonly` status/plugin propagation, and 6-shard black-box Direct-Execution Oracle proofs (`CLI v2` / `JSON_SCHEMA_V2` / `schema_version = 2`; `state.db` `user_version = 5` and `resources.db` `user_version = 1` unchanged).
