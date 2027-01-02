@@ -48,7 +48,7 @@ fn isExecutableFile(io: Io, path_z: [:0]const u8) bool {
     return st.kind != .directory and std.c.access(path_z.ptr, std.c.X_OK) == 0;
 }
 
-fn resolveCanonSelfExe(allocator: std.mem.Allocator, io: Io) ![]u8 {
+pub fn resolveCanonSelfExe(allocator: std.mem.Allocator, io: Io) ![]u8 {
     const self_exe = try std.process.executablePathAlloc(io, allocator);
     defer allocator.free(self_exe);
     return realPathOwned(allocator, io, self_exe);

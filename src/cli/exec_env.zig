@@ -1273,8 +1273,30 @@ fn runExecCore(env: commands.ExecEnv, ctx: *commands.RepoCtx, ws: *const store.W
     };
     defer shim.deinit(a);
 
-    const host_max_jobs = store.computeGlobalMaxJobs(store.probeHostResources(), eff.cfg.build.mem_per_job_mb);
-    var granted_jobs: u32 = store.computeGrantedJobs(lease_mode, host_max_jobs, host_max_jobs, jobs_opt, eff.cfg.build.max_jobs_per_ws);
+    const host_env = store.probeHostEnvelope();
+    const host_res: store.HostResources = .{
+        .total_cpus = host_env.effective_cpus,
+        .total_ram_mb = host_env.max_ram_mb,
+        .avail_ram_mb = host_env.avail_ram_mb,
+    };
+    const low_mem = host_env.low_mem_throttled or store.isLowMemThrottled(host_res.total_ram_mb, host_res.avail_ram_mb, eff.cfg.build.mem_per_job_mb);
+    const host_max_jobs = store.computeGlobalMaxJobs(host_res, eff.cfg.build.mem_per_job_mb);
+    var dry_used_pooled: u32 = 0;
+    if (dry_run_only and lease_mode == .pooled) {
+        if (ctx.queryCompositeLeasesReadOnly(a) catch null) |view_val| {
+            var view = view_val;
+            defer view.deinit(a);
+            dry_used_pooled = @intCast(@min(view.live_used_pooled_jobs, std.math.maxInt(u32)));
+        }
+    }
+    var dry_free: u32 = host_max_jobs -| dry_used_pooled;
+    if (low_mem and lease_mode == .pooled) {
+        dry_free = if (dry_used_pooled == 0) @min(dry_free, 1) else 0;
+    }
+    var effective_jobs: u32 = if (dry_free == 0 and lease_mode == .pooled)
+        store.computeGrantedJobs(lease_mode, host_max_jobs, host_max_jobs, jobs_opt, eff.cfg.build.max_jobs_per_ws)
+    else
+        store.computePlannedJobs(lease_mode, host_max_jobs, dry_used_pooled, dry_free, jobs_opt, eff.cfg.build.max_jobs_per_ws, eff.cfg.build.mem_per_job_mb, host_res, low_mem).effective;
 
     var acquired_res_opt: ?store.AcquiredResources = null;
     var child_pgid: i64 = 0;
@@ -1293,7 +1315,7 @@ fn runExecCore(env: commands.ExecEnv, ctx: *commands.RepoCtx, ws: *const store.W
         };
         if (track_step) slot_wait_ms = @max(@as(i64, 0), commands.nowMs(env.io) - wait_t0);
         acquired_res_opt = acq;
-        if (acq.slot) |slot| granted_jobs = slot.jobs_granted;
+        if (acq.slot) |slot| effective_jobs = slot.effective_jobs;
     }
 
     const argv_slice = sliceArgv(a, cmd) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
@@ -1301,7 +1323,7 @@ fn runExecCore(env: commands.ExecEnv, ctx: *commands.RepoCtx, ws: *const store.W
     const cmd_preview = joinCommandPreview(a, argv_slice) catch return .{ .err_exit = @intFromEnum(core.ExitCode.general_error) };
     defer a.free(cmd_preview);
 
-    var assembled = switch (assembleWorkspaceEnvEntries(a, env, ctx, ws, &eff, &shim, granted_jobs, locks_csv_opt, dry_run_only, true, t_cmd)) {
+    var assembled = switch (assembleWorkspaceEnvEntries(a, env, ctx, ws, &eff, &shim, effective_jobs, locks_csv_opt, dry_run_only, true, t_cmd)) {
         .ok => |v| v,
         .err_code => |code| return .{ .err_exit = @intFromEnum(code) },
     };
@@ -1313,7 +1335,7 @@ fn runExecCore(env: commands.ExecEnv, ctx: *commands.RepoCtx, ws: *const store.W
                 _ = json_mod.emitSuccess(env.stdout, true, t_cmd, null, true, .{
                     .node_id = ws.node_id,
                     .name = ws.name,
-                    .build_jobs = granted_jobs,
+                    .build_jobs = effective_jobs,
                     .no_slot = no_slot,
                     .lease_mode = lease_mode.dbName(),
                     .git_shim = eff_git_shim.asString(),
@@ -1321,7 +1343,7 @@ fn runExecCore(env: commands.ExecEnv, ctx: *commands.RepoCtx, ws: *const store.W
                     .command = cmd_preview,
                     .argv = argv_slice,
                 }, .{}, assembled.warnings.items);
-            } else env.stdout.print("dry-run exec {s} [jobs={d}, mode={s}]: {s}\n", .{ ws.name, granted_jobs, lease_mode.dbName(), cmd_preview }) catch {};
+            } else env.stdout.print("dry-run exec {s} [jobs={d}, mode={s}]: {s}\n", .{ ws.name, effective_jobs, lease_mode.dbName(), cmd_preview }) catch {};
         }
         return .{ .ok = .{ .exit_code = 0 } };
     }
@@ -1335,8 +1357,6 @@ fn runExecCore(env: commands.ExecEnv, ctx: *commands.RepoCtx, ws: *const store.W
     if (warm_enabled) {
         if (track_step) warm_seed_rep = warm_cache.lazySeedWarmDirsWithReport(a, env.io, ctx.repo_store, ws.work_path, eff.cfg.warm_dirs, cow_backend) else warm_cache.lazySeedWarmDirs(a, env.io, ctx.repo_store, ws.work_path, eff.cfg.warm_dirs, cow_backend);
     }
-    const pre_warm_fps: []warm_cache.WarmDirFingerprint = if (warm_enabled and !skip_auto_harvest) (warm_cache.captureWarmDirFingerprints(a, env.io, ws.work_path, eff.cfg.warm_dirs) catch &.{}) else &.{};
-    defer if (pre_warm_fps.len > 0) a.free(pre_warm_fps);
 
     const shim_str = eff_git_shim.asString();
     const step_cmd_id = store.steps.computeScopedCommandId(shim_str, argv_slice);
@@ -1375,7 +1395,7 @@ fn runExecCore(env: commands.ExecEnv, ctx: *commands.RepoCtx, ws: *const store.W
                     .before_digest = if (before_fd_opt) |*bfd| bfd.state_digest[0..] else null,
                     .cmd_preview = step_cmd_preview orelse cmd_preview,
                     .cmd_id = step_cmd_id[0..],
-                    .jobs_granted = @intCast(granted_jobs),
+                    .jobs_granted = @intCast(effective_jobs),
                     .wait_ms = slot_wait_ms,
                     .seed_ms = warm_seed_rep.seed_ms,
                     .seed_json = warm_seed_rep.seed_json,
@@ -1429,7 +1449,7 @@ fn runExecCore(env: commands.ExecEnv, ctx: *commands.RepoCtx, ws: *const store.W
         store.steps.revokeCommandVerifications(&ctx.db, ctx.repo.repo_id, &step_cmd_id) catch {};
     }
     if (warm_enabled and !skip_auto_harvest and res.exit_code == 0 and res.term_signal == null and res.forwarded_signal == null and !outcome.lease_retained) {
-        warm_cache.autoHarvestWarmDirs(a, env.io, ctx.repo_store, ctx.locks_dir, ws.work_path, if (ws.cursor_commit_sha.len > 0) ws.cursor_commit_sha else null, eff.cfg.warm_dirs, pre_warm_fps, eff.cfg.build.warm_max_mb, cow_backend);
+        warm_cache.autoHarvestWarmDirs(a, env.io, env.environ_map, ctx.repo_store, ctx.locks_dir, ws.work_path, if (ws.cursor_commit_sha.len > 0) ws.cursor_commit_sha else null, eff.cfg.warm_dirs, eff.cfg.build.warm_max_mb, cow_backend);
     }
     return .{ .ok = .{ .exit_code = res.exit_code, .term_signal = res.term_signal, .forwarded_signal = res.forwarded_signal, .lease_retained = outcome.lease_retained } };
 }
@@ -1497,7 +1517,7 @@ pub fn runCommandInStagingDir(env: commands.ExecEnv, ctx: *commands.RepoCtx, sta
         .err_code => |code| return .{ .exit_code = @intFromEnum(code) },
     };
     acquired_res_opt = acq;
-    if (acq.slot) |slot| granted_jobs = slot.jobs_granted;
+    if (acq.slot) |slot| granted_jobs = slot.effective_jobs;
 
     const argv_slice = sliceArgv(a, opts.cmd) catch return .{ .exit_code = @intFromEnum(core.ExitCode.general_error) };
     defer a.free(argv_slice);

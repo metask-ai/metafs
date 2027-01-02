@@ -153,9 +153,17 @@ pub const SlotRequest = struct {
     validate_node_ready: bool = false,
 };
 
+pub const PlannedJobs = struct {
+    /// Guaranteed base share recorded in `build_slot_leases.jobs_granted`.
+    reserved: u32,
+    /// Work-conserving parallelism exported to child build tools & `steps.jobs_granted`.
+    effective: u32,
+};
+
 pub const AcquiredSlot = struct {
     slot_id: i64,
     jobs_granted: u32,
+    effective_jobs: u32,
     mem_budget_mb: u64,
     global_max_jobs: u32,
     reclaimed_zombies: u64,
@@ -655,6 +663,40 @@ pub fn computeGrantedJobs(
     return @max(@as(u32, 1), @min(free, default_cap));
 }
 
+/// Computes `{ reserved, effective }` jobs for pooled/unpooled launches (`exec`, `exec --dry-run`, `sys warm`).
+/// When the host pool is completely idle (`used_pooled == 0`), `!low_mem_throttled`, and no explicit
+/// `--jobs` or `build.max_jobs_per_ws` cap is configured, lets the child burst up to RAM-safe
+/// `global_max` while reserving only `defaultPooledJobsCap` in `build_slot_leases` so arriving peers never starve.
+pub fn computePlannedJobs(
+    lease_mode: LeaseMode,
+    global_max: u32,
+    used_pooled: u32,
+    free: u32,
+    requested_jobs: ?u32,
+    max_jobs_per_ws: u32,
+    mem_per_job_mb: u32,
+    host_res_opt: ?HostResources,
+    low_mem_throttled: bool,
+) PlannedJobs {
+    const reserved = computeGrantedJobs(lease_mode, global_max, free, requested_jobs, max_jobs_per_ws);
+    if (lease_mode != .pooled or used_pooled != 0 or low_mem_throttled or
+        requested_jobs != null or max_jobs_per_ws > 0 or free <= reserved)
+    {
+        return .{ .reserved = reserved, .effective = reserved };
+    }
+    const effective: u32 = if (host_res_opt) |res| blk: {
+        const denom: u64 = @max(@as(u64, 1), @as(u64, mem_per_job_mb));
+        const static_mem_cap: u64 = (res.total_ram_mb *| 70) / 100;
+        const static_mem_jobs: u32 = @intCast(@min(@max(@as(u64, 1), static_mem_cap / denom), std.math.maxInt(u32)));
+        const peer_reserve: u32 = global_max -| reserved;
+        const static_burst_cap: u32 = static_mem_jobs -| peer_reserve;
+        const live_avail_jobs: u32 = @intCast(@min(res.avail_ram_mb / denom, std.math.maxInt(u32)));
+        const ram_safe_cap: u32 = @min(static_burst_cap, live_avail_jobs);
+        break :blk @max(reserved, @min(free, ram_safe_cap));
+    } else free;
+    return .{ .reserved = reserved, .effective = effective };
+}
+
 // ---------------------------------------------------------------------------
 // Slot lease CRUD & serialized acquisition
 // ---------------------------------------------------------------------------
@@ -887,14 +929,15 @@ pub fn acquireBuildSlotAndLocks(
 
     while (true) {
         const env_opt: ?HostEnvelope = if (req.global_max_jobs_override == null) probeHostEnvelope() else null;
+        const host_res_opt: ?HostResources = if (env_opt) |env| .{
+            .total_cpus = env.effective_cpus,
+            .total_ram_mb = env.max_ram_mb,
+            .avail_ram_mb = env.avail_ram_mb,
+        } else null;
         const global_max: u32 = if (req.global_max_jobs_override) |ov|
             @max(@as(u32, 1), ov)
         else
-            computeGlobalMaxJobs(.{
-                .total_cpus = env_opt.?.effective_cpus,
-                .total_ram_mb = env_opt.?.max_ram_mb,
-                .avail_ram_mb = env_opt.?.avail_ram_mb,
-            }, req.mem_per_job_mb);
+            computeGlobalMaxJobs(host_res_opt.?, req.mem_per_job_mb);
         const low_mem_throttled = if (env_opt) |env|
             (env.low_mem_throttled or isLowMemThrottled(env.max_ram_mb, env.avail_ram_mb, req.mem_per_job_mb))
         else
@@ -985,6 +1028,7 @@ pub fn acquireBuildSlotAndLocks(
 
             var slot_fits = true;
             var free_jobs: u32 = global_max;
+            var used_pooled_val: u32 = 0;
             if (req.acquire_slot and req.lease_mode == .pooled) {
                 const PrimaryKey = struct { pid: i64, start_ms: i64 };
                 var primary_keys: std.ArrayList(PrimaryKey) = .empty;
@@ -1019,6 +1063,7 @@ pub fn acquireBuildSlotAndLocks(
                     if (!dup) used += pe.jobs;
                 }
                 const used_pooled: u32 = @intCast(@min(@max(@as(i64, 0), used), @as(i64, std.math.maxInt(u32))));
+                used_pooled_val = used_pooled;
                 free_jobs = global_max -| used_pooled;
                 if (req.global_max_jobs_override == null and low_mem_throttled) {
                     free_jobs = if (used_pooled == 0) @min(free_jobs, 1) else 0;
@@ -1083,12 +1128,24 @@ pub fn acquireBuildSlotAndLocks(
 
                 var acq_slot: ?AcquiredSlot = null;
                 if (req.acquire_slot) {
-                    const granted = computeGrantedJobs(req.lease_mode, global_max, free_jobs, req.requested_jobs, req.max_jobs_per_ws);
+                    const planned = computePlannedJobs(
+                        req.lease_mode,
+                        global_max,
+                        used_pooled_val,
+                        free_jobs,
+                        req.requested_jobs,
+                        req.max_jobs_per_ws,
+                        req.mem_per_job_mb,
+                        host_res_opt,
+                        low_mem_throttled,
+                    );
+                    const granted = planned.reserved;
                     const mem_budget_mb: u64 = @as(u64, granted) * @as(u64, req.mem_per_job_mb);
                     const slot_id = try insertBuildSlotRow(db, my_pid, pid_start_ms, req, granted, mem_budget_mb, now_ms);
                     acq_slot = .{
                         .slot_id = slot_id,
                         .jobs_granted = granted,
+                        .effective_jobs = planned.effective,
                         .mem_budget_mb = mem_budget_mb,
                         .global_max_jobs = global_max,
                         .reclaimed_zombies = total_reclaimed_slots,
@@ -2400,6 +2457,7 @@ test "defaultPooledJobsCap prevents single default exec from monopolizing global
     });
     defer releaseBuildSlot(io, &db, locks_path, a1.slot_id) catch {};
     try std.testing.expectEqual(@as(u32, 4), a1.jobs_granted);
+    try std.testing.expectEqual(@as(u32, 9), a1.effective_jobs);
 
     const a2 = try acquireBuildSlot(gpa, io, &db, locks_path, .{
         .owner_token = "tok-def-2",
@@ -2407,6 +2465,7 @@ test "defaultPooledJobsCap prevents single default exec from monopolizing global
     });
     defer releaseBuildSlot(io, &db, locks_path, a2.slot_id) catch {};
     try std.testing.expectEqual(@as(u32, 4), a2.jobs_granted);
+    try std.testing.expectEqual(@as(u32, 4), a2.effective_jobs);
 
     const a3 = try acquireBuildSlot(gpa, io, &db, locks_path, .{
         .owner_token = "tok-def-3",
@@ -2414,6 +2473,7 @@ test "defaultPooledJobsCap prevents single default exec from monopolizing global
     });
     defer releaseBuildSlot(io, &db, locks_path, a3.slot_id) catch {};
     try std.testing.expectEqual(@as(u32, 1), a3.jobs_granted);
+    try std.testing.expectEqual(@as(u32, 1), a3.effective_jobs);
 
     try std.testing.expectError(error.SlotTimeout, acquireBuildSlot(gpa, io, &db, locks_path, .{
         .owner_token = "tok-def-4",
@@ -2434,14 +2494,33 @@ test "defaultPooledJobsCap prevents single default exec from monopolizing global
     try std.testing.expectEqual(@as(u32, 9), explicit.jobs_granted);
     try releaseBuildSlot(io, &db, locks_path, explicit.slot_id);
 
-    // Explicit max_jobs_per_ws=6 overrides the global_max/2 default.
+    // Explicit max_jobs_per_ws=6 overrides the global_max/2 default and never bursts past 6.
     const capped = try acquireBuildSlot(gpa, io, &db, locks_path, .{
         .owner_token = "tok-cap-6",
         .max_jobs_per_ws = 6,
         .global_max_jobs_override = 9,
     });
     try std.testing.expectEqual(@as(u32, 6), capped.jobs_granted);
+    try std.testing.expectEqual(@as(u32, 6), capped.effective_jobs);
     try releaseBuildSlot(io, &db, locks_path, capped.slot_id);
+
+    // RAM-safe burst envelope checks:
+    // 1) 10-core, 32 GiB host (avail 11.9 GiB) -> bursts to 9 while reserving 4.
+    const p_32g = computePlannedJobs(.pooled, 9, 0, 9, null, 0, 900, .{ .total_cpus = 10, .total_ram_mb = 32768, .avail_ram_mb = 11901 }, false);
+    try std.testing.expectEqual(@as(u32, 4), p_32g.reserved);
+    try std.testing.expectEqual(@as(u32, 9), p_32g.effective);
+    // 2) 10-core, 8 GiB RAM-constrained container -> global_max=6, reserved=3, static_burst_cap=3 (zero OOM overcommit).
+    const p_8g = computePlannedJobs(.pooled, 6, 0, 6, null, 0, 900, .{ .total_cpus = 10, .total_ram_mb = 8192, .avail_ram_mb = 7000 }, false);
+    try std.testing.expectEqual(@as(u32, 3), p_8g.reserved);
+    try std.testing.expectEqual(@as(u32, 3), p_8g.effective);
+    // 3) 32 GiB host under live memory pressure (avail 5,000 MiB -> 5 jobs) -> clamps burst to 5.
+    const p_tight = computePlannedJobs(.pooled, 9, 0, 9, null, 0, 900, .{ .total_cpus = 10, .total_ram_mb = 32768, .avail_ram_mb = 5000 }, false);
+    try std.testing.expectEqual(@as(u32, 4), p_tight.reserved);
+    try std.testing.expectEqual(@as(u32, 5), p_tight.effective);
+    // 4) Low-memory throttle disables burst completely.
+    const p_low = computePlannedJobs(.pooled, 9, 0, 1, null, 0, 900, .{ .total_cpus = 10, .total_ram_mb = 32768, .avail_ram_mb = 2000 }, true);
+    try std.testing.expectEqual(@as(u32, 1), p_low.reserved);
+    try std.testing.expectEqual(@as(u32, 1), p_low.effective);
 
     // Degenerate global_max=1 still grants 1.
     const single = try acquireBuildSlot(gpa, io, &db, locks_path, .{

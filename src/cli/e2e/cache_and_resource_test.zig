@@ -683,3 +683,184 @@ test "E2E Leases & Locks: pooled vs --no-slot, live active_lease, HostEnvelope &
         .resource_lock_contended_or_reclaimed,
     });
 }
+
+test "E2E Idle Pooled Burst & Detached Async Warm Harvest: solo burst vs peer fairness, pipe-EOF immediacy, and cold-bucket create sync" {
+    const gpa = std.testing.allocator;
+    const test_bin = std.mem.span(std.c.getenv("METAFS_TEST_BIN") orelse return error.MissingMetafsTestBin);
+
+    var h = try Harness.init(gpa);
+    defer h.deinit();
+
+    var repo_id: []u8 = undefined;
+    {
+        const r = try h.runCli(&.{ "metafs", "sys", "init", "--json" });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(core.ExitCode.ok, r.code);
+        var j = try parseJsonTree(gpa, r.stdout);
+        defer j.deinit();
+        repo_id = try gpa.dupe(u8, j.value.object.get("data").?.object.get("repo_id").?.string);
+    }
+    defer gpa.free(repo_id);
+
+    try h.writeFile(
+        h.repo_root,
+        ".metafs/config.json",
+        "{\"version\":2,\"exclude_dirs\":[\"dist/\"],\"warm_dirs\":[{\"path\":\"target\",\"exclude\":[\"tmp/\"]}]}",
+    );
+
+    var host_base = try HostGitSnapshot.capture(gpa, h.io, h.repo_root, &h.env_map);
+    defer host_base.deinit(gpa);
+
+    try h.runCliOk(&.{ "metafs", "create", "w1", "--json" });
+    try h.runCliOk(&.{ "metafs", "create", "w2", "--json" });
+
+    // 1. Read live host envelope & verify `exec --dry-run` + live solo `exec` burst to RAM-safe `effective_jobs`.
+    var expected_reserved: u32 = 1;
+    var expected_effective: u32 = 1;
+    var global_max: u32 = 1;
+    {
+        const rl = try h.runCli(&.{ "metafs", "leases", "--json" });
+        defer rl.deinit(gpa);
+        try std.testing.expectEqual(core.ExitCode.ok, rl.code);
+        var jl = try parseJsonTree(gpa, rl.stdout);
+        defer jl.deinit();
+        const ld = jl.value.object.get("data").?.object;
+        global_max = @intCast(ld.get("global_max_jobs").?.integer);
+        const env_obj = ld.get("envelope").?.object;
+        const eff_cpus: u32 = @intCast(env_obj.get("effective_cpus").?.integer);
+        const max_ram: u64 = @intCast(env_obj.get("max_ram_mb").?.integer);
+        const avail_ram: u64 = @intCast(env_obj.get("avail_ram_mb").?.integer);
+        const low_mem = env_obj.get("low_mem_throttled").?.bool;
+        const planned = store.computePlannedJobs(.pooled, global_max, 0, global_max, null, 0, 900, .{
+            .total_cpus = eff_cpus,
+            .total_ram_mb = max_ram,
+            .avail_ram_mb = avail_ram,
+        }, low_mem);
+        expected_reserved = planned.reserved;
+        expected_effective = planned.effective;
+    }
+
+    {
+        const r_dry = try h.runCli(&.{ "metafs", "exec", "w1", "--dry-run", "--json", "--", "true" });
+        defer r_dry.deinit(gpa);
+        try std.testing.expectEqual(core.ExitCode.ok, r_dry.code);
+        var jd = try parseJsonTree(gpa, r_dry.stdout);
+        defer jd.deinit();
+        try std.testing.expectEqual(@as(i64, expected_effective), jd.value.object.get("data").?.object.get("build_jobs").?.integer);
+
+        var r_live = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "w1", "--", "sh", "-c", "printf '%s:%s:%s' \"$METAFS_BUILD_JOBS\" \"$CARGO_BUILD_JOBS\" \"$CMAKE_BUILD_PARALLEL_LEVEL\"",
+        });
+        defer r_live.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_live.exit_code);
+        const exp_str = try std.fmt.allocPrint(gpa, "{d}:{d}:{d}", .{ expected_effective, expected_effective, expected_effective });
+        defer gpa.free(exp_str);
+        try std.testing.expectEqualStrings(exp_str, r_live.stdout);
+
+        const r_log = try h.runCli(&.{ "metafs", "log", "w1", "--limit", "1", "--json" });
+        defer r_log.deinit(gpa);
+        var jlog = try parseJsonTree(gpa, r_log.stdout);
+        defer jlog.deinit();
+        const step0 = jlog.value.object.get("data").?.object.get("steps").?.array.items[0].object;
+        try std.testing.expectEqual(@as(i64, expected_effective), step0.get("cost").?.object.get("jobs_granted").?.integer);
+    }
+
+    // 2. While `w1` holds an active solo-burst lease, ledger `used_pooled_jobs` equals `reserved` (not `effective`),
+    //    allowing `w2` to acquire a concurrent pooled slot without `SLOT_TIMEOUT` whenever `global_max >= 2`.
+    if (global_max >= 2) {
+        const ready_file = try Dir.path.join(gpa, &.{ h.metafs_home, "burst_holder.ready" });
+        defer gpa.free(ready_file);
+        const hold_cmd = try std.fmt.allocPrint(gpa, "printf 1 > '{s}'; sleep 20", .{ready_file});
+        defer gpa.free(hold_cmd);
+        var holder = try std.process.spawn(h.io, .{
+            .argv = &.{ test_bin, "exec", "w1", "--", "/bin/sh", "-c", hold_cmd },
+            .cwd = .{ .path = h.repo_root },
+            .environ_map = &h.env_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer if (holder.id) |pid| {
+            _ = std.c.kill(pid, std.posix.SIG.TERM);
+            _ = holder.wait(h.io) catch {};
+        };
+
+        var spins: usize = 0;
+        while (spins < 300 and (Dir.cwd().statFile(h.io, ready_file, .{}) catch null) == null) : (spins += 1) {
+            try h.io.sleep(Io.Duration.fromMilliseconds(10), .awake);
+        }
+        try std.testing.expect((Dir.cwd().statFile(h.io, ready_file, .{}) catch null) != null);
+
+        var r_peer = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "w2", "--", "sh", "-c", "printf '%s' \"$METAFS_BUILD_JOBS\"",
+        });
+        defer r_peer.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_peer.exit_code);
+        const peer_jobs = try std.fmt.parseInt(u32, r_peer.stdout, 10);
+        try std.testing.expectEqual(expected_reserved, peer_jobs);
+
+        if (holder.id) |pid| _ = std.c.kill(pid, std.posix.SIG.TERM);
+        _ = try holder.wait(h.io);
+        holder.id = null;
+    }
+
+    // 3. `METAFS_WARM_HARVEST_MODE=off` skips auto-harvest; default `async` detaches cleanly with immediate pipe EOF,
+    //    and immediate `create w3` synchronizes on the cold-bucket lock to achieve a deterministic warm hit.
+    {
+        var off_env = try h.env_map.clone(gpa);
+        defer off_env.deinit();
+        try off_env.put("METAFS_WARM_HARVEST_MODE", "off");
+        var r_off = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &off_env, &.{
+            "exec", "w1", "--", "sh", "-c", "mkdir -p target/tmp && printf off-v1 > target/off.bin",
+        });
+        defer r_off.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_off.exit_code);
+
+        const r_miss = try h.runCli(&.{ "metafs", "create", "w3-dry", "--dry-run", "--json" });
+        defer r_miss.deinit(gpa);
+        var jm = try parseJsonTree(gpa, r_miss.stdout);
+        defer jm.deinit();
+        try std.testing.expectEqualStrings("miss", jm.value.object.get("data").?.object.get("warm_cache").?.array.items[0].object.get("status").?.string);
+
+        var r_async = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "w1", "--", "sh", "-c", "mkdir -p target/tmp && printf async-v1 > target/async.bin && printf skip > target/tmp/skip.bin && printf PIPE_EOF_OK",
+        });
+        defer r_async.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_async.exit_code);
+        try std.testing.expectEqualStrings("PIPE_EOF_OK", r_async.stdout);
+
+        var r_w3 = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "create", "w3", "--json" });
+        defer r_w3.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_w3.exit_code);
+        var jw3 = try parseJsonTree(gpa, r_w3.stdout);
+        defer jw3.deinit();
+        const dw3 = try assertV2OkEnvelope(jw3.value, "create");
+        try std.testing.expectEqualStrings("hit", dw3.get("warm_cache").?.array.items[0].object.get("status").?.string);
+        const w3_work = dw3.get("work_path").?.string;
+        try std.testing.expect(h.fileExists(w3_work, "target/async.bin"));
+        try std.testing.expect(!h.fileExists(w3_work, "target/tmp/skip.bin"));
+
+        // Verify in-place dehydration workflow (`snap + restore --clean-build`) removes `target` & `dist` while preserving edits.
+        try h.writeFile(w3_work, "README.md", "edited-for-review\n");
+        try h.writeFile(w3_work, "dist/bundle.js", "disposable-dist\n");
+        try h.runCliOk(&.{ "metafs", "snap", "w3", "-m", "review-ready", "--json" });
+        try h.runCliOk(&.{ "metafs", "restore", "w3", "w3@cursor", "--clean-build", "--json" });
+        try std.testing.expect(!h.fileExists(w3_work, "target"));
+        try std.testing.expect(!h.fileExists(w3_work, "dist"));
+        const survived = try h.readFile(w3_work, "README.md");
+        defer gpa.free(survived);
+        try std.testing.expectEqualStrings("edited-for-review\n", survived);
+
+        // Next pooled `exec` automatically re-hydrates `target/` from `.metafs/warm/` via `lazySeedWarmDirs`!
+        var r_rehydrate = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "w3", "--", "sh", "-c", "test \"$(cat target/async.bin)\" = async-v1",
+        });
+        defer r_rehydrate.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_rehydrate.exit_code);
+    }
+
+    try h.runCliOk(&.{ "metafs", "rm", "w3", "--discard-unexported", "--json" });
+    try h.runCliOk(&.{ "metafs", "rm", "w2", "--discard-unexported", "--json" });
+    try h.runCliOk(&.{ "metafs", "rm", "w1", "--discard-unexported", "--json" });
+    try h.assertGlobalInvariants(host_base, .{ .repo_id = repo_id });
+}

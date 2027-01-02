@@ -29,6 +29,10 @@ pub fn main(init: std.process.Init) !void {
         if (code != 0) std.process.exit(code);
         return;
     }
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "__warm-harvest")) {
+        cli.warm_cache.runInternalWarmHarvest(arena, io, args[2..]);
+        return;
+    }
 
     const code = cli.runWithEnvCode(arena, io, init.environ_map, cwd, args, stdout, stderr);
     try stdout_file_writer.flush();

@@ -10,8 +10,8 @@ Coordinate parallel coding agents via MetaFS instead of `git worktree` (see `met
 ## Four Orthogonal Dimensions
 
 - **Isolation (`Workspace` & Snapshot DAG)**: project-local `<repo>/.metafs/` (`mv <repo>` safe), two-layer `.git` barrier + `0444 ro-gitdir` one-way read-only view, zero `.git/worktrees/` or host branch pollution, strictly isolated inward (`create`/`fork`/`snap`/`restore`/`diff`/`rm`/`pin` + `exclude_dirs`), merging back to host ONLY via `export` (stacked-fork auto-promotion & 3-way `--onto head` non-revert merge).
-- **Cache (`WarmDir`)**: outside Git version truth under `.metafs/warm/dirs/<slug>/`, flowing outward across branches via CoW (`warm_dirs` + `sys warm` + exit-`0` pooled `exec` harvest) and lossily LRU-evictable (`build.warm_max_mb`).
-- **Resource (`Slot & Lease` + `HostEnvelope`)**: per-workspace `slots`/ports (`METAFS_SLOT_*`), container `domain_id`- & cgroup v2/OS `HostEnvelope`-throttled pooled build `Lease`, and dynamic `--lock <name>[:count]` (`resources`), atomically admitted at `exec` commit time or returning a fresh `SLOT_TIMEOUT` Rejection Receipt.
+- **Cache (`WarmDir`)**: outside Git version truth under `.metafs/warm/dirs/<slug>/`, flowing outward across branches via CoW (`warm_dirs` + `sys warm` + detached background exit-`0` pooled `exec` harvest) and lossily LRU-evictable (`build.warm_max_mb`).
+- **Resource (`Slot & Lease` + `HostEnvelope`)**: per-workspace `slots`/ports (`METAFS_SLOT_*`), container `domain_id`- & cgroup v2/OS `HostEnvelope`-throttled pooled build `Lease` (auto-bursting to RAM-safe `global_max_jobs` when uncontended while reserving `default_cap` for arriving peers), and dynamic `--lock <name>[:count]` (`resources`), atomically admitted at `exec` commit time or returning a fresh `SLOT_TIMEOUT` Rejection Receipt.
 - **Trajectory (`Step`)**: Markov state-transition edge (`before_digest -> act -> after_digest` + `verify_key` + `cost`), folding ~2ms zero-object-write `FastStateDigest`, local `.gitignore`d `seeds_digest` (excluding `warm_dirs`/`exclude_dirs`), cache seed provenance, and resource telemetry (`wait_ms`, `run_ms`, `cpu_ms`, `max_proc_rss_mb`) onto causal edges (`status` / `log` / `sys doctor`).
 
 ## Active Markov Control Laws (Coordinator & Workers)
@@ -50,6 +50,7 @@ Use a container/VM for untrusted code; always verify `metafs_overview` (`host_di
 ### Step 3: Verify, Land, Clean Up
 1. Call `metafs_overview` (`host_dirty_count == 0`) and inspect `metafs status <name> --json` / `metafs log <name> --json` (`here.verified`, `zero_progress_retry`).
 2. `metafs diff <name>@base..<name> --stat --json` -> `metafs export <name> --branch metafs/<name> -m "<msg>" --json` (stacked-fork auto-promotes onto exported parent; `--onto head` 3-way merges onto diverged `HEAD` or returns `EXPORT_MERGE_CONFLICT` with conflicting paths) -> `git merge --ff-only` / `git cherry-pick` -> `metafs rm <name> --json && git branch -D metafs/<name>`.
+3. **Never leave idle built workspaces resident awaiting delayed review**: export/pin and `metafs rm <name> --json` (re-materializes in `<50ms` via `metafs create <name> --from <branch|pin:...>` with CoW warm seeding), or if allocated ports/seeds must stay bound, dehydrate build directories in-place via `metafs snap <name> -m "<msg>" --json && metafs restore <name> <name>@cursor --clean-build --json`.
 
 ## External CLI Agents
 

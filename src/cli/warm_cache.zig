@@ -7,6 +7,7 @@
 //! Uses regular-file timestamps ONLY (never directory `atime`, which Linux `relatime` bumps on `readdir()`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("core");
 const store = @import("store");
 const cow = @import("cow");
@@ -69,6 +70,10 @@ pub const WarmDirManifest = struct {
     size_bytes: u64 = 0,
     updated_at_ms: i64 = 0,
     source_commit_sha: ?[]const u8 = null,
+    src_file_count: u64 = 0,
+    src_size_bytes: u64 = 0,
+    src_max_mtime_ns: i64 = 0,
+    src_meta_hash: u64 = 0,
 };
 
 pub const WarmDirSeedStatus = struct {
@@ -85,12 +90,15 @@ pub const WarmDirFingerprint = struct {
     size_bytes: u64 = 0,
     /// Max regular-file mtime only (never atime) so reads never false-trigger harvest.
     max_file_mtime_ns: i96 = 0,
+    /// Commutative 64-bit metadata digest across `(rel_path, size, mtime_ns)` for Seqlock verification.
+    meta_hash: u64 = 0,
 
     pub fn eql(self: WarmDirFingerprint, other: WarmDirFingerprint) bool {
         return self.exists == other.exists and
             self.file_count == other.file_count and
             self.size_bytes == other.size_bytes and
-            self.max_file_mtime_ns == other.max_file_mtime_ns;
+            self.max_file_mtime_ns == other.max_file_mtime_ns and
+            self.meta_hash == other.meta_hash;
     }
 };
 
@@ -140,21 +148,40 @@ const FileLruEntry = struct {
     size_bytes: u64,
 };
 
+fn mixChildPathHash(parent_hash: u64, name: []const u8) u64 {
+    return std.hash.Wyhash.hash(parent_hash ^ 0x9e3779b97f4a7c15, name);
+}
+
+fn mixFileMetaHash(path_hash: u64, size: u64, mtime_ns: i96) u64 {
+    var buf: [24]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], size, .little);
+    std.mem.writeInt(i128, buf[8..24], mtime_ns, .little);
+    return std.hash.Wyhash.hash(path_hash, &buf);
+}
+
+fn clampI96ToI64(v: i96) i64 {
+    if (v > std.math.maxInt(i64)) return std.math.maxInt(i64);
+    if (v < std.math.minInt(i64)) return std.math.minInt(i64);
+    return @intCast(v);
+}
+
 /// Shared iterative FD-relative directory walker (`follow_symlinks = false`, depth-capped, `DT_UNKNOWN`-safe).
-/// When `collect_lru` is false, performs zero per-file path allocations.
+/// When `files_out`, `dirs_out`, and `excludes` are empty, performs zero per-file path allocations.
 fn walkRegularFilesNoFollow(
     allocator: std.mem.Allocator,
     io: Io,
     root_dir: Dir,
+    excludes: []const []const u8,
     files_out: ?*std.ArrayList(FileLruEntry),
     dirs_out: ?*std.ArrayList([]u8),
 ) !WarmDirFingerprint {
     var out: WarmDirFingerprint = .{ .exists = true };
-    const collect_paths = files_out != null or dirs_out != null;
+    const collect_paths = files_out != null or dirs_out != null or excludes.len > 0;
     const Frame = struct {
         dir: Dir,
         owned: bool,
         rel: []u8,
+        path_hash: u64,
         iter: Dir.Iterator,
         depth: usize,
     };
@@ -170,6 +197,7 @@ fn walkRegularFilesNoFollow(
         .dir = root_dir,
         .owned = false,
         .rel = if (collect_paths) try allocator.dupe(u8, "") else &.{},
+        .path_hash = 0,
         .iter = root_dir.iterate(),
         .depth = 0,
     });
@@ -192,6 +220,7 @@ fn walkRegularFilesNoFollow(
 
         const parent_dir = stack.items[idx].dir;
         const cur_depth = stack.items[idx].depth;
+        const child_hash = mixChildPathHash(stack.items[idx].path_hash, entry.name);
         var kind = entry.kind;
         var st_opt: ?Io.File.Stat = null;
         if (kind == .unknown) {
@@ -210,6 +239,10 @@ fn walkRegularFilesNoFollow(
                     try std.fmt.allocPrint(allocator, "{s}/{s}", .{ stack.items[idx].rel, entry.name }))
             else
                 &.{};
+            if (excludes.len > 0 and core.policy_match.matchesAnyPattern(rel_child, excludes)) {
+                allocator.free(rel_child);
+                continue;
+            }
             errdefer if (collect_paths) allocator.free(rel_child);
             const child_dir = parent_dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch {
                 if (collect_paths) allocator.free(rel_child);
@@ -221,9 +254,18 @@ fn walkRegularFilesNoFollow(
                 cd.close(io);
             };
             if (dirs_out) |do| try do.append(allocator, try allocator.dupe(u8, rel_child));
-            try stack.append(allocator, .{ .dir = child_dir, .owned = true, .rel = rel_child, .iter = child_dir.iterate(), .depth = cur_depth + 1 });
+            try stack.append(allocator, .{ .dir = child_dir, .owned = true, .rel = rel_child, .path_hash = child_hash, .iter = child_dir.iterate(), .depth = cur_depth + 1 });
             child_pushed = true;
         } else if (kind == .file) {
+            var rel_file_opt: ?[]u8 = null;
+            defer if (rel_file_opt) |rf| allocator.free(rf);
+            if (excludes.len > 0 or files_out != null) {
+                rel_file_opt = if (stack.items[idx].rel.len == 0)
+                    try allocator.dupe(u8, entry.name)
+                else
+                    try std.fmt.allocPrint(allocator, "{s}/{s}", .{ stack.items[idx].rel, entry.name });
+                if (excludes.len > 0 and core.policy_match.matchesAnyPattern(rel_file_opt.?, excludes)) continue;
+            }
             const st = st_opt orelse (parent_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue);
             if (st.kind != .file) continue;
             out.file_count +|= 1;
@@ -231,23 +273,26 @@ fn walkRegularFilesNoFollow(
             if (out.file_count == 1 or st.mtime.nanoseconds > out.max_file_mtime_ns) {
                 out.max_file_mtime_ns = st.mtime.nanoseconds;
             }
+            out.meta_hash +%= mixFileMetaHash(child_hash, st.size, st.mtime.nanoseconds);
             if (files_out) |fo| {
-                const rel_child = if (stack.items[idx].rel.len == 0)
-                    try allocator.dupe(u8, entry.name)
-                else
-                    try std.fmt.allocPrint(allocator, "{s}/{s}", .{ stack.items[idx].rel, entry.name });
-                errdefer allocator.free(rel_child);
-                try fo.append(allocator, .{ .rel_path = rel_child, .last_used_ns = statLastUsedNs(st), .size_bytes = st.size });
+                const rel_owned = rel_file_opt.?;
+                rel_file_opt = null;
+                errdefer allocator.free(rel_owned);
+                try fo.append(allocator, .{ .rel_path = rel_owned, .last_used_ns = statLastUsedNs(st), .size_bytes = st.size });
             }
         }
     }
     return out;
 }
 
-pub fn snapshotWarmDirStats(allocator: std.mem.Allocator, io: Io, root_path: []const u8) WarmDirFingerprint {
+pub fn snapshotWarmDirStatsWithExcludes(allocator: std.mem.Allocator, io: Io, root_path: []const u8, excludes: []const []const u8) WarmDirFingerprint {
     var root_dir = Dir.cwd().openDir(io, root_path, .{ .iterate = true, .follow_symlinks = false }) catch return .{};
     defer root_dir.close(io);
-    return walkRegularFilesNoFollow(allocator, io, root_dir, null, null) catch .{};
+    return walkRegularFilesNoFollow(allocator, io, root_dir, excludes, null, null) catch .{};
+}
+
+pub fn snapshotWarmDirStats(allocator: std.mem.Allocator, io: Io, root_path: []const u8) WarmDirFingerprint {
+    return snapshotWarmDirStatsWithExcludes(allocator, io, root_path, &.{});
 }
 
 pub fn pruneDirToBudget(allocator: std.mem.Allocator, io: Io, root_dir: []const u8, max_bytes: u64) !u64 {
@@ -270,7 +315,7 @@ pub fn pruneDirToBudget(allocator: std.mem.Allocator, io: Io, root_dir: []const 
         all_dirs.deinit(allocator);
     }
 
-    const stats = try walkRegularFilesNoFollow(allocator, io, root_handle, &files, &all_dirs);
+    const stats = try walkRegularFilesNoFollow(allocator, io, root_handle, &.{}, &files, &all_dirs);
     var total = stats.size_bytes;
     if (total <= max_bytes) return total;
 
@@ -391,6 +436,10 @@ fn readValidManifest(allocator: std.mem.Allocator, io: Io, bucket_dir: []const u
         .size_bytes = parsed.value.size_bytes,
         .updated_at_ms = parsed.value.updated_at_ms,
         .source_commit_sha = if (parsed.value.source_commit_sha) |s| (allocator.dupe(u8, s) catch null) else null,
+        .src_file_count = parsed.value.src_file_count,
+        .src_size_bytes = parsed.value.src_size_bytes,
+        .src_max_mtime_ns = parsed.value.src_max_mtime_ns,
+        .src_meta_hash = parsed.value.src_meta_hash,
     };
 }
 
@@ -538,6 +587,7 @@ fn seedSingleWarmDir(
     allocator: std.mem.Allocator,
     io: Io,
     warm_root: []const u8,
+    locks_dir_opt: ?[]const u8,
     work_path: []const u8,
     norm: []const u8,
     path_label: []const u8,
@@ -560,7 +610,22 @@ fn seedSingleWarmDir(
     const bucket_dir = try Dir.path.join(allocator, &.{ warm_root, slug });
     defer allocator.free(bucket_dir);
 
-    var man = readValidManifest(allocator, io, bucket_dir, norm) orelse
+    var man_opt = readValidManifest(allocator, io, bucket_dir, norm);
+    if (man_opt == null and !dry_run) {
+        if (locks_dir_opt) |ld| {
+            if (warmDirLockName(allocator, slug) catch null) |lname| {
+                defer allocator.free(lname);
+                if (store.NodeLock.isLockedByAnotherReadOnly(io, ld, lname)) {
+                    if (store.NodeLock.acquire(io, ld, lname) catch null) |lk_val| {
+                        var lk = lk_val;
+                        lk.release();
+                        man_opt = readValidManifest(allocator, io, bucket_dir, norm);
+                    }
+                }
+            }
+        }
+    }
+    var man = man_opt orelse
         return .{ .path = path_label, .status = "miss", .reason = "no_warm_cache" };
     const age_ms: u64 = if (now_ms > man.updated_at_ms) @intCast(now_ms - man.updated_at_ms) else 0;
     const size_bytes = man.size_bytes;
@@ -610,6 +675,8 @@ pub fn probeAndSeedWarmDirs(
     const out = try allocator.alloc(WarmDirSeedStatus, warm_dirs.len);
     const warm_root = try warmDirsRootPath(allocator, repo_store);
     defer allocator.free(warm_root);
+    const locks_dir_opt = if (!dry_run) (store.projectLocksDir(allocator, repo_store) catch null) else null;
+    defer if (locks_dir_opt) |ld| allocator.free(ld);
     const now_ms: i64 = cmd_ctx.nowMs(io);
 
     for (warm_dirs, 0..) |wd, i| {
@@ -630,7 +697,7 @@ pub fn probeAndSeedWarmDirs(
                 }
             }
         }
-        out[i] = try seedSingleWarmDir(allocator, io, warm_root, work_path, norm, path_owned, backend, dry_run, false, now_ms);
+        out[i] = try seedSingleWarmDir(allocator, io, warm_root, locks_dir_opt, work_path, norm, path_owned, backend, dry_run, false, now_ms);
     }
     return out;
 }
@@ -699,11 +766,13 @@ pub fn lazySeedWarmDirsWithReport(
         return .{ .items = out, .seed_ms = @max(@as(i64, 0), cmd_ctx.nowMs(io) - t0), .seed_json = encodeWarmSeedJson(allocator, out) catch null };
     };
     defer allocator.free(warm_root);
+    const locks_dir_opt = store.projectLocksDir(allocator, repo_store) catch null;
+    defer if (locks_dir_opt) |ld| allocator.free(ld);
     const now_ms: i64 = cmd_ctx.nowMs(io);
 
     for (warm_dirs, 0..) |wd, i| {
         const norm = core.normalizeConfigRelPath(wd.path);
-        out[i] = seedSingleWarmDir(allocator, io, warm_root, work_path, norm, norm, backend, false, true, now_ms) catch
+        out[i] = seedSingleWarmDir(allocator, io, warm_root, locks_dir_opt, work_path, norm, norm, backend, false, true, now_ms) catch
             .{ .path = norm, .status = "error", .reason = "slug_failed" };
     }
     return .{
@@ -725,26 +794,6 @@ pub fn lazySeedWarmDirs(
     rep.deinit(allocator);
 }
 
-pub fn captureWarmDirFingerprints(
-    allocator: std.mem.Allocator,
-    io: Io,
-    work_path: []const u8,
-    warm_dirs: []const core.WarmDirConfig,
-) ![]WarmDirFingerprint {
-    if (warm_dirs.len == 0) return &.{};
-    const out = try allocator.alloc(WarmDirFingerprint, warm_dirs.len);
-    for (warm_dirs, 0..) |wd, i| {
-        const norm = core.normalizeConfigRelPath(wd.path);
-        var target = resolveContainedWorkTarget(allocator, io, work_path, norm, false) catch {
-            out[i] = .{};
-            continue;
-        };
-        defer target.deinit(allocator);
-        out[i] = snapshotWarmDirStats(allocator, io, target.full_path);
-    }
-    return out;
-}
-
 fn harvestOneWarmDir(
     allocator: std.mem.Allocator,
     io: Io,
@@ -756,7 +805,6 @@ fn harvestOneWarmDir(
     global_max_mb: u64,
     backend: cow.CowBackend,
     blocking_lock: bool,
-    known_src_size_bytes: ?u64,
 ) !bool {
     const norm = core.normalizeConfigRelPath(wd.path);
     var target = resolveContainedWorkTarget(allocator, io, work_path, norm, false) catch |err| switch (err) {
@@ -777,6 +825,7 @@ fn harvestOneWarmDir(
     const lock_name = try warmDirLockName(allocator, slug);
     defer allocator.free(lock_name);
 
+    // Acquire per-slug lock BEFORE walking inodes so concurrent harvests never trigger lstat storms.
     var lock_guard: store.NodeLock = if (blocking_lock)
         try store.NodeLock.acquire(io, locks_dir, lock_name)
     else
@@ -788,11 +837,35 @@ fn harvestOneWarmDir(
     try Dir.cwd().createDirPath(io, warm_root);
     const canon_warm_root = try commands.realPathOwned(allocator, io, warm_root);
     defer allocator.free(canon_warm_root);
+    const final_dir = try Dir.path.join(allocator, &.{ canon_warm_root, slug });
+    defer allocator.free(final_dir);
+
+    const fp_before = snapshotWarmDirStatsWithExcludes(allocator, io, src_dir, wd.exclude);
+    if (!fp_before.exists) return false;
+    const fp_mtime_i64 = clampI96ToI64(fp_before.max_file_mtime_ns);
+    if (!blocking_lock) {
+        if (fp_before.file_count == 0) return false;
+        if (readValidManifest(allocator, io, final_dir, norm)) |man_val| {
+            var man = man_val;
+            defer freeManifest(allocator, &man);
+            if (man.src_file_count > 0 or man.src_meta_hash != 0) {
+                if (man.src_file_count == fp_before.file_count and
+                    man.src_size_bytes == fp_before.size_bytes and
+                    man.src_max_mtime_ns == fp_mtime_i64 and
+                    man.src_meta_hash == fp_before.meta_hash)
+                {
+                    return false;
+                }
+                if (fp_mtime_i64 < man.src_max_mtime_ns) {
+                    return false;
+                }
+            }
+        }
+    }
 
     const fs_probe = try backend.probeSameFs(src_dir, canon_warm_root);
     if (!fs_probe.same_fs or fs_probe.cow_capability == .copy_fallback) {
-        const src_size = known_src_size_bytes orelse snapshotWarmDirStats(allocator, io, src_dir).size_bytes;
-        if (src_size > 256 * mib_bytes) return false;
+        if (fp_before.size_bytes > 256 * mib_bytes) return false;
     }
 
     const pid = std.c.getpid();
@@ -818,14 +891,18 @@ fn harvestOneWarmDir(
     defer allocator.free(staged_data);
     _ = try backend.cloneTree(allocator, src_dir, staged_data, &pol);
 
+    // Seqlock verification: abort promotion if a concurrent command mutated/deleted `src_dir` mid-clone.
+    if (!blocking_lock) {
+        const fp_after = snapshotWarmDirStatsWithExcludes(allocator, io, src_dir, wd.exclude);
+        if (!fp_after.exists or !fp_after.eql(fp_before)) return false;
+    }
+
     const effective_max_mb: u64 = if (wd.max_mb > 0) wd.max_mb else global_max_mb;
     const max_bytes = std.math.mul(u64, effective_max_mb, mib_bytes) catch std.math.maxInt(u64);
-    const final_size: u64 = if (known_src_size_bytes) |ks| blk: {
-        if (max_bytes == 0 or ks <= max_bytes) {
-            break :blk if (wd.exclude.len == 0) ks else snapshotWarmDirStats(allocator, io, staged_data).size_bytes;
-        }
-        break :blk try pruneDirToBudget(allocator, io, staged_data, max_bytes);
-    } else try pruneDirToBudget(allocator, io, staged_data, max_bytes);
+    const final_size: u64 = if (max_bytes == 0 or fp_before.size_bytes <= max_bytes)
+        fp_before.size_bytes
+    else
+        try pruneDirToBudget(allocator, io, staged_data, max_bytes);
 
     const mbytes = try std.json.Stringify.valueAlloc(allocator, WarmDirManifest{
         .schema_version = warm_manifest_schema,
@@ -833,14 +910,16 @@ fn harvestOneWarmDir(
         .size_bytes = final_size,
         .updated_at_ms = cmd_ctx.nowMs(io),
         .source_commit_sha = source_commit_sha,
+        .src_file_count = fp_before.file_count,
+        .src_size_bytes = fp_before.size_bytes,
+        .src_max_mtime_ns = fp_mtime_i64,
+        .src_meta_hash = fp_before.meta_hash,
     }, .{});
     defer allocator.free(mbytes);
     const mpath = try Dir.path.join(allocator, &.{ tmp_dir, "manifest.json" });
     defer allocator.free(mpath);
     try Dir.cwd().writeFile(io, .{ .sub_path = mpath, .data = mbytes });
 
-    const final_dir = try Dir.path.join(allocator, &.{ canon_warm_root, slug });
-    defer allocator.free(final_dir);
     const old_name = try std.fmt.allocPrint(allocator, ".old-{s}-{d}-{d}", .{ slug, pid, seq });
     defer allocator.free(old_name);
     const old_dir = try Dir.path.join(allocator, &.{ canon_warm_root, old_name });
@@ -867,7 +946,19 @@ fn harvestOneWarmDir(
     return true;
 }
 
-pub fn autoHarvestWarmDirs(
+extern "c" fn setsid() std.c.pid_t;
+extern "c" fn waitpid(pid: std.c.pid_t, status: ?*c_int, options: c_int) std.c.pid_t;
+
+fn closeInheritedFdsFrom3() void {
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.syscall3(.close_range, 3, ~@as(usize, 0), 0);
+        if (std.os.linux.errno(rc) == .SUCCESS) return;
+    }
+    var fd: c_int = 3;
+    while (fd < 1024) : (fd += 1) _ = std.c.close(fd);
+}
+
+pub fn autoHarvestWarmDirsSync(
     allocator: std.mem.Allocator,
     io: Io,
     repo_store: []const u8,
@@ -875,19 +966,158 @@ pub fn autoHarvestWarmDirs(
     work_path: []const u8,
     source_commit_sha: ?[]const u8,
     warm_dirs: []const core.WarmDirConfig,
-    pre_stats: []const WarmDirFingerprint,
     global_max_mb: u64,
     backend: cow.CowBackend,
 ) void {
-    for (warm_dirs, 0..) |wd, i| {
+    for (warm_dirs) |wd| {
+        _ = harvestOneWarmDir(allocator, io, repo_store, locks_dir, work_path, source_commit_sha, wd, global_max_mb, backend, false) catch {};
+    }
+}
+
+fn hasAnyUnlockedPresentWarmDir(
+    allocator: std.mem.Allocator,
+    io: Io,
+    locks_dir: []const u8,
+    work_path: []const u8,
+    warm_dirs: []const core.WarmDirConfig,
+) bool {
+    for (warm_dirs) |wd| {
         const norm = core.normalizeConfigRelPath(wd.path);
         var target = resolveContainedWorkTarget(allocator, io, work_path, norm, false) catch continue;
         defer target.deinit(allocator);
-        const post = snapshotWarmDirStats(allocator, io, target.full_path);
-        if (!post.exists or post.file_count == 0) continue;
-        if (i < pre_stats.len and post.eql(pre_stats[i])) continue;
-        _ = harvestOneWarmDir(allocator, io, repo_store, locks_dir, work_path, source_commit_sha, wd, global_max_mb, backend, false, post.size_bytes) catch {};
+        const st = Dir.cwd().statFile(io, target.full_path, .{ .follow_symlinks = false }) catch continue;
+        if (st.kind != .directory) continue;
+        const slug = warmDirSlug(allocator, norm) catch continue;
+        defer allocator.free(slug);
+        const lock_name = warmDirLockName(allocator, slug) catch continue;
+        defer allocator.free(lock_name);
+        if (!store.NodeLock.isLockedByAnotherReadOnly(io, locks_dir, lock_name)) return true;
     }
+    return false;
+}
+
+pub fn autoHarvestWarmDirs(
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    repo_store: []const u8,
+    locks_dir: []const u8,
+    work_path: []const u8,
+    source_commit_sha: ?[]const u8,
+    warm_dirs: []const core.WarmDirConfig,
+    global_max_mb: u64,
+    backend: cow.CowBackend,
+) void {
+    if (warm_dirs.len == 0) return;
+    const mode = environ_map.get("METAFS_WARM_HARVEST_MODE") orelse "async";
+    if (std.ascii.eqlIgnoreCase(mode, "off")) return;
+    if (comptime builtin.is_test) {
+        autoHarvestWarmDirsSync(allocator, io, repo_store, locks_dir, work_path, source_commit_sha, warm_dirs, global_max_mb, backend);
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(mode, "sync") or (builtin.os.tag != .macos and builtin.os.tag != .linux)) {
+        autoHarvestWarmDirsSync(allocator, io, repo_store, locks_dir, work_path, source_commit_sha, warm_dirs, global_max_mb, backend);
+        return;
+    }
+    if (!hasAnyUnlockedPresentWarmDir(allocator, io, locks_dir, work_path, warm_dirs)) return;
+
+    const self_exe = git_shim.resolveCanonSelfExe(allocator, io) catch return;
+    defer allocator.free(self_exe);
+    const exe_z = allocator.dupeZ(u8, self_exe) catch return;
+    defer allocator.free(exe_z);
+    const cmd_z = allocator.dupeZ(u8, "__warm-harvest") catch return;
+    defer allocator.free(cmd_z);
+    const store_z = allocator.dupeZ(u8, repo_store) catch return;
+    defer allocator.free(store_z);
+    const locks_z = allocator.dupeZ(u8, locks_dir) catch return;
+    defer allocator.free(locks_z);
+    const work_z = allocator.dupeZ(u8, work_path) catch return;
+    defer allocator.free(work_z);
+    const sha_z = allocator.dupeZ(u8, source_commit_sha orelse "") catch return;
+    defer allocator.free(sha_z);
+    const max_mb_z = std.fmt.allocPrintSentinel(allocator, "{d}", .{global_max_mb}, 0) catch return;
+    defer allocator.free(max_mb_z);
+    const wds_json = std.json.Stringify.valueAlloc(allocator, warm_dirs, .{}) catch return;
+    defer allocator.free(wds_json);
+    const wds_z = allocator.dupeZ(u8, wds_json) catch return;
+    defer allocator.free(wds_z);
+
+    var argv_ptrs: [8:null]?[*:0]const u8 = .{
+        exe_z.ptr,
+        cmd_z.ptr,
+        store_z.ptr,
+        locks_z.ptr,
+        work_z.ptr,
+        sha_z.ptr,
+        max_mb_z.ptr,
+        wds_z.ptr,
+    };
+
+    const keep_keys = [_][]const u8{ "PATH", "HOME", "METAFS_HOME", "TMPDIR" };
+    var env_strs: [keep_keys.len]?[:0]u8 = .{ null, null, null, null };
+    defer for (env_strs) |es| if (es) |s| allocator.free(s);
+    var env_n: usize = 0;
+    for (keep_keys, 0..) |k, idx| {
+        if (environ_map.get(k)) |v| {
+            if (std.fmt.allocPrintSentinel(allocator, "{s}={s}", .{ k, v }, 0) catch null) |pz| {
+                env_strs[idx] = pz;
+                env_n += 1;
+            }
+        }
+    }
+    const env_ptrs = allocator.allocSentinel(?[*:0]const u8, env_n, null) catch return;
+    defer allocator.free(env_ptrs);
+    var write_i: usize = 0;
+    for (env_strs) |es| if (es) |pz| {
+        env_ptrs[write_i] = pz.ptr;
+        write_i += 1;
+    };
+
+    const pid1 = std.c.fork();
+    if (pid1 < 0) return;
+    if (pid1 == 0) {
+        _ = setsid();
+        _ = std.c.chdir("/");
+        const null_flags: std.c.O = .{ .ACCMODE = .RDWR };
+        const devnull = std.c.open("/dev/null", null_flags);
+        if (devnull >= 0) {
+            _ = std.c.dup2(devnull, 0);
+            _ = std.c.dup2(devnull, 1);
+            _ = std.c.dup2(devnull, 2);
+            if (devnull > 2) _ = std.c.close(devnull);
+        }
+        closeInheritedFdsFrom3();
+        const pid2 = std.c.fork();
+        if (pid2 != 0) std.c._exit(0);
+        _ = std.c.execve(exe_z.ptr, &argv_ptrs, env_ptrs.ptr);
+        std.c._exit(0);
+    }
+    var st: c_int = 0;
+    while (true) {
+        const w = waitpid(pid1, &st, 0);
+        if (w < 0 and std.c.errno(w) == .INTR) continue;
+        break;
+    }
+}
+
+pub fn runInternalWarmHarvest(allocator: std.mem.Allocator, io: Io, harvest_args: []const [:0]const u8) void {
+    if (harvest_args.len != 6) return;
+    const repo_store: []const u8 = harvest_args[0];
+    const locks_dir: []const u8 = harvest_args[1];
+    const work_path: []const u8 = harvest_args[2];
+    const sha_raw: []const u8 = harvest_args[3];
+    const max_mb = std.fmt.parseInt(u64, harvest_args[4], 10) catch return;
+    const wds_raw: []const u8 = harvest_args[5];
+    if (!Dir.path.isAbsolute(repo_store) or !Dir.path.isAbsolute(locks_dir) or !Dir.path.isAbsolute(work_path)) return;
+
+    var parsed = std.json.parseFromSlice([]const core.WarmDirConfig, allocator, wds_raw, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return;
+    defer parsed.deinit();
+
+    const sha_opt: ?[]const u8 = if (sha_raw.len > 0) sha_raw else null;
+    autoHarvestWarmDirsSync(allocator, io, repo_store, locks_dir, work_path, sha_opt, parsed.value, max_mb, cow.nativeBackend());
 }
 
 fn finishWarmHarvestAndEmit(
@@ -914,7 +1144,7 @@ fn finishWarmHarvestAndEmit(
     defer harvested.deinit(a);
     if (!interrupted) {
         for (cfg.warm_dirs) |wd| {
-            const did = harvestOneWarmDir(a, env.io, ctx.repo_store, ctx.locks_dir, work_dir, source_commit_sha, wd, cfg.build.warm_max_mb, backend, true, null) catch false;
+            const did = harvestOneWarmDir(a, env.io, ctx.repo_store, ctx.locks_dir, work_dir, source_commit_sha, wd, cfg.build.warm_max_mb, backend, true) catch false;
             if (did) harvested.append(a, core.normalizeConfigRelPath(wd.path)) catch {};
         }
     }
@@ -1181,8 +1411,6 @@ test "warm_dirs lifecycle: harvest -> seed on create -> lazy seed -> skip unchan
     try Dir.cwd().createDirPath(io, ws2);
 
     const wds = [_]core.WarmDirConfig{.{ .path = "target", .exclude = &.{"debug/incremental"} }};
-    const pre = try captureWarmDirFingerprints(gpa, io, ws1, &wds);
-    defer gpa.free(pre);
 
     const inc_dir = try Dir.path.join(gpa, &.{ ws1, "target", "debug", "incremental" });
     defer gpa.free(inc_dir);
@@ -1195,7 +1423,19 @@ test "warm_dirs lifecycle: harvest -> seed on create -> lazy seed -> skip unchan
     try Dir.cwd().writeFile(io, .{ .sub_path = dropped_f, .data = "inc" });
 
     const backend = cow.nativeBackend();
-    autoHarvestWarmDirs(gpa, io, repo_store, locks_dir, ws1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &wds, pre, 1024, backend);
+    autoHarvestWarmDirsSync(gpa, io, repo_store, locks_dir, ws1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &wds, 1024, backend);
+
+    // Unchanged source (even with excluded files modified) skips redundant cloneTree via manifest fingerprint.
+    try Dir.cwd().writeFile(io, .{ .sub_path = dropped_f, .data = "inc-mutated" });
+    try std.testing.expect(!(try harvestOneWarmDir(gpa, io, repo_store, locks_dir, ws1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", wds[0], 1024, backend, false)));
+
+    // Same-size overwrite with identical mtime on a non-max file changes `meta_hash` and re-harvests!
+    const kept_f2 = try Dir.path.join(gpa, &.{ ws1, "target", "debug", "older.rlib" });
+    defer gpa.free(kept_f2);
+    try Dir.cwd().writeFile(io, .{ .sub_path = kept_f2, .data = "aaaa" });
+    try Dir.cwd().setTimestamps(io, kept_f2, .{ .access_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) }, .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) } });
+    try std.testing.expect(try harvestOneWarmDir(gpa, io, repo_store, locks_dir, ws1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", wds[0], 1024, backend, false));
+    try std.testing.expect(!(try harvestOneWarmDir(gpa, io, repo_store, locks_dir, ws1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", wds[0], 1024, backend, false)));
 
     var owned_strs: std.ArrayList([]u8) = .empty;
     defer {

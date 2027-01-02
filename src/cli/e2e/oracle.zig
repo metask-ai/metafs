@@ -111,6 +111,23 @@ pub const Harness = struct {
     }
 
     pub fn deinit(self: *Harness) void {
+        if (Dir.path.join(self.allocator, &.{ self.repo_root, ".metafs", "locks" }) catch null) |locks_dir| {
+            defer self.allocator.free(locks_dir);
+            if (Dir.cwd().openDir(self.io, locks_dir, .{ .iterate = true, .follow_symlinks = false }) catch null) |ld_val| {
+                var ld = ld_val;
+                defer ld.close(self.io);
+                var it = ld.iterate();
+                while (it.next(self.io) catch null) |entry| {
+                    if (std.mem.startsWith(u8, entry.name, "warm-dir-") and std.mem.endsWith(u8, entry.name, ".lock")) {
+                        const stem = entry.name[0 .. entry.name.len - ".lock".len];
+                        if (store.NodeLock.acquire(self.io, locks_dir, stem) catch null) |lk_val| {
+                            var lk = lk_val;
+                            lk.release();
+                        }
+                    }
+                }
+            }
+        }
         self.env_map.deinit();
         self.allocator.free(self.repo_root);
         self.allocator.free(self.metafs_home);
