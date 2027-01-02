@@ -72,13 +72,13 @@ Trace_RawFaultInject ==
        /\ leases' = [leases EXCEPT
               ![tok] = IF e.lease_jobs > 0
                        THEN [active |-> TRUE, domain |-> e.domain, mode |-> "pooled",
-                             jobs |-> e.lease_jobs, lockHeld |-> e.lock_held,
+                             jobs |-> e.lease_jobs, effJobs |-> e.lease_jobs, lockHeld |-> e.lock_held,
                              wrapperAlive |-> TRUE, pgidBound |-> FALSE,
                              childAlive |-> FALSE, procProbe |-> "dead"]
                        ELSE EmptyLease(tok),
               !["tf"] = IF e.foreign_active
                         THEN [active |-> TRUE, domain |-> "d2", mode |-> "pooled",
-                              jobs |-> MaxJobs, lockHeld |-> FALSE,
+                              jobs |-> MaxJobs, effJobs |-> MaxJobs, lockHeld |-> FALSE,
                               wrapperAlive |-> FALSE, pgidBound |-> FALSE,
                               childAlive |-> FALSE, procProbe |-> "dead"]
                         ELSE EmptyLease("tf")]

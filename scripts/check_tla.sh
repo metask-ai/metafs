@@ -127,7 +127,60 @@ else
   )
 fi
 
+run_burst_witness_and_counterexample_checks() {
+  local tmp_w
+  tmp_w="$(mktemp -d)"
+  trap 'rm -rf "$tmp_w"' RETURN
+
+  cp "$ROOT_DIR/specs/tla/MetaFSResourcePlane.tla" "$tmp_w/MetaFSResourcePlane.tla"
+  cp "$ROOT_DIR/specs/tla/MetaFSResourcePlane.cfg" "$tmp_w/MetaFSResourcePlane.cfg"
+
+  local base_const
+  base_const="$(sed -n '/^SPECIFICATION/,/^INVARIANTS/{ /^INVARIANTS/d; p; }' "$tmp_w/MetaFSResourcePlane.cfg")"
+
+  echo "=== Verifying MetaFSResourcePlane Reachability Witnesses & Forbidden-Behavior Counterexample ==="
+  for inv in WitnessNoIdleBurstEverFires WitnessNoOpportunisticOvercommit; do
+    printf '%s\nINVARIANT %s\n' "$base_const" "$inv" > "$tmp_w/${inv}.cfg"
+    set +e
+    local out
+    out="$(java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -noGenerateSpecTE -metadir "$tmp_w/m_${inv}" -config "$tmp_w/${inv}.cfg" "$tmp_w/MetaFSResourcePlane.tla" 2>&1)"
+    local rc=$?
+    set -e
+    if [[ "$rc" -eq 0 ]] || ! grep -q "Invariant ${inv} is violated" <<<"$out"; then
+      echo "ERROR: expected reachability witness violation for ${inv}, but TLC returned rc=${rc}" >&2
+      echo "$out" >&2
+      exit 1
+    fi
+    echo "  Witness confirmed: ${inv} violated as expected (reachable)."
+  done
+
+  python3 - "$tmp_w/MetaFSResourcePlane.tla" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+old = "ELSE IF allowBurst /\\ used = 0 THEN MaxJobs"
+new = "ELSE IF allowBurst THEN MaxJobs"
+assert old in txt, "missing burst guard in MetaFSResourcePlane.tla"
+p.write_text(txt.replace(old, new, 1), encoding="utf-8")
+PY
+
+  set +e
+  local mut_out
+  mut_out="$(java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -noGenerateSpecTE -metadir "$tmp_w/m_mut" -config "$tmp_w/MetaFSResourcePlane.cfg" "$tmp_w/MetaFSResourcePlane.tla" 2>&1)"
+  local mut_rc=$?
+  set -e
+  if [[ "$mut_rc" -eq 0 ]] || ! grep -q "Invariant IdleBurstBoundedOvercommit is violated" <<<"$mut_out"; then
+    echo "ERROR: mutated multi-burster spec did not violate IdleBurstBoundedOvercommit (rc=${mut_rc})" >&2
+    echo "$mut_out" >&2
+    exit 1
+  fi
+  echo "  Counterexample confirmed: removing used=0 burst guard violates IdleBurstBoundedOvercommit."
+}
+
 for spec in "${SPECS[@]}"; do
   run_spec "$spec"
+  if [[ "$spec" == "MetaFSResourcePlane" ]]; then
+    run_burst_witness_and_counterexample_checks
+  fi
 done
-echo "All requested TLA+ specs (${#SPECS[@]}) passed with 0 errors and 100% action coverage."
+echo "All requested TLA+ specs (${#SPECS[@]}) passed with 0 errors, verified witnesses/counterexamples, and 100% action coverage."

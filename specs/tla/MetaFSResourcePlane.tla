@@ -34,12 +34,14 @@ LeaseKeys == Tokens \cup {"tw", "tf"}  \* "tw" = sys warm ("d1"), "tf" = foreign
 
 TokenOf(r)      == IF r = "r1" THEN "t1" ELSE "t2"
 DefaultDom(tok) == IF tok = "tf" THEN "d2" ELSE "d1"
+DefaultCap      == IF MaxJobs >= 2 THEN MaxJobs \div 2 ELSE 1
 
 EmptyLease(tok) == [
     active       |-> FALSE,
     domain       |-> DefaultDom(tok),
     mode         |-> "pooled",
     jobs         |-> 0,
+    effJobs      |-> 0,
     lockHeld     |-> FALSE,
     wrapperAlive |-> FALSE,
     pgidBound    |-> FALSE,
@@ -84,12 +86,14 @@ RECURSIVE SumKeys(_, _, _)
 SumKeys(S, ls, kind) ==
     IF S = {} THEN 0
     ELSE LET k == CHOOSE x \in S : TRUE IN
-         (IF ls[k].active /\ ((kind = "jobs" /\ ls[k].mode = "pooled") \/ (kind = "locks" /\ ls[k].lockHeld))
-          THEN (IF kind = "jobs" THEN ls[k].jobs ELSE 1)
+         (IF ls[k].active /\ (((kind = "jobs" \/ kind = "eff") /\ ls[k].mode = "pooled") \/ (kind = "locks" /\ ls[k].lockHeld))
+          THEN (IF kind = "jobs" THEN ls[k].jobs ELSE IF kind = "eff" THEN ls[k].effJobs ELSE 1)
           ELSE 0) + SumKeys(S \ {k}, ls, kind)
 
-PooledJobsInDomain(d, ls) == SumKeys({k \in LeaseKeys : ls[k].domain = d}, ls, "jobs")
-LocksInDomain(d, ls)      == SumKeys({k \in LeaseKeys : ls[k].domain = d}, ls, "locks")
+PooledJobsInDomain(d, ls)          == SumKeys({k \in LeaseKeys : ls[k].domain = d}, ls, "jobs")
+EffectivePooledJobsInDomain(d, ls) == SumKeys({k \in LeaseKeys : ls[k].domain = d}, ls, "eff")
+PooledBurstersInDomain(d, ls)      == {k \in LeaseKeys : ls[k].active /\ ls[k].domain = d /\ ls[k].mode = "pooled" /\ ls[k].effJobs > ls[k].jobs}
+LocksInDomain(d, ls)               == SumKeys({k \in LeaseKeys : ls[k].domain = d}, ls, "locks")
 
 ReleaseHostToken(tok) == [i \in HostItems |-> hostAlloc[i] \ {tok}]
 ClearProjRepo(r)      == [projAlloc EXCEPT ![r] = [i \in ProjItems |-> "none"]]
@@ -134,26 +138,32 @@ CreateStep3_Ready(r) ==
 -----------------------------------------------------------------------------
 (* Exec leases (pooled, unpooled, resource_locks, PGID barrier, /proc probe) *)
 
-AcquireRepoLease(r, mode, wantLock) ==
+AcquireRepoLease(r, mode, wantLock, allowBurst) ==
     /\ gcPc = "idle"
     /\ wsState[r] = "ready" /\ opState[r] = "none"
     /\ ~IsLeaseAlive(leases[TokenOf(r)])
-    /\ LET rec == ReclaimDeadLocal(leases)
-           tok == TokenOf(r)
+    /\ LET rec  == ReclaimDeadLocal(leases)
+           tok  == TokenOf(r)
+           used == PooledJobsInDomain("d1", rec)
+           rsv  == DefaultCap
+           eff  == IF mode = "unpooled" THEN MaxJobs
+                   ELSE IF allowBurst /\ used = 0 THEN MaxJobs
+                   ELSE rsv
        IN
-       /\ (mode = "unpooled" \/ PooledJobsInDomain("d1", rec) < MaxJobs)
+       /\ (mode = "unpooled" \/ used + rsv <= MaxJobs)
        /\ (~wantLock \/ LocksInDomain("d1", rec) < LockCap)
        /\ leases' = [rec EXCEPT ![tok] = [
-              active |-> TRUE, domain |-> "d1", mode |-> mode, jobs |-> 1,
+              active |-> TRUE, domain |-> "d1", mode |-> mode, jobs |-> rsv, effJobs |-> eff,
               lockHeld |-> wantLock, wrapperAlive |-> TRUE,
               pgidBound |-> FALSE, childAlive |-> FALSE, procProbe |-> "dead"]]
     /\ UNCHANGED <<projVars, hostAlloc, warmVars, auxVars>>
 
-ExecAcquireLease(r) == AcquireRepoLease(r, "pooled", FALSE)
+ExecAcquireLease(r) == AcquireRepoLease(r, "pooled", FALSE, TRUE)
 
 ExecAcquireModeOrLock(r, mode, wantLock) ==
     /\ (mode = "unpooled" \/ wantLock)
-    /\ AcquireRepoLease(r, mode, wantLock)
+    \* When `mode = "pooled" /\ wantLock = TRUE`, `allowBurst = FALSE` also models explicit-cap / tight-RAM non-bursting admission.
+    /\ AcquireRepoLease(r, mode, wantLock, FALSE)
 
 ExecBindPgid(r) ==
     LET tok == TokenOf(r) IN
@@ -203,7 +213,7 @@ ForeignDomainAcquire(wantLock) ==
     /\ ~foreignHeld /\ ~leases["tf"].active
     /\ foreignHeld' = TRUE
     /\ leases' = [leases EXCEPT !["tf"] = [
-           active |-> TRUE, domain |-> "d2", mode |-> "pooled", jobs |-> MaxJobs,
+           active |-> TRUE, domain |-> "d2", mode |-> "pooled", jobs |-> MaxJobs, effJobs |-> MaxJobs,
            lockHeld |-> wantLock, wrapperAlive |-> FALSE,
            pgidBound |-> FALSE, childAlive |-> FALSE, procProbe |-> "dead"]]
     /\ UNCHANGED <<projVars, hostAlloc, warmStaging, orphanedStaging, gcPc, gcSawActiveLease, auxVars>>
@@ -219,10 +229,14 @@ ForeignDomainRelease ==
 
 WarmAcquireAndStage ==
     /\ gcPc = "idle" /\ warmStaging = "none" /\ ~IsLeaseAlive(leases["tw"])
-    /\ LET rec == ReclaimDeadLocal(leases) IN
-       /\ PooledJobsInDomain("d1", rec) < MaxJobs
+    /\ LET rec  == ReclaimDeadLocal(leases)
+           used == PooledJobsInDomain("d1", rec)
+           rsv  == DefaultCap
+           eff  == IF used = 0 THEN MaxJobs ELSE rsv
+       IN
+       /\ used + rsv <= MaxJobs
        /\ leases' = [rec EXCEPT !["tw"] = [
-              active |-> TRUE, domain |-> "d1", mode |-> "pooled", jobs |-> 1,
+              active |-> TRUE, domain |-> "d1", mode |-> "pooled", jobs |-> rsv, effJobs |-> eff,
               lockHeld |-> FALSE, wrapperAlive |-> TRUE,
               pgidBound |-> TRUE, childAlive |-> TRUE, procProbe |-> "live"]]
        /\ warmStaging' = "tmp"
@@ -336,7 +350,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-(* Safety Invariants (11/11) *)
+(* Safety Invariants (12/12) & Witness Predicates *)
 
 TypeOK ==
     /\ wsState \in [Repos -> WsStates] /\ opState \in [Repos -> OpStates]
@@ -344,7 +358,7 @@ TypeOK ==
     /\ hostAlloc \in [HostItems -> SUBSET Tokens]
     /\ leases \in [LeaseKeys -> [
            active : BOOLEAN, domain : Domains, mode : {"pooled", "unpooled"},
-           jobs : 0..MaxJobs, lockHeld : BOOLEAN, wrapperAlive : BOOLEAN,
+           jobs : 0..MaxJobs, effJobs : 0..MaxJobs, lockHeld : BOOLEAN, wrapperAlive : BOOLEAN,
            pgidBound : BOOLEAN, childAlive : BOOLEAN, procProbe : {"live", "dead", "indeterminate"}]]
     /\ warmStaging \in {"none", "tmp", "old"} /\ orphanedStaging \in BOOLEAN
     /\ gcPc \in {"idle", "checked"} /\ gcSawActiveLease \in BOOLEAN /\ foreignHeld \in BOOLEAN
@@ -364,6 +378,21 @@ ForeignDomainNeverReclaimedOrCounted ==
 
 PooledBudgetNeverExceededPerDomain ==
     \A d \in Domains : PooledJobsInDomain(d, leases) <= MaxJobs
+
+\* Note: `EffectivePooledJobsInDomain(d, leases)` CAN transiently exceed `MaxJobs` when a sole idle
+\* burster (`effJobs = MaxJobs, jobs = DefaultCap`) is later joined by arriving peers (`WitnessOvercommitNeg`).
+\* What the protocol DOES guarantee is at most 1 active burster per domain and bounded overcommit `<= 2*MaxJobs - DefaultCap`.
+IdleBurstBoundedOvercommit ==
+    \A d \in Domains :
+        /\ Cardinality(PooledBurstersInDomain(d, leases)) <= 1
+        /\ EffectivePooledJobsInDomain(d, leases) <= MaxJobs + (MaxJobs - DefaultCap)
+
+\* Witness predicates (expected to be VIOLATED when checked as invariants in `check_tla.sh`, proving non-vacuity):
+WitnessNoIdleBurstEverFires ==
+    \A d \in Domains : PooledBurstersInDomain(d, leases) = {}
+
+WitnessNoOpportunisticOvercommit ==
+    \A d \in Domains : EffectivePooledJobsInDomain(d, leases) <= MaxJobs
 
 ResourceLockCapacityNeverExceeded ==
     \A d \in Domains : LocksInDomain(d, leases) <= LockCap

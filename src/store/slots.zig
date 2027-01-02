@@ -664,9 +664,11 @@ pub fn computeGrantedJobs(
 }
 
 /// Computes `{ reserved, effective }` jobs for pooled/unpooled launches (`exec`, `exec --dry-run`, `sys warm`).
-/// When the host pool is completely idle (`used_pooled == 0`), `!low_mem_throttled`, and no explicit
-/// `--jobs` or `build.max_jobs_per_ws` cap is configured, lets the child burst up to RAM-safe
-/// `global_max` while reserving only `defaultPooledJobsCap` in `build_slot_leases` so arriving peers never starve.
+/// Idle burst (`effective > reserved`) is opportunistic CPU overcommit, NOT a hard sum-of-effective-jobs cap:
+/// when the domain pool is idle (`used_pooled == 0`), `!low_mem_throttled`, and no explicit `--jobs` or
+/// `build.max_jobs_per_ws` cap is set, the sole builder reserves `defaultPooledJobsCap` in `build_slot_leases`
+/// (so arriving peers never starve, transiently permitting up to `global_max + peer_reserve` effective threads)
+/// while subtracting `peer_reserve` from BOTH static `70%` RAM and live `avail_ram_mb` so memory-tight hosts do not burst.
 pub fn computePlannedJobs(
     lease_mode: LeaseMode,
     global_max: u32,
@@ -691,7 +693,8 @@ pub fn computePlannedJobs(
         const peer_reserve: u32 = global_max -| reserved;
         const static_burst_cap: u32 = static_mem_jobs -| peer_reserve;
         const live_avail_jobs: u32 = @intCast(@min(res.avail_ram_mb / denom, std.math.maxInt(u32)));
-        const ram_safe_cap: u32 = @min(static_burst_cap, live_avail_jobs);
+        const live_burst_cap: u32 = live_avail_jobs -| peer_reserve;
+        const ram_safe_cap: u32 = @min(static_burst_cap, live_burst_cap);
         break :blk @max(reserved, @min(free, ram_safe_cap));
     } else free;
     return .{ .reserved = reserved, .effective = effective };
@@ -2504,19 +2507,26 @@ test "defaultPooledJobsCap prevents single default exec from monopolizing global
     try std.testing.expectEqual(@as(u32, 6), capped.effective_jobs);
     try releaseBuildSlot(io, &db, locks_path, capped.slot_id);
 
-    // RAM-safe burst envelope checks:
-    // 1) 10-core, 32 GiB host (avail 11.9 GiB) -> bursts to 9 while reserving 4.
+    // RAM-safe burst envelope checks (reserving `peer_reserve` in BOTH static 70% RAM and live `avail_ram_mb`):
+    // 1a) 10-core, 32 GiB host with ample 14 GiB free (15 live jobs - 5 peer_reserve = 10 -> clamped to 9).
+    const p_32g_ample = computePlannedJobs(.pooled, 9, 0, 9, null, 0, 900, .{ .total_cpus = 10, .total_ram_mb = 32768, .avail_ram_mb = 14000 }, false);
+    try std.testing.expectEqual(@as(u32, 4), p_32g_ample.reserved);
+    try std.testing.expectEqual(@as(u32, 9), p_32g_ample.effective);
+    // 1b) 10-core, 32 GiB host with 11.9 GiB free (13 live jobs - 5 peer_reserve = 8 -> bursts to 8, keeping peer RAM safe).
     const p_32g = computePlannedJobs(.pooled, 9, 0, 9, null, 0, 900, .{ .total_cpus = 10, .total_ram_mb = 32768, .avail_ram_mb = 11901 }, false);
     try std.testing.expectEqual(@as(u32, 4), p_32g.reserved);
-    try std.testing.expectEqual(@as(u32, 9), p_32g.effective);
+    try std.testing.expectEqual(@as(u32, 8), p_32g.effective);
     // 2) 10-core, 8 GiB RAM-constrained container -> global_max=6, reserved=3, static_burst_cap=3 (zero OOM overcommit).
     const p_8g = computePlannedJobs(.pooled, 6, 0, 6, null, 0, 900, .{ .total_cpus = 10, .total_ram_mb = 8192, .avail_ram_mb = 7000 }, false);
     try std.testing.expectEqual(@as(u32, 3), p_8g.reserved);
     try std.testing.expectEqual(@as(u32, 3), p_8g.effective);
-    // 3) 32 GiB host under live memory pressure (avail 5,000 MiB -> 5 jobs) -> clamps burst to 5.
+    // 3) 32 GiB host under live memory pressure (avail 8,000 or 5,000 MiB <= 9 * 900 MiB) -> NO burst (effective == reserved == 4).
+    const p_tight_8k = computePlannedJobs(.pooled, 9, 0, 9, null, 0, 900, .{ .total_cpus = 10, .total_ram_mb = 32768, .avail_ram_mb = 8000 }, false);
+    try std.testing.expectEqual(@as(u32, 4), p_tight_8k.reserved);
+    try std.testing.expectEqual(@as(u32, 4), p_tight_8k.effective);
     const p_tight = computePlannedJobs(.pooled, 9, 0, 9, null, 0, 900, .{ .total_cpus = 10, .total_ram_mb = 32768, .avail_ram_mb = 5000 }, false);
     try std.testing.expectEqual(@as(u32, 4), p_tight.reserved);
-    try std.testing.expectEqual(@as(u32, 5), p_tight.effective);
+    try std.testing.expectEqual(@as(u32, 4), p_tight.effective);
     // 4) Low-memory throttle disables burst completely.
     const p_low = computePlannedJobs(.pooled, 9, 0, 1, null, 0, 900, .{ .total_cpus = 10, .total_ram_mb = 32768, .avail_ram_mb = 2000 }, true);
     try std.testing.expectEqual(@as(u32, 1), p_low.reserved);

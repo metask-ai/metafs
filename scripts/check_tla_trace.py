@@ -42,6 +42,7 @@ ALL_INVARIANTS = [
     "HostLedgerContainsZeroProjectInfo",
     "ForeignDomainNeverReclaimedOrCounted",
     "PooledBudgetNeverExceededPerDomain",
+    "IdleBurstBoundedOvercommit",
     "ResourceLockCapacityNeverExceeded",
     "NoCrossRepoResourceCollision",
     "NoProjectPoolCollision",

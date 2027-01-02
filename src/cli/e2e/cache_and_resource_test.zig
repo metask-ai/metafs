@@ -714,7 +714,63 @@ test "E2E Idle Pooled Burst & Detached Async Warm Harvest: solo burst vs peer fa
     try h.runCliOk(&.{ "metafs", "create", "w1", "--json" });
     try h.runCliOk(&.{ "metafs", "create", "w2", "--json" });
 
-    // 1. Read live host envelope & verify `exec --dry-run` + live solo `exec` burst to RAM-safe `effective_jobs`.
+    // 1. Independent black-box reference oracle (MUST NOT call `store.computePlannedJobs`!).
+    const RefOracle = struct {
+        fn expected(
+            eff_cpus: u32,
+            max_ram_mb: u64,
+            avail_ram_mb: u64,
+            used_pooled: u32,
+            req_jobs: ?u32,
+            max_per_ws: u32,
+            mem_per_job_mb: u32,
+            low_mem: bool,
+        ) struct { gmax: u32, reserved: u32, effective: u32 } {
+            const denom: u64 = if (mem_per_job_mb == 0) 1 else mem_per_job_mb;
+            const cpu_cap: u32 = if (eff_cpus > 1) eff_cpus - 1 else 1;
+            const static_jobs_u64: u64 = @max(@as(u64, 1), ((max_ram_mb * 70) / 100) / denom);
+            const static_jobs: u32 = @intCast(@min(static_jobs_u64, std.math.maxInt(u32)));
+            const gmax: u32 = @max(@as(u32, 1), @min(cpu_cap, static_jobs));
+
+            var free: u32 = gmax -| used_pooled;
+            if (low_mem) free = if (used_pooled == 0) @min(free, 1) else 0;
+            if (free == 0) return .{ .gmax = gmax, .reserved = 0, .effective = 0 };
+
+            if (req_jobs) |rj| {
+                const cap = if (max_per_ws > 0) @min(free, max_per_ws) else free;
+                const g = @max(@as(u32, 1), @min(rj, cap));
+                return .{ .gmax = gmax, .reserved = g, .effective = g };
+            }
+            const def_cap: u32 = if (max_per_ws > 0) @max(@as(u32, 1), @min(gmax, max_per_ws)) else @max(@as(u32, 1), gmax / 2);
+            const rsv: u32 = @max(@as(u32, 1), @min(free, def_cap));
+            if (used_pooled == 0 and !low_mem and max_per_ws == 0 and free > rsv) {
+                const peer_rsv: u32 = gmax -| rsv;
+                const s_burst: u32 = static_jobs -| peer_rsv;
+                const live_jobs: u32 = @intCast(@min(avail_ram_mb / denom, std.math.maxInt(u32)));
+                const l_burst: u32 = live_jobs -| peer_rsv;
+                const eff: u32 = @max(rsv, @min(free, @min(s_burst, l_burst)));
+                return .{ .gmax = gmax, .reserved = rsv, .effective = eff };
+            }
+            return .{ .gmax = gmax, .reserved = rsv, .effective = rsv };
+        }
+    };
+
+    // Cross-check reference matrix across positive & negative cases:
+    // idle burst, tight live RAM (no burst!), low-mem throttle, explicit caps, and 2nd-agent arrival.
+    {
+        const c_burst = RefOracle.expected(10, 32768, 14400, 0, null, 0, 900, false);
+        try std.testing.expectEqual(@as(u32, 4), c_burst.reserved);
+        try std.testing.expectEqual(@as(u32, 9), c_burst.effective);
+
+        const c_tight = RefOracle.expected(10, 32768, 7200, 0, null, 0, 900, false);
+        try std.testing.expectEqual(@as(u32, 4), c_tight.reserved);
+        try std.testing.expectEqual(@as(u32, 4), c_tight.effective);
+
+        const c_peer = RefOracle.expected(10, 32768, 14400, 4, null, 0, 900, false);
+        try std.testing.expectEqual(@as(u32, 4), c_peer.reserved);
+        try std.testing.expectEqual(@as(u32, 4), c_peer.effective);
+    }
+
     var expected_reserved: u32 = 1;
     var expected_effective: u32 = 1;
     var global_max: u32 = 1;
@@ -731,13 +787,10 @@ test "E2E Idle Pooled Burst & Detached Async Warm Harvest: solo burst vs peer fa
         const max_ram: u64 = @intCast(env_obj.get("max_ram_mb").?.integer);
         const avail_ram: u64 = @intCast(env_obj.get("avail_ram_mb").?.integer);
         const low_mem = env_obj.get("low_mem_throttled").?.bool;
-        const planned = store.computePlannedJobs(.pooled, global_max, 0, global_max, null, 0, 900, .{
-            .total_cpus = eff_cpus,
-            .total_ram_mb = max_ram,
-            .avail_ram_mb = avail_ram,
-        }, low_mem);
-        expected_reserved = planned.reserved;
-        expected_effective = planned.effective;
+        const ref = RefOracle.expected(eff_cpus, max_ram, avail_ram, 0, null, 0, 900, low_mem);
+        try std.testing.expectEqual(ref.gmax, global_max);
+        expected_reserved = ref.reserved;
+        expected_effective = ref.effective;
     }
 
     {
@@ -763,6 +816,28 @@ test "E2E Idle Pooled Burst & Detached Async Warm Harvest: solo burst vs peer fa
         defer jlog.deinit();
         const step0 = jlog.value.object.get("data").?.object.get("steps").?.array.items[0].object;
         try std.testing.expectEqual(@as(i64, expected_effective), step0.get("cost").?.object.get("jobs_granted").?.integer);
+
+        // Live `.metafs/config.json` `build.max_jobs_per_ws` refresh on existing workspace `w1` (must cap without recreating `w1`).
+        const cap_val: u32 = @max(@as(u32, 1), @min(global_max, 2));
+        const capped_cfg = try std.fmt.allocPrint(
+            gpa,
+            "{{\"version\":2,\"exclude_dirs\":[\"dist/\"],\"warm_dirs\":[{{\"path\":\"target\",\"exclude\":[\"tmp/\"]}}],\"build\":{{\"max_jobs_per_ws\":{d}}}}}",
+            .{cap_val},
+        );
+        defer gpa.free(capped_cfg);
+        try h.writeFile(h.repo_root, ".metafs/config.json", capped_cfg);
+        var r_cap = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{
+            "exec", "w1", "--", "sh", "-c", "printf '%s' \"$METAFS_BUILD_JOBS\"",
+        });
+        defer r_cap.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_cap.exit_code);
+        try std.testing.expectEqual(cap_val, try std.fmt.parseInt(u32, r_cap.stdout, 10));
+        // Restore uncapped config for subsequent burst test.
+        try h.writeFile(
+            h.repo_root,
+            ".metafs/config.json",
+            "{\"version\":2,\"exclude_dirs\":[\"dist/\"],\"warm_dirs\":[{\"path\":\"target\",\"exclude\":[\"tmp/\"]}]}",
+        );
     }
 
     // 2. While `w1` holds an active solo-burst lease, ledger `used_pooled_jobs` equals `reserved` (not `effective`),
@@ -828,6 +903,39 @@ test "E2E Idle Pooled Burst & Detached Async Warm Harvest: solo burst vs peer fa
         defer r_async.deinit(gpa);
         try std.testing.expectEqual(@as(u8, 0), r_async.exit_code);
         try std.testing.expectEqualStrings("PIPE_EOF_OK", r_async.stdout);
+
+        // Immediate `create w3_imm` never blocks on background harvest (`miss` or coherent `hit`, never partial!).
+        var r_imm = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "create", "w3_imm", "--json" });
+        defer r_imm.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 0), r_imm.exit_code);
+        var j_imm = try parseJsonTree(gpa, r_imm.stdout);
+        defer j_imm.deinit();
+        const d_imm = try assertV2OkEnvelope(j_imm.value, "create");
+        const imm_st = d_imm.get("warm_cache").?.array.items[0].object.get("status").?.string;
+        try std.testing.expect(std.mem.eql(u8, imm_st, "miss") or std.mem.eql(u8, imm_st, "hit"));
+        if (std.mem.eql(u8, imm_st, "hit")) {
+            const imm_work = d_imm.get("work_path").?.string;
+            try std.testing.expect(h.fileExists(imm_work, "target/async.bin"));
+            try std.testing.expect(!h.fileExists(imm_work, "target/tmp/skip.bin"));
+        }
+        try h.runCliOk(&.{ "metafs", "rm", "w3_imm", "--discard-unexported", "--json" });
+
+        // Wait for detached worker publication (`create --dry-run` takes 0 locks/sidecars), then verify deterministic `hit`.
+        var warm_ready = false;
+        var w_spins: usize = 0;
+        while (w_spins < 200) : (w_spins += 1) {
+            const r_probe = try h.runCli(&.{ "metafs", "create", "w3-probe", "--dry-run", "--json" });
+            defer r_probe.deinit(gpa);
+            var jp = try parseJsonTree(gpa, r_probe.stdout);
+            defer jp.deinit();
+            const pst = jp.value.object.get("data").?.object.get("warm_cache").?.array.items[0].object.get("status").?.string;
+            if (std.mem.eql(u8, pst, "hit")) {
+                warm_ready = true;
+                break;
+            }
+            try h.io.sleep(Io.Duration.fromMilliseconds(10), .awake);
+        }
+        try std.testing.expect(warm_ready);
 
         var r_w3 = try runMetafsSubproc(gpa, h.io, test_bin, h.repo_root, &h.env_map, &.{ "create", "w3", "--json" });
         defer r_w3.deinit(gpa);

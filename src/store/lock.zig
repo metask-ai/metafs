@@ -61,6 +61,13 @@ pub const NodeLock = struct {
         return .{ .file = file, .io = io, .locked = true };
     }
 
+    pub fn acquireShared(io: std.Io, locks_dir: []const u8, node_id: []const u8) Error!NodeLock {
+        const file = try openLockFile(io, locks_dir, node_id);
+        errdefer file.close(io);
+        file.lock(io, .shared) catch return error.LockFailed;
+        return .{ .file = file, .io = io, .locked = true };
+    }
+
     /// Non-blocking exclusive lock attempt; returns `null` if another holder owns the lock.
     pub fn tryAcquire(io: std.Io, locks_dir: []const u8, node_id: []const u8) Error!?NodeLock {
         const file = try openLockFile(io, locks_dir, node_id);

@@ -2,7 +2,7 @@
 
 **Run 5–10 parallel AI coding agents in one Git repo without `git worktree` disk bloat, cold compiler rebuilds, port clashes, or dirtying your host branch — sub-second native Copy-on-Write directories, zero FUSE.**
 
-[简体中文](README.zh-CN.md) · `v2.1.2` (`CLI v2` / `JSON_SCHEMA_V2`) · macOS APFS & Linux `btrfs`/`xfs` (`ext4`/Docker preview) · [MIT License](LICENSE)
+[简体中文](README.zh-CN.md) · `v2.1.3` (`CLI v2` / `JSON_SCHEMA_V2`) · macOS APFS & Linux `btrfs`/`xfs` (`ext4`/Docker preview) · [MIT License](LICENSE)
 
 ### 30-Second Start
 
@@ -35,7 +35,7 @@ Need CLI-only or specific harnesses? Omit `--auto` (installs `~/.local/bin/metaf
 
 Running 5–10 concurrent coding agents on a compiled codebase breaks `git worktree`, `cp -R`, and FUSE virtual filesystems at once. Here is what changes in measured benchmarks ([`RESULTS_V1_0_0.md`](bench/RESULTS_V1_0_0.md), [`RESULTS_COW_CACHE.md`](bench/RESULTS_COW_CACHE.md), [`RESULTS_M3_LINUX.md`](bench/RESULTS_M3_LINUX.md), [`RESULTS_M3_SCALE.md`](bench/RESULTS_M3_SCALE.md)):
 
-| Bottleneck (5–10 Parallel Agents) | Without MetaFS (`git worktree` / `cp -R` / FUSE) | With MetaFS `v2.1.2` |
+| Bottleneck (5–10 Parallel Agents) | Without MetaFS (`git worktree` / `cp -R` / FUSE) | With MetaFS `v2.1.3` |
 | --- | --- | --- |
 | **Workspace creation** (`~1.6 GiB` repo × 8 agents; `10k`-file repo) | `cp -R` takes **`300 s`** & **`13.8 GiB`** disk (`cp -cR`: `130 s`); `git worktree` rewrites every file; FUSE taxes every compiler syscall | **`6.1 s` total** & **`250 MiB`** APFS delta (**`49×` faster**, **`55×` less disk**); `10k`-file create in **`398 ms`** median (`111 ms` Linux `xfs`, `286 ms` `btrfs`), real native directories |
 | **Compiler caches** (`.zig-cache`, `target/`) | Every new worktree rebuilds cold from scratch; sharing one directory deadlocks `.cargo-lock` or corrupts incremental manifests | **Shared `warm_dirs` CoW cache across branches** (**`3.9×` faster** Zig Debug rebuilds; **`100%` fresh** Rust `target/` crate reuse with `debug/incremental` excluded) — isolated per workspace |

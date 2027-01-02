@@ -1,4 +1,4 @@
-# MetaFS Agent Contributor Constitution (`v2.1.2`)
+# MetaFS Agent Contributor Constitution (`v2.1.3`)
 
 Mandatory guardrails for every AI coding agent working in MetaFS.
 

@@ -1,6 +1,6 @@
-# MetaFS Internal Architecture (`v2.1.2`)
+# MetaFS Internal Architecture (`v2.1.3`)
 
-Single source of truth for MetaFS `v2.1.2` (`CLI v2` / `JSON_SCHEMA_V2`) internals.
+Single source of truth for MetaFS `v2.1.3` (`CLI v2` / `JSON_SCHEMA_V2`) internals.
 Pair this manual with:
 - [`ENGINEERING_DISCIPLINE.md`](ENGINEERING_DISCIPLINE.md) — 7 anti-bloat rules & Zig `0.16.0` safety idioms
 - [`../JSON_SCHEMA_V2.md`](../JSON_SCHEMA_V2.md) — frozen `schema_version: 2` CLI wire contract & exit codes
@@ -140,13 +140,22 @@ flowchart LR
 
 ### 2.2 `Cache ↔ WarmDir`
 
-- **Outward CoW flow (`src/cli/warm_cache.zig`)**:
+- **Outward CoW flow & consistency boundary (`src/cli/warm_cache.zig`)**:
   Declarative `warm_dirs` reside under `<repo>/.metafs/warm/dirs/<slug>/{data, manifest.json}`
-  (`WarmDirManifest` v4). Caches flow **outward**: CoW-seeded on `create` / lazy pre-`exec`,
-  warmed explicitly by `metafs sys warm`, and auto-harvested non-blockingly (`NodeLock.tryAcquire`
-  on `warm-dir-<slug>.lock`) after clean exit-`0` pooled `exec` whenever regular-file
-  `(file_count, size_bytes, max_file_mtime_ns)` fingerprints change (never directory `atime`, which
-  Linux `relatime` bumps on `readdir()`). Staging uses `.tmp-<slug>-<pid>-<seq>` + atomic rename.
+  (`WarmDirManifest` v4). `WarmDir` is strictly a **disposable, untrusted performance hint** —
+  never verification truth or content-addressed artifact provenance:
+  - Seeded on `create` / lazy pre-`exec` under a shared publication lock (`warm-pub-<slug>.lock`
+    `LOCK_SH`, `0` locks on `--dry-run`, **never** blocking on in-flight background harvests so cold
+    buckets return an immediate `"miss"` with `0 ms` cost transfer).
+  - Auto-harvested in a detached double-fork worker (`__warm-harvest`, `warm-dir-<slug>.lock` +
+    at-most-1 trailing coalesced waiter `warm-wait-<slug>.lock`) after clean exit-`0` pooled `exec`
+    whenever regular-file `(file_count, size_bytes, max_file_mtime_ns, meta_hash)` stat fingerprints
+    change (`0` file bytes read; in-place content overwrites with identical `(path, size, mtime)`
+    intentionally do not re-harvest).
+  - Staging clones into `.tmp-<slug>-<pid>-<seq>` with pre/post-clone Seqlock verification, holds
+    `warm-pub-<slug>.lock` (`LOCK_EX`) **only** across the two O(1) directory renames
+    (`final_dir -> .old-*`, `.tmp-* -> final_dir`, `~20 µs`), and unlinks `.old-*` after unlock so
+    concurrent readers never hit `ENOENT` or torn trees.
 - **Whole-bucket LRU vs. per-dir `max_mb` manifest pitfall**:
   - `build.warm_max_mb` (default `4096` MiB) runs **whole-bucket LRU** (`evictWarmDirBucketsToBudget`),
     deleting entire cold `<slug>/` buckets so surviving compiler caches stay internally coherent.
@@ -185,7 +194,13 @@ flowchart LR
     namespaces sharing `~/.metafs/resources.db` so foreign-domain leases are never reclaimed as
     dead PIDs nor counted against another container's local job budget.
   - `HostEnvelope` reads Linux cgroup v2 (`cpu.max`, `memory.max`, PSI, `oom_kill`) or host OS
-    CPU/RAM (`mem_per_job_mb = 900` default) to throttle pooled `jobs_granted`.
+    CPU/RAM (`mem_per_job_mb = 900` default; live `.metafs/config.json` `build.*` refreshes
+    dynamically on existing workspaces unless pinned via `create --config`). `computePlannedJobs`
+    separates ledger `reserved` (`defaultPooledJobsCap`) from `effective` jobs: idle burst
+    (`used_pooled == 0`, `!low_mem_throttled`, no explicit `--jobs` / `max_jobs_per_ws`) is
+    **opportunistic CPU overcommit** (concurrent peer arrival during a burst can transiently yield
+    `Sum(effective) <= global_max + peer_reserve`), while subtracting `peer_reserve` from **both**
+    static `70%` RAM and live `avail_ram_mb` so memory-tight hosts do not burst.
   - Launch barrier (`fork -> setpgid -> bind holder_pgid & pgid_start_time_ms -> pipe -> execve`) +
     3-state fail-closed `/proc` liveness (`alive | dead | indeterminate`) blocks `rm`/`restore`
     (`ACTIVE_LEASE`) until the entire PGID exits. `--no-slot` (`unpooled`) skips job throttling

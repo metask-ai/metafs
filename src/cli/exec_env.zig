@@ -28,6 +28,7 @@ fn forwardSignalHandler(sig: std.posix.SIG) callconv(.c) void {
 
 pub const NodeEffectiveConfig = struct {
     schema_version: u32 = 2,
+    custom_config: bool = false,
     git_shim: []const u8 = "off",
     build: core.BuildConfig = .{},
     seed_include: []const []const u8 = &.{},
@@ -567,10 +568,17 @@ pub fn loadEffectiveNodeState(allocator: std.mem.Allocator, io: Io, repo: *const
             .resources = pn.value.resources,
             .bindings = pn.value.bindings_spec,
         };
-        if (parsed_host) |ph| {
+        if (!pn.value.custom_config) {
+            if (parsed_host) |ph| {
+                if (ph.value.warm_dirs.len > 0) eff_cfg.warm_dirs = ph.value.warm_dirs;
+                if (ph.value.resources != null) eff_cfg.resources = ph.value.resources;
+                eff_cfg.build = ph.value.build;
+            } else {
+                eff_cfg.build = .{};
+            }
+        } else if (parsed_host) |ph| {
             if (ph.value.warm_dirs.len > 0) eff_cfg.warm_dirs = ph.value.warm_dirs;
             if (ph.value.resources != null) eff_cfg.resources = ph.value.resources;
-            eff_cfg.build.warm_max_mb = ph.value.build.warm_max_mb;
         }
         return .{ .parsed_node_cfg = parsed_node, .parsed_host_cfg = parsed_host, .cfg = eff_cfg, .bindings_frozen = pn.value.bindings_frozen };
     }

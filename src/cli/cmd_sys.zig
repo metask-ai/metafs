@@ -489,6 +489,14 @@ fn purgeWarmCaches(
                     continue;
                 };
                 defer slug_lock_opt.release();
+                const pub_lock_name = try warm_cache.warmPubLockName(allocator, name);
+                defer allocator.free(pub_lock_name);
+                var pub_lock_opt = (store.NodeLock.tryAcquire(io, repo_locks_dir, pub_lock_name) catch null) orelse {
+                    const msg = std.fmt.allocPrint(allocator, "skipped warm cache entry 'dirs/{s}' while concurrent reader is seeding", .{name}) catch continue;
+                    warnings.append(allocator, msg) catch allocator.free(msg);
+                    continue;
+                };
+                defer pub_lock_opt.release();
                 cow.removeSubtree(canon_warm_root, name) catch |err| {
                     const msg = std.fmt.allocPrint(allocator, "failed to purge warm cache entry '{s}/{s}': {s}", .{ bucket, name, @errorName(err) }) catch continue;
                     warnings.append(allocator, msg) catch allocator.free(msg);

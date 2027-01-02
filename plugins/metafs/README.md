@@ -1,6 +1,6 @@
-# MetaFS Unified Agent Plugin (`v2.1.2` — Antigravity · Claude Code · Codex)
+# MetaFS Unified Agent Plugin (`v2.1.3` — Antigravity · Claude Code · Codex)
 
-One shared plugin bundle (`scripts/mcp-server.mjs`, `scripts/metafs-lib.mjs`, `scripts/claude-hook.mjs`, and `skills/`) with native manifests for **Antigravity**, **Claude Code**, and **Codex**. Replaces cold `git worktree` / `EnterWorktree` / `swarm(workspace: "share"|"branch")` checkouts with MetaFS `v2.1.2`'s four-dimensional workspace model:
+One shared plugin bundle (`scripts/mcp-server.mjs`, `scripts/metafs-lib.mjs`, `scripts/claude-hook.mjs`, and `skills/`) with native manifests for **Antigravity**, **Claude Code**, and **Codex**. Replaces cold `git worktree` / `EnterWorktree` / `swarm(workspace: "share"|"branch")` checkouts with MetaFS `v2.1.3`'s four-dimensional workspace model:
 - **Isolation (`Workspace`)**: Sub-second native CoW directories (`<repo>/.metafs/nodes/<id>/work`) and Snapshot DAG, merging back to the host repo solely via `metafs export`.
 - **Cache (`WarmDir`)**: Declarative `warm_dirs` CoW build-cache seeding and clean-build auto-harvest across workspaces.
 - **Resource (`Slot & Lease`)**: Container/OS `HostEnvelope`-throttled build leases, unique per-workspace ports/bindings (`METAFS_SLOT_*`), and dynamic `--lock` mutexes.
@@ -66,7 +66,7 @@ npm run build
 
 ## MCP Tools & UI Resource
 
-All tools wrap `metafs ... --json` (`CLI v2` / `v2.1.2`).
+All tools wrap `metafs ... --json` (`CLI v2` / `v2.1.3`).
 
 | Name | Visibility | Purpose |
 | --- | --- | --- |

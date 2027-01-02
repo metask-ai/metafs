@@ -2286,6 +2286,7 @@ fn cmdCreateWithLabel(env: ExecEnv, args: args_mod.CreateArgs, t_cmd: []const u8
 
     const node_eff_cfg_json = exec_env.encodeNodeEffectiveConfig(a, .{
         .schema_version = 2,
+        .custom_config = (args.config_path != null),
         .git_shim = cfg_val.git_shim,
         .build = cfg_val.build,
         .seed_include = cfg_val.paths.seed_include,

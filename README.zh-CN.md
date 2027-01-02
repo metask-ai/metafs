@@ -2,7 +2,7 @@
 
 **在同一个 Git 仓库里并发跑 5–10 个 AI Coding Agent，告别 `git worktree` 的磁盘膨胀、全量冷编译、端口打架与宿主分支污染——原生 Copy-on-Write 秒级真实目录，零 FUSE。**
 
-[English](README.md) · `v2.1.2`（`CLI v2` / `JSON_SCHEMA_V2`）· macOS APFS 与 Linux `btrfs`/`xfs`（`ext4`/Docker 预览）· [MIT 许可证](LICENSE)
+[English](README.md) · `v2.1.3`（`CLI v2` / `JSON_SCHEMA_V2`）· macOS APFS 与 Linux `btrfs`/`xfs`（`ext4`/Docker 预览）· [MIT 许可证](LICENSE)
 
 ### 30 秒极速上手
 
@@ -35,7 +35,7 @@ metafs export agent-1 --branch metafs/agent-1 -m "feat: winner" && metafs rm age
 
 在编译型代码库上同时拉起 5–10 个 Coding Agent，会同时击穿 `git worktree`、`cp -R` 与 FUSE 虚拟文件系统。以下是实测基准对比（详见 [`RESULTS_V1_0_0.md`](bench/RESULTS_V1_0_0.md)、[`RESULTS_COW_CACHE.md`](bench/RESULTS_COW_CACHE.md)、[`RESULTS_M3_LINUX.md`](bench/RESULTS_M3_LINUX.md)、[`RESULTS_M3_SCALE.md`](bench/RESULTS_M3_SCALE.md)）：
 
-| 并发痛点（5–10 个并行 Agent） | 不用 MetaFS（`git worktree` / `cp -R` / FUSE） | 使用 MetaFS `v2.1.2` |
+| 并发痛点（5–10 个并行 Agent） | 不用 MetaFS（`git worktree` / `cp -R` / FUSE） | 使用 MetaFS `v2.1.3` |
 | --- | --- | --- |
 | **工作区创建速度与磁盘占用**（`~1.6 GiB` 仓库 × 8 Agent；`10k` 文件仓库） | `cp -R` 耗时 **`300 s`**、写入 **`13.8 GiB`**（`cp -cR` 也需 `130 s`）；`git worktree` 逐文件检出；FUSE 对每次编译系统调用收税 | **总计 `6.1 s`**、APFS 增量仅 **`250 MiB`**（**快 `49×`**、**省盘 `55×`**）；`10k` 文件创建中位数 **`398 ms`**（Linux `xfs` `111 ms`、`btrfs` `286 ms`），纯原生目录 |
 | **编译器构建缓存**（`.zig-cache`、`target/`） | 每个新 worktree 从零冷编译；若强行共享同一目录会卡死 `.cargo-lock` 或写坏增量编译清单 | **跨分支共享 `warm_dirs` CoW 缓存**（Zig Debug 重编**快 `3.9×`**；Rust `target/` 排除 `debug/incremental` 后 **`100%` fresh** 复用）——各工作区独立无锁冲突 |

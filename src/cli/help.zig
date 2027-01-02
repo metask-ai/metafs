@@ -102,8 +102,10 @@ const help_create =
     "Creates a native CoW workspace at `<repo>/.metafs/nodes/<id>/work` (no `.git` inside `work/`).\n" ++
     "Never modifies the host working tree, index, or HEAD.\n\n" ++
     "Key flags:\n" ++
-    "  --from <ref>          Source tree or snapshot (default: host). Supports host, <ws>, <ws>@<sel>, pin:<name>, <sha>.\n" ++
-    "  --seeds <tree|none>   Ignored seed files to inherit (host | <ws> | none). REQUIRED when --from is pin:<name> or <sha>.\n" ++
+    "  --from <ref>          Source tree or snapshot (default: host). Supports host, host@<git-rev> (e.g. host@metafs/review-a),\n" ++
+    "                        <ws>, <ws>@<sel>, pin:<name>, <sha>.\n" ++
+    "  --seeds <tree|none>   Ignored seed files to inherit (host | <ws> | none). REQUIRED when --from is pin:<name> or <sha>\n" ++
+    "                        (`host@<git-rev>` inherits host seeds automatically).\n" ++
     "  --copy-build-cache    CoW-clone ephemeral build dirs from source tree. Without `sys warm` or this flag, a declared\n" ++
     "                        `warm_dirs` path starts cold (`status: \"miss\"`) even if host already has it on disk.\n" ++
     "  --no-snap-source      Fail instead of auto-snapping a dirty source workspace.\n" ++
@@ -116,6 +118,7 @@ const help_create =
     "  NOT that the compiler itself reused cached artifacts.\n\n" ++
     "Example:\n" ++
     "  metafs create fix-a --from host --json\n" ++
+    "  metafs create review-a --from host@metafs/review/fix-a --json\n" ++
     "  metafs create recover --from pin:v1-anchor --seeds host --json\n";
 
 const help_exec =
@@ -131,9 +134,12 @@ const help_exec =
     "  --lock-wait-timeout S    Wait timeout for dynamic `--lock` (default: 300s).\n" ++
     "  --git-shim=readonly|off  `readonly` attaches detached `ro-gitdir` (read-only git works; mutating git exits 126).\n\n" ++
     "Env & Cache:\n" ++
-    "  Pooled `exec` sets `METAFS_BUILD_JOBS`, `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, and `MAKEFLAGS`.\n" ++
+    "  Pooled `exec` sets `METAFS_BUILD_JOBS`, `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, and `MAKEFLAGS`\n" ++
+    "  (opportunistic idle burst up to `global_max` when `used_pooled == 0` and static/live RAM covers `peer_reserve`;\n" ++
+    "  pass `--jobs N` or live `.metafs/config.json` `build.max_jobs_per_ws` for hard ceilings).\n" ++
     "  Do NOT nest pooled `exec` when `METAFS_LEASE_MODE=pooled` (triggers `NESTED_POOLED_EXEC`).\n" ++
-    "  Declared `warm_dirs` are lazily seeded before pooled `exec` and auto-harvested ONLY after clean pooled exit 0.\n\n" ++
+    "  Declared `warm_dirs` are disposable metadata-fingerprinted hints lazily seeded before pooled `exec` and\n" ++
+    "  harvested non-blockingly in the background ONLY after clean pooled exit 0.\n\n" ++
     "Example:\n" ++
     "  metafs exec fix-a --git-shim=readonly --lock db -- cargo test\n" ++
     "  metafs exec fix-a --no-slot --git-shim=readonly -- claude -p \"<task>\"\n";
@@ -166,13 +172,14 @@ const help_export =
     "  git cherry-pick metafs/fix-a\n";
 
 const help_restore =
-    "Restores tracked files in `<ws>` to `<snapshot>` (gitignored seeds/local files survive restore).\n" ++
+    "Restores Versioned (tracked + non-ignored untracked) files in `<ws>` to `<snapshot>` (gitignored seeds,\n" ++
+    "local-ignored files, and live slot/port bindings survive restore).\n" ++
     "Refuses on the workspace currently hosting an active `exec` session (`ACTIVE_LEASE`).\n\n" ++
     "Key flags:\n" ++
     "  --snap-first       Snapshot current changes before restoring (safe default choice).\n" ++
     "  --discard-changes  Discard unsnapped tracked and untracked changes.\n" ++
     "  --clean-ignored    Also remove post-clone ignored files.\n" ++
-    "  --clean-build      Also wipe ephemeral build dirs.\n";
+    "  --clean-build      Also wipe ephemeral build dirs (`warm_dirs` + `exclude_dirs`) in-place; next pooled `exec` re-seeds.\n";
 
 const help_snap =
     "Creates an immutable Git commit snapshot of tracked and non-ignored untracked files under `refs/metafs/nodes/<id>/*`.\n" ++
@@ -184,7 +191,8 @@ const help_rm =
     "Refuses when unexported work exists unless `--discard-unexported` is passed; protected by `ACTIVE_LEASE`.\n";
 
 const help_pin =
-    "Pins `<snapshot>` under `refs/metafs/pins/<name>` so it survives `rm` and `git gc`.\n" ++
+    "Pins `<snapshot>` (e.g. `<ws>@cursor`, `<ws>@ckpt-1`, or `<sha>`) under `refs/metafs/pins/<name>` so it survives `rm` and `git gc`.\n" ++
+    "Note: `pin` does not mark `<ws>` exported; pass `--discard-unexported` to `rm` when parking an unexported workspace.\n" ++
     "Pass `--overwrite-ref` to retarget an existing pin name.\n";
 
 const help_unpin =

@@ -127,6 +127,14 @@ pub fn warmDirLockName(allocator: std.mem.Allocator, slug: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "warm-dir-{s}", .{slug});
 }
 
+pub fn warmPubLockName(allocator: std.mem.Allocator, slug: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "warm-pub-{s}", .{slug});
+}
+
+pub fn warmWaitLockName(allocator: std.mem.Allocator, slug: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "warm-wait-{s}", .{slug});
+}
+
 pub fn warmDirsRootPath(allocator: std.mem.Allocator, repo_store: []const u8) ![]u8 {
     return Dir.path.join(allocator, &.{ repo_store, "warm", "dirs" });
 }
@@ -350,6 +358,7 @@ pub fn evictWarmDirBucketsToBudget(
     allocator: std.mem.Allocator,
     io: Io,
     warm_dirs_root: []const u8,
+    locks_dir_opt: ?[]const u8,
     max_bytes: u64,
     keep_slug: ?[]const u8,
 ) !void {
@@ -409,6 +418,13 @@ pub fn evictWarmDirBucketsToBudget(
     }.lessThan);
     for (entries.items) |b| {
         if (total <= max_bytes) break;
+        var pub_guard: ?store.NodeLock = null;
+        if (locks_dir_opt) |ld| {
+            const pl_name = warmPubLockName(allocator, b.name) catch continue;
+            defer allocator.free(pl_name);
+            pub_guard = (store.NodeLock.tryAcquire(io, ld, pl_name) catch null) orelse continue;
+        }
+        defer if (pub_guard) |*pg| pg.release();
         cow.removeSubtree(canon_root, b.name) catch continue;
         total -|= b.size_bytes;
     }
@@ -610,22 +626,22 @@ fn seedSingleWarmDir(
     const bucket_dir = try Dir.path.join(allocator, &.{ warm_root, slug });
     defer allocator.free(bucket_dir);
 
-    var man_opt = readValidManifest(allocator, io, bucket_dir, norm);
-    if (man_opt == null and !dry_run) {
+    // Hold shared publication lock ONLY across manifest read + CoW clone on mutating calls
+    // (0 locks/sidecars on `--dry-run`; never blocks on background harvest `warm-dir-<slug>.lock`,
+    // so cold in-flight harvests return an immediate fast `"miss"` with 0ms cost transfer while
+    // published replacements never delete `.old-*` underneath an active reader).
+    var pub_lock_opt: ?store.NodeLock = null;
+    if (!dry_run) {
         if (locks_dir_opt) |ld| {
-            if (warmDirLockName(allocator, slug) catch null) |lname| {
-                defer allocator.free(lname);
-                if (store.NodeLock.isLockedByAnotherReadOnly(io, ld, lname)) {
-                    if (store.NodeLock.acquire(io, ld, lname) catch null) |lk_val| {
-                        var lk = lk_val;
-                        lk.release();
-                        man_opt = readValidManifest(allocator, io, bucket_dir, norm);
-                    }
-                }
+            if (warmPubLockName(allocator, slug) catch null) |pl_name| {
+                defer allocator.free(pl_name);
+                pub_lock_opt = store.NodeLock.acquireShared(io, ld, pl_name) catch null;
             }
         }
     }
-    var man = man_opt orelse
+    defer if (pub_lock_opt) |*pl| pl.release();
+
+    var man = readValidManifest(allocator, io, bucket_dir, norm) orelse
         return .{ .path = path_label, .status = "miss", .reason = "no_warm_cache" };
     const age_ms: u64 = if (now_ms > man.updated_at_ms) @intCast(now_ms - man.updated_at_ms) else 0;
     const size_bytes = man.size_bytes;
@@ -794,6 +810,29 @@ pub fn lazySeedWarmDirs(
     rep.deinit(allocator);
 }
 
+fn sweepDeadStagingForSlug(allocator: std.mem.Allocator, io: Io, canon_warm_root: []const u8, slug: []const u8) void {
+    var d = Dir.cwd().openDir(io, canon_warm_root, .{ .iterate = true, .follow_symlinks = false }) catch return;
+    defer d.close(io);
+    const tmp_pref = std.fmt.allocPrint(allocator, ".tmp-{s}-", .{slug}) catch return;
+    defer allocator.free(tmp_pref);
+    const old_pref = std.fmt.allocPrint(allocator, ".old-{s}-", .{slug}) catch return;
+    defer allocator.free(old_pref);
+    var dead: std.ArrayList([]u8) = .empty;
+    defer {
+        for (dead.items) |n| allocator.free(n);
+        dead.deinit(allocator);
+    }
+    var it = d.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, tmp_pref) and !std.mem.startsWith(u8, entry.name, old_pref)) continue;
+        const pid = extractEmbeddedPid(entry.name) orelse continue;
+        if (!store.isProcessAlive(pid, 0)) {
+            if (allocator.dupe(u8, entry.name) catch null) |cp| dead.append(allocator, cp) catch allocator.free(cp);
+        }
+    }
+    for (dead.items) |name| cow.removeSubtree(canon_warm_root, name) catch {};
+}
+
 fn harvestOneWarmDir(
     allocator: std.mem.Allocator,
     io: Io,
@@ -826,10 +865,18 @@ fn harvestOneWarmDir(
     defer allocator.free(lock_name);
 
     // Acquire per-slug lock BEFORE walking inodes so concurrent harvests never trigger lstat storms.
+    // In detached async mode (`!blocking_lock`), bound queuing to at most 1 coalesced trailing waiter
+    // (`warm-wait-<slug>`) so back-to-back passing `exec`s capture the final delta without process pile-ups.
     var lock_guard: store.NodeLock = if (blocking_lock)
         try store.NodeLock.acquire(io, locks_dir, lock_name)
-    else
-        (store.NodeLock.tryAcquire(io, locks_dir, lock_name) catch return false) orelse return false;
+    else blk: {
+        if (try store.NodeLock.tryAcquire(io, locks_dir, lock_name)) |lg| break :blk lg;
+        const wait_name = try warmWaitLockName(allocator, slug);
+        defer allocator.free(wait_name);
+        var wait_guard = (store.NodeLock.tryAcquire(io, locks_dir, wait_name) catch return false) orelse return false;
+        defer wait_guard.release();
+        break :blk try store.NodeLock.acquire(io, locks_dir, lock_name);
+    };
     defer lock_guard.release();
 
     const warm_root = try warmDirsRootPath(allocator, repo_store);
@@ -837,6 +884,7 @@ fn harvestOneWarmDir(
     try Dir.cwd().createDirPath(io, warm_root);
     const canon_warm_root = try commands.realPathOwned(allocator, io, warm_root);
     defer allocator.free(canon_warm_root);
+    sweepDeadStagingForSlug(allocator, io, canon_warm_root, slug);
     const final_dir = try Dir.path.join(allocator, &.{ canon_warm_root, slug });
     defer allocator.free(final_dir);
 
@@ -925,24 +973,35 @@ fn harvestOneWarmDir(
     const old_dir = try Dir.path.join(allocator, &.{ canon_warm_root, old_name });
     defer allocator.free(old_dir);
 
+    const pub_lock_name = try warmPubLockName(allocator, slug);
+    defer allocator.free(pub_lock_name);
     var had_old = false;
-    if (Dir.cwd().statFile(io, final_dir, .{ .follow_symlinks = false })) |_| {
-        try Dir.rename(Dir.cwd(), final_dir, Dir.cwd(), old_dir, io);
-        had_old = true;
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    }
+    {
+        // Acquire exclusive publication lock ONLY across the two O(1) directory renames (~20us):
+        // waits for active `LOCK_SH` readers of the previous generation to finish cloning before
+        // `final_dir -> old_dir`, closes the `ENOENT` window between renames, and unlocks BEFORE
+        // `removeSubtree(old_dir)` so deletion never blocks new readers or races old readers.
+        var pub_lock = try store.NodeLock.acquire(io, locks_dir, pub_lock_name);
+        defer pub_lock.release();
 
-    Dir.rename(Dir.cwd(), tmp_dir, Dir.cwd(), final_dir, io) catch |err| {
-        if (had_old) Dir.rename(Dir.cwd(), old_dir, Dir.cwd(), final_dir, io) catch {};
-        return err;
-    };
-    promoted = true;
+        if (Dir.cwd().statFile(io, final_dir, .{ .follow_symlinks = false })) |_| {
+            try Dir.rename(Dir.cwd(), final_dir, Dir.cwd(), old_dir, io);
+            had_old = true;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
+        Dir.rename(Dir.cwd(), tmp_dir, Dir.cwd(), final_dir, io) catch |err| {
+            if (had_old) Dir.rename(Dir.cwd(), old_dir, Dir.cwd(), final_dir, io) catch {};
+            return err;
+        };
+        promoted = true;
+    }
     if (had_old) cow.removeSubtree(canon_warm_root, old_name) catch {};
 
     const global_max_bytes = std.math.mul(u64, global_max_mb, mib_bytes) catch std.math.maxInt(u64);
-    evictWarmDirBucketsToBudget(allocator, io, canon_warm_root, global_max_bytes, slug) catch {};
+    evictWarmDirBucketsToBudget(allocator, io, canon_warm_root, locks_dir, global_max_bytes, slug) catch {};
     return true;
 }
 
@@ -992,6 +1051,9 @@ fn hasAnyUnlockedPresentWarmDir(
         const lock_name = warmDirLockName(allocator, slug) catch continue;
         defer allocator.free(lock_name);
         if (!store.NodeLock.isLockedByAnotherReadOnly(io, locks_dir, lock_name)) return true;
+        const wait_name = warmWaitLockName(allocator, slug) catch continue;
+        defer allocator.free(wait_name);
+        if (!store.NodeLock.isLockedByAnotherReadOnly(io, locks_dir, wait_name)) return true;
     }
     return false;
 }
@@ -1380,7 +1442,7 @@ test "pruneDirToBudget uses regular-file LRU without directory atime poisoning a
     try Dir.cwd().writeFile(io, .{ .sub_path = m1, .data = "{\"schema_version\":4,\"path\":\"a\",\"size_bytes\":1000,\"updated_at_ms\":10}" });
     try Dir.cwd().writeFile(io, .{ .sub_path = m2, .data = "{\"schema_version\":4,\"path\":\"b\",\"size_bytes\":1000,\"updated_at_ms\":20}" });
 
-    try evictWarmDirBucketsToBudget(gpa, io, buckets, 1200, "b1");
+    try evictWarmDirBucketsToBudget(gpa, io, buckets, null, 1200, "b1");
     const b1_root = try Dir.path.join(gpa, &.{ buckets, "b1" });
     defer gpa.free(b1_root);
     const b2_root = try Dir.path.join(gpa, &.{ buckets, "b2" });
@@ -1429,12 +1491,27 @@ test "warm_dirs lifecycle: harvest -> seed on create -> lazy seed -> skip unchan
     try Dir.cwd().writeFile(io, .{ .sub_path = dropped_f, .data = "inc-mutated" });
     try std.testing.expect(!(try harvestOneWarmDir(gpa, io, repo_store, locks_dir, ws1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", wds[0], 1024, backend, false)));
 
-    // Same-size overwrite with identical mtime on a non-max file changes `meta_hash` and re-harvests!
+    // Metadata-fingerprint sensitivity & explicit non-content-digest boundary:
+    // (a) Adding a non-max-mtime file changes `(file_count, size_bytes, meta_hash)` and re-harvests.
     const kept_f2 = try Dir.path.join(gpa, &.{ ws1, "target", "debug", "older.rlib" });
     defer gpa.free(kept_f2);
-    try Dir.cwd().writeFile(io, .{ .sub_path = kept_f2, .data = "aaaa" });
+    try Dir.cwd().writeFile(io, .{ .sub_path = kept_f2, .data = "good" });
     try Dir.cwd().setTimestamps(io, kept_f2, .{ .access_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) }, .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) } });
     try std.testing.expect(try harvestOneWarmDir(gpa, io, repo_store, locks_dir, ws1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", wds[0], 1024, backend, false));
+    try std.testing.expect(!(try harvestOneWarmDir(gpa, io, repo_store, locks_dir, ws1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", wds[0], 1024, backend, false)));
+
+    // (b) Renaming a non-max-mtime file (preserving identical `file_count`, `size_bytes`, and `max_mtime_ns`)
+    //     changes `meta_hash` and triggers re-harvest.
+    const kept_f2_ren = try Dir.path.join(gpa, &.{ ws1, "target", "debug", "older_ren.rlib" });
+    defer gpa.free(kept_f2_ren);
+    try Dir.rename(Dir.cwd(), kept_f2, Dir.cwd(), kept_f2_ren, io);
+    try std.testing.expect(try harvestOneWarmDir(gpa, io, repo_store, locks_dir, ws1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", wds[0], 1024, backend, false));
+
+    // (c) In-place content overwrite (`"good"` -> `"evil"`) with preserved `(path, size, mtime_ns)`
+    //     intentionally DOES NOT re-harvest: `meta_hash` is a stat-only VFS metadata fingerprint
+    //     (0 file bytes read) because `WarmDir` is a disposable performance hint, never artifact truth.
+    try Dir.cwd().writeFile(io, .{ .sub_path = kept_f2_ren, .data = "evil" });
+    try Dir.cwd().setTimestamps(io, kept_f2_ren, .{ .access_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) }, .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) } });
     try std.testing.expect(!(try harvestOneWarmDir(gpa, io, repo_store, locks_dir, ws1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", wds[0], 1024, backend, false)));
 
     var owned_strs: std.ArrayList([]u8) = .empty;
